@@ -6,6 +6,29 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- Per-gate boolean `noiseless` attributes now suppress owned noise sources in
+  DEMs, samplers, MEMs, lookup decoders, fault catalogs, CSR export and Stim
+  export. Ideal gates, record offsets and configuration validation are unchanged.
+  The attribute applies to every application in a TickCircuit gate batch;
+  absent or false leaves noise enabled. Non-boolean values are rejected.
+  Inline channels and explicit location channels obey the flag while retaining
+  channel validation and fitting. Loss-conditioned DEM and engine-backed loss
+  entry points reject per-batch `noiseless=true`; use `GeneralNoiseModel` type
+  or operation exemptions there.
+  `DemBuild::with_idle_after_2q` inserts separate Idle gates that carry no
+  attributes and are always noisy, even after a noiseless gate.
+  **Breaking:** Rust `DagFaultInfluenceMap::export_csr` now returns `Result`.
+  CSR export preserves location numbering with empty rows for marked locations.
+  Python `get_locations`, `get_location` and `export_csr` may now raise `ValueError` for a
+  non-boolean attribute. Pure propagation queries remain independent of the flag.
+  Python `FaultLocation` (`PyFaultLocation`) exposes a new `noiseless` property.
+  The public `DagFaultInfluenceMap::validate_noise_attributes` method validates
+  resolved attributes before noise consumers use them.
+  **Breaking:** `DagSpacetimeLocation` has a new public `noiseless` field, which
+  must be supplied by struct-literal construction. `FaultCatalogError` adds a
+  `NoiseAttribute` variant. Catalog positions compact when marked gates are
+  omitted; entries retain their original `(tick, gate_index)` provenance.
+
 - Added experimental detector-conditioned quantum processes and exact reference
   compilation in `pecos.experimental.detector_models`, with explicit coherent,
   leakage, vacancy, and readout semantics, JSON serialization, and a compact

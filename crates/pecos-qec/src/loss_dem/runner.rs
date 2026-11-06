@@ -166,6 +166,15 @@ impl OutputTable {
 }
 
 pub(super) fn validate_circuit(circuit: &TickCircuit) -> Result<(), LossDemError> {
+    let noiseless = crate::fault_tolerance::noise_attributes::noiseless_tick_batches(circuit)
+        .map_err(super::invalid)?;
+    if let Some(&(tick, batch)) = noiseless.first() {
+        return Err(LossDemError::UnsupportedSetting {
+            name: "noiseless".into(),
+            value: format!("true at tick {tick} gate {batch}"),
+            fix: "loss-conditioned DEMs follow GeneralNoiseModel, which does not read per-batch `noiseless`; use GeneralNoiseModel type or operation exemptions to remove noise there".into(),
+        });
+    }
     let capacity = circuit
         .iter_gate_batches()
         .map(|g| g.qubits.iter().map(|q| q.index() + 1).max().unwrap_or(0))

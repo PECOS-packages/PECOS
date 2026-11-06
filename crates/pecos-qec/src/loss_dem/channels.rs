@@ -84,6 +84,8 @@ fn build_location_channels(
     channels: &[LocationChannel],
     mut channel_range: impl FnMut(usize, std::ops::Range<usize>),
 ) -> Result<DetectorErrorModel, LossDemError> {
+    crate::fault_tolerance::noise_attributes::validate_tick_noise_attributes(circuit)
+        .map_err(invalid)?;
     if channels.is_empty() {
         return DemBuilder::try_from_tick_circuit_with_noise_config(circuit, noise)
             .map_err(LossDemError::from);
@@ -163,6 +165,9 @@ fn build_location_channels(
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let noiseless = map.locations[after_locations[&(node, targets[0])]].noiseless;
+        let mut discarded = DetectorErrorModel::new();
+        let target = if noiseless { &mut discarded } else { &mut dem };
         let mut probabilities = vec![0.0; 1 << (2 * arity)];
         for (label, &probability) in &channel.probabilities {
             if label.len() != arity
@@ -272,7 +277,7 @@ fn build_location_channels(
             }
             if !effect.is_empty() {
                 if full_exact {
-                    dem.add_direct_contribution_with_source(
+                    target.add_direct_contribution_with_source(
                         effect,
                         probability,
                         SourceMetadata::new(
@@ -297,7 +302,7 @@ fn build_location_channels(
             .map_err(|error| circuit_error(&context, error))?;
             if let Some((effect, magnitude)) = fit.residual {
                 let index = after_locations[&(node, targets[0])];
-                dem.add_idle_noise_residual(NoiseChannelResidual {
+                target.add_idle_noise_residual(NoiseChannelResidual {
                     location_index: u32::try_from(index)
                         .expect("fault-location index must fit in residual metadata"),
                     channel_kind: if arity == 2 {
@@ -316,7 +321,7 @@ fn build_location_channels(
             let gate_types = vec![gate.gate_type; indices.len()];
             let before_flags = vec![false; indices.len()];
             for (effect, probability) in fit.mechanisms {
-                dem.add_direct_contribution_with_source(
+                target.add_direct_contribution_with_source(
                     effect,
                     probability,
                     SourceMetadata::new(&indices, &[], &gate_types, &before_flags)
@@ -450,4 +455,46 @@ pub(super) fn tagged_background(
         }
     })?;
     Ok(TaggedBackground { dem, tags })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pecos_quantum::Attribute;
+
+    #[test]
+    fn noiseless_channel_ranges_preserve_accumulated_offsets() {
+        let mut circuit = TickCircuit::new();
+        circuit.tick().pz(&[0]);
+        circuit.tick().x(&[0]);
+        circuit.tick().x(&[0]);
+        let records = circuit.tick().mz(&[0]);
+        circuit.detector(&records).unwrap();
+        circuit
+            .get_tick_mut(2)
+            .unwrap()
+            .set_gate_attr(0, "noiseless", Attribute::Bool(true));
+        let channels: Vec<_> = [1, 2, 1]
+            .into_iter()
+            .map(|tick| LocationChannel {
+                location: Location {
+                    tick,
+                    batch: 0,
+                    operand: 0,
+                    side: Side::After,
+                },
+                probabilities: [("X".into(), 0.1)].into(),
+            })
+            .collect();
+        let mut ranges = Vec::new();
+        let dem = build_location_channels(
+            &circuit,
+            NoiseConfig::new(0.0, 0.0, 0.0, 0.0),
+            &channels,
+            |index, range| ranges.push((index, range)),
+        )
+        .unwrap();
+        assert_eq!(ranges, vec![(0, 0..1), (1, 1..1), (2, 1..2)]);
+        assert_eq!(dem.num_contributions(), 2);
+    }
 }

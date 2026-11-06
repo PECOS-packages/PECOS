@@ -489,6 +489,8 @@ impl DemSampler {
         circuit: &pecos_quantum::TickCircuit,
         noise: &super::types::NoiseConfig,
     ) -> Result<Self, DetectorValidationError> {
+        crate::fault_tolerance::noise_attributes::validate_tick_noise_attributes(circuit)
+            .map_err(|message| DetectorValidationError::InvalidConfiguration { message })?;
         noise.measurement_noise_kind.reject_record_noise(
             noise.p_meas,
             None,
@@ -544,6 +546,9 @@ impl DemSampler {
             crate::fault_tolerance::circuit_definitions::definitions_from_dag_circuit(circuit)
                 .map_err(super::DemBuilderError::from)?;
         let mut influence_map = DagFaultAnalyzer::new(circuit).build_influence_map_diagnostic();
+        influence_map
+            .validate_noise_attributes()
+            .map_err(|message| DetectorValidationError::InvalidConfiguration { message })?;
         if let Some(error) = influence_map.unsupported_gate() {
             return Err(DetectorValidationError::UnsupportedGate(error.clone()));
         }

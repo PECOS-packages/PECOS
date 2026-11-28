@@ -1,7 +1,7 @@
 //! First-order branch catalog. Later roots are enumerated even if an earlier root
 //! could block their draw. No survival factors, posteriors, or normalization occur here.
 use super::branch_replay::{ReplayContext, ReplayOptions};
-use super::trajectory::Program;
+use super::trajectory::{Path, Program, RangeLoss, WalkError, WalkResult};
 use super::{Location, LossDemError, OutputTable, ProbeId, Span, invalid};
 use crate::fault_tolerance::dem_builder::FaultContribution;
 use crate::{DetectorErrorModel, FaultMechanism};
@@ -9,6 +9,7 @@ use pecos_core::BitSet;
 use pecos_engines::noise::GeneralNoiseModel;
 use pecos_quantum::TickCircuit;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 /// Source of an independent first-order root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -72,7 +73,7 @@ pub struct FalseAlarmTag {
 }
 
 /// Lost-set transition, ordered by engine action (including within a command).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LossMoment {
     /// Position in the compiled engine-action schedule.
     pub action_index: usize,
@@ -159,11 +160,27 @@ pub enum Approximation {
     FalseAlarmMixture,
     /// Unflagged branches remain in the background at their absolute prior weight,
     /// including for empty flags. They are neither rescaled by 1/(1-f_d) nor
-    /// removed for draws used by an assignment.
+    /// removed for draws used by an assignment. Interactions with selected roots
+    /// and with other unflagged branches are ignored.
     UnflaggedBackground,
     /// Catalog draw odds omit assignment-dependent blocked-draw survival.
-    /// Conservatively marked whenever any shot region has multiple assignments.
+    /// Conservatively marked whenever any shot group has multiple assignments.
     BlockedDrawOdds,
+    /// Positive-weight flagged branches outside an accepted alternative can be hidden:
+    /// their flags lie in its group, their draw is distinct, and they are pairwise
+    /// unblocked with that alternative's own catalog branches. Irredundant covers
+    /// omit these roots.
+    HiddenRoots,
+    /// Positive-weight joint paths discarded because some selected root owns no
+    /// flag. Blocked seeds have zero weight and are not included.
+    PreemptedLoss,
+    /// The reference and every single-group path swap pass joint replay, but
+    /// simultaneous swaps in two or more groups have not been verified.
+    CrossGroupEffects,
+    /// Pauli background and false-alarm terms are propagated on the lossless
+    /// circuit, including faults at operations the engine skips because an
+    /// operand is lost. Set on catalog-built shots with nonempty flags.
+    LosslessBackground,
 }
 
 /// Catalog-wide diagnostics. Dropped mass is additionally recorded per root.
@@ -171,6 +188,12 @@ pub enum Approximation {
 pub struct BranchReport {
     /// Total absolute mass pruned, summed across first-order roots.
     pub dropped_mass: f64,
+    /// Roots whose positive event prior (event probability times label weight),
+    /// scalar prior (including idle rate times duration), or trajectory weight
+    /// rounded to zero. Keys can be absent from `LossCatalog::roots` when the
+    /// seed itself vanished. Construction retains representable paths; this is
+    /// not fatal. Pruned-mass diagnostic products are excluded.
+    pub underflowed_roots: BTreeSet<RootKey>,
     /// Lower-bound flag sets at pruning, accumulated across roots.
     pub dropped_mass_by_flags: BTreeMap<BTreeSet<ProbeId>, f64>,
     /// Branches requiring approximations and their reasons.
@@ -189,7 +212,7 @@ enum ContributionIndex {
 
 /// Precomputed loss-conditioned branch layer. E3 omits tagged contributions
 /// before merging per shot; no inverse of merged probabilities is used.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LossCatalog {
     /// E1 Pauli background plus unflagged loss branches.
     pub background: DetectorErrorModel,
@@ -213,6 +236,42 @@ pub struct LossCatalog {
     // Preserve the ordinary builder's floating-point XOR accumulation order,
     // including interleaved event and recovery channels.
     contribution_order: Vec<ContributionIndex>,
+    pub(super) replay: Arc<ReplayInputs>,
+    pub(super) paths: BTreeMap<BranchId, Path>,
+    pub(super) underflows: BTreeMap<RootKey, Vec<RangeLoss>>,
+}
+
+impl std::fmt::Debug for LossCatalog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LossCatalog")
+            .field("roots", &self.roots.len())
+            .field("paths", &self.paths.len())
+            .field("flag_sets", &self.by_flags.len())
+            .field("num_detectors", &self.num_detectors)
+            .field("num_observables", &self.num_observables)
+            .field("dropped_mass", &self.report.dropped_mass)
+            .field("replay", &self.replay)
+            .finish_non_exhaustive()
+    }
+}
+
+pub(super) struct ReplayInputs {
+    pub program: Program,
+    pub context: ReplayContext,
+    pub options: ReplayOptions,
+    pub min_branch_weight: f64,
+    pub max_branches: usize,
+}
+
+impl std::fmt::Debug for ReplayInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReplayInputs")
+            .field("actions", &self.program.actions.len())
+            .field("roots", &self.program.roots.len())
+            .field("min_branch_weight", &self.min_branch_weight)
+            .field("max_branches", &self.max_branches)
+            .finish_non_exhaustive()
+    }
 }
 
 impl LossCatalog {
@@ -225,7 +284,9 @@ impl LossCatalog {
     ///
     /// # Errors
     /// Names unsupported settings, invalid cutoff, nondeterministic lossless
-    /// definitions, or the root and count exceeding the branch cap.
+    /// definitions, or the root and count exceeding the branch cap. Underflow
+    /// never fails catalog construction: representable paths are retained and
+    /// vanished positive weights are reported in `BranchReport::underflowed_roots`.
     pub fn build(
         circuit: &TickCircuit,
         noise_model: &GeneralNoiseModel,
@@ -354,6 +415,15 @@ impl LossCatalog {
         let outputs = OutputTable::new(circuit)?;
         let replay = ReplayContext::new(circuit)?;
         let program = Program::new(circuit, &noise_model.description(), &outputs)?;
+        let inputs = Arc::new(ReplayInputs {
+            program,
+            context: replay,
+            options,
+            min_branch_weight,
+            max_branches,
+        });
+        let program = &inputs.program;
+        let replay = &inputs.context;
         let mut catalog = Self {
             background: tagged.dem,
             base,
@@ -362,13 +432,65 @@ impl LossCatalog {
             contribution_order,
             roots: Vec::new(),
             by_flags: BTreeMap::new(),
-            report: BranchReport::default(),
+            report: BranchReport {
+                underflowed_roots: program
+                    .underflowed_seeds
+                    .iter()
+                    .map(|s| s.key.clone())
+                    .collect(),
+                ..BranchReport::default()
+            },
             num_detectors: replay.num_detectors,
             num_observables: replay.num_observables,
+            replay: Arc::clone(&inputs),
+            paths: BTreeMap::new(),
+            underflows: program
+                .underflowed_seeds
+                .iter()
+                .map(|s| (s.key.clone(), vec![s.range_loss()]))
+                .collect(),
         };
         for seed in &program.roots {
-            let (paths, dropped, explored_paths) =
-                program.walk(seed, min_branch_weight, max_branches, options)?;
+            let WalkResult {
+                paths,
+                dropped,
+                explored_paths,
+                underflows,
+            } = program
+                .walk(&[seed], min_branch_weight, max_branches, options)
+                .map_err(|WalkError::BranchLimit(error)| error)?;
+            if !underflows.is_empty() {
+                catalog.report.underflowed_roots.insert(seed.key.clone());
+                catalog.underflows.insert(seed.key.clone(), underflows);
+            }
+            #[cfg(test)]
+            {
+                let (reference, reference_dropped, reference_explored) =
+                    program.walk_reference(seed, min_branch_weight, max_branches, options)?;
+                assert_eq!(explored_paths, reference_explored, "{:?}", seed.key);
+                assert_eq!(
+                    dropped.keys().collect::<Vec<_>>(),
+                    reference_dropped.keys().collect::<Vec<_>>()
+                );
+                for (key, mass) in &dropped {
+                    assert_eq!(mass.to_bits(), reference_dropped[key].to_bits());
+                }
+                assert_eq!(paths.len(), reference.len(), "{:?}", seed.key);
+                for (path, old) in paths.iter().zip(&reference) {
+                    assert_eq!(
+                        path.weight.to_bits(),
+                        old.weight.to_bits(),
+                        "{:?}",
+                        seed.key
+                    );
+                    assert_eq!(path.flags, old.flags);
+                    assert_eq!(path.history, old.history);
+                    assert_eq!(path.records, old.records);
+                    assert_eq!(path.dropped, old.dropped);
+                    assert_eq!(path.removals, old.removals);
+                    assert_eq!(path.inserts, old.inserts);
+                }
+            }
             let mut root = LossRoot {
                 action_index: seed.action,
                 qubits: seed.qubits.clone(),
@@ -376,7 +498,7 @@ impl LossCatalog {
                 prior: seed.prior,
                 explored_paths,
                 branches: Vec::new(),
-                dropped_mass: dropped.values().sum(),
+                dropped_mass: dropped.values().fold(0.0, |total, mass| total + mass),
                 dropped_mass_by_flags: dropped,
             };
             catalog.report.dropped_mass += root.dropped_mass;
@@ -388,7 +510,7 @@ impl LossCatalog {
                     .or_default() += weight;
             }
             for path in paths {
-                let normal_form = replay.normal_form(&program, &path, options)?;
+                let normal_form = replay.normal_form(program, &path, options)?;
                 let id = BranchId {
                     root: catalog.roots.len(),
                     branch: root.branches.len(),
@@ -427,6 +549,7 @@ impl LossCatalog {
                     .entry(path.flags.clone())
                     .or_default()
                     .push(id);
+                catalog.paths.insert(id, path.clone());
                 root.branches.push(LossBranch {
                     weight: path.weight,
                     flags: path.flags,

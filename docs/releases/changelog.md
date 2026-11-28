@@ -32,6 +32,23 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   return a 0-d array. Integer `sum` raises `OverflowError` when the total does
   not fit, instead of panicking, and the empty float sum is `0.0`.
 
+- **Fixed:** Loss-conditioned DEMs jointly replay selected losses with coupled
+  dynamics, including shared spread draws and overlapping flag covers (#1763).
+  Cross-group detector effects are checked by joint replay; coupled effects
+  currently return a named shot error pending joint mixing across groups.
+  Loss-weight underflow retains representable catalog paths and is reported in
+  `BranchReport::underflowed_roots`. At shot time it is actionable only when a
+  relevant catalog or joint path underflowed and its group has no positive
+  alternative. Nonfinite totals report overflow; pruned-mass diagnostics never
+  fail construction.
+- **Added:** `BranchReport::underflowed_roots` records positive loss weights
+  lost to floating-point range, including vanished seeds. Loss DEM diagnostics
+  `HiddenRoots`, `PreemptedLoss`, `CrossGroupEffects`, and `LosslessBackground`,
+  with omitted-mass reports;
+  `CoupledEffects`, `JointWalkLimit`, and `JointWalkBranchLimit` shot errors;
+  and the required `ShotLimits::max_joint_walks` bound. Shot assignments retain
+  pre-merge joint paths; identical affine alternatives are merged for mixing.
+
 - **Breaking:** `NoiseConfig` gains the public `measurement_noise_kind` field;
   downstream complete struct literals must supply it (use `StateFlip` to preserve
   previous behavior). `DirectSourceFamily` gains `MeasurementRecordFlip`;

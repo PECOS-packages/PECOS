@@ -53,8 +53,14 @@ pub enum ErroredShotReason {
     NoAssignment,
     /// An assignment limit was exceeded.
     TooManyAssignments,
-    /// Cover and candidate traversal exceeded the per-region node budget.
+    /// Cover and candidate traversal exceeded the per-group node budget.
     SearchNodeLimit,
+    /// Per-shot joint walk limit exceeded.
+    JointWalkLimit,
+    /// A joint walk exceeded the catalog branch cap.
+    JointWalkBranchLimit,
+    /// Losses in separate groups have coupled detector effects.
+    CoupledEffects,
     /// Invalid DEM inputs.
     Dem,
     /// Backend construction or graphlike projection failed.
@@ -78,7 +84,18 @@ impl ShotError {
             Self::Assignment(AssignmentError::SearchNodeLimit { .. }) => {
                 ErroredShotReason::SearchNodeLimit
             }
-            Self::Dem(_) => ErroredShotReason::Dem,
+            Self::Assignment(AssignmentError::JointWalkLimit { .. }) => {
+                ErroredShotReason::JointWalkLimit
+            }
+            Self::Assignment(AssignmentError::JointWalkBranchLimit { .. }) => {
+                ErroredShotReason::JointWalkBranchLimit
+            }
+            Self::Assignment(AssignmentError::CoupledEffects { .. }) => {
+                ErroredShotReason::CoupledEffects
+            }
+            Self::Assignment(AssignmentError::Replay { .. }) | Self::Dem(_) => {
+                ErroredShotReason::Dem
+            }
             Self::DecoderBuild(_) => ErroredShotReason::DecoderBuild,
             Self::Decode(_) => ErroredShotReason::Decode,
         }

@@ -72,6 +72,15 @@ pub fn supports_clifford_rotation(kind: GateType, angles: &[Angle64]) -> bool {
 ///
 /// A blanket implementation is provided for all `CliffordGateable` types.
 ///
+/// # Batched-target precondition
+///
+/// The `try_*` methods reject non-Clifford angles and a pair that names one
+/// qubit twice, but they do not check that a batch is free of repeated qubits.
+/// The [`CliffordGateable`] precondition applies: a batch must not repeat a
+/// qubit, including across all pairs of a two-qubit batch. Use
+/// [`try_apply_gate`](crate::try_apply_gate) to have a [`pecos_core::Gate`] checked
+/// before dispatch.
+///
 /// # Example
 /// ```
 /// use pecos_simulators::sparse_stab::SparseStab;

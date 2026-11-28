@@ -137,11 +137,22 @@ pub(crate) fn validate_pairs(
 ///
 /// # Batched-target precondition
 ///
-/// Qubits within one batch must be distinct, including across all pairs in a
-/// two-qubit batch. Several default decompositions collect one side of every
-/// pair into a single-qubit batch, so overlapping pairs would collapse into
-/// repeated applications. Validated [`pecos_core::Gate`] commands enforce this
-/// precondition before dispatch.
+/// These methods do not check that a batch is free of repeated qubits; callers
+/// must ensure it. Qubits within one batch must be distinct: a single-qubit or measurement batch must not repeat a qubit, and
+/// no qubit may appear twice across all pairs of a two-qubit batch. Several
+/// default decompositions collect one side of every pair into a single-qubit
+/// batch, so overlapping pairs would collapse into repeated applications; the
+/// result of a batch that breaks this rule is not defined. The default
+/// implementations panic on a pair that names one qubit twice and, on
+/// fixed-size backends, on an operand outside the register, but they do not
+/// check repeats across a batch.
+///
+/// To have a batch checked, build a [`pecos_core::Gate`] and apply it with
+/// [`try_apply_gate`](crate::try_apply_gate), which runs
+/// [`pecos_core::Gate::validate`] and a capacity check before dispatch. It
+/// covers the gates that [`pecos_core::gate_type::GateType`] names and Clifford
+/// dispatch supports. The engines and the Python bindings check batches before
+/// they reach these methods.
 ///
 /// # References
 /// - Gottesman, "The Heisenberg Representation of Quantum Computers"

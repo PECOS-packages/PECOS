@@ -498,7 +498,8 @@ pub(crate) mod tests {
                                 &[QubitId(q)],
                             );
                     }
-                    original.cx(&[(QubitId(0), QubitId(1)), (QubitId(1), QubitId(2))]);
+                    original.cx(&[(QubitId(0), QubitId(1))]);
+                    original.cx(&[(QubitId(1), QubitId(2))]);
                 }
                 let mut native = original.clone();
                 apply(&mut original, &gate);

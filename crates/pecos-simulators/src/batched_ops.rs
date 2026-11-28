@@ -10,17 +10,13 @@
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
-//! DOD-style batched operations for stabilizer simulators.
+//! Batched operations on `usize` qubit indices for stabilizer simulators.
 //!
-//! This module provides optimized batch operations that process multiple gates
-//! of the same type together, reducing overhead and enabling better cache utilization.
-//!
-//! # Key Optimizations
-//!
-//! 1. **Reduced function call overhead**: One dispatch per gate type, not per gate
-//! 2. **Better cache locality**: Process all columns for same operation together
-//! 3. **Vectorizable inner loops**: Sign updates can use SIMD operations
-//! 4. **Deferred row updates**: Collect row changes and apply in batch
+//! [`BatchedOps`] and [`RawOps`] apply a whole batch of one gate kind from
+//! plain `usize` indices, and [`CommandBuffer`] collects gates of several kinds
+//! and applies them in program order. On `SparseStab` these forward to the
+//! standard [`CliffordGateable`](crate::CliffordGateable) gate methods, so they
+//! give exactly the same state.
 //!
 //! # Example
 //!
@@ -29,327 +25,148 @@
 //!
 //! let mut sim = SparseStab::new(100);
 //!
-//! // Instead of calling h() 100 times:
 //! let qubits: Vec<_> = (0..100).collect();
-//! sim.h_batched(&qubits);  // Process all H gates in one optimized pass
+//! sim.h_batched(&qubits);
 //! ```
 
-use crate::gens::GensGeneric;
+use crate::CliffordGateable;
 use crate::sparse_stab::SparseStabGeneric;
-use pecos_core::IndexSet;
+use pecos_core::{IndexSet, QubitId};
 use pecos_random::{Rng, SeedableRng};
+use smallvec::SmallVec;
 use std::fmt::Debug;
-use std::mem;
 
-/// Extension trait for batched operations on `SparseStab`.
+/// Extension trait for batched operations on `SparseStab` from `usize` indices.
 ///
-/// These methods provide optimized implementations that process multiple
-/// qubits in a single pass, reducing overhead compared to calling the
-/// standard methods in a loop.
+/// Each method applies one batch of a gate kind with the same result as the
+/// standard [`CliffordGateable`] method.
+///
+/// The [`CliffordGateable`] batched-target precondition applies: a batch must
+/// not repeat a qubit, including across all pairs of a two-qubit batch. These
+/// methods do not check it.
 pub trait BatchedOps {
-    /// Applies H gates to multiple qubits in a single optimized pass.
-    ///
-    /// This is more efficient than calling `h()` in a loop because:
-    /// - Sign updates for all qubits are collected and applied together
-    /// - Column swaps are performed in a cache-friendly order
-    /// - Row updates are batched to reduce redundant lookups
+    /// Applies H gates to multiple qubits.
     fn h_batched(&mut self, qubits: &[usize]) -> &mut Self;
 
-    /// Applies X gates to multiple qubits in a single optimized pass.
+    /// Applies X gates to multiple qubits.
     fn x_batched(&mut self, qubits: &[usize]) -> &mut Self;
 
-    /// Applies Z gates to multiple qubits in a single optimized pass.
+    /// Applies Z gates to multiple qubits.
     fn z_batched(&mut self, qubits: &[usize]) -> &mut Self;
 
-    /// Applies SZ (S) gates to multiple qubits in a single optimized pass.
+    /// Applies SZ (S) gates to multiple qubits.
     fn sz_batched(&mut self, qubits: &[usize]) -> &mut Self;
 
-    /// Applies CX gates to multiple qubit pairs in a single optimized pass.
+    /// Applies CX gates to multiple qubit pairs.
     ///
     /// Qubits are provided as pairs: [c0, t0, c1, t1, ...]
     ///
     /// # Panics
     /// Pairs must name two distinct qubits. The simulators in this crate panic before
-    /// mutation if a pair repeats a qubit or an operand is out of bounds.
+    /// mutation if the list has an odd length, a pair repeats a qubit, or an operand
+    /// is out of bounds.
     fn cx_batched(&mut self, qubits: &[usize]) -> &mut Self;
 
-    /// Applies CZ gates to multiple qubit pairs in a single optimized pass.
+    /// Applies CZ gates to multiple qubit pairs.
     ///
     /// # Panics
     /// Pairs must name two distinct qubits. The simulators in this crate panic before
-    /// mutation if a pair repeats a qubit or an operand is out of bounds.
+    /// mutation if the list has an odd length, a pair repeats a qubit, or an operand
+    /// is out of bounds.
     fn cz_batched(&mut self, qubits: &[usize]) -> &mut Self;
+}
+
+/// Converts `usize` indices to the `QubitId`s the standard gate methods take.
+fn qubit_ids(qubits: &[usize]) -> SmallVec<[QubitId; 16]> {
+    qubits.iter().map(|&q| QubitId(q)).collect()
+}
+
+/// Converts flat `[a0, b0, a1, b1, ...]` indices to pairs after checking that
+/// the list has whole pairs, no pair repeats a qubit, and every operand fits
+/// the register.
+fn checked_pairs(
+    gate: &str,
+    qubits: &[usize],
+    num_qubits: usize,
+) -> SmallVec<[(QubitId, QubitId); 8]> {
+    let (pairs, leftover) = qubits.as_chunks::<2>();
+    assert!(
+        leftover.is_empty(),
+        "{gate} takes flat qubit pairs; got an odd number of qubits ({})",
+        qubits.len()
+    );
+    for &[a, b] in pairs {
+        assert_ne!(
+            a, b,
+            "{gate} requires distinct qubits; repeated qubit {a} appears twice in a pair"
+        );
+        for qubit in [a, b] {
+            assert!(
+                qubit < num_qubits,
+                "{gate}: qubit {qubit} is outside the {num_qubits}-qubit register"
+            );
+        }
+    }
+    pairs
+        .iter()
+        .map(|&[a, b]| (QubitId(a), QubitId(b)))
+        .collect()
 }
 
 impl<S: IndexSet, R: SeedableRng + Rng + Debug> BatchedOps for SparseStabGeneric<S, R> {
     #[inline]
     fn h_batched(&mut self, qubits: &[usize]) -> &mut Self {
-        // Early exit for empty input
-        if qubits.is_empty() {
-            return self;
-        }
-
-        // Phase 1: Batch sign updates
-        // Collect all intersection XORs into signs_minus
-        for &qu in qubits {
-            self.stabs.col_x[qu]
-                .xor_intersection_into(&self.stabs.col_z[qu], &mut self.stabs.signs_minus);
-        }
-
-        // Phase 2: Batch row updates and column swaps
-        // Process both stabs and destabs
-        for g in [&mut self.stabs, &mut self.destabs] {
-            h_batched_gens(g, qubits);
-        }
-
-        self
+        self.h(&qubit_ids(qubits))
     }
 
     #[inline]
     fn x_batched(&mut self, qubits: &[usize]) -> &mut Self {
-        // X gate: Z -> -Z (toggle sign for generators with Z on qubit)
-        // Phase update: XOR col_z[qu] into signs_minus
-        for &qu in qubits {
-            self.stabs.signs_minus.xor_assign(&self.stabs.col_z[qu]);
-        }
-        self
+        self.x(&qubit_ids(qubits))
     }
 
     #[inline]
     fn z_batched(&mut self, qubits: &[usize]) -> &mut Self {
-        // Z gate: X -> -X (toggle sign for generators with X on qubit)
-        // Phase update: XOR col_x[qu] into signs_minus
-        for &qu in qubits {
-            self.stabs.signs_minus.xor_assign(&self.stabs.col_x[qu]);
-        }
-        self
+        self.z(&qubit_ids(qubits))
     }
 
     #[inline]
     fn sz_batched(&mut self, qubits: &[usize]) -> &mut Self {
-        // SZ gate: X -> Y (add i phase), Y -> -X (toggle minus, remove i)
-        // Phase updates: XOR col_x into signs_i, then XOR intersection into signs_minus
-        for &qu in qubits {
-            // Add i phase for X terms
-            self.stabs.signs_i.xor_assign(&self.stabs.col_x[qu]);
-            // Toggle minus for Y terms (intersection of X and Z after i update)
-            self.stabs.col_x[qu]
-                .xor_intersection_into(&self.stabs.col_z[qu], &mut self.stabs.signs_minus);
-        }
-        self
+        self.sz(&qubit_ids(qubits))
     }
 
     #[inline]
     fn cx_batched(&mut self, qubits: &[usize]) -> &mut Self {
-        for &[a, b] in qubits.as_chunks::<2>().0 {
-            assert_ne!(
-                a, b,
-                "CX requires distinct qubits; repeated qubit {a} appears twice in a pair"
-            );
-            for qubit in [a, b] {
-                assert!(
-                    qubit < self.num_qubits,
-                    "CX: qubit {qubit} is outside the {}-qubit register",
-                    self.num_qubits
-                );
-            }
-        }
-        // CX: IX->IX, IZ->ZZ, XI->XX, ZI->ZI
-        // Process pairs
-        for pair in qubits.as_chunks::<2>().0 {
-            let ctrl = pair[0];
-            let tgt = pair[1];
-
-            for g in [&mut self.stabs, &mut self.destabs] {
-                cx_single_gens(g, ctrl, tgt);
-            }
-
-            // Sign update: XOR (col_x[ctrl] ∩ col_z[tgt]) ∩ (col_z[ctrl] ^ col_x[tgt]) into signs_minus
-            // This handles the Y*Y -> -Y*Y case
-            // Compute intersection of col_x[ctrl] and col_z[tgt]
-            let intersection: Vec<usize> = self.stabs.col_x[ctrl]
-                .iter()
-                .filter(|i| self.stabs.col_z[tgt].contains(*i))
-                .collect();
-
-            // For each element in intersection, check if it's in (col_z[ctrl] XOR col_x[tgt])
-            for i in intersection {
-                let in_z_ctrl = self.stabs.col_z[ctrl].contains(i);
-                let in_x_tgt = self.stabs.col_x[tgt].contains(i);
-                if in_z_ctrl != in_x_tgt {
-                    self.stabs.signs_minus.toggle(i);
-                }
-            }
-        }
-
-        self
+        let pairs = checked_pairs("CX", qubits, self.num_qubits);
+        self.cx(&pairs)
     }
 
     #[inline]
     fn cz_batched(&mut self, qubits: &[usize]) -> &mut Self {
-        for &[a, b] in qubits.as_chunks::<2>().0 {
-            assert_ne!(
-                a, b,
-                "CZ requires distinct qubits; repeated qubit {a} appears twice in a pair"
-            );
-            for qubit in [a, b] {
-                assert!(
-                    qubit < self.num_qubits,
-                    "CZ: qubit {qubit} is outside the {}-qubit register",
-                    self.num_qubits
-                );
-            }
-        }
-        // CZ: IX->ZX, IZ->IZ, XI->XZ, ZI->ZI
-        for pair in qubits.as_chunks::<2>().0 {
-            let q1 = pair[0];
-            let q2 = pair[1];
-
-            for g in [&mut self.stabs, &mut self.destabs] {
-                cz_single_gens(g, q1, q2);
-            }
-
-            // Sign update for CZ
-            // Compute intersection of col_x[q1] and col_x[q2]
-            let intersection: Vec<usize> = self.stabs.col_x[q1]
-                .iter()
-                .filter(|i| self.stabs.col_x[q2].contains(*i))
-                .collect();
-
-            // For each element, check if it's in (col_z[q1] XOR col_z[q2])
-            for i in intersection {
-                let in_z_q1 = self.stabs.col_z[q1].contains(i);
-                let in_z_q2 = self.stabs.col_z[q2].contains(i);
-                if in_z_q1 != in_z_q2 {
-                    self.stabs.signs_minus.toggle(i);
-                }
-            }
-        }
-
-        self
-    }
-}
-
-/// Batched H gate on a single Gens structure.
-///
-/// This processes all qubits in two phases:
-/// 1. Collect row updates for all qubits
-/// 2. Apply column swaps
-#[inline]
-fn h_batched_gens<S: IndexSet>(g: &mut GensGeneric<S>, qubits: &[usize]) {
-    // Process each qubit - row updates then column swap
-    for &qu in qubits {
-        // Elements in col_x but not in col_z: X -> Z
-        // We need to update row_x and row_z for affected generators
-        let col_x_qu = &g.col_x[qu];
-        let col_z_qu = &g.col_z[qu];
-
-        // Collect generators that need X removed and Z added
-        for i in col_x_qu.iter() {
-            if !col_z_qu.contains(i) {
-                g.row_x[i].remove(qu);
-                g.row_z[i].insert(qu);
-            }
-        }
-
-        // Collect generators that need Z removed and X added
-        for i in col_z_qu.iter() {
-            if !col_x_qu.contains(i) {
-                g.row_z[i].remove(qu);
-                g.row_x[i].insert(qu);
-            }
-        }
-
-        // Swap columns
-        mem::swap(&mut g.col_x[qu], &mut g.col_z[qu]);
-    }
-}
-
-/// CX gate on a single Gens structure.
-#[inline]
-fn cx_single_gens<S: IndexSet>(g: &mut GensGeneric<S>, ctrl: usize, tgt: usize) {
-    let (qu_min, qu_max) = if ctrl < tgt { (ctrl, tgt) } else { (tgt, ctrl) };
-
-    // Handle col_x: XI -> XX (add X on target for generators with X on control)
-    {
-        let (_left, right) = g.col_x.split_at_mut(qu_min);
-        let (mid, right) = right.split_at_mut(qu_max - qu_min);
-        let col_x_min = &mut mid[0];
-        let col_x_max = &mut right[0];
-
-        let (col_x_ctrl, col_x_tgt) = if ctrl < tgt {
-            (col_x_min as &S, col_x_max)
-        } else {
-            (col_x_max as &S, col_x_min)
-        };
-
-        // Add X on target for each generator with X on control
-        for i in col_x_ctrl.iter() {
-            col_x_tgt.toggle(i);
-            g.row_x[i].toggle(tgt);
-        }
-    }
-
-    // Handle col_z: IZ -> ZZ (add Z on control for generators with Z on target)
-    {
-        let (_left, right) = g.col_z.split_at_mut(qu_min);
-        let (mid, right) = right.split_at_mut(qu_max - qu_min);
-        let col_z_min = &mut mid[0];
-        let col_z_max = &mut right[0];
-
-        let (col_z_ctrl, col_z_tgt) = if ctrl < tgt {
-            (col_z_min, col_z_max as &S)
-        } else {
-            (col_z_max, col_z_min as &S)
-        };
-
-        // Add Z on control for each generator with Z on target
-        for i in col_z_tgt.iter() {
-            col_z_ctrl.toggle(i);
-            g.row_z[i].toggle(ctrl);
-        }
-    }
-}
-
-/// CZ gate on a single Gens structure.
-#[inline]
-fn cz_single_gens<S: IndexSet>(g: &mut GensGeneric<S>, q1: usize, q2: usize) {
-    // CZ is symmetric: IX->ZX, XI->XZ
-    // Add Z on q2 for generators with X on q1
-    // Add Z on q1 for generators with X on q2
-
-    // Handle q1's X -> add Z on q2
-    {
-        let col_x_q1: Vec<usize> = g.col_x[q1].iter().collect();
-        for i in col_x_q1 {
-            g.col_z[q2].toggle(i);
-            g.row_z[i].toggle(q2);
-        }
-    }
-
-    // Handle q2's X -> add Z on q1
-    {
-        let col_x_q2: Vec<usize> = g.col_x[q2].iter().collect();
-        for i in col_x_q2 {
-            g.col_z[q1].toggle(i);
-            g.row_z[i].toggle(q1);
-        }
+        let pairs = checked_pairs("CZ", qubits, self.num_qubits);
+        self.cz(&pairs)
     }
 }
 
 // ============================================================================
-// Raw Operations (usize indices, no QubitId conversion)
+// Raw Operations (usize indices)
 // ============================================================================
 
 /// Trait for raw operations using usize indices directly.
 ///
-/// These methods bypass the `QubitId` wrapper for maximum performance
-/// in hot loops where the overhead of `QubitId` conversion is significant.
+/// Each method converts the indices to `QubitId`s and calls the standard
+/// [`CliffordGateable`] method.
+///
+/// The [`CliffordGateable`] batched-target precondition applies: a batch must
+/// not repeat a qubit, including across all pairs of a two-qubit batch. These
+/// methods do not check it.
 pub trait RawOps {
     /// Apply H gates using raw usize indices.
     fn h_raw(&mut self, qubits: &[usize]) -> &mut Self;
 
     /// Apply CX gates using raw usize indices (pairs: [c0, t0, c1, t1, ...]).
+    ///
+    /// # Panics
+    /// Panics before mutation if the list has an odd length.
     fn cx_raw(&mut self, qubits: &[usize]) -> &mut Self;
 
     /// Measure qubits using raw usize indices.
@@ -359,23 +176,18 @@ pub trait RawOps {
 impl<S: IndexSet, R: SeedableRng + Rng + Debug> RawOps for SparseStabGeneric<S, R> {
     #[inline]
     fn h_raw(&mut self, qubits: &[usize]) -> &mut Self {
-        use crate::CliffordGateable;
-        use pecos_core::QubitId;
-
-        // For now, delegate to the standard implementation
-        // A future optimization could inline the logic directly
-        let ids: smallvec::SmallVec<[QubitId; 16]> = qubits.iter().map(|&q| QubitId(q)).collect();
-        self.h(&ids)
+        self.h(&qubit_ids(qubits))
     }
 
     #[inline]
     fn cx_raw(&mut self, qubits: &[usize]) -> &mut Self {
-        use crate::CliffordGateable;
-        use pecos_core::QubitId;
-
-        let pairs: smallvec::SmallVec<[(QubitId, QubitId); 8]> = qubits
-            .as_chunks::<2>()
-            .0
+        let (pairs, leftover) = qubits.as_chunks::<2>();
+        assert!(
+            leftover.is_empty(),
+            "cx_raw takes flat qubit pairs; got an odd number of qubits ({})",
+            qubits.len()
+        );
+        let pairs: SmallVec<[(QubitId, QubitId); 8]> = pairs
             .iter()
             .map(|pair| (QubitId(pair[0]), QubitId(pair[1])))
             .collect();
@@ -384,11 +196,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> RawOps for SparseStabGeneric<S, 
 
     #[inline]
     fn mz_raw(&mut self, qubits: &[usize]) -> Vec<crate::MeasurementResult> {
-        use crate::CliffordGateable;
-        use pecos_core::QubitId;
-
-        let ids: smallvec::SmallVec<[QubitId; 16]> = qubits.iter().map(|&q| QubitId(q)).collect();
-        self.mz(&ids)
+        self.mz(&qubit_ids(qubits))
     }
 }
 
@@ -396,10 +204,8 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> RawOps for SparseStabGeneric<S, 
 // Command Buffer for Deferred Execution
 // ============================================================================
 
-/// A command buffer that accumulates gate operations for batched execution.
-///
-/// This implements the ECS "system" pattern where operations are collected
-/// and then executed in optimized batches.
+/// A command buffer that collects gates and applies them later, in the order
+/// they were added.
 ///
 /// # Example
 ///
@@ -412,26 +218,35 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> RawOps for SparseStabGeneric<S, 
 /// // Accumulate gates
 /// buffer.h(&[0, 1, 2, 3]);
 /// buffer.cx(&[(0, 1), (2, 3)]);
-/// buffer.h(&[4, 5, 6, 7]);  // More H gates
+/// buffer.h(&[4, 5, 6, 7]);
 ///
-/// // Execute all accumulated gates in optimized order
+/// // Apply them in program order
 /// buffer.flush(&mut sim);
 /// ```
 #[derive(Debug, Default)]
-#[allow(clippy::struct_field_names)]
 pub struct CommandBuffer {
-    /// Accumulated H gate qubits
-    h_qubits: Vec<usize>,
-    /// Accumulated X gate qubits
-    x_qubits: Vec<usize>,
-    /// Accumulated Z gate qubits
-    z_qubits: Vec<usize>,
-    /// Accumulated SZ gate qubits
-    sz_qubits: Vec<usize>,
-    /// Accumulated CX gate pairs (ctrl, tgt, ctrl, tgt, ...)
-    cx_qubits: Vec<usize>,
-    /// Accumulated CZ gate pairs
-    cz_qubits: Vec<usize>,
+    /// Buffered gates in program order.
+    gates: Vec<BufferedGate>,
+}
+
+/// One buffered gate.
+#[derive(Debug, Clone, Copy)]
+enum BufferedGate {
+    H(usize),
+    X(usize),
+    Z(usize),
+    SZ(usize),
+    CX(usize, usize),
+    CZ(usize, usize),
+}
+
+impl BufferedGate {
+    fn qubits(self) -> SmallVec<[usize; 2]> {
+        match self {
+            Self::H(q) | Self::X(q) | Self::Z(q) | Self::SZ(q) => smallvec::smallvec![q],
+            Self::CX(a, b) | Self::CZ(a, b) => smallvec::smallvec![a, b],
+        }
+    }
 }
 
 impl CommandBuffer {
@@ -441,44 +256,44 @@ impl CommandBuffer {
         Self::default()
     }
 
-    /// Creates a command buffer with pre-allocated capacity.
+    /// Creates a command buffer with room for `single_qubit` single-qubit gates
+    /// and `two_qubit` two-qubit gates.
     #[must_use]
     pub fn with_capacity(single_qubit: usize, two_qubit: usize) -> Self {
         Self {
-            h_qubits: Vec::with_capacity(single_qubit),
-            x_qubits: Vec::with_capacity(single_qubit),
-            z_qubits: Vec::with_capacity(single_qubit),
-            sz_qubits: Vec::with_capacity(single_qubit),
-            cx_qubits: Vec::with_capacity(two_qubit * 2),
-            cz_qubits: Vec::with_capacity(two_qubit * 2),
+            gates: Vec::with_capacity(single_qubit + two_qubit),
         }
     }
 
     /// Adds H gates to the buffer.
     #[inline]
     pub fn h(&mut self, qubits: &[usize]) -> &mut Self {
-        self.h_qubits.extend_from_slice(qubits);
+        self.gates
+            .extend(qubits.iter().map(|&q| BufferedGate::H(q)));
         self
     }
 
     /// Adds X gates to the buffer.
     #[inline]
     pub fn x(&mut self, qubits: &[usize]) -> &mut Self {
-        self.x_qubits.extend_from_slice(qubits);
+        self.gates
+            .extend(qubits.iter().map(|&q| BufferedGate::X(q)));
         self
     }
 
     /// Adds Z gates to the buffer.
     #[inline]
     pub fn z(&mut self, qubits: &[usize]) -> &mut Self {
-        self.z_qubits.extend_from_slice(qubits);
+        self.gates
+            .extend(qubits.iter().map(|&q| BufferedGate::Z(q)));
         self
     }
 
     /// Adds SZ gates to the buffer.
     #[inline]
     pub fn sz(&mut self, qubits: &[usize]) -> &mut Self {
-        self.sz_qubits.extend_from_slice(qubits);
+        self.gates
+            .extend(qubits.iter().map(|&q| BufferedGate::SZ(q)));
         self
     }
 
@@ -494,10 +309,8 @@ impl CommandBuffer {
                 "CX requires distinct qubits; repeated qubit {a} appears twice in a pair"
             );
         }
-        for &(c, t) in pairs {
-            self.cx_qubits.push(c);
-            self.cx_qubits.push(t);
-        }
+        self.gates
+            .extend(pairs.iter().map(|&(c, t)| BufferedGate::CX(c, t)));
         self
     }
 
@@ -513,10 +326,8 @@ impl CommandBuffer {
                 "CZ requires distinct qubits; repeated qubit {a} appears twice in a pair"
             );
         }
-        for &(q1, q2) in pairs {
-            self.cz_qubits.push(q1);
-            self.cz_qubits.push(q2);
-        }
+        self.gates
+            .extend(pairs.iter().map(|&(q1, q2)| BufferedGate::CZ(q1, q2)));
         self
     }
 
@@ -524,48 +335,27 @@ impl CommandBuffer {
     #[inline]
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.h_qubits.is_empty()
-            && self.x_qubits.is_empty()
-            && self.z_qubits.is_empty()
-            && self.sz_qubits.is_empty()
-            && self.cx_qubits.is_empty()
-            && self.cz_qubits.is_empty()
+        self.gates.is_empty()
     }
 
     /// Clears all pending operations without executing them.
     #[inline]
     pub fn clear(&mut self) {
-        self.h_qubits.clear();
-        self.x_qubits.clear();
-        self.z_qubits.clear();
-        self.sz_qubits.clear();
-        self.cx_qubits.clear();
-        self.cz_qubits.clear();
+        self.gates.clear();
     }
 
-    /// Executes all accumulated operations on the simulator and clears the buffer.
-    ///
-    /// Operations are executed in an optimized order:
-    /// 1. Single-qubit Pauli gates (X, Z) - pure phase updates
-    /// 2. Single-qubit Clifford gates (H, SZ) - column operations
-    /// 3. Two-qubit gates (CX, CZ) - cross-column operations
+    /// Applies all buffered gates to the simulator in the order they were added
+    /// and clears the buffer.
     ///
     /// # Panics
-    /// Panics before changing the simulator or clearing any buffer if a buffered
+    /// Panics before changing the simulator or clearing the buffer if a buffered
     /// qubit is outside the simulator's register.
     pub fn flush<S: IndexSet, R: SeedableRng + Rng + Debug>(
         &mut self,
         sim: &mut SparseStabGeneric<S, R>,
     ) {
-        for qubits in [
-            &self.x_qubits,
-            &self.z_qubits,
-            &self.sz_qubits,
-            &self.h_qubits,
-            &self.cx_qubits,
-            &self.cz_qubits,
-        ] {
-            for &qubit in qubits {
+        for gate in &self.gates {
+            for qubit in gate.qubits() {
                 assert!(
                     qubit < sim.num_qubits,
                     "CommandBuffer::flush: qubit {qubit} is outside the {}-qubit register",
@@ -573,44 +363,24 @@ impl CommandBuffer {
                 );
             }
         }
-        // Phase 1: Pauli gates (only affect signs)
-        if !self.x_qubits.is_empty() {
-            sim.x_batched(&self.x_qubits);
-            self.x_qubits.clear();
+        for &gate in &self.gates {
+            match gate {
+                BufferedGate::H(q) => sim.h(&[QubitId(q)]),
+                BufferedGate::X(q) => sim.x(&[QubitId(q)]),
+                BufferedGate::Z(q) => sim.z(&[QubitId(q)]),
+                BufferedGate::SZ(q) => sim.sz(&[QubitId(q)]),
+                BufferedGate::CX(c, t) => sim.cx(&[(QubitId(c), QubitId(t))]),
+                BufferedGate::CZ(q1, q2) => sim.cz(&[(QubitId(q1), QubitId(q2))]),
+            };
         }
-        if !self.z_qubits.is_empty() {
-            sim.z_batched(&self.z_qubits);
-            self.z_qubits.clear();
-        }
-
-        // Phase 2: Single-qubit Clifford gates
-        if !self.sz_qubits.is_empty() {
-            sim.sz_batched(&self.sz_qubits);
-            self.sz_qubits.clear();
-        }
-        if !self.h_qubits.is_empty() {
-            sim.h_batched(&self.h_qubits);
-            self.h_qubits.clear();
-        }
-
-        // Phase 3: Two-qubit gates
-        if !self.cx_qubits.is_empty() {
-            sim.cx_batched(&self.cx_qubits);
-            self.cx_qubits.clear();
-        }
-        if !self.cz_qubits.is_empty() {
-            sim.cz_batched(&self.cz_qubits);
-            self.cz_qubits.clear();
-        }
+        self.gates.clear();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::CliffordGateable;
     use crate::SparseStab;
-    use pecos_core::QubitId;
 
     #[test]
     fn test_h_batched_matches_sequential() {
@@ -694,5 +464,203 @@ mod tests {
         buffer.flush(&mut sim2);
 
         assert_eq!(format!("{:?}", sim1.stabs), format!("{:?}", sim2.stabs));
+    }
+
+    #[test]
+    fn command_buffer_runs_gates_in_program_order() {
+        type Step = fn(&mut SparseStab, &mut CommandBuffer);
+        // Each sequence goes wrong if gates are grouped by kind and each kind
+        // runs as one standard batch: a later gate kind on the same qubit, a
+        // qubit shared across pairs, and a qubit repeated within one call.
+        let sequences: [(&str, &[Step]); 4] = [
+            (
+                "h then x on one qubit",
+                &[
+                    |sim, buf| {
+                        sim.h(&[QubitId(0)]);
+                        buf.h(&[0]);
+                    },
+                    |sim, buf| {
+                        sim.x(&[QubitId(0)]);
+                        buf.x(&[0]);
+                    },
+                ],
+            ),
+            (
+                "h, cx, h on a shared control",
+                &[
+                    |sim, buf| {
+                        sim.h(&[QubitId(0)]);
+                        buf.h(&[0]);
+                    },
+                    |sim, buf| {
+                        sim.cx(&[(QubitId(0), QubitId(1))]);
+                        buf.cx(&[(0, 1)]);
+                    },
+                    |sim, buf| {
+                        sim.h(&[QubitId(0)]);
+                        buf.h(&[0]);
+                    },
+                ],
+            ),
+            (
+                "cz chain sharing a qubit",
+                &[
+                    |sim, buf| {
+                        sim.h(&[QubitId(0), QubitId(1), QubitId(2)]);
+                        buf.h(&[0, 1, 2]);
+                    },
+                    |sim, buf| {
+                        sim.cz(&[(QubitId(0), QubitId(1))]);
+                        sim.cz(&[(QubitId(1), QubitId(2))]);
+                        buf.cz(&[(0, 1), (1, 2)]);
+                    },
+                ],
+            ),
+            (
+                "repeated qubit in one call",
+                &[|sim, buf| {
+                    sim.h(&[QubitId(0)]);
+                    sim.sz(&[QubitId(0)]);
+                    sim.sz(&[QubitId(0)]);
+                    sim.h(&[QubitId(0)]);
+                    buf.h(&[0]).sz(&[0, 0]).h(&[0]);
+                }],
+            ),
+        ];
+        for (name, steps) in sequences {
+            let mut sequential = SparseStab::with_seed(3, 42);
+            let mut buffered = SparseStab::with_seed(3, 42);
+            let mut buffer = CommandBuffer::new();
+            for step in steps {
+                step(&mut sequential, &mut buffer);
+            }
+            buffer.flush(&mut buffered);
+
+            assert!(buffer.is_empty(), "{name}");
+            assert_eq!(
+                format!("{:?}", sequential.stabs),
+                format!("{:?}", buffered.stabs),
+                "{name}"
+            );
+            assert_eq!(
+                format!("{:?}", sequential.destabs),
+                format!("{:?}", buffered.destabs),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn batched_ops_match_standard_gates_with_y_support_and_destab_signs() {
+        type Op = (&'static str, fn(&mut SparseStab), fn(&mut SparseStab));
+        // Each op runs on a state with Y and XX support (qubits 4 and 5 hold a
+        // Bell pair), with destabilizer sign tracking on, so sign rules and
+        // destabilizer signs both matter.
+        let ops: [Op; 6] = [
+            (
+                "H",
+                |s| {
+                    s.h_batched(&[0, 1, 2, 3, 6]);
+                },
+                |s| {
+                    s.h(&[QubitId(0), QubitId(1), QubitId(2), QubitId(3), QubitId(6)]);
+                },
+            ),
+            (
+                "X",
+                |s| {
+                    s.x_batched(&[1, 3]);
+                },
+                |s| {
+                    s.x(&[QubitId(1), QubitId(3)]);
+                },
+            ),
+            (
+                "Z",
+                |s| {
+                    s.z_batched(&[0, 1]);
+                },
+                |s| {
+                    s.z(&[QubitId(0), QubitId(1)]);
+                },
+            ),
+            (
+                "SZ",
+                |s| {
+                    s.sz_batched(&[0, 3]);
+                },
+                |s| {
+                    s.sz(&[QubitId(0), QubitId(3)]);
+                },
+            ),
+            (
+                "CX",
+                |s| {
+                    s.cx_batched(&[0, 1, 2, 3]);
+                },
+                |s| {
+                    s.cx(&[(QubitId(0), QubitId(1)), (QubitId(2), QubitId(3))]);
+                },
+            ),
+            (
+                "CZ",
+                |s| {
+                    s.cz_batched(&[0, 1, 4, 5]);
+                },
+                |s| {
+                    s.cz(&[(QubitId(0), QubitId(1)), (QubitId(4), QubitId(5))]);
+                },
+            ),
+        ];
+        for (name, batched_op, standard_op) in ops {
+            let prepare = || {
+                let mut sim = SparseStab::with_seed(7, 42).with_destab_sign_tracking();
+                sim.h(&[QubitId(0), QubitId(1), QubitId(2), QubitId(3)])
+                    .cx(&[(QubitId(0), QubitId(1))])
+                    .sz(&[QubitId(0), QubitId(3)])
+                    .h(&[QubitId(1)])
+                    .x(&[QubitId(2)]);
+                // A Bell pair: CZ maps XX to YY = -(XZ)(XZ), so the stored sign must flip.
+                sim.h(&[QubitId(4)]).cx(&[(QubitId(4), QubitId(5))]);
+                // SZ on qubit 6 leaves its destabilizer with both X and Z there,
+                // where H must update the destabilizer sign.
+                sim.sz(&[QubitId(6)]);
+                sim
+            };
+            let mut batched = prepare();
+            let mut standard = prepare();
+            batched_op(&mut batched);
+            standard_op(&mut standard);
+
+            assert_eq!(
+                format!("{:?}", batched.stabs),
+                format!("{:?}", standard.stabs),
+                "{name} stabilizers"
+            );
+            assert_eq!(
+                format!("{:?}", batched.destabs),
+                format!("{:?}", standard.destabs),
+                "{name} destabilizers"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "CX takes flat qubit pairs; got an odd number of qubits (3)")]
+    fn cx_batched_rejects_odd_length_pair_list() {
+        SparseStab::new(3).cx_batched(&[0, 1, 2]);
+    }
+
+    #[test]
+    #[should_panic(expected = "CZ takes flat qubit pairs; got an odd number of qubits (1)")]
+    fn cz_batched_rejects_odd_length_pair_list() {
+        SparseStab::new(3).cz_batched(&[0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "cx_raw takes flat qubit pairs; got an odd number of qubits (3)")]
+    fn cx_raw_rejects_odd_length_pair_list() {
+        SparseStab::new(3).cx_raw(&[0, 1, 2]);
     }
 }

@@ -22,7 +22,6 @@ coherence across rounds. Bit/Rx/ZZ and phase/Rz/XX experiments are Hadamard dual
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 from dataclasses import asdict, dataclass
@@ -31,7 +30,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pecos as pc
-from pecos.experimental.detector_models.process import DetectorDef, DetectorProcess, InstrumentFactor, SystemSpec
+from pecos.experimental.detector_models._numeric import json_digest
+from pecos.experimental.detector_models.process import (
+    DetectorDef,
+    DetectorProcess,
+    InstrumentFactor,
+    SystemSpec,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -67,8 +72,8 @@ class RepetitionConfig:
     def __post_init__(self) -> None:
         """Reject unsupported schedules and nonfinite or mismatched angles."""
         _distance(self.distance)
-        if type(self.rounds) is not int or not 1 <= self.rounds <= 1000:
-            message = "rounds must be between 1 and 1000"
+        if type(self.rounds) is not int or self.rounds < 1:
+            message = f"rounds must be a positive integer, got {self.rounds!r}"
             raise ValueError(message)
         if self.basis not in ("bit", "phase"):
             message = "basis must be bit or phase"
@@ -155,8 +160,8 @@ def detector_history(checks: object, final_data: object | None = None) -> pc.Arr
             previous = syndrome
         rows.append(row + [0] * width)
     if not rows:
-        return pc.zeros((0, (rounds + 1) * width), dtype="uint8")
-    return pc.array(rows, dtype=pc.u8)
+        return pc.zeros((0, (rounds + 1) * width), dtype=pc.dtypes.u8)
+    return pc.array(rows, dtype=pc.dtypes.u8)
 
 
 def _amplitudes(angles: tuple[float, ...], code: int) -> tuple[complex, complex]:
@@ -219,18 +224,18 @@ class RepetitionModel:
         """Return the unnormalized maps ``K_delta = a I + b X``."""
         return pc.array(
             [[[first, complement], [complement, first]] for first, complement in self._amplitudes],
-            dtype=pc.complex128,
+            dtype=pc.dtypes.complex128,
         )
 
     @property
     def syndrome_probabilities(self) -> pc.Array:
         """Return the common coherent and twirled syndrome-increment law."""
-        return pc.array(self._probabilities, dtype=pc.f64)
+        return pc.array(self._probabilities, dtype=pc.dtypes.f64)
 
     @property
     def canonical_conditional(self) -> pc.Array:
         """Return the twirled logical alternatives conditioned on each increment."""
-        return pc.array(self._canonical, dtype=pc.f64)
+        return pc.array(self._canonical, dtype=pc.dtypes.f64)
 
     @property
     def normalized_operators(self) -> pc.Array:
@@ -239,7 +244,7 @@ class RepetitionModel:
         for (first, complement), probability in zip(self._amplitudes, self._probabilities, strict=True):
             factor = math.sqrt(probability) if probability > 0 else 1
             operators.append([[first / factor, complement / factor], [complement / factor, first / factor]])
-        return pc.array(operators, dtype=pc.complex128)
+        return pc.array(operators, dtype=pc.dtypes.complex128)
 
     def query(self, checks: object, final_data: object | None = None) -> dict[str, pc.Array]:
         """Return coherent/twirled logical posteriors and original log evidence.
@@ -286,7 +291,7 @@ class RepetitionModel:
             canonical_joint.append([_log_probability(value) + log_evidence for value in classical])
             evidence.append(log_evidence)
         outputs = {
-            name: pc.array(values, dtype=pc.f64) if values else pc.zeros((0, 2), dtype="float64")
+            name: pc.array(values, dtype=pc.dtypes.f64) if values else pc.zeros((0, 2), dtype=pc.dtypes.f64)
             for name, values in (
                 ("posterior", enhanced),
                 ("canonical_posterior", canonical),
@@ -294,7 +299,7 @@ class RepetitionModel:
                 ("canonical_log_joint", canonical_joint),
             )
         }
-        outputs["log_evidence"] = pc.array(evidence, dtype=pc.f64)
+        outputs["log_evidence"] = pc.array(evidence, dtype=pc.dtypes.f64)
         outputs["detectors"] = detectors
         return outputs
 
@@ -363,18 +368,17 @@ class RepetitionModel:
         """Save a self-contained JSON snapshot with exact complex amplitudes.
 
         Existing files are never overwritten. Complex numbers are explicit
-        ``[real, imag]`` pairs; a canonical-payload SHA256 detects corruption.
+        ``[real, imag]`` pairs; a SHA256 over the whole canonical manifest
+        detects corruption.
         This experimental format does not require NumPy or pickle.
         """
         path = Path(path)
         amplitudes = [[[value.real, value.imag] for value in sector] for sector in self._amplitudes]
-        encoded = json.dumps(amplitudes, separators=(",", ":"), allow_nan=False)
         manifest = {
             "schema_version": 1,
             "kind": "repetition_quantum_detector_instrument",
             "config": asdict(self.config),
             "round_amplitudes": amplitudes,
-            "amplitudes_sha256": hashlib.sha256(encoded.encode()).hexdigest(),
             "model_size": {
                 "round_instrument_outcomes": len(amplitudes),
                 "logical_dimension": 2,
@@ -387,6 +391,7 @@ class RepetitionModel:
             "no_input": ["preparation label", "target logical-flip label", "leakage flags"],
             "approximations": [],
         }
+        manifest["payload_sha256"] = json_digest(manifest)
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("x", encoding="utf-8") as stream:
             stream.write(json.dumps(manifest, indent=2, allow_nan=False) + "\n")
@@ -396,15 +401,22 @@ class RepetitionModel:
     def load(cls, path: str | Path) -> RepetitionModel:
         """Load and validate a snapshot, preserving its saved complex phases."""
         manifest = json.loads(Path(path).read_text(encoding="utf-8"))
+        if not isinstance(manifest, dict):
+            message = f"{path}: expected a JSON object at the top level"
+            raise TypeError(message)
+        claimed = manifest.pop("payload_sha256", None)
+        if claimed is None or json_digest(manifest) != claimed:
+            message = f"{path}: compact model payload hash mismatch; the file was modified or truncated after saving"
+            raise ValueError(message)
         if manifest.get("schema_version") != 1 or manifest.get("kind") != "repetition_quantum_detector_instrument":
             message = "unsupported compact model schema"
             raise ValueError(message)
-        amplitudes = manifest["round_amplitudes"]
-        encoded = json.dumps(amplitudes, separators=(",", ":"), allow_nan=False)
-        if hashlib.sha256(encoded.encode()).hexdigest() != manifest["amplitudes_sha256"]:
-            message = "compact model amplitude hash mismatch"
-            raise ValueError(message)
-        result = cls(RepetitionConfig(**manifest["config"]))
+        try:
+            amplitudes, config = manifest["round_amplitudes"], manifest["config"]
+        except KeyError as error:
+            message = f"{path}: compact model is missing field {error.args[0]!r}"
+            raise ValueError(message) from error
+        result = cls(RepetitionConfig(**config))
         try:
             saved = tuple(tuple(complex(*value) for value in sector) for sector in amplitudes)
         except (TypeError, ValueError) as error:

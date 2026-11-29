@@ -11,13 +11,12 @@ small-system reference with explicit dimension and Kraus-path limits.
 
 from __future__ import annotations
 
-import hashlib
 import json
 from dataclasses import dataclass, field
 from math import prod
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Never
 
 from pecos.experimental.detector_models._numeric import (
     array,
@@ -27,6 +26,7 @@ from pecos.experimental.detector_models._numeric import (
     encode_array,
     fail,
     identity,
+    json_digest,
     matrices,
     positive_semidefinite,
     trace_preserving,
@@ -46,19 +46,11 @@ TENSOR_CONVENTION = "most-significant system first; explicit local target order"
 BranchKey = tuple[int | str | None, ...]
 
 
-def _json_digest(value: object) -> str:
-    text = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
 def _save(path: str | Path, manifest: dict[str, object], arrays: dict[str, object]) -> dict[str, object]:
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
-    manifest.update(
-        complex_encoding="shape and flattened real/imaginary pairs",
-        arrays=arrays,
-        arrays_sha256=_json_digest(arrays),
-    )
+    manifest.update(complex_encoding="shape and flattened real/imaginary pairs", arrays=arrays)
+    manifest["payload_sha256"] = json_digest(manifest)
     text = json.dumps(manifest, indent=2, allow_nan=False) + "\n"
     with destination.open("x", encoding="utf-8") as stream:
         stream.write(text)
@@ -67,13 +59,21 @@ def _save(path: str | Path, manifest: dict[str, object], arrays: dict[str, objec
 
 def _load(path: str | Path, kind: str) -> dict[str, object]:
     manifest = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        message = f"{path}: expected a JSON object at the top level"
+        raise TypeError(message)
+    claimed = manifest.pop("payload_sha256", None)
+    if claimed is None or json_digest(manifest) != claimed:
+        fail(f"{path}: serialized payload hash mismatch; the file was modified or truncated after saving")
     if manifest.get("schema_version") != SCHEMA_VERSION or manifest.get("kind") != kind:
         fail("unsupported experimental detector-model schema")
     if manifest.get("complex_encoding") != "shape and flattened real/imaginary pairs":
         fail("unsupported complex encoding")
-    if _json_digest(manifest["arrays"]) != manifest["arrays_sha256"]:
-        fail("serialized array hash mismatch")
     return manifest
+
+
+def _missing_field(path: str | Path, error: KeyError) -> Never:
+    fail(f"{path}: serialized model is missing field {error.args[0]!r}")
 
 
 @dataclass(frozen=True)
@@ -294,6 +294,15 @@ class DetectorProcess:
         manifest = _load(path, "local_instrument_detector_process")
         if manifest.get("tensor_convention") != TENSOR_CONVENTION:
             fail("unsupported serialized tensor ordering convention")
+        try:
+            result = cls._from_manifest(manifest)
+        except KeyError as error:
+            _missing_field(path, error)
+        result.validate()
+        return result
+
+    @classmethod
+    def _from_manifest(cls, manifest: dict[str, object]) -> DetectorProcess:
         arrays = manifest["arrays"]
         systems = tuple(
             SystemSpec(
@@ -329,7 +338,7 @@ class DetectorProcess:
             for row in manifest["detectors"]
         )
         retained, isometry_key = manifest["retained_records"], manifest["input_isometry"]
-        result = cls(
+        return cls(
             systems,
             tuple(factors),
             detectors,
@@ -337,8 +346,6 @@ class DetectorProcess:
             manifest["metadata"],
             None if isometry_key is None else decode_array(arrays[isometry_key]),
         )
-        result.validate()
-        return result
 
 
 @dataclass(frozen=True, init=False)
@@ -395,6 +402,11 @@ class DetectorInstrument:
         for key in self.branches:
             if not isinstance(key, tuple) or any(value is not None and type(value) not in (int, str) for value in key):
                 fail("branch keys must be tuples of detector values/record labels")
+        lengths = sorted({len(key) for key in self.branches})
+        if len(lengths) != 1:
+            fail(
+                f"branch keys must all have one length (detector values, then retained records); got lengths {lengths}",
+            )
 
     def apply(self, rho: object) -> dict[BranchKey, pc.Array]:
         """Return the unnormalized quantum output for every classical branch."""
@@ -429,17 +441,18 @@ class DetectorInstrument:
     def load(cls, path: str | Path) -> DetectorInstrument:
         """Load and validate dimension, trace and serialized-array invariants."""
         manifest = _load(path, "detector_conditioned_quantum_instrument")
-        branches = {}
-        for row in manifest["branches"]:
-            key = tuple(row["key"])
-            if key in branches:
-                fail("duplicate serialized branch keys")
-            branches[key] = KrausMap(decode_array(manifest["arrays"][row["array"]]))
-        result = cls(branches, manifest["metadata"])
-        if (result.input_dimension, result.output_dimension) != (
-            manifest["input_dimension"],
-            manifest["output_dimension"],
-        ):
+        try:
+            branches = {}
+            for row in manifest["branches"]:
+                key = tuple(row["key"])
+                if key in branches:
+                    fail("duplicate serialized branch keys")
+                branches[key] = KrausMap(decode_array(manifest["arrays"][row["array"]]))
+            result = cls(branches, manifest["metadata"])
+            dimensions = (manifest["input_dimension"], manifest["output_dimension"])
+        except KeyError as error:
+            _missing_field(path, error)
+        if (result.input_dimension, result.output_dimension) != dimensions:
             fail("serialized instrument dimensions disagree")
         return result
 
@@ -501,7 +514,6 @@ def _embed(operator: pc.Array, targets: tuple[int, ...], dimensions: tuple[int, 
 
 def compile_instrument(
     process: DetectorProcess,
-    encoding: object | None = None,
     *,
     max_paths: int = 8192,
     max_dimension: int = 64,
@@ -510,8 +522,9 @@ def compile_instrument(
 
     Coherent alternatives stay inside each Kraus matrix. Unobserved environment
     alternatives and discarded observed histories are concatenated as CP maps,
-    never summed as amplitudes. The optional encoding declares the initial
-    logical embedding and memory state; output retains all physical sectors.
+    never summed as amplitudes. The process's optional ``input_isometry``
+    declares the initial logical embedding and memory state; output retains all
+    physical sectors.
     """
     records, retained = process.validate()
     if type(max_paths) is not int or max_paths < 1 or type(max_dimension) is not int or max_dimension < 1:
@@ -519,8 +532,9 @@ def compile_instrument(
     dimension = process.dimension
     if dimension > max_dimension:
         fail("exact reference dimension limit exceeded; use a structured backend")
-    supplied_encoding = process.input_isometry if encoding is None else encoding
-    initial = identity(dimension) if supplied_encoding is None else _check_isometry(supplied_encoding, dimension)
+    initial = (
+        identity(dimension) if process.input_isometry is None else _check_isometry(process.input_isometry, dimension)
+    )
     paths = [({}, initial)]
     dimensions = tuple(system.dimension for system in process.systems)
     positions = {system.id: index for index, system in enumerate(process.systems)}
@@ -564,7 +578,7 @@ def compile_instrument(
         "discarded_record_ids": [name for name in records if name not in retained],
         "record_source": "declared measurement instruments only",
         "output_convention": "retained full physical quantum state; no implicit code projection",
-        "encoding_isometry_supplied": supplied_encoding is not None,
+        "encoding_isometry_supplied": process.input_isometry is not None,
         "approximations": [],
         "process_metadata": dict(process.metadata),
     }

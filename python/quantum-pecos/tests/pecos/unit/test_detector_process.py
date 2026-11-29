@@ -4,6 +4,7 @@
 # You may obtain a copy at https://www.apache.org/licenses/LICENSE-2.0
 """Independent physical and serialization checks for quantum detector processes."""
 
+import hashlib
 import json
 from dataclasses import replace
 
@@ -240,14 +241,51 @@ def test_serialized_array_tampering_is_rejected(tmp_path, compiled):
         type(value).load(path)
 
 
+def _rehash(payload: dict) -> dict:
+    """Recompute the whole-manifest digest, as an independent writer would."""
+    body = {key: value for key, value in payload.items() if key != "payload_sha256"}
+    text = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return {**body, "payload_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+
+
 def test_serialized_tensor_convention_is_checked(tmp_path):
     path = tmp_path / "model.json"
     _observed_process().save(path)
     payload = json.loads(path.read_text())
     payload["tensor_convention"] = "least-significant first"
-    path.write_text(json.dumps(payload))
+    path.write_text(json.dumps(_rehash(payload)))
     with pytest.raises(ValueError, match="tensor"):
         DetectorProcess.load(path)
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_serialized_non_array_tampering_is_rejected(tmp_path, compiled):
+    path = tmp_path / "model.json"
+    value = compile_instrument(_observed_process()) if compiled else _observed_process()
+    value.save(path)
+    payload = json.loads(path.read_text())
+    payload["metadata"] = {"edited": True}
+    path.write_text(json.dumps(payload))
+    with pytest.raises(ValueError, match="hash mismatch"):
+        type(value).load(path)
+
+
+@pytest.mark.parametrize(("compiled", "field"), [(False, "detectors"), (True, "branches")])
+def test_serialized_missing_field_names_the_field(tmp_path, compiled, field):
+    path = tmp_path / "model.json"
+    value = compile_instrument(_observed_process()) if compiled else _observed_process()
+    value.save(path)
+    payload = json.loads(path.read_text())
+    del payload[field]
+    path.write_text(json.dumps(_rehash(payload)))
+    with pytest.raises(ValueError, match=f"missing field '{field}'"):
+        type(value).load(path)
+
+
+def test_instrument_rejects_branch_keys_of_different_lengths():
+    half = KrausMap([np.eye(2) / np.sqrt(2)])
+    with pytest.raises(ValueError, match="one length"):
+        DetectorInstrument({(0,): half, (0, "1"): half})
 
 
 def test_unavailable_detector_and_unspecified_reference_are_distinct():

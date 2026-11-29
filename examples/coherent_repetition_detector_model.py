@@ -213,7 +213,6 @@ def run_example(*, basis: str = "bit", shots: int = 2000, seed: int = 20261113) 
             n_qubits=4,
             n_shots=shots,
             random_seed=seed,
-            seed_mode="default",
         ):
             history, data = parse_record(record)
             checks.append(history)

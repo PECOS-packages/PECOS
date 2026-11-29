@@ -238,7 +238,7 @@ def test_compact_model_serialization_preserves_complex_queries(tmp_path):
         np.testing.assert_array_equal(left[key], right[key])
     manifest = json.loads(path.read_text())
     assert manifest["schema_version"] >= 1
-    assert "amplitudes_sha256" in manifest
+    assert "payload_sha256" in manifest
 
 
 @pytest.mark.parametrize(
@@ -260,6 +260,13 @@ def test_compact_model_serialization_preserves_complex_queries(tmp_path):
 def test_unsupported_configurations_are_rejected(fields):
     with pytest.raises(ValueError, match=r"distance|rounds|basis|angle"):
         RepetitionConfig(**fields)
+
+
+def test_long_round_counts_are_supported():
+    model = build_model(RepetitionConfig(rounds=1500))
+    queried = model.query(np.zeros((1, 1500, 2), dtype=np.uint8))
+    assert queried["detectors"].shape == (1, 1501 * 2)
+    assert np.isfinite(queried["log_evidence"]).all()
 
 
 def test_mutating_caller_angles_or_array_views_cannot_change_a_fixed_model():
@@ -303,6 +310,13 @@ def test_binary_records_and_round_count_are_validated():
         detector_history(np.zeros((1, 0, 2), dtype=np.uint8))
 
 
+def _rehash(payload: dict) -> dict:
+    """Recompute the whole-manifest digest, as an independent writer would."""
+    body = {key: value for key, value in payload.items() if key != "payload_sha256"}
+    text = json.dumps(body, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return {**body, "payload_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+
+
 def test_snapshot_integrity_and_declared_channel_are_both_checked(tmp_path):
     model = build_model(RepetitionConfig())
     path = tmp_path / "model.json"
@@ -314,8 +328,26 @@ def test_snapshot_integrity_and_declared_channel_are_both_checked(tmp_path):
     path.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="hash mismatch"):
         RepetitionModel.load(path)
-    encoded = json.dumps(manifest["round_amplitudes"], separators=(",", ":"), allow_nan=False)
-    manifest["amplitudes_sha256"] = hashlib.sha256(encoded.encode()).hexdigest()
-    path.write_text(json.dumps(manifest))
+    path.write_text(json.dumps(_rehash(manifest)))
     with pytest.raises(ValueError, match="declared parameters"):
+        RepetitionModel.load(path)
+
+
+def test_snapshot_hash_covers_configuration(tmp_path):
+    path = tmp_path / "model.json"
+    build_model(RepetitionConfig()).save(path)
+    manifest = json.loads(path.read_text())
+    manifest["config"]["rounds"] = 5
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError, match="hash mismatch"):
+        RepetitionModel.load(path)
+
+
+def test_snapshot_missing_field_names_the_field(tmp_path):
+    path = tmp_path / "model.json"
+    build_model(RepetitionConfig()).save(path)
+    manifest = json.loads(path.read_text())
+    del manifest["config"]
+    path.write_text(json.dumps(_rehash(manifest)))
+    with pytest.raises(ValueError, match="missing field 'config'"):
         RepetitionModel.load(path)

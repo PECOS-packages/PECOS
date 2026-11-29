@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from typing import Never
 
@@ -19,10 +21,16 @@ def fail(message: str) -> Never:
     raise ValueError(message)
 
 
+def json_digest(value: object) -> str:
+    """Hash JSON data in a canonical key order, rejecting nonfinite numbers."""
+    text = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def array(values: object) -> pc.Array:
     """Copy finite complex data into a PECOS array."""
     data = _nested_lists(values)
-    result = pc.array(data, dtype=pc.complex128)
+    result = pc.array(data, dtype=pc.dtypes.complex128)
     pending = [result.tolist()]
     while pending:
         value = pending.pop()

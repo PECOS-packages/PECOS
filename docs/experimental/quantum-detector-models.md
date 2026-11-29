@@ -62,7 +62,9 @@ or a leaked state can produce an ordinary binary result. Neither behavior is
 inferred from the sector name. No additional leakage/loss flags are required.
 
 Processes, compiled instruments, and compact repetition models save and load
-JSON with explicit complex real/imaginary pairs. This experimental format uses
+JSON with explicit complex real/imaginary pairs. Each file carries a SHA-256
+over its whole canonical manifest, so any edit after saving is rejected on load.
+This experimental format uses
 PECOS arrays and the standard library, with no runtime NumPy or pickle dependency.
 
 ## Exact coherent repetition generator
@@ -71,7 +73,7 @@ The first specialized generator covers odd-distance repetition memory with:
 
 - Bit protection: `Rx` data rotations, ideal `ZZ` checks, and `Z` readout.
 - Phase protection: `Rz` data rotations, ideal `XX` checks, and `X` readout.
-- Distances 3 through 15 and 1 through 1,000 syndrome rounds.
+- Distances 3 through 15 and one or more syndrome rounds.
 - One declared, fixed rotation angle per data site, repeated each round.
 
 The two bases are related by transversal Hadamards. They are separate experiments
@@ -95,6 +97,9 @@ In this family, both models have the same detector-history marginal but can have
 different conditional logical predictions.
 
 ```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
 from pecos.experimental.detector_models import (
     DetectorProcess,
     RepetitionConfig,
@@ -108,14 +113,15 @@ prediction = model.query(checks)
 print(prediction["posterior"].tolist())
 print(prediction["canonical_posterior"].tolist())
 
-# Choose new paths when saving artifacts.
-model.save("coherent_repetition.json")
-restored = RepetitionModel.load("coherent_repetition.json")
+# Saving never overwrites an existing file, so choose new paths.
+with TemporaryDirectory() as directory:
+    model.save(Path(directory) / "coherent_repetition.json")
+    restored = RepetitionModel.load(Path(directory) / "coherent_repetition.json")
 
-# Export the full conditional quantum maps, not just a classical posterior.
-process = restored.as_detector_process()
-process.save("repetition_process.json")
-instrument = compile_instrument(DetectorProcess.load("repetition_process.json"))
+    # Export the full conditional quantum maps, not just a classical posterior.
+    process = restored.as_detector_process()
+    process.save(Path(directory) / "repetition_process.json")
+    instrument = compile_instrument(DetectorProcess.load(Path(directory) / "repetition_process.json"))
 ```
 
 `query` accepts ordinary binary check histories. Optional final data are used

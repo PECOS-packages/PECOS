@@ -259,7 +259,7 @@ DType = TypeVar("DType")
 #
 #     Inexact
 #     ├── Float (f32, f64)
-#     └── Complex (complex64, complex128)
+#     └── Complex (complex128)
 
 # Runtime Type Tuples (for isinstance checks)
 # These are tuples of actual types that can be used with isinstance()
@@ -277,7 +277,7 @@ INTEGER_TYPES: tuple[type, ...] = SIGNED_INTEGER_TYPES + UNSIGNED_INTEGER_TYPES
 FLOAT_TYPES: tuple[type, ...] = (prs.f32, prs.f64)
 
 #: Tuple of all complex scalar types
-COMPLEX_TYPES: tuple[type, ...] = (prs.complex64, prs.complex128)
+COMPLEX_TYPES: tuple[type, ...] = (prs.complex128,)
 
 #: Tuple of all numeric scalar types (integer and float, excludes complex)
 NUMERIC_TYPES: tuple[type, ...] = INTEGER_TYPES + FLOAT_TYPES
@@ -301,8 +301,8 @@ if TYPE_CHECKING:
     #: Type alias for floating-point scalar types (f32, f64)
     Float: TypeAlias = type[prs.f32 | prs.f64]
 
-    #: Type alias for complex scalar types (complex64, complex128)
-    Complex: TypeAlias = type[prs.complex64 | prs.complex128]
+    #: Type alias for complex scalar types (complex128)
+    Complex: TypeAlias = type[prs.complex128]
 
     #: Type alias for numeric types (integer or float)
     Numeric: TypeAlias = Integer | Float

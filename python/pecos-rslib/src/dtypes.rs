@@ -66,6 +66,124 @@ pub enum DType {
     PauliString,
 }
 
+const DTYPE_ALIASES: &[(&str, DType)] = &[
+    ("bool", DType::Bool),
+    ("bool_", DType::Bool),
+    ("f64", DType::F64),
+    ("float64", DType::F64),
+    ("f32", DType::F32),
+    ("float32", DType::F32),
+    ("i64", DType::I64),
+    ("int64", DType::I64),
+    ("i32", DType::I32),
+    ("int32", DType::I32),
+    ("i16", DType::I16),
+    ("int16", DType::I16),
+    ("i8", DType::I8),
+    ("int8", DType::I8),
+    ("u64", DType::U64),
+    ("uint64", DType::U64),
+    ("u32", DType::U32),
+    ("uint32", DType::U32),
+    ("u16", DType::U16),
+    ("uint16", DType::U16),
+    ("u8", DType::U8),
+    ("uint8", DType::U8),
+    ("complex128", DType::Complex128),
+    ("complex", DType::Complex128),
+    ("complex64", DType::Complex64),
+    ("pauli", DType::Pauli),
+    ("paulistring", DType::PauliString),
+    ("double", DType::F64),
+    // Python's builtin `float` is 64-bit, and the `dtypes.float` member is
+    // registered as F64; mapping the *name* to F32 here made
+    // `asarray(x, dtype=float)` and `dtype="float"` silently halve precision
+    // while `dtype=dtypes.float` did not. See #483.
+    ("float", DType::F64),
+    ("long", DType::I64),
+    ("int", DType::I64),
+];
+
+/// Accepted aliases, optionally restricted to numeric constructors.
+pub(crate) fn supported_dtypes(numeric_only: bool) -> String {
+    DTYPE_ALIASES
+        .iter()
+        .filter(|(_, dtype)| !numeric_only || !matches!(dtype, DType::Pauli | DType::PauliString))
+        .map(|(alias, _)| format!("'{alias}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Resolve every Python dtype argument without importing NumPy.
+pub(crate) fn resolve_dtype(value: &Bound<'_, PyAny>) -> PyResult<DType> {
+    if let Ok(dtype) = value.extract::<DType>() {
+        return Ok(dtype);
+    }
+    let is_string = value.is_instance_of::<pyo3::types::PyString>();
+    let name = if is_string {
+        Some(value.extract::<String>()?)
+    } else {
+        let attribute = if value.is_instance_of::<pyo3::types::PyType>() {
+            "__name__"
+        } else {
+            "name"
+        };
+        match value.getattr(attribute) {
+            Ok(name) if name.is_instance_of::<pyo3::types::PyString>() => {
+                Some(name.extract::<String>()?)
+            }
+            Ok(_) => None,
+            Err(error)
+                if error.is_instance_of::<pyo3::exceptions::PyAttributeError>(value.py()) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        }
+    };
+    let display = if is_string {
+        value.extract::<String>()?
+    } else {
+        value.repr()?.to_string()
+    };
+    let Some(name) = name else {
+        return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            "unsupported dtype: {display}. Supported: {}. Expected DType, str, type, or an object with a string name",
+            supported_dtypes(false)
+        )));
+    };
+    if is_string {
+        let code = name.strip_prefix(['<', '>', '=', '|']).unwrap_or(&name);
+        let hint = match code {
+            "i8" if code != name => Some("int64"),
+            "u8" if code != name => Some("uint64"),
+            "i1" => Some("int8"),
+            "i2" => Some("int16"),
+            "i4" => Some("int32"),
+            "u1" => Some("uint8"),
+            "u2" => Some("uint16"),
+            "u4" => Some("uint32"),
+            "f4" => Some("float32"),
+            "f8" => Some("float64"),
+            "c8" => Some("complex64"),
+            "c16" => Some("complex128"),
+            "b1" => Some("bool"),
+            _ => None,
+        };
+        if let Some(hint) = hint {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unsupported dtype: '{name}' is a NumPy typestring; use '{hint}'"
+            )));
+        }
+    }
+    DType::from_str(&name).map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err(format!(
+            "unsupported dtype: {display}. Supported: {}",
+            supported_dtypes(false)
+        ))
+    })
+}
+
 #[pymethods]
 impl DType {
     /// String representation of the dtype
@@ -223,20 +341,10 @@ impl DType {
 
         let py = other.py();
 
-        // Try to convert other to DType
-        let other_dtype: Option<DType> = if other.is_instance_of::<DType>() {
-            // Direct DType comparison
-            Some(other.extract::<DType>()?)
-        } else if other.hasattr("name")? {
-            // NumPy dtype instance comparison - get the name and convert to DType
-            let name: String = other.getattr("name")?.extract()?;
-            DType::from_str(&name).ok()
-        } else if other.hasattr("__name__")? {
-            // NumPy scalar type class comparison (e.g., np.float64)
-            let name: String = other.getattr("__name__")?.extract()?;
-            DType::from_str(&name).ok()
-        } else {
+        let other_dtype = if other.is_instance_of::<pyo3::types::PyString>() {
             None
+        } else {
+            resolve_dtype(other).ok()
         };
 
         let result = match (op, other_dtype) {
@@ -451,6 +559,15 @@ impl DType {
 }
 
 impl DType {
+    /// Canonical PECOS name, including the custom dtypes.
+    pub(crate) fn name(&self) -> &'static str {
+        match self {
+            Self::Pauli => "pauli",
+            Self::PauliString => "paulistring",
+            _ => self.to_numpy_str(),
+        }
+    }
+
     /// Convert to NumPy-compatible dtype string (public Rust method)
     pub fn to_numpy_str(&self) -> &'static str {
         match self {
@@ -603,39 +720,16 @@ impl DType {
 
     /// Parse from a string (supports both Rust-style and NumPy-style names)
     pub fn from_str(s: &str) -> PyResult<Self> {
-        match s.to_lowercase().as_str() {
-            // Boolean type
-            "bool" => Ok(DType::Bool),
-            // Rust-style names (signed integers)
-            "f64" | "float64" => Ok(DType::F64),
-            "f32" | "float32" => Ok(DType::F32),
-            "i64" | "int64" => Ok(DType::I64),
-            "i32" | "int32" => Ok(DType::I32),
-            "i16" | "int16" => Ok(DType::I16),
-            "i8" | "int8" => Ok(DType::I8),
-            // Unsigned integers
-            "u64" | "uint64" => Ok(DType::U64),
-            "u32" | "uint32" => Ok(DType::U32),
-            "u16" | "uint16" => Ok(DType::U16),
-            "u8" | "uint8" => Ok(DType::U8),
-            // Complex numbers
-            "complex128" | "complex" => Ok(DType::Complex128),
-            "complex64" => Ok(DType::Complex64),
-            // Pauli types
-            "pauli" => Ok(DType::Pauli),
-            "paulistring" => Ok(DType::PauliString),
-            // Common aliases
-            "double" => Ok(DType::F64),
-            // Python's builtin `float` is 64-bit, and the `dtypes.float` member is
-            // registered as F64; mapping the *name* to F32 here made
-            // `asarray(x, dtype=float)` and `dtype="float"` silently halve precision
-            // while `dtype=dtypes.float` did not. See #483.
-            "float" => Ok(DType::F64),
-            "long" | "int" => Ok(DType::I64),
-            _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "Unknown dtype: {s}"
-            ))),
-        }
+        let normalized = s.to_lowercase();
+        DTYPE_ALIASES
+            .iter()
+            .find_map(|&(alias, dtype)| (alias == normalized).then_some(dtype))
+            .ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "unsupported dtype: {s}. Supported: {}",
+                    supported_dtypes(false)
+                ))
+            })
     }
 }
 

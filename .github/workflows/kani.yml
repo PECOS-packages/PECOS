@@ -6,9 +6,11 @@ permissions:
 # Kani model-checks the `#[cfg(kani)]` proof harnesses. They currently live in
 # pecos-core only, so the job runs when that crate, its one workspace
 # dependency (pecos-random), or the workspace manifest changes, plus nightly to
-# catch toolchain or dependency drift. Kani uses its own pinned toolchain.
+# catch toolchain or dependency drift. Like every validation workflow it also
+# runs on release tags. Kani uses its own pinned toolchain.
 on:
   push:
+    tags: [ "py-*", "jl-*", "rs-*" ]
     branches: [ "main", "master", "development", "dev" ]
     paths:
       - 'crates/pecos-core/**'

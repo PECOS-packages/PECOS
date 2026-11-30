@@ -18,6 +18,7 @@ from pecos.qec import (
     DetectorErrorModel,
     DistanceProblem,
     HookError,
+    block_cyclic_translation,
     bounded_enumeration_code_distance,
     bounded_enumeration_stabilizer_distance,
     bounded_enumeration_x_distance,
@@ -25,6 +26,7 @@ from pecos.qec import (
     certified_classical_distance,
     certified_stabilizer_coset_weight,
     connected_cluster_code_distance,
+    connected_cluster_code_distance_with_symmetry,
     logical_generator_coset_weights,
     stabilizer_code_distance,
     x_distance,
@@ -381,3 +383,62 @@ def test_circuit_fault_analyzer_rejects_unsupported_gate(gate: str, method: str)
     }
     with pytest.raises(ValueError, match=rf"unsupported gate {gate}.* at tick 1 gate 0 on qubits \[0\]"):
         getattr(analyzer, method)(*arguments[method])
+
+
+def test_connected_cluster_code_distance_with_verified_symmetry() -> None:
+    h = ParityCheckMatrix([[1, 1, 0], [0, 1, 1]])
+    logical = ParityCheckMatrix([[1, 1, 1]])
+    result = connected_cluster_code_distance_with_symmetry(h, logical, 3, [[1, 2, 0]])
+    assert result is not None
+    assert result.distance == 3
+    assert result.mechanism_indices == [0, 1, 2]
+    assert connected_cluster_code_distance_with_symmetry(h, logical, 2, [[1, 2, 0]]) is None
+
+
+def test_connected_cluster_code_distance_rejects_repeated_permutation_image() -> None:
+    h = ParityCheckMatrix([[1, 1, 0], [0, 1, 1]])
+    logical = ParityCheckMatrix([[1, 1, 1]])
+    with pytest.raises(ValueError, match="generator 0 repeats image 0"):
+        connected_cluster_code_distance_with_symmetry(h, logical, 3, [[0, 0, 2]])
+
+
+def test_connected_cluster_symmetry_rejects_logical_triviality_violation() -> None:
+    h = ParityCheckMatrix.zeros(0, 2)
+    logical = ParityCheckMatrix([[0, 1]])
+    with pytest.raises(ValueError, match=r"generator 0 maps L row 0.*logical triviality"):
+        connected_cluster_code_distance_with_symmetry(h, logical, 2, [[1, 0]])
+
+
+def test_connected_cluster_symmetry_rejects_check_space_violation() -> None:
+    h = ParityCheckMatrix([[1, 0]])
+    logical = ParityCheckMatrix([[0, 1]])
+    with pytest.raises(ValueError, match=r"generator 0 maps H row 0.*check space"):
+        connected_cluster_code_distance_with_symmetry(h, logical, 2, [[1, 0]])
+
+
+def test_connected_cluster_symmetry_empty_generators_match_plain_distance() -> None:
+    h = ParityCheckMatrix([[1, 1, 0], [0, 1, 1]])
+    logical = ParityCheckMatrix([[1, 1, 1]])
+    plain = connected_cluster_code_distance(h, logical, 3)
+    symmetric = connected_cluster_code_distance_with_symmetry(h, logical, 3, [])
+    assert plain is not None
+    assert symmetric is not None
+    assert symmetric.distance == plain.distance == 3
+
+
+def test_connected_cluster_symmetry_with_two_commuting_translations() -> None:
+    h = ParityCheckMatrix([[1, 1, 0, 0], [0, 0, 1, 1], [1, 0, 1, 0], [0, 1, 0, 1]])
+    logical = ParityCheckMatrix([[1, 0, 0, 0]])
+    x_shift = [2, 3, 0, 1]
+    y_shift = block_cyclic_translation(4, 2)
+    result = connected_cluster_code_distance_with_symmetry(h, logical, 4, [x_shift, y_shift])
+    assert result is not None
+    assert result.distance == 4
+    assert result.mechanism_indices == [0, 1, 2, 3]
+
+
+def test_block_cyclic_translation_and_invalid_periods() -> None:
+    assert block_cyclic_translation(6, 3) == [1, 2, 0, 4, 5, 3]
+    for period in (0, 4):
+        with pytest.raises(ValueError, match=rf"invalid period {period} for 6 qubits"):
+            block_cyclic_translation(6, period)

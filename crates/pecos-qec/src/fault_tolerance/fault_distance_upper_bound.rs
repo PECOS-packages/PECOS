@@ -18,7 +18,8 @@
 //! [arXiv:2308.15140](https://arxiv.org/abs/2308.15140). Every returned decoder vector is checked
 //! natively before it can tighten the upper bound. The result is never an exactness claim.
 
-use super::dem_builder::DetectorErrorModel;
+use super::dem_builder::{DetectorErrorModel, FaultMechanism};
+use super::fault_distance::mechanisms_from_dem;
 use crate::{DistanceProblem, DistanceProblemError, ParityCheckMatrix, StabilizerCodeSpec};
 use ndarray::Array1;
 use pecos_ldpc_decoders::{BpOsdDecoder, InputVectorType, SparseMatrix};
@@ -197,21 +198,21 @@ fn update_verified_upper_bound(
 
 fn detector_entries(
     dem: &DetectorErrorModel,
-    mechanisms: &[(f64, Vec<u32>, Vec<u32>)],
+    mechanisms: &[FaultMechanism],
 ) -> Result<(usize, Vec<u32>, Vec<u32>), FaultDistanceUpperBoundError> {
     let detector_rows = mechanisms
         .iter()
-        .flat_map(|(_, detectors, _)| detectors)
+        .flat_map(|mechanism| &mechanism.detectors)
         .map(|&detector| detector as usize + 1)
         .max()
         .unwrap_or(0)
         .max(dem.num_detectors());
     let mut row_indices = Vec::new();
     let mut column_indices = Vec::new();
-    for (column, (_, detectors, _)) in mechanisms.iter().enumerate() {
+    for (column, mechanism) in mechanisms.iter().enumerate() {
         let column = u32::try_from(column)
             .map_err(|_| FaultDistanceUpperBoundError::TooManyMechanisms(mechanisms.len()))?;
-        for &detector in detectors {
+        for &detector in &mechanism.detectors {
             row_indices.push(detector);
             column_indices.push(column);
         }
@@ -377,10 +378,10 @@ pub fn randomized_fault_distance_upper_bound(
     }
     validate_config(config)?;
 
-    let (mechanisms, _coordinates) = dem.to_mechanisms();
+    let mechanisms = mechanisms_from_dem(dem);
     let observable_count = mechanisms
         .iter()
-        .flat_map(|(_, _, observables)| observables)
+        .flat_map(|mechanism| &mechanism.dem_outputs)
         .map(|&observable| observable as usize + 1)
         .max()
         .unwrap_or(0)
@@ -522,6 +523,19 @@ mod tests {
         assert!(result.weight >= 3);
         assert_eq!(result.weight, 3, "sampled upper bound reached exact value");
         assert_eq!(result.bound_kind, FaultDistanceBoundKind::UpperBound);
+    }
+
+    #[test]
+    fn repeated_dem_targets_cancel_in_decoder_and_verifier() {
+        for (detectors, outputs, expected_weight) in [
+            (vec![3, 3], vec![0], Some(1)),
+            (vec![3, 3, 3], vec![0, 0, 0], Some(2)),
+            (vec![3, 3], vec![0, 0], None),
+        ] {
+            let dem = dem_from_effects(&[(detectors, outputs), (vec![3], vec![])]);
+            let result = randomized_fault_distance_upper_bound(&dem, &config(8, 7)).unwrap();
+            assert_eq!(result.map(|result| result.weight), expected_weight);
+        }
     }
 
     #[test]

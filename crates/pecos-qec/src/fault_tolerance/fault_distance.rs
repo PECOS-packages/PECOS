@@ -12,13 +12,16 @@
 
 //! Fault-distance searches for detector error models.
 //!
-//! The general-purpose search uses the published Connected Cluster approach
-//! ([arXiv:2603.22532](https://arxiv.org/abs/2603.22532)): a minimum-weight
+//! The general-purpose search uses the connected-cluster approach of Dumer, Kovalev and Pryadko
+//! ([arXiv:1405.0348](https://arxiv.org/abs/1405.0348),
+//! [arXiv:1611.07164](https://arxiv.org/abs/1611.07164)), surveyed in
+//! [arXiv:2603.22532](https://arxiv.org/abs/2603.22532): a minimum-weight
 //! undetectable observable-flipping set is connected in the graph whose nodes are fault
 //! mechanisms and whose edges join mechanisms that share a detector. Growing only connected
 //! clusters avoids the blind subset enumeration used by the reference implementation.
 
 use super::dem_builder::{DetectorErrorModel, FaultMechanism};
+use pecos_core::BitSet;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
@@ -57,13 +60,16 @@ impl fmt::Display for FaultDistanceError {
 
 impl std::error::Error for FaultDistanceError {}
 
-fn mechanisms_from_dem(dem: &DetectorErrorModel) -> Vec<FaultMechanism> {
+/// Projects DEM target lists to XOR effects without changing original mechanism indices.
+pub(crate) fn mechanisms_from_dem(dem: &DetectorErrorModel) -> Vec<FaultMechanism> {
     let (mechanisms, _coordinates) = dem.to_mechanisms();
     mechanisms
         .into_iter()
         .map(|(_probability, detectors, observables)| {
             // Fault distance is unit-weight: mechanism probabilities are deliberately ignored.
-            FaultMechanism::from_unsorted(detectors, observables)
+            // DEM target lists are XOR toggles. Cancel duplicates without merging or dropping
+            // mechanisms, preserving the original to_mechanisms witness indices.
+            FaultMechanism::from_unsorted_parity(detectors, observables)
         })
         .collect()
 }
@@ -123,90 +129,379 @@ fn peel_unique_detector_mechanisms(
     active
 }
 
-struct ConnectedClusterSearch<'a> {
-    mechanisms: &'a [FaultMechanism],
-    incidence: &'a BTreeMap<u32, Vec<usize>>,
-    active: &'a [bool],
-    logical_target: LogicalTarget,
-    target_weight: usize,
-    best: Option<Vec<usize>>,
+#[cfg(test)]
+#[derive(Default, Debug)]
+struct SearchStats {
+    degree: usize,
+    zero_available: usize,
+    packing: usize,
+    weighted: usize,
+    proposed: usize,
 }
 
-impl ConnectedClusterSearch<'_> {
-    fn run(mut self) -> Option<Vec<usize>> {
-        for seed in 0..self.mechanisms.len() {
-            if !self.active[seed] {
+struct ConnectedClusterSearch<'a> {
+    problem: &'a ConnectedClusterProblem<'a>,
+    logical_target: LogicalTarget,
+    target_weight: usize,
+    stop_at_first: bool,
+    best: Option<Vec<usize>>,
+    cluster: Vec<usize>,
+    // Sorted sparse parity lists: length/emptiness are O(1), and iteration visits only set ids.
+    unsatisfied: Vec<usize>,
+    outputs: Vec<usize>,
+    available: Vec<bool>,
+    available_counts: Vec<usize>,
+    // Node preparation scratch is shared; only the frozen child decisions survive recursion.
+    ordered_detectors: Vec<usize>,
+    packed: BitSet,
+    packed_touched: Vec<usize>,
+    loads: Vec<usize>,
+    loads_touched: Vec<usize>,
+    children: Vec<Vec<(usize, bool)>>,
+    #[cfg(test)]
+    visited: Option<BTreeSet<Vec<usize>>>,
+    #[cfg(test)]
+    branches: Option<Vec<(Vec<usize>, usize)>>,
+    #[cfg(test)]
+    stats: SearchStats,
+}
+
+impl<'a> ConnectedClusterSearch<'a> {
+    fn new(
+        problem: &'a ConnectedClusterProblem<'a>,
+        target_weight: usize,
+        logical_target: LogicalTarget,
+    ) -> Self {
+        let detector_count = problem.incidence.len();
+        let mechanism_count = problem.mechanisms.len();
+        let max_candidates = problem.incidence.iter().map(Vec::len).max().unwrap_or(0);
+        let max_unsatisfied = detector_count.min(target_weight.saturating_mul(problem.max_degree));
+        Self {
+            problem,
+            logical_target,
+            target_weight,
+            stop_at_first: false,
+            best: None,
+            cluster: Vec::with_capacity(target_weight),
+            unsatisfied: Vec::with_capacity(max_unsatisfied),
+            outputs: Vec::with_capacity(problem.output_ids.len()),
+            available: problem.active.clone(),
+            available_counts: problem
+                .incidence
+                .iter()
+                .map(|indices| indices.iter().filter(|&&m| problem.active[m]).count())
+                .collect(),
+            ordered_detectors: Vec::with_capacity(max_unsatisfied),
+            packed: BitSet::with_capacity(mechanism_count),
+            packed_touched: Vec::with_capacity(mechanism_count),
+            loads: vec![0; mechanism_count],
+            loads_touched: Vec::with_capacity(mechanism_count),
+            // Size every frame once; preparing a node never reallocates its candidate list.
+            children: (1..target_weight)
+                .map(|_| Vec::with_capacity(max_candidates))
+                .collect(),
+            #[cfg(test)]
+            visited: None,
+            #[cfg(test)]
+            branches: None,
+            #[cfg(test)]
+            stats: SearchStats::default(),
+        }
+    }
+
+    fn run(&mut self, seeds: Option<&[usize]>) -> Option<Vec<usize>> {
+        for seed in 0..self.problem.mechanisms.len() {
+            if !self.problem.active[seed] {
                 continue;
             }
+            // Disable every passed active index, including non-seeds, so every extension is
+            // larger than this root. Inactive roots stay skipped: peeled columns are zero on
+            // ker(H), a symmetry-invariant set, so a peeled orbit minimum has no witness orbit.
+            self.set_available(seed, false);
+            if seeds.is_some_and(|seeds| seeds.binary_search(&seed).is_err()) {
+                continue;
+            }
+            self.cluster.push(seed);
+            self.toggle(seed);
+            self.extend();
+            if self.stop_at_first && self.best.is_some() {
+                return self.best.take();
+            }
+            self.toggle(seed);
+            self.cluster.pop();
 
-            let mut cluster = vec![seed];
-            let mut members = BTreeSet::from([seed]);
-            let effect = self.mechanisms[seed].clone();
-            self.extend(seed, &mut cluster, &mut members, &effect);
-
-            // Every member added to a cluster is larger than its seed. Once the first seed with a
-            // witness has been exhausted, later seeds cannot improve the sorted witness.
+            // Exhaust the first successful seed: later seeds cannot improve its sorted witness.
             if self.best.is_some() {
                 break;
             }
         }
-        self.best
+        self.best.take()
     }
 
-    fn extend(
-        &mut self,
-        seed: usize,
-        cluster: &mut Vec<usize>,
-        members: &mut BTreeSet<usize>,
-        effect: &FaultMechanism,
-    ) {
-        if effect.detectors.is_empty() {
-            if cluster.len() == self.target_weight {
-                self.consider_witness(cluster, effect);
+    fn set_available(&mut self, mechanism: usize, available: bool) {
+        debug_assert_ne!(self.available[mechanism], available);
+        self.available[mechanism] = available;
+        for &detector in &self.problem.detectors[mechanism] {
+            if available {
+                self.available_counts[detector] += 1;
+            } else {
+                self.available_counts[detector] -= 1;
             }
-
-            // In the exact-weight search, a detector-free prefix below the target is already a
-            // closed component. The remaining mechanisms would also have to be detector-free,
-            // producing a proper detector-free component of the witness. One of the two parts
-            // carries the nonzero observable parity, contradicting minimum connectedness. The
-            // Connected Cluster method therefore rejects this prefix instead of reopening it
-            // (arXiv:2603.22532).
-            return;
         }
+    }
 
-        if cluster.len() == self.target_weight {
-            return;
+    fn toggle(&mut self, mechanism: usize) {
+        for &detector in &self.problem.detectors[mechanism] {
+            Self::toggle_sorted(&mut self.unsatisfied, detector);
         }
+        for &output in &self.problem.outputs[mechanism] {
+            Self::toggle_sorted(&mut self.outputs, output);
+        }
+    }
 
-        // Any completion must toggle the lowest unsatisfied detector again. Branching over every
-        // incident mechanism is therefore exhaustive, while immediately excluding mechanisms
-        // that cannot close this syndrome. The incidence vectors and detector parity are sorted,
-        // so both the detector choice and candidate order are deterministic. Requiring candidates
-        // larger than the seed preserves the minimum-index-root convention of the Connected
-        // Cluster method (arXiv:2603.22532).
-        let detector = effect.detectors[0];
-        let candidates = self.incidence[&detector].clone();
-        for candidate in candidates {
-            if !self.active[candidate] || candidate <= seed || members.contains(&candidate) {
+    // Binary search and shifts touch only the current parity list, never the full id space.
+    // Keeping it sorted also means toggling a mechanism again restores the exact previous
+    // list (including its order), so backtracking needs no permutation or position-map undo.
+    fn toggle_sorted(parity: &mut Vec<usize>, id: usize) {
+        match parity.binary_search(&id) {
+            Ok(position) => {
+                parity.remove(position);
+            }
+            Err(position) => parity.insert(position, id),
+        }
+    }
+
+    /// Degree bound (a), [arXiv:2611.21709](https://arxiv.org/abs/2611.21709):
+    /// b additions touch at most b * maxdeg detectors, so |U| > b * maxdeg is impossible.
+    fn degree_impossible(&self, budget: usize) -> bool {
+        self.unsatisfied.len() > budget.saturating_mul(self.problem.max_degree)
+    }
+
+    /// Choose the least available degree, ties by detector id; a zero degree cannot be closed.
+    /// See [arXiv:2611.21709](https://arxiv.org/abs/2611.21709).
+    fn branch_detector(&mut self) -> Option<usize> {
+        self.ordered_detectors.clear();
+        let mut best = None;
+        for &detector in &self.unsatisfied {
+            let degree = self.available_counts[detector];
+            if degree == 0 {
+                #[cfg(test)]
+                {
+                    self.stats.zero_available += 1;
+                }
+                return None;
+            }
+            if best.is_none_or(|previous| degree < self.available_counts[previous]) {
+                best = Some(detector);
+            }
+            self.ordered_detectors.push(detector);
+        }
+        best
+    }
+
+    /// Packing bound (b), [arXiv:2611.21709](https://arxiv.org/abs/2611.21709):
+    /// pairwise disjoint available neighborhoods require distinct additions, so packing <= b.
+    fn packing_impossible(&mut self, budget: usize) -> bool {
+        let mut count = 0;
+        for &detector in &self.ordered_detectors {
+            let incident = &self.problem.incidence[detector];
+            if incident
+                .iter()
+                .any(|&m| self.available[m] && self.packed.contains(m))
+            {
                 continue;
             }
+            count += 1;
+            if count > budget {
+                break;
+            }
+            for &m in incident {
+                if self.available[m] {
+                    self.packed.insert(m);
+                    self.packed_touched.push(m);
+                }
+            }
+        }
+        // Accepted neighborhoods are disjoint, so every marked mechanism occurs once here.
+        // Clean up even on a prune, in O(this node's touched neighborhood), without a full clear.
+        for m in self.packed_touched.drain(..) {
+            self.packed.remove(m);
+        }
+        count > budget
+    }
 
-            cluster.push(candidate);
-            members.insert(candidate);
-            let next_effect = effect.xor(&self.mechanisms[candidate]);
+    /// Weighted bound (c), D = 2, [arXiv:2611.21709](https://arxiv.org/abs/2611.21709):
+    /// every completion C hits each u in U, so `sum(w_u) <= sum(load(m), m in C) <= 2b`.
+    /// Nonnegative weights are implicit in the load increments. Zero available degrees have
+    /// already been rejected. Two passes reach the fixpoint: loads only grow and `w_u <= 2`.
+    fn weighted_total(&mut self) -> usize {
+        debug_assert_eq!(self.loads_touched, [] as [usize; 0]);
+        let mut total = 0;
+        for _ in 0..2 {
+            let mut changed = false;
+            for &detector in &self.ordered_detectors {
+                let incident = &self.problem.incidence[detector];
+                if incident
+                    .iter()
+                    .any(|&m| self.available[m] && self.loads[m] >= 2)
+                {
+                    continue;
+                }
+                changed = true;
+                total += 1;
+                for &m in incident {
+                    if self.available[m] {
+                        if self.loads[m] == 0 {
+                            self.loads_touched.push(m);
+                        }
+                        self.loads[m] += 1;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        total
+    }
 
-            self.extend(seed, cluster, members, &next_effect);
-
-            members.remove(&candidate);
-            cluster.pop();
+    fn clear_loads(&mut self) {
+        // Each load is recorded only on its first increment. No work depends on untouched
+        // mechanisms, and clearing at this node keeps sibling scratch independent.
+        for m in self.loads_touched.drain(..) {
+            self.loads[m] = 0;
         }
     }
 
-    fn consider_witness(&mut self, cluster: &[usize], effect: &FaultMechanism) {
-        if !effect.detectors.is_empty() || !self.logical_target.matches(effect) {
+    /// Proposed-addition bound (d), [arXiv:2611.21709](https://arxiv.org/abs/2611.21709):
+    /// fixing m in C requires `sum(w_u) - load(m) <= 2(b - 1)`. Freeze every flag before
+    /// recursion overwrites the loads. Skipped children still become sibling-excluded.
+    fn prepare_children(&mut self, detector: usize, budget: usize) -> bool {
+        let total = if self.unsatisfied.len() > budget {
+            self.ordered_detectors
+                .sort_unstable_by_key(|&d| (self.available_counts[d], d));
+            if self.packing_impossible(budget) {
+                #[cfg(test)]
+                {
+                    self.stats.packing += 1;
+                }
+                return false;
+            }
+            let total = self.weighted_total();
+            if total > budget.saturating_mul(2) {
+                self.clear_loads();
+                #[cfg(test)]
+                {
+                    self.stats.weighted += 1;
+                }
+                return false;
+            }
+            Some(total)
+        } else {
+            None
+        };
+        let children = &mut self.children[self.cluster.len() - 1];
+        children.clear();
+        for &m in &self.problem.incidence[detector] {
+            if self.available[m] {
+                let impossible = total
+                    .is_some_and(|total| total - self.loads[m] > (budget - 1).saturating_mul(2));
+                children.push((m, impossible));
+            }
+        }
+        // All child flags are frozen before clearing the certificate or entering a child.
+        self.clear_loads();
+        true
+    }
+
+    /// Inherited sibling exclusion: Appendix A of
+    /// [arXiv:2610.06820](https://arxiv.org/abs/2610.06820), refined in
+    /// [arXiv:2611.21709](https://arxiv.org/abs/2611.21709).
+    /// Each connected set has at most one construction branch (some are pruned or unreachable).
+    fn extend(&mut self) {
+        #[cfg(test)]
+        if let Some(visited) = &mut self.visited {
+            let mut key = self.cluster.clone();
+            key.sort_unstable();
+            assert!(visited.insert(key.clone()), "duplicate cluster: {key:?}");
+        }
+        if self.unsatisfied.is_empty() {
+            if self.cluster.len() == self.target_weight {
+                self.consider_witness();
+            }
+            // A detector-free proper prefix is a closed component. Either it flips the target,
+            // or removing it leaves a lighter target-flipping witness: support irreducibility
+            // in DKP (arXiv:1405.0348, arXiv:1611.07164; also arXiv:1412.6172), surveyed in
+            // arXiv:2603.22532.
             return;
         }
-        let mut candidate = cluster.to_vec();
+        let budget = self.target_weight - self.cluster.len();
+        if budget == 0 {
+            return;
+        }
+        if self.degree_impossible(budget) {
+            #[cfg(test)]
+            {
+                self.stats.degree += 1;
+            }
+            return;
+        }
+        let Some(detector) = self.branch_detector() else {
+            return;
+        };
+        #[cfg(test)]
+        if let Some(branches) = &mut self.branches {
+            branches.push((self.cluster.clone(), detector));
+        }
+        if !self.prepare_children(detector, budget) {
+            return;
+        }
+
+        // Let z be a minimum witness with smallest index seed and nonempty S subset z the
+        // current cluster. Every proper nonempty subset of z has nonzero syndrome: a target-
+        // flipping subset is lighter, and removing a non-flipping subset gives a lighter z.
+        // Any unsatisfied detector therefore touches an odd, nonzero number of z \ S.
+        // All of z \ S remains available on its branch: earlier sibling candidates precede
+        // the first member of z \ S at that detector, hence are outside z. Thus each minimum
+        // witness is reached exactly once, regardless of which unsatisfied detector is chosen.
+        let depth = self.cluster.len() - 1;
+        for index in 0..self.children[depth].len() {
+            let (candidate, impossible) = self.children[depth][index];
+            self.set_available(candidate, false);
+            if impossible {
+                #[cfg(test)]
+                {
+                    self.stats.proposed += 1;
+                }
+                continue;
+            }
+            self.cluster.push(candidate);
+            self.toggle(candidate);
+            self.extend();
+            if self.stop_at_first && self.best.is_some() {
+                // Abandon this search state. Later siblings were never disabled, so the full
+                // sibling undo loop must not run. The next weight creates a fresh search.
+                return;
+            }
+            self.toggle(candidate);
+            self.cluster.pop();
+            // Retain the candidate's exclusion for all later siblings, explored or skipped.
+        }
+        // Undo exactly in reverse order, including proposed additions that were skipped.
+        for index in (0..self.children[depth].len()).rev() {
+            self.set_available(self.children[depth][index].0, true);
+        }
+    }
+
+    fn consider_witness(&mut self) {
+        if !self
+            .outputs
+            .iter()
+            .any(|&output| self.logical_target.matches(self.problem.output_ids[output]))
+        {
+            return;
+        }
+        let mut candidate = self.cluster.clone();
         candidate.sort_unstable();
         if self
             .best
@@ -225,46 +520,86 @@ enum LogicalTarget {
 }
 
 impl LogicalTarget {
-    fn matches(self, effect: &FaultMechanism) -> bool {
+    fn matches(self, output: u32) -> bool {
         match self {
-            Self::AnyBelow(limit) => effect.dem_outputs.iter().any(|&output| output < limit),
-            Self::Observable(observable) => effect.dem_outputs.binary_search(&observable).is_ok(),
+            Self::AnyBelow(limit) => output < limit,
+            Self::Observable(observable) => output == observable,
         }
     }
 }
 
 struct ConnectedClusterProblem<'a> {
     mechanisms: &'a [FaultMechanism],
-    incidence: BTreeMap<u32, Vec<usize>>,
+    incidence: Vec<Vec<usize>>,
+    detectors: Vec<Vec<usize>>,
+    outputs: Vec<Vec<usize>>,
+    output_ids: Vec<u32>,
     active: Vec<bool>,
+    max_degree: usize,
 }
 
 impl<'a> ConnectedClusterProblem<'a> {
     fn new(mechanisms: &'a [FaultMechanism]) -> Self {
+        debug_assert!(
+            mechanisms.iter().all(|mechanism| {
+                mechanism.detectors.windows(2).all(|pair| pair[0] < pair[1])
+                    && mechanism
+                        .dem_outputs
+                        .windows(2)
+                        .all(|pair| pair[0] < pair[1])
+            }),
+            "connected-cluster mechanisms must have strictly increasing, duplicate-free detector and output ids; normalise with from_unsorted_parity"
+        );
         let incidence = detector_incidence(mechanisms);
         let active = peel_unique_detector_mechanisms(mechanisms, &incidence);
+        // Ordered maps preserve the detector-id tie break when remapping to dense indices.
+        let detector_indices: BTreeMap<_, _> =
+            incidence.keys().enumerate().map(|(i, &d)| (d, i)).collect();
+        let output_ids: Vec<_> = mechanisms
+            .iter()
+            .flat_map(|m| m.dem_outputs.iter().copied())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let output_indices: BTreeMap<_, _> = output_ids
+            .iter()
+            .enumerate()
+            .map(|(i, &o)| (o, i))
+            .collect();
+        let max_degree = mechanisms
+            .iter()
+            .zip(&active)
+            .filter(|(_, active)| **active)
+            .map(|(m, _)| m.detectors.len())
+            .max()
+            .unwrap_or(0);
         Self {
             mechanisms,
-            incidence,
+            incidence: incidence.into_values().collect(),
+            detectors: mechanisms
+                .iter()
+                .map(|m| m.detectors.iter().map(|d| detector_indices[d]).collect())
+                .collect(),
+            outputs: mechanisms
+                .iter()
+                .map(|m| m.dem_outputs.iter().map(|o| output_indices[o]).collect())
+                .collect(),
+            output_ids,
             active,
+            max_degree,
         }
     }
 
+    /// Searches one exact weight. Witness preservation under sibling exclusion is guaranteed
+    /// at the minimum weight; a direct call above the distance may return a different witness.
+    /// See [arXiv:2611.21709](https://arxiv.org/abs/2611.21709).
     fn first_witness_at_weight(
         &self,
         weight: usize,
         logical_target: LogicalTarget,
     ) -> Option<Vec<usize>> {
         (weight != 0 && weight <= self.mechanisms.len()).then_some(())?;
-        ConnectedClusterSearch {
-            mechanisms: self.mechanisms,
-            incidence: &self.incidence,
-            active: &self.active,
-            logical_target,
-            target_weight: weight,
-            best: None,
-        }
-        .run()
+        ConnectedClusterSearch::new(self, weight, logical_target).run(None)
     }
 
     fn distance(
@@ -293,6 +628,34 @@ pub(crate) fn connected_cluster_mechanism_distance(
         .distance(max_weight, LogicalTarget::AnyBelow(num_outputs))
 }
 
+/// Searches only the supplied ascending roots, returning the first minimum-weight witness.
+/// Callers must establish root coverage (for example, via verified permutation symmetries).
+pub(crate) fn connected_cluster_mechanism_distance_with_seeds(
+    mechanisms: &[FaultMechanism],
+    num_outputs: u32,
+    max_weight: usize,
+    seeds: &[usize],
+) -> Option<FaultDistanceResult> {
+    debug_assert!(seeds.windows(2).all(|pair| pair[0] < pair[1]));
+    debug_assert!(seeds.iter().all(|&seed| seed < mechanisms.len()));
+    let problem = ConnectedClusterProblem::new(mechanisms);
+    for weight in 1..=max_weight.min(mechanisms.len()) {
+        let mut search =
+            ConnectedClusterSearch::new(&problem, weight, LogicalTarget::AnyBelow(num_outputs));
+        search.stop_at_first = true;
+        if let Some(mechanism_indices) = search.run(Some(seeds)) {
+            return Some(FaultDistanceResult {
+                distance: weight,
+                mechanism_indices,
+            });
+        }
+    }
+    None
+}
+
+/// Exact-weight test entry point. Sibling exclusion preserves every minimum-weight witness;
+/// above the distance, a direct call may return a different witness than the original search.
+/// See [arXiv:2611.21709](https://arxiv.org/abs/2611.21709).
 #[cfg(test)]
 pub(crate) fn connected_cluster_mechanism_distance_at_weight(
     mechanisms: &[FaultMechanism],
@@ -524,8 +887,10 @@ pub fn exhaustive_fault_distance(
 ///
 /// Connected subsets are enumerated without duplicates using a deterministic Redelmeier-style
 /// scheme. The smallest mechanism index is the cluster seed, extensions are restricted to larger
-/// indices, and a candidate skipped at one recursion level is excluded from later sibling
-/// branches. Thus every connected set has exactly one seed and one construction branch. Search is
+/// indices, and a candidate explored or skipped at one recursion level is excluded from later sibling
+/// branches. Thus every connected set has one seed and at most one construction branch;
+/// pruned or unreachable sets have none (Appendix A of [arXiv:2610.06820](https://arxiv.org/abs/2610.06820)
+/// and [arXiv:2611.21709](https://arxiv.org/abs/2611.21709)). Search is
 /// by increasing weight, with the lexicographically smallest original-index witness retained at
 /// each weight. Entry `i` is restricted to witnesses that flip observable `i`, and is `None` when
 /// no such witness is found through `max_weight`.
@@ -570,6 +935,367 @@ pub fn connected_cluster_fault_distance(
 mod tests {
     use super::*;
     use crate::DemOutput;
+
+    #[test]
+    fn symmetry_seed_walk_disables_nonseeds() {
+        let mechanisms = [
+            FaultMechanism::from_unsorted([0], [0]),
+            FaultMechanism::from_unsorted([0], []),
+            FaultMechanism::from_unsorted([0], []),
+        ];
+        assert_eq!(
+            connected_cluster_mechanism_distance(&mechanisms, 1, 3)
+                .unwrap()
+                .distance,
+            2
+        );
+        // Passing indices 0 and 1 must forbid them even though neither starts a subtree.
+        // Leaving them enabled could find the genuine witness {0, 2} from root 2. This guards
+        // the root convention and avoids redundant work; it is not a witness-soundness check.
+        assert_eq!(
+            connected_cluster_mechanism_distance_with_seeds(&mechanisms, 1, 3, &[2]),
+            None
+        );
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "normalise with from_unsorted_parity")]
+    fn connected_cluster_rejects_duplicate_detectors() {
+        connected_cluster_mechanism_distance(&[FaultMechanism::from_unsorted([3, 3], [0])], 1, 1);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "normalise with from_unsorted_parity")]
+    fn connected_cluster_rejects_duplicate_outputs() {
+        connected_cluster_mechanism_distance(&[FaultMechanism::from_unsorted([3], [0, 0])], 1, 1);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "normalise with from_unsorted_parity")]
+    fn connected_cluster_rejects_unsorted_ids() {
+        let mut mechanism = FaultMechanism::from_unsorted([1, 3], [0]);
+        mechanism.detectors.swap(0, 1);
+        connected_cluster_mechanism_distance(&[mechanism], 1, 1);
+    }
+
+    #[test]
+    fn connected_cluster_sparse_parities_have_exact_undo() {
+        let mechanisms = vec![
+            FaultMechanism::from_unsorted([0, 4], [0, 2]),
+            FaultMechanism::from_unsorted([1, 4], [1, 2]),
+            FaultMechanism::from_unsorted([0, 1, 2, 3, 5], [0, 3]),
+        ];
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        let mut search = ConnectedClusterSearch::new(&problem, 4, LogicalTarget::AnyBelow(4));
+        let mut effect = FaultMechanism::new();
+        let mut snapshots = Vec::new();
+        let sequence = [0, 1, 2, 1];
+        for m in sequence {
+            snapshots.push((search.unsatisfied.clone(), search.outputs.clone()));
+            search.toggle(m);
+            effect = effect.xor(&mechanisms[m]);
+            // Every detector/output id in these mechanisms is also its dense index.
+            let detectors: Vec<_> = effect.detectors.iter().map(|&d| d as usize).collect();
+            let outputs: Vec<_> = effect.dem_outputs.iter().map(|&o| o as usize).collect();
+            assert_eq!(search.unsatisfied, detectors);
+            assert_eq!(search.outputs, outputs);
+        }
+        for (m, (detectors, outputs)) in sequence.into_iter().zip(snapshots).rev() {
+            search.toggle(m);
+            assert_eq!(search.unsatisfied, detectors);
+            assert_eq!(search.outputs, outputs);
+        }
+    }
+
+    fn sparse_grid_mechanisms(rows: u32, columns: u32) -> Vec<FaultMechanism> {
+        let detector = |row, column| row * columns + column;
+        let mut mechanisms = Vec::new();
+        for row in 0..rows {
+            mechanisms.push(FaultMechanism::from_unsorted([detector(row, 0)], [0]));
+            for column in 0..columns {
+                let here = detector(row, column);
+                if column + 1 < columns {
+                    mechanisms.push(FaultMechanism::from_unsorted(
+                        [here, detector(row, column + 1)],
+                        [],
+                    ));
+                }
+                if row + 1 < rows {
+                    mechanisms.push(FaultMechanism::from_unsorted(
+                        [here, detector(row + 1, column)],
+                        [],
+                    ));
+                }
+            }
+            mechanisms.push(FaultMechanism::from_unsorted(
+                [detector(row, columns - 1)],
+                [],
+            ));
+        }
+        mechanisms
+    }
+
+    #[test]
+    #[ignore = "release timing probe for large sparse connected-cluster searches"]
+    fn connected_cluster_sparse_grid_timing_probe() {
+        use std::time::{Duration, Instant};
+
+        for (rows, columns, max_weight) in
+            [(1_000, 5, 6), (4_000, 5, 6), (16_000, 5, 6), (8_000, 7, 4)]
+        {
+            let mechanisms = sparse_grid_mechanisms(rows, columns);
+            let expected = (columns == 5).then(|| FaultDistanceResult {
+                distance: 6,
+                // The lexicographically first left-to-right path is the top grid row.
+                mechanism_indices: vec![0, 1, 3, 5, 7, 10],
+            });
+            let mut best = Duration::MAX;
+            for _ in 0..5 {
+                let started = Instant::now();
+                let result = connected_cluster_mechanism_distance(&mechanisms, 1, max_weight);
+                best = best.min(started.elapsed());
+                assert_eq!(result, expected);
+            }
+            println!(
+                "grid={rows}x{columns} mechanisms={} max_weight={max_weight} best_of_5_ns={}",
+                mechanisms.len(),
+                best.as_nanos(),
+            );
+        }
+    }
+
+    #[test]
+    fn connected_cluster_visits_each_set_once() {
+        let dem = dem_from_effects(&[
+            (vec![10], vec![]),
+            (vec![10, 30], vec![0]),
+            (vec![10, 30], vec![1]),
+        ]);
+        let mechanisms = mechanisms_from_dem(&dem);
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        let mut search = ConnectedClusterSearch::new(&problem, 3, LogicalTarget::AnyBelow(2));
+        search.visited = Some(BTreeSet::new());
+        search.run(None);
+    }
+
+    fn seeded_search_dems() -> Vec<DetectorErrorModel> {
+        use rand::rngs::SmallRng;
+        use rand::{RngExt, SeedableRng};
+
+        let mut rng = SmallRng::seed_from_u64(0xCC00_157A_5EED_0042);
+        let mut dems = Vec::new();
+        for _ in 0..384 {
+            let detector_count = rng.random_range(4..=9);
+            let effects: Vec<_> = (0..rng.random_range(6..=11))
+                .map(|_| {
+                    let detectors = (0..detector_count)
+                        .filter(|_| rng.random_bool(0.4))
+                        .take(4)
+                        // Sparse ids test that dense indexing does not change ordering.
+                        .map(|d| 10 + 101 * d)
+                        .collect();
+                    let outputs = (0..3).filter(|_| rng.random_bool(0.4)).collect();
+                    (detectors, outputs)
+                })
+                .collect();
+            dems.push(dem_from_effects(&effects));
+        }
+        // A length-n open chain has just one nonempty detector-free subset: all n edges.
+        // Add a disjoint, nonlogical hyperedge cycle that survives peeling without shortening it.
+        for case in 0..128 {
+            let length = 5 + case % 3;
+            let mut effects = vec![(vec![10], vec![0, 2])];
+            for d in 1..length - 1 {
+                effects.push((vec![10 + 101 * (d - 1), 10 + 101 * d], vec![]));
+            }
+            effects.push((vec![10 + 101 * (length - 2)], vec![]));
+            let ids = [
+                10_000 + case * 4,
+                10_001 + case * 4,
+                10_002 + case * 4,
+                10_003 + case * 4,
+            ];
+            effects.extend([
+                (vec![ids[0], ids[1], ids[2]], vec![]),
+                (vec![ids[0], ids[1], ids[3]], vec![]),
+                (vec![ids[2], ids[3]], vec![]),
+            ]);
+            dems.push(dem_from_effects(&effects));
+        }
+        dems
+    }
+
+    /// Enumerate original mechanism-index subsets in weight/lexicographic order. In particular,
+    /// `observable_slice` is not an oracle for witnesses: it merges and renumbers mechanisms.
+    fn brute_observable_distance(
+        mechanisms: &[FaultMechanism],
+        observable: u32,
+        max_weight: usize,
+    ) -> Option<FaultDistanceResult> {
+        for weight in 1..=max_weight.min(mechanisms.len()) {
+            let mut indices: Vec<_> = (0..weight).collect();
+            loop {
+                let effect = indices.iter().fold(FaultMechanism::new(), |effect, &m| {
+                    effect.xor(&mechanisms[m])
+                });
+                if effect.detectors.is_empty() && effect.dem_outputs.contains(&observable) {
+                    return Some(FaultDistanceResult {
+                        distance: weight,
+                        mechanism_indices: indices,
+                    });
+                }
+                let Some(position) = (0..weight)
+                    .rev()
+                    .find(|&p| indices[p] < mechanisms.len() - weight + p)
+                else {
+                    break;
+                };
+                indices[position] += 1;
+                for next in position + 1..weight {
+                    indices[next] = indices[next - 1] + 1;
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn connected_cluster_seeded_witnesses_match_exhaustive_and_per_observable() {
+        let mut long_distance = 0;
+        let mut exhausted = 0;
+        for (case, dem) in seeded_search_dems().iter().enumerate() {
+            let budget = if case % 2 == 0 { 5 } else { 7 };
+            let mechanisms = mechanisms_from_dem(dem);
+            let expected = exhaustive_fault_distance(dem, budget);
+            assert_eq!(
+                connected_cluster_fault_distance(dem, budget),
+                expected,
+                "case {case}"
+            );
+            long_distance += usize::from(expected.as_ref().is_some_and(|r| r.distance >= 5));
+            exhausted += usize::from(expected.is_none());
+            let per_observable = per_observable_fault_distances(dem, budget);
+            for (observable, actual) in per_observable.into_iter().enumerate() {
+                let observable = u32::try_from(observable).unwrap();
+                assert_eq!(
+                    actual,
+                    brute_observable_distance(&mechanisms, observable, budget),
+                    "case {case}, observable {observable}"
+                );
+            }
+        }
+        assert!(long_distance >= 64);
+        assert!(exhausted >= 32);
+    }
+
+    #[test]
+    fn connected_cluster_random_runs_visit_each_set_once() {
+        for dem in seeded_search_dems().iter().take(64) {
+            let mechanisms = mechanisms_from_dem(dem);
+            let problem = ConnectedClusterProblem::new(&mechanisms);
+            for weight in 1..=6 {
+                for target in [LogicalTarget::AnyBelow(3), LogicalTarget::Observable(1)] {
+                    let mut search = ConnectedClusterSearch::new(&problem, weight, target);
+                    search.visited = Some(BTreeSet::new());
+                    search.run(None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeated_dem_targets_cancel_before_all_distance_searches() {
+        for (detectors, outputs, expected_distance) in [
+            (vec![3, 3], vec![0], Some(1)),
+            (vec![3, 3, 3], vec![0, 0, 0], Some(2)),
+            (vec![3, 3], vec![0, 0], None),
+            (vec![3, 3, 3], vec![0, 0], None),
+        ] {
+            let dem = dem_from_effects(&[(detectors, outputs), (vec![3], vec![])]);
+            let exhaustive = exhaustive_fault_distance(&dem, 2);
+            assert_eq!(exhaustive.as_ref().map(|r| r.distance), expected_distance);
+            assert_eq!(connected_cluster_fault_distance(&dem, 2), exhaustive);
+            assert_eq!(graphlike_fault_distance(&dem).unwrap(), exhaustive);
+            assert_eq!(per_observable_fault_distances(&dem, 2), vec![exhaustive]);
+            let problem = crate::DistanceProblem::from_dem(&dem);
+            let verified_minimum = (1_usize..1 << problem.num_vars())
+                .filter_map(|mask| {
+                    let witness: Vec<_> = (0..problem.num_vars())
+                        .map(|column| mask & (1 << column) != 0)
+                        .collect();
+                    problem.verify_witness(&witness).ok()
+                })
+                .min();
+            assert_eq!(verified_minimum, expected_distance);
+        }
+    }
+
+    #[test]
+    fn connected_cluster_branches_on_fewest_available_then_lowest_id() {
+        // Input detector 900 is dense index 1. It has degree 1 after selecting seed 0,
+        // whereas detector 10 has degree 2. Both have degree 1 after excluding mechanism 1.
+        let mechanisms = vec![
+            FaultMechanism::from_unsorted([10, 900], []),
+            FaultMechanism::from_unsorted([10], []),
+            FaultMechanism::from_unsorted([10, 900], [0]),
+        ];
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        let mut search = ConnectedClusterSearch::new(&problem, 2, LogicalTarget::AnyBelow(1));
+        search.branches = Some(Vec::new());
+        assert_eq!(search.run(None), Some(vec![0, 2]));
+        assert_eq!(search.branches.unwrap()[0], (vec![0], 1));
+
+        let mut search = ConnectedClusterSearch::new(&problem, 2, LogicalTarget::AnyBelow(1));
+        search.set_available(0, false);
+        search.toggle(0);
+        search.set_available(1, false);
+        assert_eq!(search.branch_detector(), Some(0));
+        search.set_available(2, false);
+        assert_eq!(search.branch_detector(), None);
+        assert_eq!(search.stats.zero_available, 1);
+    }
+
+    #[test]
+    fn connected_cluster_pruning_rules_are_exercised() {
+        let mut totals = SearchStats::default();
+        // Cases 0, 2, 3, and 6 exercise packing/zero, proposed additions, weighted, and degree
+        // respectively. Search whole trees so the tests also exercise exclusions and undo.
+        for dem in seeded_search_dems().iter().take(8) {
+            let mechanisms = mechanisms_from_dem(dem);
+            let problem = ConnectedClusterProblem::new(&mechanisms);
+            for weight in 2..=5 {
+                let mut search =
+                    ConnectedClusterSearch::new(&problem, weight, LogicalTarget::AnyBelow(3));
+                search.run(None);
+                totals.degree += search.stats.degree;
+                totals.zero_available += search.stats.zero_available;
+                totals.packing += search.stats.packing;
+                totals.weighted += search.stats.weighted;
+                totals.proposed += search.stats.proposed;
+                assert_eq!(search.cluster, [] as [usize; 0]);
+                assert_eq!(search.unsatisfied, [] as [usize; 0]);
+                assert_eq!(search.outputs, [] as [usize; 0]);
+                assert!(search.packed.is_empty());
+                assert_eq!(search.packed_touched, [] as [usize; 0]);
+                assert_eq!(search.loads_touched, [] as [usize; 0]);
+                assert!(search.loads.iter().all(|&load| load == 0));
+                for (detector, incident) in problem.incidence.iter().enumerate() {
+                    assert_eq!(
+                        search.available_counts[detector],
+                        incident.iter().filter(|&&m| search.available[m]).count()
+                    );
+                }
+            }
+        }
+        assert!(totals.degree > 0, "{totals:?}");
+        assert!(totals.zero_available > 0, "{totals:?}");
+        assert!(totals.packing > 0, "{totals:?}");
+        assert!(totals.weighted > 0, "{totals:?}");
+        assert!(totals.proposed > 0, "{totals:?}");
+    }
 
     fn dem_from_effects(effects: &[(Vec<u32>, Vec<u32>)]) -> DetectorErrorModel {
         let mut dem = DetectorErrorModel::new();

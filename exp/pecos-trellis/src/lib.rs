@@ -582,7 +582,7 @@ impl Column {
             }
         }
         // Constant-size complete keys need only one append per child.
-        // A key shorter than the plan falls through to the slice panic below.
+        // A key shorter than the plan falls through to the general path and panics there.
         if let (Some([logical]), [logical_toggle]) = (
             parent.get(plan.parent_words..),
             self.logical_toggle.as_slice(),

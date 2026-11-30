@@ -174,11 +174,11 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   streaming reject it. Rust code that builds `TrellisConfig`, `FrontierConfig` or
   `BpTrellisConfig` with a full struct literal must add the new field.
 
-- **Changed:** Trellis, Frontier and BpTrellis binary decoding appends each child
-  state key in one step when a state has one logical word and at most three
-  detector words. Measured single-core decode time dropped 3% to 7% on distance-3
-  to distance-7 surface-code and Gross-code memory models, with and without
-  `incremental_score`. Results are bit-identical.
+- **Changed:** Trellis, Frontier and BpTrellis binary decoding with the float
+  metric (the default) appends each child state key in one step when the key has
+  one logical word and one to three detector words. Measured single-core decode
+  time dropped 3% to 7% on distance-3 to distance-7 surface-code and Gross-code
+  memory models, with and without `incremental_score`. Results are bit-identical.
 
 - **Breaking:** Trellis, Frontier and BpTrellis results no longer report
   `dropped_log_mass` by default, and float metrics no longer pay to accumulate it.

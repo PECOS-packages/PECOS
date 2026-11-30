@@ -94,6 +94,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     checksum.write_u64(result.dropped_states);
                     checksum.write_usize(result.peak_retained_states);
                     checksum.write_usize(result.processed_columns);
+                    checksum.write_u32(result.bp_runs);
+                    checksum.write_u32(result.escalation_rungs_used);
                     checksum.write_u64(result.dropped_log_mass.map_or(u64::MAX, f64::to_bits));
                     checksum.write(format!("{:?}", result.status).as_bytes());
                     for mass in &result.logical_masses {

@@ -303,6 +303,14 @@ def test_non_string_metadata_keys_are_rejected_before_saving(metadata):
         DetectorInstrument({(0,): half, (1,): half}, metadata)
 
 
+@pytest.mark.parametrize("extra", [7, None])
+def test_detector_outcome_labels_must_be_strings(extra):
+    detector = _observed_process().detectors[0]
+    bad = replace(detector, bit_values={**detector.bit_values, extra: 0})
+    with pytest.raises(ValueError, match="outcome labels must be strings"):
+        replace(_observed_process(), detectors=(bad,)).validate()
+
+
 def test_previous_schema_version_is_reported_as_unsupported(tmp_path):
     path = tmp_path / "model.json"
     _observed_process().save(path)

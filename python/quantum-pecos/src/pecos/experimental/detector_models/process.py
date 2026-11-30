@@ -235,6 +235,9 @@ class DetectorProcess:
                 for value in detector.bit_values.values()
             ):
                 fail("detector outcome interpretations must be binary or unavailable")
+            bad = [label for label in detector.bit_values if not isinstance(label, str)]
+            if bad:
+                fail(f"detector {detector.id} outcome labels must be strings; got {bad[0]!r}")
             for name in detector.records:
                 if name not in records:
                     fail("detector refers to an undefined observed record")

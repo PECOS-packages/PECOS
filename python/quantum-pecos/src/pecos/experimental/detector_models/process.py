@@ -12,13 +12,15 @@ small-system reference with explicit dimension and Kraus-path limits.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from math import prod
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Never
+from typing import TYPE_CHECKING, Any, Never
 
 from pecos.experimental.detector_models._numeric import (
+    all_finite,
     array,
     close,
     decode_array,
@@ -38,8 +40,6 @@ from pecos.experimental.detector_models._numeric import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     import pecos as pc
 
 SCHEMA_VERSION = 2
@@ -61,8 +61,7 @@ def _save(path: str | Path, manifest: dict[str, object], arrays: dict[str, objec
 def _load(path: str | Path, kind: str) -> dict[str, object]:
     manifest = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(manifest, dict):
-        message = f"{path}: expected a JSON object at the top level"
-        raise TypeError(message)
+        fail(f"{path}: expected a JSON object at the top level")
     if manifest.get("schema_version") != SCHEMA_VERSION or manifest.get("kind") != kind:
         fail("unsupported experimental detector-model schema")
     claimed = manifest.pop("payload_sha256", None)
@@ -73,8 +72,39 @@ def _load(path: str | Path, kind: str) -> dict[str, object]:
     return manifest
 
 
+def _require_sequence(value: object, what: str) -> None:
+    if not isinstance(value, (tuple, list)):
+        fail(f"{what} must be a tuple or list, got {type(value).__name__}")
+
+
 def _missing_field(path: str | Path, error: KeyError) -> Never:
     fail(f"{path}: serialized model is missing field {error.args[0]!r}")
+
+
+_JSON_KINDS = {dict: "a JSON object", list: "a JSON array"}
+
+
+def _row(value: object, section: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        fail(f"each entry of serialized field {section!r} must be a JSON object, got {type(value).__name__}")
+    return value
+
+
+def _field[T](container: dict[str, object], key: str, kind: type[T]) -> T:
+    """Read one serialized field, failing with its name if it has the wrong JSON type.
+
+    A missing key raises KeyError, which ``load`` reports as a missing field.
+    """
+    value = container[key]
+    if not isinstance(value, kind):
+        fail(f"serialized field {key!r} must be {_JSON_KINDS[kind]}, got {type(value).__name__}")
+    return value
+
+
+def _array_ref(arrays: dict[str, object], name: object) -> pc.Array:
+    if not isinstance(name, str) or name not in arrays:
+        fail(f"serialized array reference {name!r} does not name an entry of 'arrays'")
+    return decode_array(arrays[name])
 
 
 @dataclass(frozen=True)
@@ -93,6 +123,11 @@ class SystemSpec:
 
     def validate(self) -> None:
         """Validate distinct basis labels and an exhaustive sector partition."""
+        _require_sequence(self.basis, f"system {self.id!r} basis")
+        if not isinstance(self.sectors, Mapping):
+            fail(f"system {self.id!r} sectors must be a mapping from names to basis indices")
+        for indices in self.sectors.values():
+            _require_sequence(indices, f"system {self.id!r} sector indices")
         if (
             not isinstance(self.id, str)
             or not self.id
@@ -180,9 +215,14 @@ class DetectorProcess:
 
     def validate(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Validate physical maps, detector definitions and retained-record names."""
+        _require_sequence(self.systems, "process systems")
+        _require_sequence(self.factors, "process factors")
+        _require_sequence(self.detectors, "process detectors")
         if not self.systems:
             fail("at least one persistent system is required")
         for system in self.systems:
+            if not isinstance(system, SystemSpec):
+                fail(f"process systems must be SystemSpec instances, got {type(system).__name__}")
             system.validate()
         lookup = {system.id: system for system in self.systems}
         if len(lookup) != len(self.systems):
@@ -194,20 +234,23 @@ class DetectorProcess:
             if not isinstance(factor.id, str) or not factor.id or factor.id in ids:
                 fail("factor IDs must be distinct")
             ids.add(factor.id)
+            _require_sequence(factor.targets, f"factor {factor.id!r} targets")
             if (
                 not factor.targets
+                or any(not isinstance(name, str) for name in factor.targets)
                 or len(set(factor.targets)) != len(factor.targets)
                 or any(name not in lookup for name in factor.targets)
             ):
                 fail("factor targets must be distinct declared systems")
             dimension = prod(lookup[name].dimension for name in factor.targets)
-            json_metadata(dict(factor.metadata))
+            json_metadata(factor.metadata)
             if isinstance(factor, ChannelFactor):
                 combined = _kraus_stack(factor.kraus)
             else:
                 if (
                     not isinstance(factor.record_id, str)
                     or not factor.record_id
+                    or not isinstance(factor.outcomes, Mapping)
                     or (factor.record_id in records or not factor.outcomes)
                 ):
                     fail("instruments require distinct record IDs and complete outcomes")
@@ -223,13 +266,18 @@ class DetectorProcess:
             trace_preserving(combined)
         detector_ids = set()
         for detector in self.detectors:
+            if not isinstance(detector, DetectorDef):
+                fail(f"process detectors must be DetectorDef instances, got {type(detector).__name__}")
             if not isinstance(detector.id, str) or not detector.id or detector.id in detector_ids:
                 fail("detector IDs must be distinct")
             detector_ids.add(detector.id)
+            _require_sequence(detector.records, f"detector {detector.id!r} records")
             if detector.expected_parity is not None and (
                 type(detector.expected_parity) is not int or detector.expected_parity not in (0, 1)
             ):
                 fail("ideal reference parity must be 0, 1, or explicitly unspecified")
+            if not isinstance(detector.bit_values, Mapping):
+                fail(f"detector {detector.id} outcome interpretations must be a mapping")
             if any(
                 value is not None and (type(value) is not int or value not in (0, 1))
                 for value in detector.bit_values.values()
@@ -239,14 +287,19 @@ class DetectorProcess:
             if bad:
                 fail(f"detector {detector.id} outcome labels must be strings; got {bad[0]!r}")
             for name in detector.records:
-                if name not in records:
+                if not isinstance(name, str) or name not in records:
                     fail("detector refers to an undefined observed record")
                 if any(label not in detector.bit_values for label in records[name]):
                     fail("detector must interpret every possible referenced outcome")
         retained = tuple(records) if self.retained_records is None else self.retained_records
-        if len(set(retained)) != len(retained) or any(name not in records for name in retained):
-            fail("retained records must be distinct observed records")
-        json_metadata(dict(self.metadata))
+        if (
+            not isinstance(retained, (tuple, list))
+            or any(not isinstance(name, str) for name in retained)
+            or len(set(retained)) != len(retained)
+            or any(name not in records for name in retained)
+        ):
+            fail("retained records must be a sequence of distinct observed record IDs")
+        json_metadata(self.metadata)
         if self.input_isometry is not None:
             _check_isometry(self.input_isometry, self.dimension)
         return tuple(records), tuple(retained)
@@ -307,48 +360,60 @@ class DetectorProcess:
 
     @classmethod
     def _from_manifest(cls, manifest: dict[str, object]) -> DetectorProcess:
-        arrays = manifest["arrays"]
-        systems = tuple(
-            SystemSpec(
-                row["id"],
-                tuple(row["basis"]),
-                {name: tuple(indices) for name, indices in row["sectors"].items()},
-                row["role"],
+        arrays = _field(manifest, "arrays", dict)
+        systems = []
+        for item in _field(manifest, "systems", list):
+            row = _row(item, "systems")
+            sectors = _field(row, "sectors", dict)
+            systems.append(
+                SystemSpec(
+                    row["id"],
+                    tuple(_field(row, "basis", list)),
+                    {name: tuple(_field(sectors, name, list)) for name in sectors},
+                    row["role"],
+                ),
             )
-            for row in manifest["systems"]
-        )
         factors = []
-        for row in manifest["factors"]:
+        for item in _field(manifest, "factors", list):
+            row = _row(item, "factors")
             if row["type"] == "channel":
                 factor = ChannelFactor(
                     row["id"],
-                    tuple(row["targets"]),
-                    decode_array(arrays[row["array"]]),
+                    tuple(_field(row, "targets", list)),
+                    _array_ref(arrays, row["array"]),
                     row.get("metadata", {}),
                 )
             elif row["type"] == "instrument":
                 factor = InstrumentFactor(
                     row["id"],
-                    tuple(row["targets"]),
-                    {label: decode_array(arrays[name]) for label, name in row["outcomes"].items()},
+                    tuple(_field(row, "targets", list)),
+                    {label: _array_ref(arrays, name) for label, name in _field(row, "outcomes", dict).items()},
                     row["record_id"],
                     row.get("metadata", {}),
                 )
             else:
                 fail("unsupported serialized factor type")
             factors.append(factor)
-        detectors = tuple(
-            DetectorDef(row["id"], tuple(row["records"]), row["bit_values"], row["expected_parity"])
-            for row in manifest["detectors"]
-        )
-        retained, isometry_key = manifest["retained_records"], manifest["input_isometry"]
+        detectors = []
+        for item in _field(manifest, "detectors", list):
+            row = _row(item, "detectors")
+            detectors.append(
+                DetectorDef(
+                    row["id"],
+                    tuple(_field(row, "records", list)),
+                    _field(row, "bit_values", dict),
+                    row["expected_parity"],
+                ),
+            )
+        retained = manifest["retained_records"]
+        isometry_key = manifest["input_isometry"]
         return cls(
-            systems,
+            tuple(systems),
             tuple(factors),
-            detectors,
-            None if retained is None else tuple(retained),
+            tuple(detectors),
+            None if retained is None else tuple(_field(manifest, "retained_records", list)),
             manifest["metadata"],
-            None if isometry_key is None else decode_array(arrays[isometry_key]),
+            None if isometry_key is None else _array_ref(arrays, isometry_key),
         )
 
 
@@ -376,10 +441,13 @@ class KrausMap:
         dimension = self._values.shape[2]
         if density.shape != (dimension, dimension):
             fail("input density matrix has the wrong dimension")
-        return sum(
+        result = sum(
             (operator * density * operator.conj().T for operator in matrices(self._values)),
             zeros(self._values.shape[1], self._values.shape[1]),
         )
+        if not all_finite(result):
+            fail("applying the map overflows the float range; rescale the input matrix")
+        return result
 
 
 class DetectorInstrument:
@@ -391,9 +459,13 @@ class DetectorInstrument:
 
     def __init__(self, branches: Mapping[BranchKey, KrausMap], metadata: Mapping[str, object] | None = None) -> None:
         """Validate branch dimensions and completeness of the overall instrument."""
+        if not isinstance(branches, Mapping):
+            fail(f"instrument branches must be a mapping from branch keys to KrausMap, got {type(branches).__name__}")
         if not branches:
             fail("an instrument must have at least one branch")
         self.branches = MappingProxyType(dict(branches))
+        if any(not isinstance(value, KrausMap) for value in self.branches.values()):
+            fail("instrument branch values must be KrausMap instances")
         shapes = {value.operators.shape[1:] for value in self.branches.values()}
         if len(shapes) != 1:
             fail("branch map input/output dimensions must agree")
@@ -401,11 +473,9 @@ class DetectorInstrument:
         trace_preserving(
             _kraus_stack([matrix for value in self.branches.values() for matrix in value.operators.tolist()]),
         )
-        self.metadata = {} if metadata is None else dict(metadata)
-        json_metadata(self.metadata)
+        self.metadata = {} if metadata is None else json_metadata(metadata)
         for key in self.branches:
-            if not isinstance(key, tuple) or any(value is not None and type(value) not in (int, str) for value in key):
-                fail("branch keys must be tuples of detector values/record labels")
+            _check_branch_key(key)
         lengths = sorted({len(key) for key in self.branches})
         if len(lengths) != 1:
             fail(
@@ -446,12 +516,14 @@ class DetectorInstrument:
         """Load and validate dimension, trace and serialized-array invariants."""
         manifest = _load(path, "detector_conditioned_quantum_instrument")
         try:
-            branches = {}
-            for row in manifest["branches"]:
-                key = tuple(row["key"])
+            arrays, branches = _field(manifest, "arrays", dict), {}
+            for item in _field(manifest, "branches", list):
+                row = _row(item, "branches")
+                key = tuple(_field(row, "key", list))
+                _check_branch_key(key)
                 if key in branches:
                     fail("duplicate serialized branch keys")
-                branches[key] = KrausMap(decode_array(manifest["arrays"][row["array"]]))
+                branches[key] = KrausMap(_array_ref(arrays, row["array"]))
             result = cls(branches, manifest["metadata"])
             dimensions = (manifest["input_dimension"], manifest["output_dimension"])
         except KeyError as error:
@@ -459,6 +531,11 @@ class DetectorInstrument:
         if (result.input_dimension, result.output_dimension) != dimensions:
             fail("serialized instrument dimensions disagree")
         return result
+
+
+def _check_branch_key(key: object) -> None:
+    if not isinstance(key, tuple) or any(value is not None and type(value) not in (int, str) for value in key):
+        fail("branch keys must be tuples of detector values/record labels")
 
 
 def _system_rows(systems: tuple[SystemSpec, ...]) -> list[dict[str, object]]:

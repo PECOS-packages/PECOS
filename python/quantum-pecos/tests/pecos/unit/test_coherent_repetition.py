@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import math
 
 import numpy as np
 import pytest
@@ -379,4 +380,70 @@ def test_snapshot_previous_schema_version_is_unsupported(tmp_path):
     manifest["arrays_sha256"] = manifest.pop("payload_sha256")
     path.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="unsupported compact model schema"):
+        RepetitionModel.load(path)
+
+
+@pytest.mark.parametrize(
+    ("angles", "checks", "flip_sites"),
+    [
+        # Check 0 fires: site 0 alone, or sites 1 and 2 (impossible, their angles are 0).
+        ((1e-200, 0.0, 0.0), [[[1, 0]]], ([1, 2], [0])),
+        # Quiet checks: no flip, or all three sites flipped.
+        ((1e-60,) * 3, [[[0, 0]]], ([], [0, 1, 2])),
+        # As above, but the two alternatives' amplitude ratio is itself below the float range.
+        ((1e-200,) * 3, [[[0, 0]]], ([], [0, 1, 2])),
+    ],
+)
+def test_tiny_but_nonzero_probabilities_keep_finite_logs(angles, checks, flip_sites):
+    """Products of small rotation factors must not underflow before the logarithm."""
+    model = build_model(RepetitionConfig(rounds=1, angles=angles))
+    queried = model.query(np.asarray(checks, dtype=np.uint8))
+
+    def log_weight(sites):
+        if any(math.sin(angles[site] / 2) == 0 for site in sites):
+            return -math.inf
+        return sum(
+            2 * math.log(abs(math.sin(angle / 2))) if site in sites else 2 * math.log(abs(math.cos(angle / 2)))
+            for site, angle in enumerate(angles)
+        )
+
+    expected_joint = [log_weight(sites) for sites in flip_sites]
+    finite = max(expected_joint)
+    expected_evidence = finite + math.log1p(math.exp(min(expected_joint) - finite))
+    assert math.isfinite(expected_evidence)
+    np.testing.assert_allclose(queried["log_evidence"], [expected_evidence], rtol=1e-12)
+    np.testing.assert_allclose(queried["log_joint"], [expected_joint], rtol=1e-12)
+    np.testing.assert_allclose(queried["canonical_log_joint"], [expected_joint], rtol=1e-12)
+
+
+def test_out_of_range_angle_is_a_value_error():
+    with pytest.raises(ValueError, match="angles must be real radian values"):
+        RepetitionConfig(angles=(10**400, 0.9, 0.94))
+
+
+def test_out_of_range_snapshot_amplitude_is_a_value_error(tmp_path):
+    path = tmp_path / "model.json"
+    build_model(RepetitionConfig()).save(path)
+    manifest = json.loads(path.read_text())
+    manifest["round_amplitudes"][0][0] = [10**400, 0]
+    path.write_text(json.dumps(_rehash(manifest)))
+    with pytest.raises(ValueError, match="malformed complex amplitude"):
+        RepetitionModel.load(path)
+
+
+def test_snapshot_amplitudes_are_compared_relative_to_their_size(tmp_path):
+    """A tiny amplitude must match as strictly as an ordinary one."""
+    path = tmp_path / "model.json"
+    build_model(RepetitionConfig(rounds=1, angles=(1e-14, 0.0, 0.0))).save(path)
+    manifest = json.loads(path.read_text())
+    manifest["round_amplitudes"][1] = [[0, 1e-14], [0, 0]]
+    path.write_text(json.dumps(_rehash(manifest)))
+    with pytest.raises(ValueError, match="declared parameters"):
+        RepetitionModel.load(path)
+
+
+def test_snapshot_top_level_must_be_an_object(tmp_path):
+    path = tmp_path / "model.json"
+    path.write_text("[]")
+    with pytest.raises(ValueError, match="JSON object at the top level"):
         RepetitionModel.load(path)

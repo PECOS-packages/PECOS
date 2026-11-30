@@ -419,6 +419,8 @@ def test_invalid_declared_metadata_and_records_are_value_errors(change, pattern)
         ),
         (lambda p: replace(p, factors=(replace(p.factors[0], targets=5), p.factors[1])), "targets must be a tuple"),
         (lambda p: replace(p, detectors=(replace(p.detectors[0], records=None),)), "records must be a tuple or list"),
+        (lambda p: replace(p, systems=(None,)), "SystemSpec instances"),
+        (lambda p: replace(p, detectors=(None,)), "DetectorDef instances"),
     ],
 )
 def test_malformed_direct_declarations_are_value_errors(change, pattern):
@@ -426,9 +428,13 @@ def test_malformed_direct_declarations_are_value_errors(change, pattern):
         change(_observed_process()).validate()
 
 
-def test_instrument_branch_values_must_be_kraus_maps():
-    with pytest.raises(ValueError, match="KrausMap instances"):
-        DetectorInstrument({(): None})
+@pytest.mark.parametrize(
+    ("branches", "pattern"),
+    [({(): None}, "KrausMap instances"), (42, "must be a mapping"), ([42], "must be a mapping")],
+)
+def test_instrument_branches_must_map_keys_to_kraus_maps(branches, pattern):
+    with pytest.raises(ValueError, match=pattern):
+        DetectorInstrument(branches)
 
 
 def test_instrument_rejects_branch_keys_of_different_lengths():

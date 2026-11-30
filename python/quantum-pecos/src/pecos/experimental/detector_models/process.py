@@ -221,6 +221,8 @@ class DetectorProcess:
         if not self.systems:
             fail("at least one persistent system is required")
         for system in self.systems:
+            if not isinstance(system, SystemSpec):
+                fail(f"process systems must be SystemSpec instances, got {type(system).__name__}")
             system.validate()
         lookup = {system.id: system for system in self.systems}
         if len(lookup) != len(self.systems):
@@ -264,6 +266,8 @@ class DetectorProcess:
             trace_preserving(combined)
         detector_ids = set()
         for detector in self.detectors:
+            if not isinstance(detector, DetectorDef):
+                fail(f"process detectors must be DetectorDef instances, got {type(detector).__name__}")
             if not isinstance(detector.id, str) or not detector.id or detector.id in detector_ids:
                 fail("detector IDs must be distinct")
             detector_ids.add(detector.id)
@@ -455,6 +459,8 @@ class DetectorInstrument:
 
     def __init__(self, branches: Mapping[BranchKey, KrausMap], metadata: Mapping[str, object] | None = None) -> None:
         """Validate branch dimensions and completeness of the overall instrument."""
+        if not isinstance(branches, Mapping):
+            fail(f"instrument branches must be a mapping from branch keys to KrausMap, got {type(branches).__name__}")
         if not branches:
             fail("an instrument must have at least one branch")
         self.branches = MappingProxyType(dict(branches))

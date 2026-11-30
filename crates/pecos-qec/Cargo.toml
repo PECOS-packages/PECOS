@@ -28,6 +28,7 @@ rand_core.workspace = true
 rayon.workspace = true
 batsat.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 smallvec.workspace = true
 thiserror.workspace = true
 wide.workspace = true
@@ -61,6 +62,7 @@ path = "../../examples/surface/d3_fault_catalog_lookup.rs"
 [dev-dependencies]
 pecos-decoders = { workspace = true, features = ["pymatching", "fusion-blossom", "tesseract", "ldpc"] }
 pecos-phir.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

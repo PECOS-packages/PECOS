@@ -81,6 +81,7 @@ pub mod loss_dem;
 pub mod mem_stab;
 mod memory_circuit;
 pub mod parity_check_matrix;
+pub mod proof_checked_sat;
 pub mod stabilizer_code;
 pub mod stabilizer_code_spec;
 pub mod subsystem_distance;
@@ -112,6 +113,9 @@ pub use hypergraph_product::{HypergraphProductCode, HypergraphProductError};
 pub use mem_stab::{MemStabError, MemStabSim, MemStabSimBuilder};
 pub use memory_circuit::MemoryBasis;
 pub use parity_check_matrix::{ParityCheckMatrix, ParityCheckMatrixError};
+pub use proof_checked_sat::{
+    CheckedUnsat, ProofCheckError, ProofCheckedDistance, ProofTools, proof_checked_distance,
+};
 pub use subsystem_distance::{SubsystemCodeError, subsystem_dressed_distance};
 
 pub use code_distance::{

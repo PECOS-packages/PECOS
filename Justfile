@@ -388,6 +388,26 @@ rstest mode="release": _msvc-bootstrap (validate-test-mode "rstest" mode)
     MODE="{{mode}}"
     {{pecos}} rust test --profile "$MODE"
 
+# Run the Linux/macOS LRAT proof lane with PECOS_CADICAL and PECOS_CAKE_LPR set.
+# This crate's default test build uses the system C++ compiler and needs neither build bootstrap.
+[group('test')]
+[linux]
+[macos]
+proof-tools-test:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    : "${PECOS_CADICAL:?Set PECOS_CADICAL to the absolute path to cadical}"
+    : "${PECOS_CAKE_LPR:?Set PECOS_CAKE_LPR to the absolute path to cake_lpr}"
+    report=$(mktemp)
+    trap 'unlink "$report"' EXIT
+    cargo test --locked -p pecos-qec --lib -- --ignored proof_checked 2>&1 | tee "$report"
+    # Six ignored proof-tool tests run on Linux and macOS. A zero-match filter exits zero.
+    minimum_tests=6
+    if ! awk -v minimum="$minimum_tests" '/^test result: ok[.] [0-9]+ passed;/ && $4 >= minimum { passed = 1 } END { exit !passed }' "$report"; then
+        echo "Expected at least $minimum_tests passing proof-tool tests." >&2
+        exit 1
+    fi
+
 # Run all tests (Rust + Python + Julia if available; mode: dev/debug, release, native)
 [group('test')]
 test mode="release": (validate-test-mode "test" mode) (rstest mode) pytest

@@ -37,7 +37,7 @@ use num_complex::Complex64;
 use pyo3::conversion::IntoPyObjectExt;
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PySequence, PyTuple, PyType};
+use pyo3::types::{PySequence, PyTuple};
 
 // Import Array and ArrayData from pecos_array module for migration from numpy.ndarray to Array
 use crate::pecos_array::{Array, ArrayData};
@@ -54,7 +54,7 @@ use crate::prelude::{
     BrentqOptions, CurveFitError, CurveFitOptions, NewtonOptions, Poly1d as RustPoly1d,
 };
 
-const SUPPORTED_DTYPES: &str = "'float64'/'float', 'float32'/'f32', 'complex128'/'complex', 'int64'/'int'/'i64', 'int32'/'i32', 'int16'/'i16', 'int8'/'i8', 'uint64'/'u64', 'uint32'/'u32', 'uint16'/'u16', 'uint8'/'u8', 'bool'";
+use crate::dtypes::{resolve_dtype, supported_dtypes};
 
 /// Abstract integer dtype category used by `issubdtype`.
 #[pyclass(name = "integer", module = "pecos_rslib.num")]
@@ -2536,18 +2536,23 @@ fn arange(
     let all_ints = is_int(&start_param) && is_int(&stop_param) && is_int(&step_param);
 
     let target_dtype = if let Some(dtype) = dtype {
-        if let Ok(dtype) = dtype.extract::<crate::dtypes::DType>() {
-            dtype
-        } else if let Ok(dtype) = dtype.extract::<&str>() {
-            crate::dtypes::DType::from_str(dtype)?
-        } else {
-            return Err(PyTypeError::new_err("dtype must be a string or DType enum"));
-        }
+        resolve_dtype(dtype)?
     } else if all_ints {
         crate::dtypes::DType::I64
     } else {
         crate::dtypes::DType::F64
     };
+
+    if matches!(
+        target_dtype,
+        crate::dtypes::DType::Pauli | crate::dtypes::DType::PauliString
+    ) {
+        return Err(PyTypeError::new_err(format!(
+            "arange() does not support dtype {}. Supported: {}",
+            target_dtype.name(),
+            supported_dtypes(true)
+        )));
+    }
 
     if all_ints {
         let start = start_param.extract::<i128>()?;
@@ -2622,16 +2627,6 @@ fn arange(
         }
     }
 
-    if matches!(
-        target_dtype,
-        crate::dtypes::DType::Pauli | crate::dtypes::DType::PauliString
-    ) {
-        return Err(PyTypeError::new_err(format!(
-            "arange() does not support dtype {}. Supported: {SUPPORTED_DTYPES}",
-            target_dtype.to_numpy_str()
-        )));
-    }
-
     let result = Array::from_array_f64(result_f64.into_dyn()).astype(target_dtype)?;
     Py::new(py, result)
 }
@@ -2673,9 +2668,6 @@ fn zeros(
     shape: Bound<'_, PyAny>,
     dtype: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<Array>> {
-    use crate::dtypes::DType;
-    use num_complex::Complex64;
-
     // Parse shape - can be int or tuple
     let shape_vec: Vec<usize> = if let Ok(n) = shape.extract::<usize>() {
         vec![n]
@@ -2692,162 +2684,24 @@ fn zeros(
         ));
     }
 
-    // Convert dtype to string - accept both DType enum and string, default to "float64"
-    let dtype_str = if let Some(dt) = dtype {
-        // dtype was provided
-        if let Ok(enum_dt) = dt.extract::<DType>() {
-            enum_dt.to_numpy_str()
-        } else if let Ok(s) = dt.extract::<&str>() {
-            s
-        } else {
-            return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                "dtype must be a string or DType enum",
-            ));
-        }
-    } else {
-        // dtype not provided, use default
-        "float64"
-    };
-
-    match dtype_str {
-        "float64" | "float" => {
-            let arr = match shape_vec.len() {
-                1 => crate::prelude::zeros(shape_vec[0]).into_dyn(),
-                2 => crate::prelude::zeros((shape_vec[0], shape_vec[1])).into_dyn(),
-                3 => crate::prelude::zeros((shape_vec[0], shape_vec[1], shape_vec[2])).into_dyn(),
-                _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                        "only 1D, 2D, and 3D arrays are currently supported",
-                    ));
-                }
-            };
-            Py::new(py, Array::from_array_f64(arr))
-        }
-        "complex128" | "complex" => {
-            let arr = match shape_vec.len() {
-                1 => NdArray::from_elem(shape_vec[0], Complex64::new(0.0, 0.0)).into_dyn(),
-                2 => NdArray::from_elem((shape_vec[0], shape_vec[1]), Complex64::new(0.0, 0.0))
-                    .into_dyn(),
-                3 => NdArray::from_elem(
-                    (shape_vec[0], shape_vec[1], shape_vec[2]),
-                    Complex64::new(0.0, 0.0),
-                )
-                .into_dyn(),
-                _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                        "only 1D, 2D, and 3D arrays are currently supported",
-                    ));
-                }
-            };
-            Py::new(py, Array::from_array_c128(arr))
-        }
-        "int64" | "int" | "i64" => {
-            let arr = match shape_vec.len() {
-                1 => NdArray::from_elem(shape_vec[0], 0i64).into_dyn(),
-                2 => NdArray::from_elem((shape_vec[0], shape_vec[1]), 0i64).into_dyn(),
-                3 => {
-                    NdArray::from_elem((shape_vec[0], shape_vec[1], shape_vec[2]), 0i64).into_dyn()
-                }
-                _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                        "only 1D, 2D, and 3D arrays are currently supported",
-                    ));
-                }
-            };
-            Py::new(py, Array::from_array_i64(arr))
-        }
-        "float32" | "f32" => {
-            let arr = match shape_vec.len() {
-                1 => NdArray::from_elem(shape_vec[0], 0.0f32).into_dyn(),
-                2 => NdArray::from_elem((shape_vec[0], shape_vec[1]), 0.0f32).into_dyn(),
-                3 => NdArray::from_elem((shape_vec[0], shape_vec[1], shape_vec[2]), 0.0f32)
-                    .into_dyn(),
-                _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                        "only 1D, 2D, and 3D arrays are currently supported",
-                    ));
-                }
-            };
-            Py::new(py, Array::from_array_f32(arr))
-        }
-        "int32" | "i32" => {
-            let arr = match shape_vec.len() {
-                1 => NdArray::from_elem(shape_vec[0], 0i32).into_dyn(),
-                2 => NdArray::from_elem((shape_vec[0], shape_vec[1]), 0i32).into_dyn(),
-                3 => {
-                    NdArray::from_elem((shape_vec[0], shape_vec[1], shape_vec[2]), 0i32).into_dyn()
-                }
-                _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                        "only 1D, 2D, and 3D arrays are currently supported",
-                    ));
-                }
-            };
-            Py::new(py, Array::from_array_i32(arr))
-        }
-        "int16" | "i16" => {
-            let arr = match shape_vec.len() {
-                1 => NdArray::from_elem(shape_vec[0], 0i16).into_dyn(),
-                2 => NdArray::from_elem((shape_vec[0], shape_vec[1]), 0i16).into_dyn(),
-                3 => {
-                    NdArray::from_elem((shape_vec[0], shape_vec[1], shape_vec[2]), 0i16).into_dyn()
-                }
-                _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                        "only 1D, 2D, and 3D arrays are currently supported",
-                    ));
-                }
-            };
-            Py::new(py, Array::from_array_i16(arr))
-        }
-        "int8" | "i8" => {
-            let arr = match shape_vec.len() {
-                1 => NdArray::from_elem(shape_vec[0], 0i8).into_dyn(),
-                2 => NdArray::from_elem((shape_vec[0], shape_vec[1]), 0i8).into_dyn(),
-                3 => NdArray::from_elem((shape_vec[0], shape_vec[1], shape_vec[2]), 0i8).into_dyn(),
-                _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                        "only 1D, 2D, and 3D arrays are currently supported",
-                    ));
-                }
-            };
-            Py::new(py, Array::from_array_i8(arr))
-        }
-        "uint64" | "u64" => {
-            let arr = ArrayD::from_elem(IxDyn(&shape_vec), 0_u64);
-            Py::new(py, Array::from_array_u64(arr))
-        }
-        "uint32" | "u32" => {
-            let arr = ArrayD::from_elem(IxDyn(&shape_vec), 0_u32);
-            Py::new(py, Array::from_array_u32(arr))
-        }
-        "uint16" | "u16" => {
-            let arr = ArrayD::from_elem(IxDyn(&shape_vec), 0_u16);
-            Py::new(py, Array::from_array_u16(arr))
-        }
-        "uint8" | "u8" => {
-            let arr = ArrayD::from_elem(IxDyn(&shape_vec), 0_u8);
-            Py::new(py, Array::from_array_u8(arr))
-        }
-        "bool" => {
-            let arr = match shape_vec.len() {
-                1 => NdArray::from_elem(shape_vec[0], false).into_dyn(),
-                2 => NdArray::from_elem((shape_vec[0], shape_vec[1]), false).into_dyn(),
-                3 => {
-                    NdArray::from_elem((shape_vec[0], shape_vec[1], shape_vec[2]), false).into_dyn()
-                }
-                _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                        "only 1D, 2D, and 3D arrays are currently supported",
-                    ));
-                }
-            };
-            Py::new(py, Array::from_array_bool(arr))
-        }
-        _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-            "unsupported dtype: {dtype_str}. Supported: {SUPPORTED_DTYPES}"
-        ))),
+    let dtype = dtype
+        .map(resolve_dtype)
+        .transpose()?
+        .unwrap_or(crate::dtypes::DType::F64);
+    if matches!(
+        dtype,
+        crate::dtypes::DType::Pauli | crate::dtypes::DType::PauliString
+    ) {
+        return Err(PyTypeError::new_err(format!(
+            "zeros() does not support dtype {}. Supported: {}",
+            dtype.name(),
+            supported_dtypes(true)
+        )));
     }
+    Py::new(
+        py,
+        Array::from_array_f64(ArrayD::from_elem(IxDyn(&shape_vec), 0.0)).astype(dtype)?,
+    )
 }
 
 /// Create a new array filled with ones.
@@ -2887,9 +2741,6 @@ fn ones(
     shape: Bound<'_, PyAny>,
     dtype: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<Array>> {
-    use crate::dtypes::DType;
-    use num_complex::Complex64;
-
     // Parse shape - can be int or tuple
     let shape_vec: Vec<usize> = if let Ok(n) = shape.extract::<usize>() {
         vec![n]
@@ -2906,162 +2757,24 @@ fn ones(
         ));
     }
 
-    // Convert dtype to string - accept both DType enum and string, default to "float64"
-    let dtype_str = if let Some(dt) = dtype {
-        // dtype was provided
-        if let Ok(enum_dt) = dt.extract::<DType>() {
-            enum_dt.to_numpy_str()
-        } else if let Ok(s) = dt.extract::<&str>() {
-            s
-        } else {
-            return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                "dtype must be a string or DType enum",
-            ));
-        }
-    } else {
-        // dtype not provided, use default
-        "float64"
-    };
-
-    match dtype_str {
-        "float64" | "float" => {
-            let arr = match shape_vec.len() {
-                1 => crate::prelude::ones(shape_vec[0]).into_dyn(),
-                2 => crate::prelude::ones((shape_vec[0], shape_vec[1])).into_dyn(),
-                3 => crate::prelude::ones((shape_vec[0], shape_vec[1], shape_vec[2])).into_dyn(),
-                _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                        "only 1D, 2D, and 3D arrays are currently supported",
-                    ));
-                }
-            };
-            Py::new(py, Array::from_array_f64(arr))
-        }
-        "complex128" | "complex" => {
-            let arr = match shape_vec.len() {
-                1 => NdArray::from_elem(shape_vec[0], Complex64::new(1.0, 0.0)).into_dyn(),
-                2 => NdArray::from_elem((shape_vec[0], shape_vec[1]), Complex64::new(1.0, 0.0))
-                    .into_dyn(),
-                3 => NdArray::from_elem(
-                    (shape_vec[0], shape_vec[1], shape_vec[2]),
-                    Complex64::new(1.0, 0.0),
-                )
-                .into_dyn(),
-                _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                        "only 1D, 2D, and 3D arrays are currently supported",
-                    ));
-                }
-            };
-            Py::new(py, Array::from_array_c128(arr))
-        }
-        "int64" | "int" | "i64" => {
-            let arr = match shape_vec.len() {
-                1 => NdArray::from_elem(shape_vec[0], 1i64).into_dyn(),
-                2 => NdArray::from_elem((shape_vec[0], shape_vec[1]), 1i64).into_dyn(),
-                3 => {
-                    NdArray::from_elem((shape_vec[0], shape_vec[1], shape_vec[2]), 1i64).into_dyn()
-                }
-                _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                        "only 1D, 2D, and 3D arrays are currently supported",
-                    ));
-                }
-            };
-            Py::new(py, Array::from_array_i64(arr))
-        }
-        "float32" | "f32" => {
-            let arr = match shape_vec.len() {
-                1 => NdArray::from_elem(shape_vec[0], 1.0f32).into_dyn(),
-                2 => NdArray::from_elem((shape_vec[0], shape_vec[1]), 1.0f32).into_dyn(),
-                3 => NdArray::from_elem((shape_vec[0], shape_vec[1], shape_vec[2]), 1.0f32)
-                    .into_dyn(),
-                _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                        "only 1D, 2D, and 3D arrays are currently supported",
-                    ));
-                }
-            };
-            Py::new(py, Array::from_array_f32(arr))
-        }
-        "int32" | "i32" => {
-            let arr = match shape_vec.len() {
-                1 => NdArray::from_elem(shape_vec[0], 1i32).into_dyn(),
-                2 => NdArray::from_elem((shape_vec[0], shape_vec[1]), 1i32).into_dyn(),
-                3 => {
-                    NdArray::from_elem((shape_vec[0], shape_vec[1], shape_vec[2]), 1i32).into_dyn()
-                }
-                _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                        "only 1D, 2D, and 3D arrays are currently supported",
-                    ));
-                }
-            };
-            Py::new(py, Array::from_array_i32(arr))
-        }
-        "int16" | "i16" => {
-            let arr = match shape_vec.len() {
-                1 => NdArray::from_elem(shape_vec[0], 1i16).into_dyn(),
-                2 => NdArray::from_elem((shape_vec[0], shape_vec[1]), 1i16).into_dyn(),
-                3 => {
-                    NdArray::from_elem((shape_vec[0], shape_vec[1], shape_vec[2]), 1i16).into_dyn()
-                }
-                _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                        "only 1D, 2D, and 3D arrays are currently supported",
-                    ));
-                }
-            };
-            Py::new(py, Array::from_array_i16(arr))
-        }
-        "int8" | "i8" => {
-            let arr = match shape_vec.len() {
-                1 => NdArray::from_elem(shape_vec[0], 1i8).into_dyn(),
-                2 => NdArray::from_elem((shape_vec[0], shape_vec[1]), 1i8).into_dyn(),
-                3 => NdArray::from_elem((shape_vec[0], shape_vec[1], shape_vec[2]), 1i8).into_dyn(),
-                _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                        "only 1D, 2D, and 3D arrays are currently supported",
-                    ));
-                }
-            };
-            Py::new(py, Array::from_array_i8(arr))
-        }
-        "uint64" | "u64" => {
-            let arr = ArrayD::from_elem(IxDyn(&shape_vec), 1_u64);
-            Py::new(py, Array::from_array_u64(arr))
-        }
-        "uint32" | "u32" => {
-            let arr = ArrayD::from_elem(IxDyn(&shape_vec), 1_u32);
-            Py::new(py, Array::from_array_u32(arr))
-        }
-        "uint16" | "u16" => {
-            let arr = ArrayD::from_elem(IxDyn(&shape_vec), 1_u16);
-            Py::new(py, Array::from_array_u16(arr))
-        }
-        "uint8" | "u8" => {
-            let arr = ArrayD::from_elem(IxDyn(&shape_vec), 1_u8);
-            Py::new(py, Array::from_array_u8(arr))
-        }
-        "bool" => {
-            let arr = match shape_vec.len() {
-                1 => NdArray::from_elem(shape_vec[0], true).into_dyn(),
-                2 => NdArray::from_elem((shape_vec[0], shape_vec[1]), true).into_dyn(),
-                3 => {
-                    NdArray::from_elem((shape_vec[0], shape_vec[1], shape_vec[2]), true).into_dyn()
-                }
-                _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                        "only 1D, 2D, and 3D arrays are currently supported",
-                    ));
-                }
-            };
-            Py::new(py, Array::from_array_bool(arr))
-        }
-        _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-            "unsupported dtype: {dtype_str}. Supported: {SUPPORTED_DTYPES}"
-        ))),
+    let dtype = dtype
+        .map(resolve_dtype)
+        .transpose()?
+        .unwrap_or(crate::dtypes::DType::F64);
+    if matches!(
+        dtype,
+        crate::dtypes::DType::Pauli | crate::dtypes::DType::PauliString
+    ) {
+        return Err(PyTypeError::new_err(format!(
+            "ones() does not support dtype {}. Supported: {}",
+            dtype.name(),
+            supported_dtypes(true)
+        )));
     }
+    Py::new(
+        py,
+        Array::from_array_f64(ArrayD::from_elem(IxDyn(&shape_vec), 1.0)).astype(dtype)?,
+    )
 }
 
 /// Delete elements from an array at specified index.
@@ -3135,224 +2848,7 @@ fn array(
     obj: Bound<'_, PyAny>,
     dtype: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<Array>> {
-    use crate::dtypes::DType;
-
-    let target_dtype = if let Some(dtype) = dtype {
-        if let Ok(dtype) = dtype.extract::<DType>() {
-            Some(dtype)
-        } else if let Ok(name) = dtype.extract::<&str>() {
-            match name {
-                // NumPy compact typestrings encode byte width, not bit width.
-                "i1" => Some(DType::I8),
-                "i2" => Some(DType::I16),
-                "i4" => Some(DType::I32),
-                "i8" => Some(DType::I64),
-                "u1" => Some(DType::U8),
-                "u2" => Some(DType::U16),
-                "u4" => Some(DType::U32),
-                "u8" => Some(DType::U64),
-                _ => DType::from_str(name).ok(),
-            }
-        } else if let Ok(name) = dtype
-            .getattr("name")
-            .and_then(|name| name.extract::<String>())
-        {
-            DType::from_str(&name).ok()
-        } else if let Ok(name) = dtype
-            .getattr("__name__")
-            .and_then(|name| name.extract::<String>())
-        {
-            DType::from_str(&name).ok()
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    // Check if obj is already an Array - if so, handle dtype conversion or copy
-    if let Ok(existing_array) = obj.extract::<PyRef<'_, Array>>() {
-        if dtype.is_some() && target_dtype.is_none() {
-            return Err(PyTypeError::new_err(
-                "dtype is not supported by PECOS Array",
-            ));
-        }
-
-        // Get current dtype
-        let current_dtype = existing_array.dtype();
-
-        // Determine if we need to create a new array
-        if let Some(td) = target_dtype
-            && td != current_dtype
-        {
-            // Perform dtype conversion using the pure Rust astype() method
-            let converted_array = existing_array.astype(td)?;
-            return Py::new(py, converted_array);
-        }
-
-        // No dtype conversion needed - always create a copy
-        let copied_array = existing_array.copy();
-        return Py::new(py, copied_array);
-    }
-
-    if let Some(target_dtype) = target_dtype
-        && obj.cast::<pyo3::types::PySequence>().is_ok()
-    {
-        let target_dtype_object = Py::new(py, target_dtype)?;
-        let array = Array::from_python_value(&obj, Some(target_dtype_object.bind(py).as_any()))?;
-        return Py::new(py, array);
-    }
-
-    if let Some(target_dtype) = target_dtype
-        && obj.hasattr("__array_interface__")?
-    {
-        let array = Array::from_python_value(&obj, None)?.astype(target_dtype)?;
-        return Py::new(py, array);
-    }
-
-    // Convert input to NumPy array first, then use buffer protocol
-    // This allows us to support arbitrary N-dimensional arrays
-    // Get NumPy module and call numpy.array() to convert input
-    let numpy_mod = py.import("numpy")?;
-
-    // Build kwargs for numpy.array() call
-    let kwargs = if target_dtype.is_none()
-        && let Some(dt) = dtype
-    {
-        // dtype was provided - convert DType enum to NumPy-compatible string
-        let dict = pyo3::types::PyDict::new(py);
-
-        dict.set_item("dtype", dt)?;
-
-        Some(dict)
-    } else {
-        None
-    };
-
-    // Call numpy.array(obj, dtype=dtype) to get a NumPy array
-    let np_array = if let Some(kw) = kwargs {
-        numpy_mod.call_method("array", (obj,), Some(&kw))?
-    } else {
-        numpy_mod.call_method("array", (obj,), None)?
-    };
-
-    if let Some(target_dtype) = target_dtype {
-        let array = Array::from_python_value(&np_array, None)?.astype(target_dtype)?;
-        return Py::new(py, array);
-    }
-
-    // Now use __array_interface__ protocol to extract the array data
-    // Get the dtype string from __array_interface__
-    let array_iface = np_array.getattr("__array_interface__")?;
-    let interface = array_iface.cast::<pyo3::types::PyDict>()?;
-    let typestr = interface.get_item("typestr")?.ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err("Missing 'typestr' in __array_interface__")
-    })?;
-    let typestr_str: &str = typestr.extract()?;
-
-    // Match on dtype string and use appropriate extraction function
-    match typestr_str {
-        "<f8" | ">f8" | "=f8" => {
-            let ndarray = array_buffer::extract_f64_array(&np_array)?;
-            Py::new(
-                py,
-                Array {
-                    data: ArrayData::F64(ndarray),
-                },
-            )
-        }
-        "<i8" | ">i8" | "=i8" => {
-            let ndarray = array_buffer::extract_i64_array(&np_array)?;
-            Py::new(
-                py,
-                Array {
-                    data: ArrayData::I64(ndarray),
-                },
-            )
-        }
-        "<c16" | ">c16" | "=c16" => {
-            let ndarray = array_buffer::extract_complex64_array(&np_array)?;
-            Py::new(
-                py,
-                Array {
-                    data: ArrayData::Complex128(ndarray),
-                },
-            )
-        }
-        "<f4" | ">f4" | "=f4" => {
-            let ndarray = array_buffer::extract_f32_array(&np_array)?;
-            Py::new(
-                py,
-                Array {
-                    data: ArrayData::F32(ndarray),
-                },
-            )
-        }
-        "<i4" | ">i4" | "=i4" => {
-            let ndarray = array_buffer::extract_i32_array(&np_array)?;
-            Py::new(
-                py,
-                Array {
-                    data: ArrayData::I32(ndarray),
-                },
-            )
-        }
-        "<i2" | ">i2" | "=i2" => {
-            let ndarray = array_buffer::extract_i16_array(&np_array)?;
-            Py::new(
-                py,
-                Array {
-                    data: ArrayData::I16(ndarray),
-                },
-            )
-        }
-        "i1" | "|i1" => {
-            let ndarray = array_buffer::extract_i8_array(&np_array)?;
-            Py::new(
-                py,
-                Array {
-                    data: ArrayData::I8(ndarray),
-                },
-            )
-        }
-        "u1" | "|u1" | "=u1" | "<u1" | ">u1" => {
-            let ndarray = array_buffer::extract_u8_array(&np_array)?;
-            Py::new(py, Array::from_array_u8(ndarray))
-        }
-        "<u2" | ">u2" | "=u2" => {
-            let ndarray = array_buffer::extract_u16_array(&np_array)?;
-            Py::new(py, Array::from_array_u16(ndarray))
-        }
-        "<u4" | ">u4" | "=u4" => {
-            let ndarray = array_buffer::extract_u32_array(&np_array)?;
-            Py::new(py, Array::from_array_u32(ndarray))
-        }
-        "<u8" | ">u8" | "=u8" => {
-            let ndarray = array_buffer::extract_u64_array(&np_array)?;
-            Py::new(py, Array::from_array_u64(ndarray))
-        }
-        "|b1" => {
-            let ndarray = array_buffer::extract_bool_array(&np_array)?;
-            Py::new(
-                py,
-                Array {
-                    data: ArrayData::Bool(ndarray),
-                },
-            )
-        }
-        "<c8" | ">c8" | "=c8" => {
-            let ndarray = array_buffer::extract_complex32_array(&np_array)?;
-            Py::new(
-                py,
-                Array {
-                    data: ArrayData::Complex64(ndarray),
-                },
-            )
-        }
-        _ => Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(format!(
-            "Unsupported dtype '{typestr_str}' in array(). Supported typestring kinds: 'b', 'i', 'u', 'f', 'c'"
-        ))),
-    }
+    Py::new(py, Array::from_python_array_or_scalar(&obj, dtype)?)
 }
 
 /// Convert the input to an array, avoiding copies when possible.
@@ -3394,24 +2890,10 @@ fn asarray(
     obj: Bound<'_, PyAny>,
     dtype: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<Py<Array>> {
-    use crate::dtypes::DType;
-
     // Check if obj is already an Array
     if let Ok(existing_array) = obj.extract::<PyRef<'_, Array>>() {
         // Parse dtype parameter if provided
-        let target_dtype = if let Some(dt) = dtype {
-            Some(if let Ok(enum_dt) = dt.extract::<DType>() {
-                enum_dt
-            } else if let Ok(s) = dt.extract::<&str>() {
-                DType::from_str(s)?
-            } else {
-                return Err(PyErr::new::<pyo3::exceptions::PyTypeError, _>(
-                    "dtype must be a string or DType enum",
-                ));
-            })
-        } else {
-            None
-        };
+        let target_dtype = dtype.map(resolve_dtype).transpose()?;
 
         // Get current dtype
         let current_dtype = existing_array.dtype();
@@ -3508,28 +2990,6 @@ fn is_integer_category(arg: &Bound<'_, PyAny>) -> bool {
     arg.is(arg.py().get_type::<IntegerDType>().as_any())
 }
 
-fn dtype_from_argument(arg: &Bound<'_, PyAny>) -> PyResult<crate::dtypes::DType> {
-    if let Ok(dtype) = arg.extract::<crate::dtypes::DType>() {
-        return Ok(dtype);
-    }
-    if let Ok(name) = arg.extract::<&str>() {
-        return crate::dtypes::DType::from_str(name);
-    }
-    if let Ok(name) = arg
-        .getattr("name")
-        .and_then(|name| name.extract::<String>())
-    {
-        return crate::dtypes::DType::from_str(&name);
-    }
-    if arg.cast::<PyType>().is_ok() {
-        let name: String = arg.getattr("__name__")?.extract()?;
-        return crate::dtypes::DType::from_str(&name);
-    }
-    Err(PyTypeError::new_err(format!(
-        "cannot interpret {arg} as a dtype"
-    )))
-}
-
 /// Return whether one dtype is a subtype of another dtype or dtype category.
 #[pyfunction]
 fn issubdtype(arg1: Bound<'_, PyAny>, arg2: Bound<'_, PyAny>) -> PyResult<bool> {
@@ -3537,7 +2997,7 @@ fn issubdtype(arg1: Bound<'_, PyAny>, arg2: Bound<'_, PyAny>) -> PyResult<bool> 
         return Ok(is_integer_category(&arg2));
     }
 
-    let dtype1 = dtype_from_argument(&arg1)?;
+    let dtype1 = resolve_dtype(&arg1)?;
     if is_integer_category(&arg2) {
         return Ok(matches!(
             dtype1,
@@ -3551,7 +3011,7 @@ fn issubdtype(arg1: Bound<'_, PyAny>, arg2: Bound<'_, PyAny>) -> PyResult<bool> 
                 | crate::dtypes::DType::U64
         ));
     }
-    Ok(dtype1 == dtype_from_argument(&arg2)?)
+    Ok(dtype1 == resolve_dtype(&arg2)?)
 }
 
 /// Delete an element at a specific index from a 1D array.
@@ -3885,154 +3345,126 @@ define_float_slice_extreme!(minimum_f32_slice, f32, f32::INFINITY, min);
 define_float_slice_extreme!(maximum_f64_slice, f64, f64::NEG_INFINITY, max);
 define_float_slice_extreme!(minimum_f64_slice, f64, f64::INFINITY, min);
 
-fn checked_unsigned_sum<T>(mut values: impl Iterator<Item = T>) -> PyResult<u64>
+fn checked_signed_sum<T>(values: impl Iterator<Item = T>, dtype: &str) -> PyResult<i64>
+where
+    T: Into<i64>,
+{
+    // An addressable array of i64 values fits in i128, including intermediate
+    // totals. Check only the final result so cancellation remains valid.
+    let total = values.map(|value| i128::from(value.into())).sum::<i128>();
+    i64::try_from(total).map_err(|_| {
+        pyo3::exceptions::PyOverflowError::new_err(format!(
+            "sum() overflow for {dtype}: sum exceeds int64 range"
+        ))
+    })
+}
+
+fn checked_unsigned_sum<T>(mut values: impl Iterator<Item = T>, dtype: &str) -> PyResult<u64>
 where
     T: Into<u64>,
 {
     values.try_fold(0_u64, |sum, value| {
         sum.checked_add(value.into()).ok_or_else(|| {
-            pyo3::exceptions::PyOverflowError::new_err("unsigned integer sum exceeds uint64")
+            pyo3::exceptions::PyOverflowError::new_err(format!(
+                "sum() overflow for {dtype}: sum exceeds uint64 range"
+            ))
         })
     })
 }
 
-fn checked_unsigned_sum_axis<T>(array: &ArrayD<T>, axis: usize) -> PyResult<ArrayD<u64>>
+/// Preserve the first element's signed zeros; empty sums have positive zeros.
+fn sum_inexact<T>(values: impl Iterator<Item = T>) -> T
 where
-    T: Copy + Into<u64>,
+    T: Default + ::std::ops::Add<Output = T>,
 {
-    let mut overflowed = false;
-    let result = array.map_axis(Axis(axis), |lane| {
-        checked_unsigned_sum(lane.iter().copied()).unwrap_or_else(|_| {
-            overflowed = true;
-            0
-        })
-    });
-    if overflowed {
-        Err(pyo3::exceptions::PyOverflowError::new_err(
-            "unsigned integer sum exceeds uint64",
-        ))
-    } else {
-        Ok(result)
-    }
+    values.reduce(|sum, value| sum + value).unwrap_or_default()
 }
 
-fn sum_unsigned_array(py: Python<'_>, array: &Array, axis: Option<isize>) -> PyResult<Py<PyAny>> {
-    macro_rules! sum_unsigned {
-        ($array:expr) => {{
-            if let Some(axis) = axis {
-                let axis = normalize_reduction_axis(axis, $array.ndim())?;
-                let result = checked_unsigned_sum_axis($array, axis)?;
-                return Ok(Py::new(py, Array::from_array_u64(result))?.into_any());
-            }
-            return checked_unsigned_sum($array.iter().copied())?.into_py_any(py);
-        }};
-    }
-
-    match &array.data {
-        ArrayData::U8(array) => sum_unsigned!(array),
-        ArrayData::U16(array) => sum_unsigned!(array),
-        ArrayData::U32(array) => sum_unsigned!(array),
-        ArrayData::U64(array) => sum_unsigned!(array),
-        _ => Err(PyTypeError::new_err("expected an unsigned integer array")),
-    }
+fn try_sum_axis<T, R>(
+    array: &ArrayD<T>,
+    axis: usize,
+    reduce: impl Fn(ndarray::ArrayView1<'_, T>) -> PyResult<R>,
+) -> PyResult<ArrayD<R>> {
+    let mut shape = array.shape().to_vec();
+    shape.remove(axis);
+    let values = array
+        .lanes(Axis(axis))
+        .into_iter()
+        .map(reduce)
+        .collect::<PyResult<Vec<_>>>()?;
+    ArrayD::from_shape_vec(ndarray::IxDyn(&shape), values).map_err(|error| {
+        pyo3::exceptions::PyRuntimeError::new_err(format!("internal sum shape error: {error}"))
+    })
 }
 
 fn sum_native_array(py: Python<'_>, array: &Array, axis: Option<isize>) -> PyResult<Py<PyAny>> {
     use num_complex::Complex64;
 
-    macro_rules! sum_as_i64 {
+    let dtype = array.dtype().name();
+    macro_rules! sum_signed {
         ($array:expr) => {{
             if let Some(axis) = axis {
                 let axis = normalize_reduction_axis(axis, $array.ndim())?;
-                let result =
-                    $array.map_axis(Axis(axis), |lane| lane.iter().copied().map(i64::from).sum());
+                let result = try_sum_axis($array, axis, |lane| {
+                    checked_signed_sum(lane.iter().copied(), dtype)
+                })?;
                 return Ok(array_buffer::i64_array_to_py(py, &result).into());
             }
-            return $array
-                .iter()
-                .copied()
-                .map(i64::from)
-                .sum::<i64>()
-                .into_py_any(py);
+            return checked_signed_sum($array.iter().copied(), dtype)?.into_py_any(py);
         }};
     }
-
-    macro_rules! sum_as_f64 {
+    macro_rules! sum_unsigned {
         ($array:expr) => {{
             if let Some(axis) = axis {
                 let axis = normalize_reduction_axis(axis, $array.ndim())?;
-                let result =
-                    $array.map_axis(Axis(axis), |lane| lane.iter().copied().map(f64::from).sum());
-                return Ok(array_buffer::f64_array_to_py(py, &result).into());
+                let result = try_sum_axis($array, axis, |lane| {
+                    checked_unsigned_sum(lane.iter().copied(), dtype)
+                })?;
+                return Ok(Py::new(py, Array::from_array_u64(result))?.into_any());
             }
-            return $array
-                .iter()
-                .copied()
-                .map(f64::from)
-                .sum::<f64>()
-                .into_py_any(py);
+            return checked_unsigned_sum($array.iter().copied(), dtype)?.into_py_any(py);
         }};
     }
-
+    macro_rules! sum_real {
+        ($array:expr) => {{
+            if let Some(axis) = axis {
+                let axis = normalize_reduction_axis(axis, $array.ndim())?;
+                let result = $array.map_axis(Axis(axis), |lane| {
+                    sum_inexact(lane.iter().copied().map(f64::from))
+                });
+                return Ok(array_buffer::f64_array_to_py(py, &result).into());
+            }
+            return sum_inexact($array.iter().copied().map(f64::from)).into_py_any(py);
+        }};
+    }
+    macro_rules! sum_complex {
+        ($array:expr, $component:ty) => {{
+            let convert = |value: &num_complex::Complex<$component>| {
+                Complex64::new(f64::from(value.re), f64::from(value.im))
+            };
+            if let Some(axis) = axis {
+                let axis = normalize_reduction_axis(axis, $array.ndim())?;
+                let result =
+                    $array.map_axis(Axis(axis), |lane| sum_inexact(lane.iter().map(convert)));
+                return Ok(array_buffer::complex64_array_to_py(py, &result).into());
+            }
+            return sum_inexact($array.iter().map(convert)).into_py_any(py);
+        }};
+    }
     match &array.data {
-        ArrayData::Bool(array) => {
-            if let Some(axis) = axis {
-                let axis = normalize_reduction_axis(axis, array.ndim())?;
-                let result = array.map_axis(Axis(axis), |lane| {
-                    lane.iter().map(|&value| i64::from(value)).sum()
-                });
-                Ok(array_buffer::i64_array_to_py(py, &result).into())
-            } else {
-                array
-                    .iter()
-                    .map(|&value| i64::from(value))
-                    .sum::<i64>()
-                    .into_py_any(py)
-            }
-        }
-        ArrayData::I8(array) => sum_as_i64!(array),
-        ArrayData::I16(array) => sum_as_i64!(array),
-        ArrayData::I32(array) => sum_as_i64!(array),
-        ArrayData::I64(array) => sum_as_i64!(array),
-        ArrayData::U8(_) | ArrayData::U16(_) | ArrayData::U32(_) | ArrayData::U64(_) => {
-            sum_unsigned_array(py, array, axis)
-        }
-        ArrayData::F32(array) => sum_as_f64!(array),
-        ArrayData::F64(array) => {
-            if let Some(axis) = axis {
-                let axis = normalize_reduction_axis(axis, array.ndim())?;
-                let result = array.sum_axis(Axis(axis));
-                Ok(array_buffer::f64_array_to_py(py, &result).into())
-            } else {
-                array.iter().sum::<f64>().into_py_any(py)
-            }
-        }
-        ArrayData::Complex64(array) => {
-            if let Some(axis) = axis {
-                let axis = normalize_reduction_axis(axis, array.ndim())?;
-                let result = array.map_axis(Axis(axis), |lane| {
-                    lane.iter()
-                        .map(|value| Complex64::new(f64::from(value.re), f64::from(value.im)))
-                        .sum()
-                });
-                Ok(array_buffer::complex64_array_to_py(py, &result).into())
-            } else {
-                array
-                    .iter()
-                    .map(|value| Complex64::new(f64::from(value.re), f64::from(value.im)))
-                    .sum::<Complex64>()
-                    .into_py_any(py)
-            }
-        }
-        ArrayData::Complex128(array) => {
-            if let Some(axis) = axis {
-                let axis = normalize_reduction_axis(axis, array.ndim())?;
-                let result = array.sum_axis(Axis(axis));
-                Ok(array_buffer::complex64_array_to_py(py, &result).into())
-            } else {
-                array.iter().copied().sum::<Complex64>().into_py_any(py)
-            }
-        }
+        ArrayData::Bool(values) => sum_signed!(values),
+        ArrayData::I8(values) => sum_signed!(values),
+        ArrayData::I16(values) => sum_signed!(values),
+        ArrayData::I32(values) => sum_signed!(values),
+        ArrayData::I64(values) => sum_signed!(values),
+        ArrayData::U8(values) => sum_unsigned!(values),
+        ArrayData::U16(values) => sum_unsigned!(values),
+        ArrayData::U32(values) => sum_unsigned!(values),
+        ArrayData::U64(values) => sum_unsigned!(values),
+        ArrayData::F32(values) => sum_real!(values),
+        ArrayData::F64(values) => sum_real!(values),
+        ArrayData::Complex64(values) => sum_complex!(values, f32),
+        ArrayData::Complex128(values) => sum_complex!(values, f64),
         ArrayData::Pauli(_) | ArrayData::PauliString(_) => Err(PyTypeError::new_err(
             "sum() argument must be a list, tuple, or numpy array of numbers",
         )),
@@ -4435,8 +3867,6 @@ fn input_has_unsigned_dtype(a: &Bound<'_, PyAny>) -> bool {
 #[pyo3(signature = (a, axis=None))]
 #[allow(clippy::needless_pass_by_value)] // Bound is designed to be passed by value (PyO3 convention)
 fn sum(py: Python<'_>, a: Bound<'_, PyAny>, axis: Option<isize>) -> PyResult<Py<PyAny>> {
-    use num_complex::Complex64;
-
     if uses_zero_dimensional_reduction_axis(&a, axis)? {
         let scalar = extract_zero_dimensional_scalar(py, &a)?;
         if scalar.bind(py).is_instance_of::<pyo3::types::PyBool>() {
@@ -4448,191 +3878,17 @@ fn sum(py: Python<'_>, a: Bound<'_, PyAny>, axis: Option<isize>) -> PyResult<Py<
     if let Ok(array) = a.extract::<PyRef<'_, Array>>() {
         return sum_native_array(py, &array, axis);
     }
-    if input_has_unsigned_dtype(&a) {
-        let converted = array(py, a, None)?;
-        return sum(py, converted.into_bound(py).into_any(), axis);
-    }
-
-    // Handle axis=None case: sum all elements
-    if axis.is_none() {
-        // Check if it's a numpy array by checking for 'dtype' attribute
-        if let Ok(dtype_attr) = a.getattr("dtype") {
-            // It's a numpy array - check its dtype.kind
-            if let Ok(kind_attr) = dtype_attr.getattr("kind") {
-                let kind: String = kind_attr.extract()?;
-
-                match kind.as_str() {
-                    "b" => {
-                        // Boolean array - sum treats True=1, False=0
-                        let arr = array_buffer::extract_bool_array(&a)?;
-                        let result: i64 = arr.iter().map(|&b| i64::from(b)).sum();
-                        return Ok(result.into_py_any(py)?);
-                    }
-                    "i" => {
-                        // Integer array
-                        let arr = array_buffer::extract_i64_array(&a)?;
-                        let result: i64 = arr.iter().sum();
-                        return Ok(result.into_py_any(py)?);
-                    }
-                    "f" => {
-                        // Float array
-                        let arr = array_buffer::extract_f64_array(&a)?;
-                        let result: f64 = arr.iter().sum();
-                        return Ok(result.into_py_any(py)?);
-                    }
-                    "c" => {
-                        // Complex array
-                        let arr = array_buffer::extract_complex64_array(&a)?;
-                        let result: Complex64 = arr.iter().copied().sum();
-                        return result.into_py_any(py);
-                    }
-                    _ => {
-                        return Err(PyTypeError::new_err(format!(
-                            "Unsupported dtype kind: {kind}. Supported: 'b', 'i', 'u', 'f', 'c'"
-                        )));
-                    }
-                }
-            }
-        }
-
-        // Not a numpy array - try lists/tuples
-        // Try integer list/tuple first
-        if let Ok(values) = a.extract::<Vec<i64>>() {
-            let result: i64 = values.iter().sum();
-            return Ok(result.into_py_any(py)?);
-        }
-
-        // Try float list/tuple (before complex, since floats can convert to complex!)
-        if let Ok(values) = a.extract::<Vec<f64>>() {
-            let result: f64 = values.iter().sum();
-            return Ok(result.into_py_any(py)?);
-        }
-
-        // Try complex list/tuple
-        if let Ok(values) = a.extract::<Vec<Complex64>>() {
-            let result: Complex64 = values.iter().copied().sum();
-            return result.into_py_any(py);
-        }
-
-        return Err(PyTypeError::new_err(
-            "sum() argument must be a list, tuple, or numpy array of numbers",
-        ));
-    }
-
-    // Handle axis parameter case: sum along specific axis
-    let axis_val = axis.expect("axis is Some after None case returned");
-
-    // Convert Python lists/tuples to numpy arrays for axis operations
-    // If it's not already a numpy array, try to convert it
-    let np_array = if array_buffer::extract_f64_array(&a).is_err()
-        && array_buffer::extract_complex64_array(&a).is_err()
-        && array_buffer::extract_i64_array(&a).is_err()
-        && array_buffer::extract_bool_array(&a).is_err()
+    if let Ok(dtype) = a.getattr("dtype")
+        && let Ok(kind) = dtype.getattr("kind")
     {
-        // Not a numpy array - convert to numpy array using numpy.array()
-        let numpy = py.import("numpy")?;
-        numpy.call_method1("array", (a,))?
-    } else {
-        // Already a numpy array
-        a
-    };
-
-    // Try boolean array with axis FIRST - convert to i64 for sum
-    if let Ok(arr) = array_buffer::extract_bool_array(&np_array) {
-        let array = arr;
-        let ndim = array.ndim();
-
-        // Convert negative axis to positive
-        let normalized_axis = if axis_val < 0 {
-            (ndim as isize + axis_val) as usize
-        } else {
-            axis_val as usize
-        };
-
-        if normalized_axis >= ndim {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                "axis {axis_val} is out of bounds for array of dimension {ndim}"
+        let kind: String = kind.extract()?;
+        if !matches!(kind.as_str(), "b" | "i" | "u" | "f" | "c") {
+            return Err(PyTypeError::new_err(format!(
+                "Unsupported dtype kind: {kind}. Supported: 'b', 'i', 'u', 'f', 'c'"
             )));
         }
-
-        // Convert boolean array to i64 array, then sum along the specified axis
-        let i64_array = array.mapv(i64::from);
-        let result = i64_array.sum_axis(Axis(normalized_axis));
-        return Ok(array_buffer::i64_array_to_py(py, &result).into());
     }
-
-    // Try integer array with axis (before complex/float to avoid unwanted casting)
-    if let Ok(arr) = array_buffer::extract_i64_array(&np_array) {
-        let array = arr;
-        let ndim = array.ndim();
-
-        // Convert negative axis to positive
-        let normalized_axis = if axis_val < 0 {
-            (ndim as isize + axis_val) as usize
-        } else {
-            axis_val as usize
-        };
-
-        if normalized_axis >= ndim {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                "axis {axis_val} is out of bounds for array of dimension {ndim}"
-            )));
-        }
-
-        // Sum along the specified axis
-        let result = array.sum_axis(Axis(normalized_axis));
-        return Ok(array_buffer::i64_array_to_py(py, &result).into());
-    }
-
-    // Try complex array with axis (before float, to avoid unwanted casting)
-    if let Ok(arr) = array_buffer::extract_complex64_array(&np_array) {
-        let array = arr;
-        let ndim = array.ndim();
-
-        // Convert negative axis to positive
-        let normalized_axis = if axis_val < 0 {
-            (ndim as isize + axis_val) as usize
-        } else {
-            axis_val as usize
-        };
-
-        if normalized_axis >= ndim {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                "axis {axis_val} is out of bounds for array of dimension {ndim}"
-            )));
-        }
-
-        // Sum along the specified axis
-        let result = array.sum_axis(Axis(normalized_axis));
-        return Ok(array_buffer::complex64_array_to_py(py, &result).into());
-    }
-
-    // Try float array with axis
-    if let Ok(arr) = array_buffer::extract_f64_array(&np_array) {
-        let array = arr;
-        let ndim = array.ndim();
-
-        // Convert negative axis to positive
-        let normalized_axis = if axis_val < 0 {
-            (ndim as isize + axis_val) as usize
-        } else {
-            axis_val as usize
-        };
-
-        if normalized_axis >= ndim {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                "axis {axis_val} is out of bounds for array of dimension {ndim}"
-            )));
-        }
-
-        // Sum along the specified axis using ndarray's sum_axis
-        let result = array.sum_axis(Axis(normalized_axis));
-        return Ok(array_buffer::f64_array_to_py(py, &result).into());
-    }
-
-    Err(PyTypeError::new_err(
-        "sum() with axis requires a numpy array of numbers",
-    ))
+    sum_native_array(py, &Array::from_python_value(&a, None)?, axis)
 }
 
 /// Return the maximum value along an array.
@@ -5558,6 +4814,50 @@ fn sqrt(py: Python<'_>, x: Bound<'_, PyAny>) -> PyResult<Py<PyAny>> {
     )
 }
 
+/// Convert a float-only math operand without discarding imaginary components.
+fn real_array_for_math(obj: &Bound<'_, PyAny>, function: &str) -> PyResult<ArrayD<f64>> {
+    let contextualize = |error: PyErr| -> PyErr {
+        let py = obj.py();
+        let value = error.value(py);
+        if !value.is_exact_instance_of::<PyTypeError>()
+            && !value.is_exact_instance_of::<pyo3::exceptions::PyValueError>()
+            && !value.is_exact_instance_of::<pyo3::exceptions::PyOverflowError>()
+        {
+            return error;
+        }
+        let message = match error.value(py).str() {
+            Ok(message) => format!("{function}() cannot convert input: {message}"),
+            Err(_) => return error,
+        };
+        match error.get_type(py).call1((message,)) {
+            Ok(replacement) => {
+                let replacement = PyErr::from_value(replacement);
+                replacement.set_cause(py, Some(error));
+                replacement
+            }
+            Err(_) => error,
+        }
+    };
+    let native = Array::from_python_array_or_scalar(obj, None).map_err(contextualize)?;
+    if matches!(
+        native.dtype(),
+        crate::dtypes::DType::Complex64 | crate::dtypes::DType::Complex128
+    ) {
+        return Err(PyTypeError::new_err(format!(
+            "{function}() does not support complex dtype {}; use a complex-capable operation",
+            native.dtype().name()
+        )));
+    }
+    let ArrayData::F64(values) = native
+        .astype(crate::dtypes::DType::F64)
+        .map_err(contextualize)?
+        .data
+    else {
+        unreachable!("astype(F64) returns F64 storage");
+    };
+    Ok(values)
+}
+
 /// Calculate base raised to exponent.
 ///
 /// Handles scalars (float) and arrays automatically.
@@ -5568,61 +4868,21 @@ fn power(
     base: Bound<'_, PyAny>,
     exponent: Bound<'_, PyAny>,
 ) -> PyResult<Py<PyAny>> {
-    use crate::prelude::{Array1, Power};
+    use crate::prelude::Power;
 
-    // Try to extract exponent as scalar first (most common case)
+    let base_array = real_array_for_math(&base, "power")?;
+    let exponent_array = real_array_for_math(&exponent, "power")?;
     if let Ok(exp_val) = exponent.extract::<f64>() {
-        // Scalar exponent - use Power trait
-
-        // Try scalar base
         if let Ok(val) = base.extract::<f64>() {
             return Ok(val.power(exp_val).into_py_any(py)?);
         }
-
-        // Try numpy array base
-        if let Ok(arr) = array_buffer::extract_f64_array(&base) {
-            let result = arr.power(exp_val);
-            return Ok(array_buffer::f64_array_to_py(py, &result).into());
-        }
-
-        // Try Python sequence base (list, tuple, etc.) - 1D
-        if let Ok(vec) = base.extract::<Vec<f64>>() {
-            let arr = Array1::from(vec);
-            let result = arr.power(exp_val);
-            return Ok(array_buffer::f64_array_to_py(py, &result).into());
-        }
-
-        // Try 2D Python sequence (nested lists) - convert to numpy first
-        if let Ok(numpy) = py.import("numpy")
-            && let Ok(np_array) = numpy.call_method1("array", (base,))
-            && let Ok(arr) = array_buffer::extract_f64_array(&np_array)
-        {
-            let result = arr.power(exp_val);
-            return Ok(array_buffer::f64_array_to_py(py, &result).into());
-        }
-
-        return Err(PyTypeError::new_err(
-            "power() base must be float, array, or sequence",
-        ));
+        let result = base_array.power(exp_val);
+        return Ok(array_buffer::f64_array_to_py(py, &result).into());
     }
-
-    // Array exponent - need element-wise power using std::f64::powf
-    // Get base as scalar
     if let Ok(base_val) = base.extract::<f64>() {
-        // Try numpy array exponent
-        if let Ok(exp_arr) = array_buffer::extract_f64_array(&exponent) {
-            let result = exp_arr.mapv(|e| base_val.powf(e));
-            return Ok(array_buffer::f64_array_to_py(py, &result).into());
-        }
-
-        // Try Python sequence exponent
-        if let Ok(exp_vec) = exponent.extract::<Vec<f64>>() {
-            let result: Vec<f64> = exp_vec.iter().map(|&e| base_val.powf(e)).collect();
-            let arr = Array1::from(result);
-            return Ok(array_buffer::f64_array_to_py(py, &arr).into());
-        }
+        let result = exponent_array.mapv(|value| base_val.powf(value));
+        return Ok(array_buffer::f64_array_to_py(py, &result).into());
     }
-
     Err(PyTypeError::new_err(
         "power() requires scalar exponent or scalar base with array exponent",
     ))
@@ -6184,25 +5444,7 @@ fn where_array<'py>(
 
     // Helper to convert PyAny to either scalar or dynamic array
     fn to_array_or_scalar(obj: &Bound<'_, PyAny>) -> PyResult<ArrayD<f64>> {
-        // Try to extract as scalar first
-        if let Ok(scalar) = obj.extract::<f64>() {
-            // Return 0-dimensional array
-            return Ok(Array::from_elem(IxDyn(&[]), scalar));
-        }
-
-        // Try as PyArray with dynamic dimensions
-        if let Ok(arr) = array_buffer::extract_f64_array(obj) {
-            return Ok(arr);
-        }
-
-        // Convert via numpy asarray
-        let py = obj.py();
-        let np = py.import("numpy")?;
-        let asarray = np.getattr("asarray")?;
-        let kwargs = PyDict::new(py);
-        kwargs.set_item("dtype", "float64")?;
-        let converted = asarray.call((obj,), Some(&kwargs))?;
-        array_buffer::extract_f64_array(&converted)
+        real_array_for_math(obj, "where_array")
     }
 
     fn to_bool_array_or_scalar(obj: &Bound<'_, PyAny>) -> PyResult<ArrayD<bool>> {
@@ -6216,12 +5458,15 @@ fn where_array<'py>(
             return Ok(arr);
         }
 
-        // Convert via numpy asarray
-        let py = obj.py();
-        let np = py.import("numpy")?;
-        let asarray = np.getattr("asarray")?;
-        let converted = asarray.call1((obj,))?;
-        array_buffer::extract_bool_array(&converted)
+        let native = crate::pecos_array::Array::from_python_value(obj, None)?;
+        if let ArrayData::Bool(arr) = native.data {
+            Ok(arr)
+        } else {
+            Err(PyTypeError::new_err(format!(
+                "where_array() condition must have bool dtype, got {}",
+                native.dtype().to_numpy_str()
+            )))
+        }
     }
 
     // Convert inputs to arrays (0-dim for scalars)

@@ -38,11 +38,11 @@ use num_complex::{Complex32, Complex64};
 use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
 use pyo3::types::{
-    PyBool, PyEllipsis, PyFloat, PyInt, PyList, PySequence, PySlice, PySliceIndices, PyTuple,
-    PyType,
+    PyBool, PyComplex, PyDict, PyEllipsis, PyFloat, PyInt, PyList, PySequence, PySlice,
+    PySliceIndices, PyTuple, PyType,
 };
 
-use crate::dtypes::DType;
+use crate::dtypes::{DType, resolve_dtype};
 use crate::pauli_bindings::{Pauli, PauliString};
 
 type ComplexBinOp = Box<dyn Fn(&Complex64, &Complex64) -> Complex64>;
@@ -212,6 +212,44 @@ enum ElemType {
     PauliString,
 }
 
+const MAX_ARRAY_DIMENSIONS: usize = 64;
+
+/// A sequence element held in native storage, without a Python object allocation.
+#[derive(Debug)]
+enum NativeScalar {
+    Bool(bool),
+    Signed(i64),
+    Unsigned(u64),
+    Float(f64),
+    Complex(Complex64),
+    Pauli(Pauli),
+    PauliString(PauliString),
+}
+
+impl NativeScalar {
+    fn to_python(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        match self {
+            Self::Bool(value) => value.into_py_any(py),
+            Self::Signed(value) => value.into_py_any(py),
+            Self::Unsigned(value) => value.into_py_any(py),
+            Self::Float(value) => value.into_py_any(py),
+            Self::Complex(value) => value.into_py_any(py),
+            Self::Pauli(value) => (*value).into_py_any(py),
+            Self::PauliString(value) => value.clone().into_py_any(py),
+        }
+    }
+
+    fn real_value(&self) -> Option<f64> {
+        match self {
+            Self::Bool(value) => Some(f64::from(u8::from(*value))),
+            Self::Signed(value) => Some(*value as f64),
+            Self::Unsigned(value) => Some(*value as f64),
+            Self::Float(value) => Some(*value),
+            _ => None,
+        }
+    }
+}
+
 /// Collects flattened elements during polymorphic sequence parsing.
 struct FlatBuffers {
     f64s: Vec<f64>,
@@ -288,7 +326,13 @@ impl FlatBuffers {
             ElemType::U16 => "uint16",
             ElemType::U32 => "uint32",
             ElemType::U64 => "uint64",
-            _ => "integer dtype",
+            ElemType::Bool => "bool",
+            ElemType::F32 => "float32",
+            ElemType::F64 => "float64",
+            ElemType::Complex64 => "complex64",
+            ElemType::Complex128 => "complex128",
+            ElemType::Pauli => "pauli",
+            ElemType::PauliString => "paulistring",
         }
     }
 
@@ -457,9 +501,7 @@ impl Array {
     fn fill(&mut self, value: &Bound<'_, PyAny>) -> PyResult<()> {
         let py = value.py();
         let singleton = PyTuple::new(py, [value])?;
-        let dtype = Py::new(py, self.data.dtype())?;
-        let converted =
-            Self::from_nested_sequence(singleton.as_any(), Some(dtype.bind(py).as_any()))?;
+        let converted = Self::from_nested_sequence(singleton.as_any(), Some(self.data.dtype()))?;
         if converted.data.size() != 1 {
             return Err(pyo3::exceptions::PyTypeError::new_err(
                 "fill value must be a scalar",
@@ -664,601 +706,10 @@ impl Array {
         result.into_py_any(py)
     }
 
-    /// Convert array to a different dtype
-    /// This is a pure Rust implementation that does NOT use `NumPy` internally
-    pub fn astype(&self, target_dtype: DType) -> PyResult<Self> {
-        use num_complex::Complex;
-
-        // If already the target dtype, just clone
-        if self.data.dtype() == target_dtype {
-            return Ok(Self {
-                data: self.data.clone(),
-            });
-        }
-
-        self.validate_cast(target_dtype)?;
-
-        Ok(match &self.data {
-            ArrayData::Bool(arr) => match target_dtype {
-                DType::Bool => Self {
-                    data: ArrayData::Bool(arr.clone()),
-                },
-                DType::I8 => Self {
-                    data: ArrayData::I8(arr.mapv(i8::from)),
-                },
-                DType::I16 => Self {
-                    data: ArrayData::I16(arr.mapv(i16::from)),
-                },
-                DType::I32 => Self {
-                    data: ArrayData::I32(arr.mapv(i32::from)),
-                },
-                DType::I64 => Self {
-                    data: ArrayData::I64(arr.mapv(i64::from)),
-                },
-                DType::U8 => Self {
-                    data: ArrayData::U8(arr.mapv(u8::from)),
-                },
-                DType::U16 => Self {
-                    data: ArrayData::U16(arr.mapv(u16::from)),
-                },
-                DType::U32 => Self {
-                    data: ArrayData::U32(arr.mapv(u32::from)),
-                },
-                DType::U64 => Self {
-                    data: ArrayData::U64(arr.mapv(u64::from)),
-                },
-                DType::F32 => Self {
-                    data: ArrayData::F32(arr.mapv(|x| if x { 1.0f32 } else { 0.0f32 })),
-                },
-                DType::F64 => Self {
-                    data: ArrayData::F64(arr.mapv(|x| if x { 1.0f64 } else { 0.0f64 })),
-                },
-                DType::Complex64 => Self {
-                    data: ArrayData::Complex64(
-                        arr.mapv(|x| Complex::new(if x { 1.0f32 } else { 0.0f32 }, 0.0f32)),
-                    ),
-                },
-                DType::Complex128 => Self {
-                    data: ArrayData::Complex128(
-                        arr.mapv(|x| Complex::new(if x { 1.0f64 } else { 0.0f64 }, 0.0f64)),
-                    ),
-                },
-                DType::Pauli => panic!("Cannot convert to Pauli type"),
-                DType::PauliString => panic!("Cannot convert to PauliString type"),
-            },
-            ArrayData::I8(arr) => match target_dtype {
-                DType::Bool => Self {
-                    data: ArrayData::Bool(arr.mapv(|x| x != 0)),
-                },
-                DType::I8 => Self {
-                    data: ArrayData::I8(arr.clone()),
-                },
-                DType::I16 => Self {
-                    data: ArrayData::I16(arr.mapv(i16::from)),
-                },
-                DType::I32 => Self {
-                    data: ArrayData::I32(arr.mapv(i32::from)),
-                },
-                DType::I64 => Self {
-                    data: ArrayData::I64(arr.mapv(i64::from)),
-                },
-                DType::U8 => Self {
-                    data: ArrayData::U8(arr.mapv(|x| x as u8)),
-                },
-                DType::U16 => Self {
-                    data: ArrayData::U16(arr.mapv(|x| x as u16)),
-                },
-                DType::U32 => Self {
-                    data: ArrayData::U32(arr.mapv(|x| x as u32)),
-                },
-                DType::U64 => Self {
-                    data: ArrayData::U64(arr.mapv(|x| x as u64)),
-                },
-                DType::F32 => Self {
-                    data: ArrayData::F32(arr.mapv(f32::from)),
-                },
-                DType::F64 => Self {
-                    data: ArrayData::F64(arr.mapv(f64::from)),
-                },
-                DType::Complex64 => Self {
-                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(f32::from(x), 0.0f32))),
-                },
-                DType::Complex128 => Self {
-                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(f64::from(x), 0.0f64))),
-                },
-                DType::Pauli => panic!("Cannot convert to Pauli type"),
-                DType::PauliString => panic!("Cannot convert to PauliString type"),
-            },
-            ArrayData::I16(arr) => match target_dtype {
-                DType::Bool => Self {
-                    data: ArrayData::Bool(arr.mapv(|x| x != 0)),
-                },
-                DType::I8 => Self {
-                    data: ArrayData::I8(arr.mapv(|x| x as i8)),
-                },
-                DType::I16 => Self {
-                    data: ArrayData::I16(arr.clone()),
-                },
-                DType::I32 => Self {
-                    data: ArrayData::I32(arr.mapv(i32::from)),
-                },
-                DType::I64 => Self {
-                    data: ArrayData::I64(arr.mapv(i64::from)),
-                },
-                DType::U8 => Self {
-                    data: ArrayData::U8(arr.mapv(|x| x as u8)),
-                },
-                DType::U16 => Self {
-                    data: ArrayData::U16(arr.mapv(|x| x as u16)),
-                },
-                DType::U32 => Self {
-                    data: ArrayData::U32(arr.mapv(|x| x as u32)),
-                },
-                DType::U64 => Self {
-                    data: ArrayData::U64(arr.mapv(|x| x as u64)),
-                },
-                DType::F32 => Self {
-                    data: ArrayData::F32(arr.mapv(f32::from)),
-                },
-                DType::F64 => Self {
-                    data: ArrayData::F64(arr.mapv(f64::from)),
-                },
-                DType::Complex64 => Self {
-                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(f32::from(x), 0.0f32))),
-                },
-                DType::Complex128 => Self {
-                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(f64::from(x), 0.0f64))),
-                },
-                DType::Pauli => panic!("Cannot convert to Pauli type"),
-                DType::PauliString => panic!("Cannot convert to PauliString type"),
-            },
-            ArrayData::I32(arr) => match target_dtype {
-                DType::Bool => Self {
-                    data: ArrayData::Bool(arr.mapv(|x| x != 0)),
-                },
-                DType::I8 => Self {
-                    data: ArrayData::I8(arr.mapv(|x| x as i8)),
-                },
-                DType::I16 => Self {
-                    data: ArrayData::I16(arr.mapv(|x| x as i16)),
-                },
-                DType::I32 => Self {
-                    data: ArrayData::I32(arr.clone()),
-                },
-                DType::I64 => Self {
-                    data: ArrayData::I64(arr.mapv(i64::from)),
-                },
-                DType::U8 => Self {
-                    data: ArrayData::U8(arr.mapv(|x| x as u8)),
-                },
-                DType::U16 => Self {
-                    data: ArrayData::U16(arr.mapv(|x| x as u16)),
-                },
-                DType::U32 => Self {
-                    data: ArrayData::U32(arr.mapv(|x| x as u32)),
-                },
-                DType::U64 => Self {
-                    data: ArrayData::U64(arr.mapv(|x| x as u64)),
-                },
-                DType::F32 => Self {
-                    data: ArrayData::F32(arr.mapv(|x| x as f32)),
-                },
-                DType::F64 => Self {
-                    data: ArrayData::F64(arr.mapv(f64::from)),
-                },
-                DType::Complex64 => Self {
-                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(x as f32, 0.0f32))),
-                },
-                DType::Complex128 => Self {
-                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(f64::from(x), 0.0f64))),
-                },
-                DType::Pauli => panic!("Cannot convert to Pauli type"),
-                DType::PauliString => panic!("Cannot convert to PauliString type"),
-            },
-            ArrayData::I64(arr) => match target_dtype {
-                DType::Bool => Self {
-                    data: ArrayData::Bool(arr.mapv(|x| x != 0)),
-                },
-                DType::I8 => Self {
-                    data: ArrayData::I8(arr.mapv(|x| x as i8)),
-                },
-                DType::I16 => Self {
-                    data: ArrayData::I16(arr.mapv(|x| x as i16)),
-                },
-                DType::I32 => Self {
-                    data: ArrayData::I32(arr.mapv(|x| x as i32)),
-                },
-                DType::I64 => Self {
-                    data: ArrayData::I64(arr.clone()),
-                },
-                DType::U8 => Self {
-                    data: ArrayData::U8(arr.mapv(|x| x as u8)),
-                },
-                DType::U16 => Self {
-                    data: ArrayData::U16(arr.mapv(|x| x as u16)),
-                },
-                DType::U32 => Self {
-                    data: ArrayData::U32(arr.mapv(|x| x as u32)),
-                },
-                DType::U64 => Self {
-                    data: ArrayData::U64(arr.mapv(|x| x as u64)),
-                },
-                DType::F32 => Self {
-                    data: ArrayData::F32(arr.mapv(|x| x as f32)),
-                },
-                DType::F64 => Self {
-                    data: ArrayData::F64(arr.mapv(|x| x as f64)),
-                },
-                DType::Complex64 => Self {
-                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(x as f32, 0.0f32))),
-                },
-                DType::Complex128 => Self {
-                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(x as f64, 0.0f64))),
-                },
-                DType::Pauli => panic!("Cannot convert to Pauli type"),
-                DType::PauliString => panic!("Cannot convert to PauliString type"),
-            },
-            ArrayData::U8(arr) => match target_dtype {
-                DType::Bool => Self {
-                    data: ArrayData::Bool(arr.mapv(|x| x != 0)),
-                },
-                DType::I8 => Self {
-                    data: ArrayData::I8(arr.mapv(|x| x as i8)),
-                },
-                DType::I16 => Self {
-                    data: ArrayData::I16(arr.mapv(i16::from)),
-                },
-                DType::I32 => Self {
-                    data: ArrayData::I32(arr.mapv(i32::from)),
-                },
-                DType::I64 => Self {
-                    data: ArrayData::I64(arr.mapv(i64::from)),
-                },
-                DType::U8 => Self {
-                    data: ArrayData::U8(arr.clone()),
-                },
-                DType::U16 => Self {
-                    data: ArrayData::U16(arr.mapv(u16::from)),
-                },
-                DType::U32 => Self {
-                    data: ArrayData::U32(arr.mapv(u32::from)),
-                },
-                DType::U64 => Self {
-                    data: ArrayData::U64(arr.mapv(u64::from)),
-                },
-                DType::F32 => Self {
-                    data: ArrayData::F32(arr.mapv(f32::from)),
-                },
-                DType::F64 => Self {
-                    data: ArrayData::F64(arr.mapv(f64::from)),
-                },
-                DType::Complex64 => Self {
-                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(f32::from(x), 0.0f32))),
-                },
-                DType::Complex128 => Self {
-                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(f64::from(x), 0.0f64))),
-                },
-                DType::Pauli => panic!("Cannot convert to Pauli type"),
-                DType::PauliString => panic!("Cannot convert to PauliString type"),
-            },
-            ArrayData::U16(arr) => match target_dtype {
-                DType::Bool => Self {
-                    data: ArrayData::Bool(arr.mapv(|x| x != 0)),
-                },
-                DType::I8 => Self {
-                    data: ArrayData::I8(arr.mapv(|x| x as i8)),
-                },
-                DType::I16 => Self {
-                    data: ArrayData::I16(arr.mapv(|x| x as i16)),
-                },
-                DType::I32 => Self {
-                    data: ArrayData::I32(arr.mapv(i32::from)),
-                },
-                DType::I64 => Self {
-                    data: ArrayData::I64(arr.mapv(i64::from)),
-                },
-                DType::U8 => Self {
-                    data: ArrayData::U8(arr.mapv(|x| x as u8)),
-                },
-                DType::U16 => Self {
-                    data: ArrayData::U16(arr.clone()),
-                },
-                DType::U32 => Self {
-                    data: ArrayData::U32(arr.mapv(u32::from)),
-                },
-                DType::U64 => Self {
-                    data: ArrayData::U64(arr.mapv(u64::from)),
-                },
-                DType::F32 => Self {
-                    data: ArrayData::F32(arr.mapv(f32::from)),
-                },
-                DType::F64 => Self {
-                    data: ArrayData::F64(arr.mapv(f64::from)),
-                },
-                DType::Complex64 => Self {
-                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(f32::from(x), 0.0f32))),
-                },
-                DType::Complex128 => Self {
-                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(f64::from(x), 0.0f64))),
-                },
-                DType::Pauli => panic!("Cannot convert to Pauli type"),
-                DType::PauliString => panic!("Cannot convert to PauliString type"),
-            },
-            ArrayData::U32(arr) => match target_dtype {
-                DType::Bool => Self {
-                    data: ArrayData::Bool(arr.mapv(|x| x != 0)),
-                },
-                DType::I8 => Self {
-                    data: ArrayData::I8(arr.mapv(|x| x as i8)),
-                },
-                DType::I16 => Self {
-                    data: ArrayData::I16(arr.mapv(|x| x as i16)),
-                },
-                DType::I32 => Self {
-                    data: ArrayData::I32(arr.mapv(|x| x as i32)),
-                },
-                DType::I64 => Self {
-                    data: ArrayData::I64(arr.mapv(i64::from)),
-                },
-                DType::U8 => Self {
-                    data: ArrayData::U8(arr.mapv(|x| x as u8)),
-                },
-                DType::U16 => Self {
-                    data: ArrayData::U16(arr.mapv(|x| x as u16)),
-                },
-                DType::U32 => Self {
-                    data: ArrayData::U32(arr.clone()),
-                },
-                DType::U64 => Self {
-                    data: ArrayData::U64(arr.mapv(u64::from)),
-                },
-                DType::F32 => Self {
-                    data: ArrayData::F32(arr.mapv(|x| x as f32)),
-                },
-                DType::F64 => Self {
-                    data: ArrayData::F64(arr.mapv(f64::from)),
-                },
-                DType::Complex64 => Self {
-                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(x as f32, 0.0f32))),
-                },
-                DType::Complex128 => Self {
-                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(f64::from(x), 0.0f64))),
-                },
-                DType::Pauli => panic!("Cannot convert to Pauli type"),
-                DType::PauliString => panic!("Cannot convert to PauliString type"),
-            },
-            ArrayData::U64(arr) => match target_dtype {
-                DType::Bool => Self {
-                    data: ArrayData::Bool(arr.mapv(|x| x != 0)),
-                },
-                DType::I8 => Self {
-                    data: ArrayData::I8(arr.mapv(|x| x as i8)),
-                },
-                DType::I16 => Self {
-                    data: ArrayData::I16(arr.mapv(|x| x as i16)),
-                },
-                DType::I32 => Self {
-                    data: ArrayData::I32(arr.mapv(|x| x as i32)),
-                },
-                DType::I64 => Self {
-                    data: ArrayData::I64(arr.mapv(|x| x as i64)),
-                },
-                DType::U8 => Self {
-                    data: ArrayData::U8(arr.mapv(|x| x as u8)),
-                },
-                DType::U16 => Self {
-                    data: ArrayData::U16(arr.mapv(|x| x as u16)),
-                },
-                DType::U32 => Self {
-                    data: ArrayData::U32(arr.mapv(|x| x as u32)),
-                },
-                DType::U64 => Self {
-                    data: ArrayData::U64(arr.clone()),
-                },
-                DType::F32 => Self {
-                    data: ArrayData::F32(arr.mapv(|x| x as f32)),
-                },
-                DType::F64 => Self {
-                    data: ArrayData::F64(arr.mapv(|x| x as f64)),
-                },
-                DType::Complex64 => Self {
-                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(x as f32, 0.0f32))),
-                },
-                DType::Complex128 => Self {
-                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(x as f64, 0.0f64))),
-                },
-                DType::Pauli => panic!("Cannot convert to Pauli type"),
-                DType::PauliString => panic!("Cannot convert to PauliString type"),
-            },
-            ArrayData::F32(arr) => match target_dtype {
-                DType::Bool => Self {
-                    data: ArrayData::Bool(arr.mapv(|x| x != 0.0)),
-                },
-                DType::I8 => Self {
-                    data: ArrayData::I8(arr.mapv(|x| x as i8)),
-                },
-                DType::I16 => Self {
-                    data: ArrayData::I16(arr.mapv(|x| x as i16)),
-                },
-                DType::I32 => Self {
-                    data: ArrayData::I32(arr.mapv(|x| x as i32)),
-                },
-                DType::I64 => Self {
-                    data: ArrayData::I64(arr.mapv(|x| x as i64)),
-                },
-                DType::U8 => Self {
-                    data: ArrayData::U8(arr.mapv(|x| x as u8)),
-                },
-                DType::U16 => Self {
-                    data: ArrayData::U16(arr.mapv(|x| x as u16)),
-                },
-                DType::U32 => Self {
-                    data: ArrayData::U32(arr.mapv(|x| x as u32)),
-                },
-                DType::U64 => Self {
-                    data: ArrayData::U64(arr.mapv(|x| x as u64)),
-                },
-                DType::F32 => Self {
-                    data: ArrayData::F32(arr.clone()),
-                },
-                DType::F64 => Self {
-                    data: ArrayData::F64(arr.mapv(f64::from)),
-                },
-                DType::Complex64 => Self {
-                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(x, 0.0f32))),
-                },
-                DType::Complex128 => Self {
-                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(f64::from(x), 0.0f64))),
-                },
-                DType::Pauli => panic!("Cannot convert to Pauli type"),
-                DType::PauliString => panic!("Cannot convert to PauliString type"),
-            },
-            ArrayData::F64(arr) => match target_dtype {
-                DType::Bool => Self {
-                    data: ArrayData::Bool(arr.mapv(|x| x != 0.0)),
-                },
-                DType::I8 => Self {
-                    data: ArrayData::I8(arr.mapv(|x| x as i8)),
-                },
-                DType::I16 => Self {
-                    data: ArrayData::I16(arr.mapv(|x| x as i16)),
-                },
-                DType::I32 => Self {
-                    data: ArrayData::I32(arr.mapv(|x| x as i32)),
-                },
-                DType::I64 => Self {
-                    data: ArrayData::I64(arr.mapv(|x| x as i64)),
-                },
-                DType::U8 => Self {
-                    data: ArrayData::U8(arr.mapv(|x| x as u8)),
-                },
-                DType::U16 => Self {
-                    data: ArrayData::U16(arr.mapv(|x| x as u16)),
-                },
-                DType::U32 => Self {
-                    data: ArrayData::U32(arr.mapv(|x| x as u32)),
-                },
-                DType::U64 => Self {
-                    data: ArrayData::U64(arr.mapv(|x| x as u64)),
-                },
-                DType::F32 => Self {
-                    data: ArrayData::F32(arr.mapv(|x| x as f32)),
-                },
-                DType::F64 => Self {
-                    data: ArrayData::F64(arr.clone()),
-                },
-                DType::Complex64 => Self {
-                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(x as f32, 0.0f32))),
-                },
-                DType::Complex128 => Self {
-                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(x, 0.0f64))),
-                },
-                DType::Pauli => panic!("Cannot convert to Pauli type"),
-                DType::PauliString => panic!("Cannot convert to PauliString type"),
-            },
-            ArrayData::Complex64(arr) => match target_dtype {
-                DType::Bool => Self {
-                    data: ArrayData::Bool(arr.mapv(|x| x.re != 0.0)),
-                },
-                DType::I8 => Self {
-                    data: ArrayData::I8(arr.mapv(|x| x.re as i8)),
-                },
-                DType::I16 => Self {
-                    data: ArrayData::I16(arr.mapv(|x| x.re as i16)),
-                },
-                DType::I32 => Self {
-                    data: ArrayData::I32(arr.mapv(|x| x.re as i32)),
-                },
-                DType::I64 => Self {
-                    data: ArrayData::I64(arr.mapv(|x| x.re as i64)),
-                },
-                DType::U8 => Self {
-                    data: ArrayData::U8(arr.mapv(|x| x.re as u8)),
-                },
-                DType::U16 => Self {
-                    data: ArrayData::U16(arr.mapv(|x| x.re as u16)),
-                },
-                DType::U32 => Self {
-                    data: ArrayData::U32(arr.mapv(|x| x.re as u32)),
-                },
-                DType::U64 => Self {
-                    data: ArrayData::U64(arr.mapv(|x| x.re as u64)),
-                },
-                DType::F32 => Self {
-                    data: ArrayData::F32(arr.mapv(|x| x.re)),
-                },
-                DType::F64 => Self {
-                    data: ArrayData::F64(arr.mapv(|x| f64::from(x.re))),
-                },
-                DType::Complex64 => Self {
-                    data: ArrayData::Complex64(arr.clone()),
-                },
-                DType::Complex128 => Self {
-                    data: ArrayData::Complex128(
-                        arr.mapv(|x| Complex::new(f64::from(x.re), f64::from(x.im))),
-                    ),
-                },
-                DType::Pauli => panic!("Cannot convert to Pauli type"),
-                DType::PauliString => panic!("Cannot convert to PauliString type"),
-            },
-            ArrayData::Complex128(arr) => match target_dtype {
-                DType::Bool => Self {
-                    data: ArrayData::Bool(arr.mapv(|x| x.re != 0.0)),
-                },
-                DType::I8 => Self {
-                    data: ArrayData::I8(arr.mapv(|x| x.re as i8)),
-                },
-                DType::I16 => Self {
-                    data: ArrayData::I16(arr.mapv(|x| x.re as i16)),
-                },
-                DType::I32 => Self {
-                    data: ArrayData::I32(arr.mapv(|x| x.re as i32)),
-                },
-                DType::I64 => Self {
-                    data: ArrayData::I64(arr.mapv(|x| x.re as i64)),
-                },
-                DType::U8 => Self {
-                    data: ArrayData::U8(arr.mapv(|x| x.re as u8)),
-                },
-                DType::U16 => Self {
-                    data: ArrayData::U16(arr.mapv(|x| x.re as u16)),
-                },
-                DType::U32 => Self {
-                    data: ArrayData::U32(arr.mapv(|x| x.re as u32)),
-                },
-                DType::U64 => Self {
-                    data: ArrayData::U64(arr.mapv(|x| x.re as u64)),
-                },
-                DType::F32 => Self {
-                    data: ArrayData::F32(arr.mapv(|x| x.re as f32)),
-                },
-                DType::F64 => Self {
-                    data: ArrayData::F64(arr.mapv(|x| x.re)),
-                },
-                DType::Complex64 => Self {
-                    data: ArrayData::Complex64(
-                        arr.mapv(|x| Complex::new(x.re as f32, x.im as f32)),
-                    ),
-                },
-                DType::Complex128 => Self {
-                    data: ArrayData::Complex128(arr.clone()),
-                },
-                DType::Pauli => panic!("Cannot convert to Pauli type"),
-                DType::PauliString => panic!("Cannot convert to PauliString type"),
-            },
-            ArrayData::Pauli(arr) => match target_dtype {
-                DType::Pauli => Self {
-                    data: ArrayData::Pauli(arr.clone()),
-                },
-                _ => panic!("Cannot convert Pauli array to numeric type"),
-            },
-            ArrayData::PauliString(arr) => match target_dtype {
-                DType::PauliString => Self {
-                    data: ArrayData::PauliString(arr.clone()),
-                },
-                _ => panic!("Cannot convert PauliString array to numeric type"),
-            },
-        })
+    /// Convert array to a different dtype using the shared dtype resolver.
+    #[pyo3(name = "astype")]
+    fn py_astype(&self, dtype: &Bound<'_, PyAny>) -> PyResult<Self> {
+        self.astype(resolve_dtype(dtype)?)
     }
 
     /// Implement `__bool__` with `NumPy` truth-value semantics: a size-1 array
@@ -2166,6 +1617,603 @@ impl Array {
 }
 
 impl Array {
+    /// Convert array to a different dtype
+    /// This is a pure Rust implementation that does NOT use `NumPy` internally
+    pub fn astype(&self, target_dtype: DType) -> PyResult<Self> {
+        use num_complex::Complex;
+
+        // If already the target dtype, just clone
+        if self.data.dtype() == target_dtype {
+            return Ok(Self {
+                data: self.data.clone(),
+            });
+        }
+
+        self.validate_cast(target_dtype)?;
+
+        Ok(match &self.data {
+            ArrayData::Bool(arr) => match target_dtype {
+                DType::Bool => Self {
+                    data: ArrayData::Bool(arr.clone()),
+                },
+                DType::I8 => Self {
+                    data: ArrayData::I8(arr.mapv(i8::from)),
+                },
+                DType::I16 => Self {
+                    data: ArrayData::I16(arr.mapv(i16::from)),
+                },
+                DType::I32 => Self {
+                    data: ArrayData::I32(arr.mapv(i32::from)),
+                },
+                DType::I64 => Self {
+                    data: ArrayData::I64(arr.mapv(i64::from)),
+                },
+                DType::U8 => Self {
+                    data: ArrayData::U8(arr.mapv(u8::from)),
+                },
+                DType::U16 => Self {
+                    data: ArrayData::U16(arr.mapv(u16::from)),
+                },
+                DType::U32 => Self {
+                    data: ArrayData::U32(arr.mapv(u32::from)),
+                },
+                DType::U64 => Self {
+                    data: ArrayData::U64(arr.mapv(u64::from)),
+                },
+                DType::F32 => Self {
+                    data: ArrayData::F32(arr.mapv(|x| if x { 1.0f32 } else { 0.0f32 })),
+                },
+                DType::F64 => Self {
+                    data: ArrayData::F64(arr.mapv(|x| if x { 1.0f64 } else { 0.0f64 })),
+                },
+                DType::Complex64 => Self {
+                    data: ArrayData::Complex64(
+                        arr.mapv(|x| Complex::new(if x { 1.0f32 } else { 0.0f32 }, 0.0f32)),
+                    ),
+                },
+                DType::Complex128 => Self {
+                    data: ArrayData::Complex128(
+                        arr.mapv(|x| Complex::new(if x { 1.0f64 } else { 0.0f64 }, 0.0f64)),
+                    ),
+                },
+                DType::Pauli => panic!("Cannot convert to Pauli type"),
+                DType::PauliString => panic!("Cannot convert to PauliString type"),
+            },
+            ArrayData::I8(arr) => match target_dtype {
+                DType::Bool => Self {
+                    data: ArrayData::Bool(arr.mapv(|x| x != 0)),
+                },
+                DType::I8 => Self {
+                    data: ArrayData::I8(arr.clone()),
+                },
+                DType::I16 => Self {
+                    data: ArrayData::I16(arr.mapv(i16::from)),
+                },
+                DType::I32 => Self {
+                    data: ArrayData::I32(arr.mapv(i32::from)),
+                },
+                DType::I64 => Self {
+                    data: ArrayData::I64(arr.mapv(i64::from)),
+                },
+                DType::U8 => Self {
+                    data: ArrayData::U8(arr.mapv(|x| x as u8)),
+                },
+                DType::U16 => Self {
+                    data: ArrayData::U16(arr.mapv(|x| x as u16)),
+                },
+                DType::U32 => Self {
+                    data: ArrayData::U32(arr.mapv(|x| x as u32)),
+                },
+                DType::U64 => Self {
+                    data: ArrayData::U64(arr.mapv(|x| x as u64)),
+                },
+                DType::F32 => Self {
+                    data: ArrayData::F32(arr.mapv(f32::from)),
+                },
+                DType::F64 => Self {
+                    data: ArrayData::F64(arr.mapv(f64::from)),
+                },
+                DType::Complex64 => Self {
+                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(f32::from(x), 0.0f32))),
+                },
+                DType::Complex128 => Self {
+                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(f64::from(x), 0.0f64))),
+                },
+                DType::Pauli => panic!("Cannot convert to Pauli type"),
+                DType::PauliString => panic!("Cannot convert to PauliString type"),
+            },
+            ArrayData::I16(arr) => match target_dtype {
+                DType::Bool => Self {
+                    data: ArrayData::Bool(arr.mapv(|x| x != 0)),
+                },
+                DType::I8 => Self {
+                    data: ArrayData::I8(arr.mapv(|x| x as i8)),
+                },
+                DType::I16 => Self {
+                    data: ArrayData::I16(arr.clone()),
+                },
+                DType::I32 => Self {
+                    data: ArrayData::I32(arr.mapv(i32::from)),
+                },
+                DType::I64 => Self {
+                    data: ArrayData::I64(arr.mapv(i64::from)),
+                },
+                DType::U8 => Self {
+                    data: ArrayData::U8(arr.mapv(|x| x as u8)),
+                },
+                DType::U16 => Self {
+                    data: ArrayData::U16(arr.mapv(|x| x as u16)),
+                },
+                DType::U32 => Self {
+                    data: ArrayData::U32(arr.mapv(|x| x as u32)),
+                },
+                DType::U64 => Self {
+                    data: ArrayData::U64(arr.mapv(|x| x as u64)),
+                },
+                DType::F32 => Self {
+                    data: ArrayData::F32(arr.mapv(f32::from)),
+                },
+                DType::F64 => Self {
+                    data: ArrayData::F64(arr.mapv(f64::from)),
+                },
+                DType::Complex64 => Self {
+                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(f32::from(x), 0.0f32))),
+                },
+                DType::Complex128 => Self {
+                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(f64::from(x), 0.0f64))),
+                },
+                DType::Pauli => panic!("Cannot convert to Pauli type"),
+                DType::PauliString => panic!("Cannot convert to PauliString type"),
+            },
+            ArrayData::I32(arr) => match target_dtype {
+                DType::Bool => Self {
+                    data: ArrayData::Bool(arr.mapv(|x| x != 0)),
+                },
+                DType::I8 => Self {
+                    data: ArrayData::I8(arr.mapv(|x| x as i8)),
+                },
+                DType::I16 => Self {
+                    data: ArrayData::I16(arr.mapv(|x| x as i16)),
+                },
+                DType::I32 => Self {
+                    data: ArrayData::I32(arr.clone()),
+                },
+                DType::I64 => Self {
+                    data: ArrayData::I64(arr.mapv(i64::from)),
+                },
+                DType::U8 => Self {
+                    data: ArrayData::U8(arr.mapv(|x| x as u8)),
+                },
+                DType::U16 => Self {
+                    data: ArrayData::U16(arr.mapv(|x| x as u16)),
+                },
+                DType::U32 => Self {
+                    data: ArrayData::U32(arr.mapv(|x| x as u32)),
+                },
+                DType::U64 => Self {
+                    data: ArrayData::U64(arr.mapv(|x| x as u64)),
+                },
+                DType::F32 => Self {
+                    data: ArrayData::F32(arr.mapv(|x| x as f32)),
+                },
+                DType::F64 => Self {
+                    data: ArrayData::F64(arr.mapv(f64::from)),
+                },
+                DType::Complex64 => Self {
+                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(x as f32, 0.0f32))),
+                },
+                DType::Complex128 => Self {
+                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(f64::from(x), 0.0f64))),
+                },
+                DType::Pauli => panic!("Cannot convert to Pauli type"),
+                DType::PauliString => panic!("Cannot convert to PauliString type"),
+            },
+            ArrayData::I64(arr) => match target_dtype {
+                DType::Bool => Self {
+                    data: ArrayData::Bool(arr.mapv(|x| x != 0)),
+                },
+                DType::I8 => Self {
+                    data: ArrayData::I8(arr.mapv(|x| x as i8)),
+                },
+                DType::I16 => Self {
+                    data: ArrayData::I16(arr.mapv(|x| x as i16)),
+                },
+                DType::I32 => Self {
+                    data: ArrayData::I32(arr.mapv(|x| x as i32)),
+                },
+                DType::I64 => Self {
+                    data: ArrayData::I64(arr.clone()),
+                },
+                DType::U8 => Self {
+                    data: ArrayData::U8(arr.mapv(|x| x as u8)),
+                },
+                DType::U16 => Self {
+                    data: ArrayData::U16(arr.mapv(|x| x as u16)),
+                },
+                DType::U32 => Self {
+                    data: ArrayData::U32(arr.mapv(|x| x as u32)),
+                },
+                DType::U64 => Self {
+                    data: ArrayData::U64(arr.mapv(|x| x as u64)),
+                },
+                DType::F32 => Self {
+                    data: ArrayData::F32(arr.mapv(|x| x as f32)),
+                },
+                DType::F64 => Self {
+                    data: ArrayData::F64(arr.mapv(|x| x as f64)),
+                },
+                DType::Complex64 => Self {
+                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(x as f32, 0.0f32))),
+                },
+                DType::Complex128 => Self {
+                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(x as f64, 0.0f64))),
+                },
+                DType::Pauli => panic!("Cannot convert to Pauli type"),
+                DType::PauliString => panic!("Cannot convert to PauliString type"),
+            },
+            ArrayData::U8(arr) => match target_dtype {
+                DType::Bool => Self {
+                    data: ArrayData::Bool(arr.mapv(|x| x != 0)),
+                },
+                DType::I8 => Self {
+                    data: ArrayData::I8(arr.mapv(|x| x as i8)),
+                },
+                DType::I16 => Self {
+                    data: ArrayData::I16(arr.mapv(i16::from)),
+                },
+                DType::I32 => Self {
+                    data: ArrayData::I32(arr.mapv(i32::from)),
+                },
+                DType::I64 => Self {
+                    data: ArrayData::I64(arr.mapv(i64::from)),
+                },
+                DType::U8 => Self {
+                    data: ArrayData::U8(arr.clone()),
+                },
+                DType::U16 => Self {
+                    data: ArrayData::U16(arr.mapv(u16::from)),
+                },
+                DType::U32 => Self {
+                    data: ArrayData::U32(arr.mapv(u32::from)),
+                },
+                DType::U64 => Self {
+                    data: ArrayData::U64(arr.mapv(u64::from)),
+                },
+                DType::F32 => Self {
+                    data: ArrayData::F32(arr.mapv(f32::from)),
+                },
+                DType::F64 => Self {
+                    data: ArrayData::F64(arr.mapv(f64::from)),
+                },
+                DType::Complex64 => Self {
+                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(f32::from(x), 0.0f32))),
+                },
+                DType::Complex128 => Self {
+                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(f64::from(x), 0.0f64))),
+                },
+                DType::Pauli => panic!("Cannot convert to Pauli type"),
+                DType::PauliString => panic!("Cannot convert to PauliString type"),
+            },
+            ArrayData::U16(arr) => match target_dtype {
+                DType::Bool => Self {
+                    data: ArrayData::Bool(arr.mapv(|x| x != 0)),
+                },
+                DType::I8 => Self {
+                    data: ArrayData::I8(arr.mapv(|x| x as i8)),
+                },
+                DType::I16 => Self {
+                    data: ArrayData::I16(arr.mapv(|x| x as i16)),
+                },
+                DType::I32 => Self {
+                    data: ArrayData::I32(arr.mapv(i32::from)),
+                },
+                DType::I64 => Self {
+                    data: ArrayData::I64(arr.mapv(i64::from)),
+                },
+                DType::U8 => Self {
+                    data: ArrayData::U8(arr.mapv(|x| x as u8)),
+                },
+                DType::U16 => Self {
+                    data: ArrayData::U16(arr.clone()),
+                },
+                DType::U32 => Self {
+                    data: ArrayData::U32(arr.mapv(u32::from)),
+                },
+                DType::U64 => Self {
+                    data: ArrayData::U64(arr.mapv(u64::from)),
+                },
+                DType::F32 => Self {
+                    data: ArrayData::F32(arr.mapv(f32::from)),
+                },
+                DType::F64 => Self {
+                    data: ArrayData::F64(arr.mapv(f64::from)),
+                },
+                DType::Complex64 => Self {
+                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(f32::from(x), 0.0f32))),
+                },
+                DType::Complex128 => Self {
+                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(f64::from(x), 0.0f64))),
+                },
+                DType::Pauli => panic!("Cannot convert to Pauli type"),
+                DType::PauliString => panic!("Cannot convert to PauliString type"),
+            },
+            ArrayData::U32(arr) => match target_dtype {
+                DType::Bool => Self {
+                    data: ArrayData::Bool(arr.mapv(|x| x != 0)),
+                },
+                DType::I8 => Self {
+                    data: ArrayData::I8(arr.mapv(|x| x as i8)),
+                },
+                DType::I16 => Self {
+                    data: ArrayData::I16(arr.mapv(|x| x as i16)),
+                },
+                DType::I32 => Self {
+                    data: ArrayData::I32(arr.mapv(|x| x as i32)),
+                },
+                DType::I64 => Self {
+                    data: ArrayData::I64(arr.mapv(i64::from)),
+                },
+                DType::U8 => Self {
+                    data: ArrayData::U8(arr.mapv(|x| x as u8)),
+                },
+                DType::U16 => Self {
+                    data: ArrayData::U16(arr.mapv(|x| x as u16)),
+                },
+                DType::U32 => Self {
+                    data: ArrayData::U32(arr.clone()),
+                },
+                DType::U64 => Self {
+                    data: ArrayData::U64(arr.mapv(u64::from)),
+                },
+                DType::F32 => Self {
+                    data: ArrayData::F32(arr.mapv(|x| x as f32)),
+                },
+                DType::F64 => Self {
+                    data: ArrayData::F64(arr.mapv(f64::from)),
+                },
+                DType::Complex64 => Self {
+                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(x as f32, 0.0f32))),
+                },
+                DType::Complex128 => Self {
+                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(f64::from(x), 0.0f64))),
+                },
+                DType::Pauli => panic!("Cannot convert to Pauli type"),
+                DType::PauliString => panic!("Cannot convert to PauliString type"),
+            },
+            ArrayData::U64(arr) => match target_dtype {
+                DType::Bool => Self {
+                    data: ArrayData::Bool(arr.mapv(|x| x != 0)),
+                },
+                DType::I8 => Self {
+                    data: ArrayData::I8(arr.mapv(|x| x as i8)),
+                },
+                DType::I16 => Self {
+                    data: ArrayData::I16(arr.mapv(|x| x as i16)),
+                },
+                DType::I32 => Self {
+                    data: ArrayData::I32(arr.mapv(|x| x as i32)),
+                },
+                DType::I64 => Self {
+                    data: ArrayData::I64(arr.mapv(|x| x as i64)),
+                },
+                DType::U8 => Self {
+                    data: ArrayData::U8(arr.mapv(|x| x as u8)),
+                },
+                DType::U16 => Self {
+                    data: ArrayData::U16(arr.mapv(|x| x as u16)),
+                },
+                DType::U32 => Self {
+                    data: ArrayData::U32(arr.mapv(|x| x as u32)),
+                },
+                DType::U64 => Self {
+                    data: ArrayData::U64(arr.clone()),
+                },
+                DType::F32 => Self {
+                    data: ArrayData::F32(arr.mapv(|x| x as f32)),
+                },
+                DType::F64 => Self {
+                    data: ArrayData::F64(arr.mapv(|x| x as f64)),
+                },
+                DType::Complex64 => Self {
+                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(x as f32, 0.0f32))),
+                },
+                DType::Complex128 => Self {
+                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(x as f64, 0.0f64))),
+                },
+                DType::Pauli => panic!("Cannot convert to Pauli type"),
+                DType::PauliString => panic!("Cannot convert to PauliString type"),
+            },
+            ArrayData::F32(arr) => match target_dtype {
+                DType::Bool => Self {
+                    data: ArrayData::Bool(arr.mapv(|x| x != 0.0)),
+                },
+                DType::I8 => Self {
+                    data: ArrayData::I8(arr.mapv(|x| x as i8)),
+                },
+                DType::I16 => Self {
+                    data: ArrayData::I16(arr.mapv(|x| x as i16)),
+                },
+                DType::I32 => Self {
+                    data: ArrayData::I32(arr.mapv(|x| x as i32)),
+                },
+                DType::I64 => Self {
+                    data: ArrayData::I64(arr.mapv(|x| x as i64)),
+                },
+                DType::U8 => Self {
+                    data: ArrayData::U8(arr.mapv(|x| x as u8)),
+                },
+                DType::U16 => Self {
+                    data: ArrayData::U16(arr.mapv(|x| x as u16)),
+                },
+                DType::U32 => Self {
+                    data: ArrayData::U32(arr.mapv(|x| x as u32)),
+                },
+                DType::U64 => Self {
+                    data: ArrayData::U64(arr.mapv(|x| x as u64)),
+                },
+                DType::F32 => Self {
+                    data: ArrayData::F32(arr.clone()),
+                },
+                DType::F64 => Self {
+                    data: ArrayData::F64(arr.mapv(f64::from)),
+                },
+                DType::Complex64 => Self {
+                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(x, 0.0f32))),
+                },
+                DType::Complex128 => Self {
+                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(f64::from(x), 0.0f64))),
+                },
+                DType::Pauli => panic!("Cannot convert to Pauli type"),
+                DType::PauliString => panic!("Cannot convert to PauliString type"),
+            },
+            ArrayData::F64(arr) => match target_dtype {
+                DType::Bool => Self {
+                    data: ArrayData::Bool(arr.mapv(|x| x != 0.0)),
+                },
+                DType::I8 => Self {
+                    data: ArrayData::I8(arr.mapv(|x| x as i8)),
+                },
+                DType::I16 => Self {
+                    data: ArrayData::I16(arr.mapv(|x| x as i16)),
+                },
+                DType::I32 => Self {
+                    data: ArrayData::I32(arr.mapv(|x| x as i32)),
+                },
+                DType::I64 => Self {
+                    data: ArrayData::I64(arr.mapv(|x| x as i64)),
+                },
+                DType::U8 => Self {
+                    data: ArrayData::U8(arr.mapv(|x| x as u8)),
+                },
+                DType::U16 => Self {
+                    data: ArrayData::U16(arr.mapv(|x| x as u16)),
+                },
+                DType::U32 => Self {
+                    data: ArrayData::U32(arr.mapv(|x| x as u32)),
+                },
+                DType::U64 => Self {
+                    data: ArrayData::U64(arr.mapv(|x| x as u64)),
+                },
+                DType::F32 => Self {
+                    data: ArrayData::F32(arr.mapv(|x| x as f32)),
+                },
+                DType::F64 => Self {
+                    data: ArrayData::F64(arr.clone()),
+                },
+                DType::Complex64 => Self {
+                    data: ArrayData::Complex64(arr.mapv(|x| Complex::new(x as f32, 0.0f32))),
+                },
+                DType::Complex128 => Self {
+                    data: ArrayData::Complex128(arr.mapv(|x| Complex::new(x, 0.0f64))),
+                },
+                DType::Pauli => panic!("Cannot convert to Pauli type"),
+                DType::PauliString => panic!("Cannot convert to PauliString type"),
+            },
+            ArrayData::Complex64(arr) => match target_dtype {
+                DType::Bool => Self {
+                    data: ArrayData::Bool(arr.mapv(|x| x.re != 0.0)),
+                },
+                DType::I8 => Self {
+                    data: ArrayData::I8(arr.mapv(|x| x.re as i8)),
+                },
+                DType::I16 => Self {
+                    data: ArrayData::I16(arr.mapv(|x| x.re as i16)),
+                },
+                DType::I32 => Self {
+                    data: ArrayData::I32(arr.mapv(|x| x.re as i32)),
+                },
+                DType::I64 => Self {
+                    data: ArrayData::I64(arr.mapv(|x| x.re as i64)),
+                },
+                DType::U8 => Self {
+                    data: ArrayData::U8(arr.mapv(|x| x.re as u8)),
+                },
+                DType::U16 => Self {
+                    data: ArrayData::U16(arr.mapv(|x| x.re as u16)),
+                },
+                DType::U32 => Self {
+                    data: ArrayData::U32(arr.mapv(|x| x.re as u32)),
+                },
+                DType::U64 => Self {
+                    data: ArrayData::U64(arr.mapv(|x| x.re as u64)),
+                },
+                DType::F32 => Self {
+                    data: ArrayData::F32(arr.mapv(|x| x.re)),
+                },
+                DType::F64 => Self {
+                    data: ArrayData::F64(arr.mapv(|x| f64::from(x.re))),
+                },
+                DType::Complex64 => Self {
+                    data: ArrayData::Complex64(arr.clone()),
+                },
+                DType::Complex128 => Self {
+                    data: ArrayData::Complex128(
+                        arr.mapv(|x| Complex::new(f64::from(x.re), f64::from(x.im))),
+                    ),
+                },
+                DType::Pauli => panic!("Cannot convert to Pauli type"),
+                DType::PauliString => panic!("Cannot convert to PauliString type"),
+            },
+            ArrayData::Complex128(arr) => match target_dtype {
+                DType::Bool => Self {
+                    data: ArrayData::Bool(arr.mapv(|x| x.re != 0.0)),
+                },
+                DType::I8 => Self {
+                    data: ArrayData::I8(arr.mapv(|x| x.re as i8)),
+                },
+                DType::I16 => Self {
+                    data: ArrayData::I16(arr.mapv(|x| x.re as i16)),
+                },
+                DType::I32 => Self {
+                    data: ArrayData::I32(arr.mapv(|x| x.re as i32)),
+                },
+                DType::I64 => Self {
+                    data: ArrayData::I64(arr.mapv(|x| x.re as i64)),
+                },
+                DType::U8 => Self {
+                    data: ArrayData::U8(arr.mapv(|x| x.re as u8)),
+                },
+                DType::U16 => Self {
+                    data: ArrayData::U16(arr.mapv(|x| x.re as u16)),
+                },
+                DType::U32 => Self {
+                    data: ArrayData::U32(arr.mapv(|x| x.re as u32)),
+                },
+                DType::U64 => Self {
+                    data: ArrayData::U64(arr.mapv(|x| x.re as u64)),
+                },
+                DType::F32 => Self {
+                    data: ArrayData::F32(arr.mapv(|x| x.re as f32)),
+                },
+                DType::F64 => Self {
+                    data: ArrayData::F64(arr.mapv(|x| x.re)),
+                },
+                DType::Complex64 => Self {
+                    data: ArrayData::Complex64(
+                        arr.mapv(|x| Complex::new(x.re as f32, x.im as f32)),
+                    ),
+                },
+                DType::Complex128 => Self {
+                    data: ArrayData::Complex128(arr.clone()),
+                },
+                DType::Pauli => panic!("Cannot convert to Pauli type"),
+                DType::PauliString => panic!("Cannot convert to PauliString type"),
+            },
+            ArrayData::Pauli(arr) => match target_dtype {
+                DType::Pauli => Self {
+                    data: ArrayData::Pauli(arr.clone()),
+                },
+                _ => panic!("Cannot convert Pauli array to numeric type"),
+            },
+            ArrayData::PauliString(arr) => match target_dtype {
+                DType::PauliString => Self {
+                    data: ArrayData::PauliString(arr.clone()),
+                },
+                _ => panic!("Cannot convert PauliString array to numeric type"),
+            },
+        })
+    }
+
     /// `NumPy` truth-value semantics, shared by `Array.__bool__` and the
     /// `dtypes.bool_` constructor: exactly one element yields that element's
     /// truth; empty and multi-element arrays are ambiguous and raise with
@@ -2780,7 +2828,7 @@ impl Array {
             .collect()
     }
 
-    fn reshape_to_shape(&self, shape: &[usize]) -> PyResult<Self> {
+    pub(crate) fn reshape_to_shape(&self, shape: &[usize]) -> PyResult<Self> {
         macro_rules! reshape_array {
             ($array:expr, $variant:ident) => {{
                 let reshaped = $array
@@ -2959,13 +3007,14 @@ impl Array {
     ) -> PyResult<Self> {
         use pyo3::types::PySequence;
 
+        let resolved = dtype.map(resolve_dtype).transpose()?;
+
         // First check if it's already an Array object
         if let Ok(arr) = data.extract::<PyRef<Array>>() {
+            Self::check_dimensions(0, arr.data.shape().len())?;
             // If dtype is specified and different, convert; otherwise just copy
-            if let Some(dt) = dtype {
-                let target_dtype = Self::parse_dtype(dt)?;
-                let target_dtype_obj = Self::elemtype_to_dtype(target_dtype)?;
-                return arr.astype(target_dtype_obj);
+            if let Some(dtype) = resolved {
+                return arr.astype(dtype);
             }
             return Ok(arr.copy());
         }
@@ -2973,23 +3022,38 @@ impl Array {
         // Then try an array-interface provider directly. Once an object advertises the
         // protocol, preserve any precise dtype/buffer error instead of masking it as a
         // generic non-array input error.
-        if data.hasattr("__array_interface__")? {
+        if let Some(shape) = Self::interface_shape(data)? {
+            Self::check_dimensions(0, shape.len())?;
             let array = Self::try_from_numpy(data)?;
-            if let Some(dtype) = dtype {
-                let target_dtype = Self::elemtype_to_dtype(Self::parse_dtype(dtype)?)?;
-                return array.astype(target_dtype);
+            if let Some(dtype) = resolved {
+                return array.astype(dtype);
             }
             return Ok(array);
         }
 
         // Finally try Python sequence (list/tuple) - parse using pure Rust
         if let Ok(_seq) = data.cast::<PySequence>() {
-            return Self::from_nested_sequence(data, dtype);
+            return Self::from_nested_sequence(data, resolved);
         }
 
         Err(pyo3::exceptions::PyTypeError::new_err(
             "Input must be a numpy array, Array, or Python sequence (list/tuple)",
         ))
+    }
+
+    /// Extend native ingestion with the sequence-element scalar conversion rules.
+    pub(crate) fn from_python_array_or_scalar(
+        data: &Bound<'_, PyAny>,
+        dtype: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        if data.is_instance_of::<Array>()
+            || data.cast::<PySequence>().is_ok()
+            || Self::interface_shape(data)?.is_some_and(|shape| !shape.is_empty())
+        {
+            return Self::from_python_value(data, dtype);
+        }
+        let singleton = PyList::new(data.py(), [data])?;
+        Self::from_python_value(singleton.as_any(), dtype)?.reshape_to_shape(&[])
     }
 
     /// Normalize an `array_equal` operand through the native array ingestion paths.
@@ -3009,56 +3073,6 @@ impl Array {
             return Self::from_nested_sequence(&singleton, None)?.reshape_to_shape(&[]);
         }
         Self::from_python_value(data, None)
-    }
-
-    /// Parse dtype from Python (string, `DType` object, or scalar class) to `ElemType`
-    fn parse_dtype(dtype: &Bound<'_, PyAny>) -> PyResult<ElemType> {
-        use crate::dtypes::DType;
-
-        // Try to extract as string first
-        if let Ok(s) = dtype.extract::<String>() {
-            let dtype_obj = DType::from_str(&s)?;
-            return Self::dtype_to_elemtype(dtype_obj);
-        }
-
-        // Try to extract as DType object
-        if let Ok(dtype_obj) = dtype.extract::<DType>() {
-            return Self::dtype_to_elemtype(dtype_obj);
-        }
-
-        // Try to match scalar class types (NumPy compatibility)
-        // Check if it's a Python type/class by checking for __name__ attribute
-        if let Ok(type_obj) = dtype.cast::<pyo3::types::PyType>()
-            && let Ok(name) = type_obj.name()
-        {
-            let name_str = name.to_string();
-            // Match on the scalar class names
-            let dtype_obj = match name_str.as_str() {
-                "i8" | "int8" => DType::I8,
-                "i16" | "int16" => DType::I16,
-                "i32" | "int32" => DType::I32,
-                "i64" | "int64" | "int" => DType::I64, // Python's int -> i64
-                "u8" | "uint8" => DType::U8,
-                "u16" | "uint16" => DType::U16,
-                "u32" | "uint32" => DType::U32,
-                "u64" | "uint64" => DType::U64,
-                "f32" | "float32" => DType::F32,
-                "f64" | "float64" | "float" => DType::F64, // Python's float -> f64
-                "complex64" => DType::Complex64,
-                "complex128" | "complex" => DType::Complex128, // Python's complex -> complex128
-                "bool" => DType::Bool,
-                _ => {
-                    return Err(pyo3::exceptions::PyTypeError::new_err(format!(
-                        "Unknown scalar type: {name_str}"
-                    )));
-                }
-            };
-            return Self::dtype_to_elemtype(dtype_obj);
-        }
-
-        Err(pyo3::exceptions::PyTypeError::new_err(
-            "dtype must be a string, DType object, or scalar class (e.g., i64, f64)",
-        ))
     }
 
     /// Convert `DType` to `ElemType`
@@ -3084,36 +3098,13 @@ impl Array {
         }
     }
 
-    /// Convert `ElemType` to `DType`
-    fn elemtype_to_dtype(elemtype: ElemType) -> PyResult<DType> {
-        use crate::dtypes::DType;
-
-        match elemtype {
-            ElemType::Bool => Ok(DType::Bool),
-            ElemType::I8 => Ok(DType::I8),
-            ElemType::I16 => Ok(DType::I16),
-            ElemType::I32 => Ok(DType::I32),
-            ElemType::I64 => Ok(DType::I64),
-            ElemType::U8 => Ok(DType::U8),
-            ElemType::U16 => Ok(DType::U16),
-            ElemType::U32 => Ok(DType::U32),
-            ElemType::U64 => Ok(DType::U64),
-            ElemType::F32 => Ok(DType::F32),
-            ElemType::F64 => Ok(DType::F64),
-            ElemType::Complex64 => Ok(DType::Complex64),
-            ElemType::Complex128 => Ok(DType::Complex128),
-            ElemType::Pauli => Ok(DType::Pauli),
-            ElemType::PauliString => Ok(DType::PauliString),
-        }
-    }
-
-    /// Parse nested Python sequences (lists/tuples) into Array - pure Rust implementation
+    /// Build homogeneous flat builtin lists without recursive scalar dispatch.
     fn try_from_flat_builtin_list(data: &Bound<'_, PyList>) -> PyResult<Option<Self>> {
         let len = data.len();
         let shape = IxDyn(&[len]);
         let Some(first) = data.iter().next() else {
             return Ok(Some(Self {
-                data: ArrayData::I64(ArrayD::from_shape_vec(shape, Vec::new()).map_err(
+                data: ArrayData::F64(ArrayD::from_shape_vec(shape, Vec::new()).map_err(
                     |error| {
                         pyo3::exceptions::PyRuntimeError::new_err(format!(
                             "internal error constructing empty array: {error}"
@@ -3216,10 +3207,8 @@ impl Array {
         Ok(None)
     }
 
-    fn from_nested_sequence(
-        data: &Bound<'_, PyAny>,
-        dtype: Option<&Bound<'_, PyAny>>,
-    ) -> PyResult<Self> {
+    /// Parse nested Python sequences into an array using native storage.
+    fn from_nested_sequence(data: &Bound<'_, PyAny>, dtype: Option<DType>) -> PyResult<Self> {
         if dtype.is_none()
             && let Ok(list) = data.cast::<PyList>()
             && let Some(array) = Self::try_from_flat_builtin_list(list)?
@@ -3239,7 +3228,7 @@ impl Array {
 
         // Parse dtype if provided, otherwise auto-detect
         let elem_type = if let Some(dt) = dtype {
-            Self::parse_dtype(dt)?
+            Self::dtype_to_elemtype(dt)?
         } else {
             // Use Int64 as default for auto-detection, will promote to float/complex if needed
             ElemType::I64
@@ -3247,7 +3236,10 @@ impl Array {
 
         // Flatten and collect all elements
         let mut bufs = FlatBuffers::new(elem_type);
-        Self::flatten_sequence(data, &mut bufs, dtype.is_some())?;
+        Self::flatten_sequence(data, &mut bufs, dtype.is_some(), 0, &shape)?;
+        if dtype.is_none() && !bufs.has_values() {
+            bufs.elem_type = ElemType::F64;
+        }
         let elem_type = bufs.elem_type;
 
         // Create ndarray with the inferred shape
@@ -3449,192 +3441,393 @@ impl Array {
         }
     }
 
-    /// Infer the shape of a nested sequence
-    fn infer_shape(data: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
-        use pyo3::types::{PySequence, PyString};
-
-        let mut shape = Vec::new();
-        let mut current = data.clone();
-
-        loop {
-            // Check if this is a string first - strings are sequences but should be treated as scalars
-            if current.is_instance_of::<PyString>() {
-                return Err(pyo3::exceptions::PyTypeError::new_err(
-                    "Arrays cannot contain string objects. Use Pauli objects instead of strings for Pauli symbols.",
-                ));
-            }
-
-            // Check if this is an Array object - if so, add its shape and stop
-            if let Ok(arr) = current.extract::<pyo3::PyRef<Array>>() {
-                shape.extend(arr.data.shape());
-                break;
-            }
-
-            if let Ok(seq) = current.cast::<PySequence>() {
-                let len = seq.len()?;
-                shape.push(len);
-
-                if len > 0 {
-                    current = seq.get_item(0)?;
-                } else {
-                    break;
-                }
-            } else {
-                // Reached a scalar
-                break;
-            }
+    fn check_dimensions(depth: usize, ndim: usize) -> PyResult<()> {
+        if depth > MAX_ARRAY_DIMENSIONS || ndim > MAX_ARRAY_DIMENSIONS - depth {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "array nesting exceeds the limit of {MAX_ARRAY_DIMENSIONS} dimensions; use a shallower sequence"
+            )));
         }
-
-        Ok(shape)
+        Ok(())
     }
 
-    /// Flatten a nested sequence into a 1D vector
-    fn flatten_sequence(
-        data: &Bound<'_, PyAny>,
-        bufs: &mut FlatBuffers,
-        explicit_dtype: bool,
-    ) -> PyResult<()> {
-        use pyo3::types::{PySequence, PyString};
+    fn is_builtin_leaf(data: &Bound<'_, PyAny>) -> bool {
+        data.is_exact_instance_of::<PyBool>()
+            || data.is_exact_instance_of::<PyInt>()
+            || data.is_exact_instance_of::<PyFloat>()
+            || data.is_exact_instance_of::<PyComplex>()
+    }
 
-        // Check if this is a string first - strings are sequences in Python but should be treated as scalars/objects
-        // Arrays cannot contain arbitrary Python objects like strings
-        if data.is_instance_of::<PyString>() {
+    fn read_interface<'py>(data: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        match data.getattr("__array_interface__") {
+            Ok(interface) => Ok(Some(interface.cast_into::<PyDict>()?)),
+            Err(error) if error.is_instance_of::<pyo3::exceptions::PyAttributeError>(data.py()) => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn shape_from_interface(interface: &Bound<'_, PyDict>) -> PyResult<Vec<usize>> {
+        interface
+            .get_item("shape")?
+            .ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err("Missing 'shape' in __array_interface__")
+            })?
+            .extract()
+    }
+
+    /// Read shape metadata without copying or accessing the advertised buffer.
+    pub(crate) fn interface_shape(data: &Bound<'_, PyAny>) -> PyResult<Option<Vec<usize>>> {
+        Self::read_interface(data)?
+            .as_ref()
+            .map(Self::shape_from_interface)
+            .transpose()
+    }
+
+    fn validate_ingest_shape(actual: &[usize], expected: &[usize]) -> PyResult<()> {
+        if actual != expected {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "inhomogeneous shape: expected {expected:?}, got {actual:?}; use rectangular sequences with stable shapes"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Infer and validate every dimension before flattening a nested sequence.
+    fn infer_shape(data: &Bound<'_, PyAny>) -> PyResult<Vec<usize>> {
+        Self::infer_shape_at_depth(data, 0)
+    }
+
+    fn infer_shape_at_depth(data: &Bound<'_, PyAny>, depth: usize) -> PyResult<Vec<usize>> {
+        Self::check_dimensions(depth, 0)?;
+        if Self::is_builtin_leaf(data) {
+            return Ok(Vec::new());
+        }
+        if data.is_instance_of::<pyo3::types::PyString>() {
             return Err(pyo3::exceptions::PyTypeError::new_err(
                 "Arrays cannot contain string objects. Use Pauli objects instead of strings for Pauli symbols.",
             ));
         }
-
-        // Check if this is an Array object (before checking sequence)
-        // If it is, we need to flatten its contents directly
-        if let Ok(arr) = data.extract::<pyo3::PyRef<Array>>() {
-            // It's an Array - flatten its raw data directly
-            match &arr.data {
-                ArrayData::Bool(ndarray) => {
-                    for val in ndarray {
-                        bufs.bools.push(*val);
-                    }
-                    if !explicit_dtype && bufs.elem_type != ElemType::Bool {
-                        bufs.elem_type = ElemType::Bool;
-                    }
+        if let Ok(array) = data.extract::<PyRef<Array>>() {
+            Self::check_dimensions(depth, array.data.shape().len())?;
+            return Ok(array.data.shape().to_vec());
+        }
+        if let Some(interface) = Self::read_interface(data)? {
+            let shape = Self::shape_from_interface(&interface)?;
+            Self::check_dimensions(depth, shape.len())?;
+            if !shape.is_empty() {
+                let typestr = Self::typestr_from_interface(&interface)?;
+                if Self::native_buffer_dtype(&typestr).is_some() {
+                    return Ok(shape);
                 }
-                ArrayData::I8(ndarray) => {
-                    for val in ndarray {
-                        bufs.push_signed_integer(i64::from(*val))?;
-                    }
-                }
-                ArrayData::I16(ndarray) => {
-                    for val in ndarray {
-                        bufs.push_signed_integer(i64::from(*val))?;
-                    }
-                }
-                ArrayData::I32(ndarray) => {
-                    for val in ndarray {
-                        bufs.push_signed_integer(i64::from(*val))?;
-                    }
-                }
-                ArrayData::I64(ndarray) => {
-                    for val in ndarray {
-                        bufs.push_signed_integer(*val)?;
-                    }
-                }
-                ArrayData::U8(ndarray) => {
-                    for val in ndarray {
-                        bufs.push_unsigned_integer(u64::from(*val))?;
-                    }
-                }
-                ArrayData::U16(ndarray) => {
-                    for val in ndarray {
-                        bufs.push_unsigned_integer(u64::from(*val))?;
-                    }
-                }
-                ArrayData::U32(ndarray) => {
-                    for val in ndarray {
-                        bufs.push_unsigned_integer(u64::from(*val))?;
-                    }
-                }
-                ArrayData::U64(ndarray) => {
-                    for val in ndarray {
-                        bufs.push_unsigned_integer(*val)?;
-                    }
-                }
-                ArrayData::F32(ndarray) => {
-                    for val in ndarray {
-                        bufs.f64s.push(f64::from(*val));
-                    }
-                    if !explicit_dtype {
-                        bufs.elem_type = ElemType::F64;
-                    }
-                }
-                ArrayData::F64(ndarray) => {
-                    for val in ndarray {
-                        bufs.f64s.push(*val);
-                    }
-                    if !explicit_dtype {
-                        bufs.elem_type = ElemType::F64;
-                    }
-                }
-                ArrayData::Complex64(ndarray) => {
-                    for val in ndarray {
-                        bufs.complexes.push(num_complex::Complex::new(
-                            f64::from(val.re),
-                            f64::from(val.im),
-                        ));
-                    }
-                    if !explicit_dtype {
-                        bufs.elem_type = ElemType::Complex128;
-                    }
-                }
-                ArrayData::Complex128(ndarray) => {
-                    for val in ndarray {
-                        bufs.complexes.push(*val);
-                    }
-                    if !explicit_dtype {
-                        bufs.elem_type = ElemType::Complex128;
-                    }
-                }
-                ArrayData::Pauli(ndarray) => {
-                    for val in ndarray {
-                        bufs.paulis.push(*val);
-                    }
-                    if !explicit_dtype {
-                        bufs.elem_type = ElemType::Pauli;
-                    }
-                }
-                ArrayData::PauliString(ndarray) => {
-                    for val in ndarray {
-                        bufs.paulistrings.push(val.clone());
-                    }
-                    if !explicit_dtype {
-                        bufs.elem_type = ElemType::PauliString;
-                    }
-                }
+                Self::require_buffer_sequence(data, &typestr)?;
+                return Self::infer_sequence_shape(data, depth);
             }
-        } else if let Ok(list) = data.cast::<PyList>() {
-            for item in list.iter() {
-                Self::flatten_sequence(&item, bufs, explicit_dtype)?;
-            }
-        } else if let Ok(tuple) = data.cast::<PyTuple>() {
-            for item in tuple.iter() {
-                Self::flatten_sequence(&item, bufs, explicit_dtype)?;
-            }
-        } else if let Ok(seq) = data.cast::<PySequence>() {
-            // It's a sequence - recurse
-            for i in 0..seq.len()? {
-                let item = seq.get_item(i)?;
-                Self::flatten_sequence(&item, bufs, explicit_dtype)?;
-            }
-        } else {
-            // It's a scalar - extract it based on explicit or inferred type
-            if explicit_dtype {
-                // Explicit dtype: convert value to target type
-                Self::extract_and_convert_value(data, bufs.elem_type, bufs)?;
-            } else {
-                // Auto-detect type (Priority 2, 3, and 4 will be added here)
-                Self::extract_and_infer_type(data, bufs)?;
+            if !data.is_instance_of::<pyo3::types::PyBytes>() {
+                return Ok(shape);
             }
         }
+        if data.cast::<PySequence>().is_ok() {
+            return Self::infer_sequence_shape(data, depth);
+        }
+        Self::check_dimensions(depth, 0)?;
+        Ok(Vec::new())
+    }
 
+    fn infer_sequence_shape(data: &Bound<'_, PyAny>, depth: usize) -> PyResult<Vec<usize>> {
+        Self::check_dimensions(depth, 1)?;
+        let len = data.len()?;
+        let mut shape = vec![len];
+        if len > 0 {
+            let child_shape = Self::infer_shape_at_depth(&data.get_item(0)?, depth + 1)?;
+            for index in 1..len {
+                let actual = Self::infer_shape_at_depth(&data.get_item(index)?, depth + 1)?;
+                if actual != child_shape {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "inhomogeneous shape at element {index}: expected {child_shape:?}, got {actual:?}; use rectangular sequences"
+                    )));
+                }
+            }
+            shape.extend(child_shape);
+        }
+        Ok(shape)
+    }
+
+    /// Flatten a nested sequence, validating shapes against the inference pass.
+    fn flatten_sequence(
+        data: &Bound<'_, PyAny>,
+        bufs: &mut FlatBuffers,
+        explicit_dtype: bool,
+        depth: usize,
+        expected: &[usize],
+    ) -> PyResult<()> {
+        Self::check_dimensions(depth, expected.len())?;
+        if Self::is_builtin_leaf(data) {
+            Self::validate_ingest_shape(&[], expected)?;
+            return Self::push_python_scalar(data, bufs, explicit_dtype);
+        }
+        if data.is_instance_of::<pyo3::types::PyString>() {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "Arrays cannot contain string objects. Use Pauli objects instead of strings for Pauli symbols.",
+            ));
+        }
+        if let Ok(arr) = data.extract::<PyRef<Array>>() {
+            Self::validate_ingest_shape(arr.data.shape(), expected)?;
+            return Self::flatten_native_array(&arr, bufs, explicit_dtype);
+        }
+        if let Some(interface) = Self::read_interface(data)? {
+            let shape = Self::shape_from_interface(&interface)?;
+            Self::check_dimensions(depth, shape.len())?;
+            if !shape.is_empty() {
+                let typestr = Self::typestr_from_interface(&interface)?;
+                if Self::native_buffer_dtype(&typestr).is_some() {
+                    Self::validate_ingest_shape(&shape, expected)?;
+                    let arr = Self::try_from_numpy_interface(&interface)?
+                        .ok_or_else(|| Self::unsupported_buffer_dtype(&typestr))?;
+                    Self::validate_ingest_shape(arr.data.shape(), expected)?;
+                    return Self::flatten_native_array(&arr, bufs, explicit_dtype);
+                }
+                Self::require_buffer_sequence(data, &typestr)?;
+                // Unsupported storage (e.g. float16/object) still has usable
+                // sequence elements; let their ordinary conversions decide.
+                let len = data.len()?;
+                if expected.first() != Some(&len) {
+                    return Self::validate_ingest_shape(&[len], expected);
+                }
+                for index in 0..len {
+                    Self::flatten_sequence(
+                        &data.get_item(index)?,
+                        bufs,
+                        explicit_dtype,
+                        depth + 1,
+                        &expected[1..],
+                    )?;
+                }
+                return Ok(());
+            } else if !data.is_instance_of::<pyo3::types::PyBytes>() {
+                Self::validate_ingest_shape(&[], expected)?;
+                if !explicit_dtype {
+                    let typestr: String = interface
+                        .get_item("typestr")?
+                        .ok_or_else(|| {
+                            pyo3::exceptions::PyValueError::new_err(
+                                "Missing 'typestr' in __array_interface__",
+                            )
+                        })?
+                        .extract()?;
+                    match typestr
+                        .trim_start_matches(['<', '>', '=', '|'])
+                        .chars()
+                        .next()
+                    {
+                        Some('b') => return Self::push_inferred_bool(data.is_truthy()?, bufs),
+                        Some('c') => return Self::push_inferred_complex(data.extract()?, bufs),
+                        _ => {}
+                    }
+                }
+                return Self::push_python_scalar(data, bufs, explicit_dtype);
+            }
+        }
+        if let Ok(seq) = data.cast::<PySequence>() {
+            Self::check_dimensions(depth, 1)?;
+            let len = seq.len()?;
+            if expected.first() != Some(&len) {
+                return Self::validate_ingest_shape(&[len], expected);
+            }
+            let child_shape = &expected[1..];
+            if let Ok(list) = data.cast::<PyList>() {
+                for item in list.iter() {
+                    Self::flatten_sequence(&item, bufs, explicit_dtype, depth + 1, child_shape)?;
+                }
+            } else if let Ok(tuple) = data.cast::<PyTuple>() {
+                for item in tuple.iter() {
+                    Self::flatten_sequence(&item, bufs, explicit_dtype, depth + 1, child_shape)?;
+                }
+            } else {
+                for index in 0..len {
+                    Self::flatten_sequence(
+                        &seq.get_item(index)?,
+                        bufs,
+                        explicit_dtype,
+                        depth + 1,
+                        child_shape,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+        Self::validate_ingest_shape(&[], expected)?;
+        Self::push_python_scalar(data, bufs, explicit_dtype)
+    }
+
+    fn push_python_scalar(
+        data: &Bound<'_, PyAny>,
+        bufs: &mut FlatBuffers,
+        explicit_dtype: bool,
+    ) -> PyResult<()> {
+        if explicit_dtype {
+            Self::extract_and_convert_value(data, bufs.elem_type, bufs)
+        } else {
+            Self::extract_and_infer_type(data, bufs)
+        }
+    }
+
+    fn flatten_native_array(
+        array: &Self,
+        bufs: &mut FlatBuffers,
+        explicit_dtype: bool,
+    ) -> PyResult<()> {
+        macro_rules! push_values {
+            ($values:expr, $variant:ident, $convert:expr) => {
+                for value in $values {
+                    Self::push_native_scalar(
+                        NativeScalar::$variant($convert(value)),
+                        bufs,
+                        explicit_dtype,
+                    )?;
+                }
+            };
+        }
+        match &array.data {
+            ArrayData::Bool(values) => push_values!(values, Bool, |v: &bool| *v),
+            ArrayData::I8(values) => push_values!(values, Signed, |v: &i8| i64::from(*v)),
+            ArrayData::I16(values) => push_values!(values, Signed, |v: &i16| i64::from(*v)),
+            ArrayData::I32(values) => push_values!(values, Signed, |v: &i32| i64::from(*v)),
+            ArrayData::I64(values) => push_values!(values, Signed, |v: &i64| *v),
+            ArrayData::U8(values) => push_values!(values, Unsigned, |v: &u8| u64::from(*v)),
+            ArrayData::U16(values) => push_values!(values, Unsigned, |v: &u16| u64::from(*v)),
+            ArrayData::U32(values) => push_values!(values, Unsigned, |v: &u32| u64::from(*v)),
+            ArrayData::U64(values) => push_values!(values, Unsigned, |v: &u64| *v),
+            ArrayData::F32(values) => push_values!(values, Float, |v: &f32| f64::from(*v)),
+            ArrayData::F64(values) => push_values!(values, Float, |v: &f64| *v),
+            ArrayData::Complex64(values) => {
+                push_values!(values, Complex, |v: &Complex32| Complex64::new(
+                    f64::from(v.re),
+                    f64::from(v.im)
+                ))
+            }
+            ArrayData::Complex128(values) => push_values!(values, Complex, |v: &Complex64| *v),
+            ArrayData::Pauli(values) => push_values!(values, Pauli, |v: &Pauli| *v),
+            ArrayData::PauliString(values) => {
+                push_values!(values, PauliString, |v: &PauliString| v.clone())
+            }
+        }
         Ok(())
+    }
+
+    fn push_native_scalar(
+        value: NativeScalar,
+        bufs: &mut FlatBuffers,
+        explicit_dtype: bool,
+    ) -> PyResult<()> {
+        if !explicit_dtype {
+            return match value {
+                NativeScalar::Signed(value) => Self::push_inferred_signed(value, bufs),
+                NativeScalar::Unsigned(value) => Self::push_inferred_unsigned(value, bufs),
+                NativeScalar::Float(value) => Self::push_inferred_float(value, bufs),
+                NativeScalar::Bool(value) => Self::push_inferred_bool(value, bufs),
+                NativeScalar::Complex(value) => Self::push_inferred_complex(value, bufs),
+                NativeScalar::Pauli(value) => {
+                    bufs.elem_type = ElemType::Pauli;
+                    bufs.paulis.push(value);
+                    Ok(())
+                }
+                NativeScalar::PauliString(value) => {
+                    bufs.elem_type = ElemType::PauliString;
+                    bufs.paulistrings.push(value);
+                    Ok(())
+                }
+            };
+        }
+        let invalid = || {
+            Python::attach(|py| {
+                value
+                    .to_python(py)
+                    .and_then(|value| Self::conversion_error(value.bind(py), bufs))
+                    .unwrap_or_else(|error| error)
+            })
+        };
+        match bufs.elem_type {
+            ElemType::I8
+            | ElemType::I16
+            | ElemType::I32
+            | ElemType::I64
+            | ElemType::U8
+            | ElemType::U16
+            | ElemType::U32
+            | ElemType::U64 => match value {
+                NativeScalar::Bool(value) => bufs.push_signed_integer(i64::from(value))?,
+                NativeScalar::Signed(value) => bufs.push_signed_integer(value)?,
+                NativeScalar::Unsigned(value) => bufs.push_unsigned_integer(value)?,
+                _ => return Err(invalid()),
+            },
+            ElemType::Bool => bufs
+                .bools
+                .push(value.real_value().ok_or_else(invalid)? != 0.0),
+            ElemType::F32 | ElemType::F64 => {
+                bufs.f64s.push(value.real_value().ok_or_else(invalid)?);
+            }
+            ElemType::Complex64 | ElemType::Complex128 => {
+                let converted = if let NativeScalar::Complex(value) = value {
+                    value
+                } else {
+                    Complex64::new(value.real_value().ok_or_else(invalid)?, 0.0)
+                };
+                bufs.complexes.push(converted);
+            }
+            ElemType::Pauli => {
+                if let NativeScalar::Pauli(value) = value {
+                    bufs.paulis.push(value);
+                } else {
+                    return Err(invalid());
+                }
+            }
+            ElemType::PauliString => {
+                if let NativeScalar::PauliString(value) = value {
+                    bufs.paulistrings.push(value);
+                } else {
+                    return Err(invalid());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn conversion_error(data: &Bound<'_, PyAny>, bufs: &FlatBuffers) -> PyResult<PyErr> {
+        let value = data.repr()?;
+        let kind = data.get_type().name()?;
+        let target = bufs.target_name();
+        let message = if matches!(
+            bufs.elem_type,
+            ElemType::I8
+                | ElemType::I16
+                | ElemType::I32
+                | ElemType::I64
+                | ElemType::U8
+                | ElemType::U16
+                | ElemType::U32
+                | ElemType::U64
+        ) {
+            let article = if target.starts_with('i') { "an" } else { "a" };
+            format!(
+                "value {value} is a {kind}; {article} {target} array requires an integer -- cast explicitly"
+            )
+        } else {
+            format!(
+                "value {value} of type {kind} cannot be converted to {target}; cast explicitly before constructing the array"
+            )
+        };
+        Ok(pyo3::exceptions::PyTypeError::new_err(message))
+    }
+
+    fn extract_real_for_dtype(data: &Bound<'_, PyAny>, bufs: &FlatBuffers) -> PyResult<f64> {
+        data.extract::<f64>().map_err(|error| {
+            if error.is_instance_of::<pyo3::exceptions::PyTypeError>(data.py()) {
+                Self::conversion_error(data, bufs).unwrap_or_else(|error| error)
+            } else {
+                error
+            }
+        })
     }
 
     /// Extract value and convert to explicit dtype
@@ -3659,17 +3852,7 @@ impl Array {
                 Err(error)
                     if error.is_instance_of::<pyo3::exceptions::PyAttributeError>(data.py()) =>
                 {
-                    let value = data.repr()?.to_string_lossy().into_owned();
-                    let type_name = data.get_type().name()?.to_string();
-                    let target_name = bufs.target_name();
-                    let article = if target_name.starts_with('i') {
-                        "an"
-                    } else {
-                        "a"
-                    };
-                    return Err(pyo3::exceptions::PyTypeError::new_err(format!(
-                        "value {value} is a {type_name}; {article} {target_name} array requires an integer -- cast explicitly"
-                    )));
+                    return Err(Self::conversion_error(data, bufs)?);
                 }
                 Err(error) => return Err(error),
             })
@@ -3685,7 +3868,7 @@ impl Array {
                 } else if let Ok(val) = data.extract::<i64>() {
                     bufs.bools.push(val != 0);
                 } else {
-                    let val = data.extract::<f64>()?;
+                    let val = Self::extract_real_for_dtype(data, bufs)?;
                     bufs.bools.push(val != 0.0);
                 }
             }
@@ -3726,7 +3909,7 @@ impl Array {
                 }
             }
             ElemType::F32 | ElemType::F64 => {
-                let val = data.extract::<f64>()?;
+                let val = Self::extract_real_for_dtype(data, bufs)?;
                 bufs.f64s.push(val);
             }
             ElemType::Complex64 | ElemType::Complex128 => {
@@ -3734,15 +3917,21 @@ impl Array {
                 if let Ok(val) = data.extract::<num_complex::Complex<f64>>() {
                     bufs.complexes.push(val);
                 } else {
-                    let val = data.extract::<f64>()?;
+                    let val = Self::extract_real_for_dtype(data, bufs)?;
                     bufs.complexes.push(num_complex::Complex::new(val, 0.0));
                 }
             }
             ElemType::Pauli => {
+                if !data.is_instance_of::<Pauli>() {
+                    return Err(Self::conversion_error(data, bufs)?);
+                }
                 let val = data.extract::<Pauli>()?;
                 bufs.paulis.push(val);
             }
             ElemType::PauliString => {
+                if !data.is_instance_of::<PauliString>() {
+                    return Err(Self::conversion_error(data, bufs)?);
+                }
                 let val = data.extract::<PauliString>()?;
                 bufs.paulistrings.push(val);
             }
@@ -3752,65 +3941,69 @@ impl Array {
 
     fn push_inferred_integer(indexed: &Bound<'_, PyAny>, bufs: &mut FlatBuffers) -> PyResult<bool> {
         if let Ok(value) = indexed.extract::<i64>() {
-            match bufs.elem_type {
-                ElemType::Complex128 | ElemType::Complex64 => bufs
-                    .complexes
-                    .push(num_complex::Complex::new(value as f64, 0.0)),
-                ElemType::F64 | ElemType::F32 => bufs.f64s.push(value as f64),
-                ElemType::Bool => {
-                    bufs.promote_bools_to_i64();
-                    bufs.i64s.push(value);
-                }
-                ElemType::U64 => bufs.u64s.push(u64::try_from(value).map_err(|_| {
-                    pyo3::exceptions::PyOverflowError::new_err(format!(
-                        "value {value} is out of range for uint64"
-                    ))
-                })?),
-                _ => {
-                    bufs.elem_type = ElemType::I64;
-                    bufs.i64s.push(value);
-                }
-            }
-            return Ok(true);
+            Self::push_inferred_signed(value, bufs)?;
+        } else if let Ok(value) = indexed.extract::<u64>() {
+            Self::push_inferred_unsigned(value, bufs)?;
+        } else {
+            return Ok(false);
         }
+        Ok(true)
+    }
 
-        if let Ok(value) = indexed.extract::<u64>() {
-            match bufs.elem_type {
-                ElemType::Complex128 | ElemType::Complex64 => bufs
-                    .complexes
-                    .push(num_complex::Complex::new(value as f64, 0.0)),
-                ElemType::F64 | ElemType::F32 => bufs.f64s.push(value as f64),
-                ElemType::Bool => {
-                    bufs.promote_bools_to_i64();
-                    for signed in bufs.i64s.drain(..) {
-                        bufs.u64s
-                            .push(u64::try_from(signed).expect("bools become 0 or 1"));
-                    }
-                    bufs.elem_type = ElemType::U64;
-                    bufs.u64s.push(value);
-                }
-                ElemType::I64 | ElemType::U64 => {
-                    for signed in bufs.i64s.drain(..) {
-                        bufs.u64s.push(u64::try_from(signed).map_err(|_| {
-                            pyo3::exceptions::PyOverflowError::new_err(format!(
-                                "value {signed} cannot be combined with uint64 values"
-                            ))
-                        })?);
-                    }
-                    bufs.elem_type = ElemType::U64;
-                    bufs.u64s.push(value);
-                }
-                _ => bufs.u64s.push(value),
+    fn push_inferred_signed(value: i64, bufs: &mut FlatBuffers) -> PyResult<()> {
+        match bufs.elem_type {
+            ElemType::Complex128 | ElemType::Complex64 => {
+                bufs.complexes.push(Complex64::new(value as f64, 0.0));
             }
-            return Ok(true);
+            ElemType::F64 | ElemType::F32 => bufs.f64s.push(value as f64),
+            ElemType::Bool => {
+                bufs.promote_bools_to_i64();
+                bufs.i64s.push(value);
+            }
+            ElemType::U64 if value < 0 => return Self::push_inferred_float(value as f64, bufs),
+            ElemType::U64 => bufs.u64s.push(value as u64),
+            _ => {
+                bufs.elem_type = ElemType::I64;
+                bufs.i64s.push(value);
+            }
         }
+        Ok(())
+    }
 
-        Ok(false)
+    fn push_inferred_unsigned(value: u64, bufs: &mut FlatBuffers) -> PyResult<()> {
+        if let Ok(signed) = i64::try_from(value) {
+            return Self::push_inferred_signed(signed, bufs);
+        }
+        match bufs.elem_type {
+            ElemType::Complex128 | ElemType::Complex64 => {
+                bufs.complexes.push(Complex64::new(value as f64, 0.0));
+            }
+            ElemType::F64 | ElemType::F32 => bufs.f64s.push(value as f64),
+            ElemType::Bool | ElemType::I64 | ElemType::U64 => {
+                if bufs.elem_type == ElemType::Bool {
+                    bufs.promote_bools_to_i64();
+                }
+                if bufs.i64s.iter().any(|&signed| signed < 0) {
+                    return Self::push_inferred_float(value as f64, bufs);
+                }
+                bufs.u64s
+                    .extend(bufs.i64s.drain(..).map(|signed| signed as u64));
+                bufs.elem_type = ElemType::U64;
+                bufs.u64s.push(value);
+            }
+            _ => bufs.u64s.push(value),
+        }
+        Ok(())
     }
 
     fn push_inferred_float(value: f64, bufs: &mut FlatBuffers) -> PyResult<()> {
         if matches!(bufs.elem_type, ElemType::I64) {
             Self::promote_type_to_float(&mut bufs.elem_type, &mut bufs.f64s, &mut bufs.i64s)?;
+        }
+        if bufs.elem_type == ElemType::U64 {
+            bufs.f64s
+                .extend(bufs.u64s.drain(..).map(|value| value as f64));
+            bufs.elem_type = ElemType::F64;
         }
         if bufs.elem_type == ElemType::Bool {
             bufs.promote_bools_to_f64();
@@ -3824,8 +4017,73 @@ impl Array {
         Ok(())
     }
 
+    fn push_inferred_bool(val: bool, bufs: &mut FlatBuffers) -> PyResult<()> {
+        match bufs.elem_type {
+            ElemType::Bool => bufs.bools.push(val),
+            ElemType::I64 if !bufs.has_values() => {
+                bufs.elem_type = ElemType::Bool;
+                bufs.bools.push(val);
+            }
+            ElemType::I64 => bufs.i64s.push(i64::from(val)),
+            ElemType::U64 => bufs.u64s.push(u64::from(val)),
+            ElemType::F64 => bufs.f64s.push(f64::from(u8::from(val))),
+            ElemType::Complex128 => bufs
+                .complexes
+                .push(num_complex::Complex::new(f64::from(u8::from(val)), 0.0)),
+            _ => {
+                return Err(pyo3::exceptions::PyTypeError::new_err(
+                    "cannot mix booleans with non-numeric elements in an array literal",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn push_inferred_complex(val: Complex64, bufs: &mut FlatBuffers) -> PyResult<()> {
+        if bufs.elem_type == ElemType::U64 {
+            bufs.complexes.extend(
+                bufs.u64s
+                    .drain(..)
+                    .map(|value| num_complex::Complex::new(value as f64, 0.0)),
+            );
+            bufs.elem_type = ElemType::Complex128;
+        }
+        // Found complex - promote if needed
+        if matches!(
+            bufs.elem_type,
+            ElemType::F64 | ElemType::I64 | ElemType::Bool
+        ) {
+            Self::promote_type_to_complex(
+                &mut bufs.elem_type,
+                &mut bufs.complexes,
+                &mut bufs.f64s,
+                &mut bufs.i64s,
+                &mut bufs.bools,
+            )?;
+        }
+        bufs.elem_type = ElemType::Complex128;
+        bufs.complexes.push(val);
+        Ok(())
+    }
+
     /// Extract value and infer type automatically
     fn extract_and_infer_type(data: &Bound<'_, PyAny>, bufs: &mut FlatBuffers) -> PyResult<()> {
+        // Exact builtin leaves avoid protocol probes and extension-type checks.
+        if data.is_exact_instance_of::<PyFloat>() {
+            return Self::push_inferred_float(data.cast::<PyFloat>()?.value(), bufs);
+        }
+        if data.is_exact_instance_of::<PyInt>() {
+            if Self::push_inferred_integer(data, bufs)? {
+                return Ok(());
+            }
+            return Self::push_inferred_float(data.extract()?, bufs);
+        }
+        if data.is_exact_instance_of::<PyBool>() {
+            return Self::push_inferred_bool(data.extract()?, bufs);
+        }
+        if data.is_exact_instance_of::<PyComplex>() {
+            return Self::push_inferred_complex(data.extract()?, bufs);
+        }
         // Priority order: PauliString > Pauli > Bool > Int > Complex > Float
         if data.is_instance_of::<PauliString>() {
             bufs.elem_type = ElemType::PauliString;
@@ -3836,50 +4094,9 @@ impl Array {
             let pauli = data.extract::<Pauli>()?;
             bufs.paulis.push(pauli);
         } else if data.is_instance_of::<PyBool>() {
-            // Bool is the bottom of the promotion lattice (matching NumPy):
-            // it claims the dtype only while nothing has been accumulated;
-            // otherwise it is absorbed into the already-promoted type as 0/1
-            // (issue #539).
-            let val = data.extract::<bool>()?;
-            match bufs.elem_type {
-                ElemType::Bool => bufs.bools.push(val),
-                ElemType::I64 if !bufs.has_values() => {
-                    bufs.elem_type = ElemType::Bool;
-                    bufs.bools.push(val);
-                }
-                ElemType::I64 => bufs.i64s.push(i64::from(val)),
-                ElemType::U64 => bufs.u64s.push(u64::from(val)),
-                ElemType::F64 => bufs.f64s.push(f64::from(u8::from(val))),
-                ElemType::Complex128 => bufs
-                    .complexes
-                    .push(num_complex::Complex::new(f64::from(u8::from(val)), 0.0)),
-                _ => {
-                    return Err(pyo3::exceptions::PyTypeError::new_err(
-                        "cannot mix booleans with non-numeric elements in an array literal",
-                    ));
-                }
-            }
+            Self::push_inferred_bool(data.extract()?, bufs)?;
         } else if data.is_instance_of::<pyo3::types::PyComplex>() {
-            // Found complex - promote if needed
-            if matches!(
-                bufs.elem_type,
-                ElemType::F64 | ElemType::I64 | ElemType::Bool
-            ) {
-                Self::promote_type_to_complex(
-                    &mut bufs.elem_type,
-                    &mut bufs.complexes,
-                    &mut bufs.f64s,
-                    &mut bufs.i64s,
-                    &mut bufs.bools,
-                )?;
-            }
-            bufs.elem_type = ElemType::Complex128;
-            let val = data.extract::<num_complex::Complex<f64>>()?;
-            bufs.complexes.push(val);
-        } else if data.is_exact_instance_of::<PyInt>() {
-            if !Self::push_inferred_integer(data, bufs)? {
-                return Self::push_inferred_float(data.extract::<f64>()?, bufs);
-            }
+            Self::push_inferred_complex(data.extract()?, bufs)?;
         } else if let Ok(value) = data.cast::<PyFloat>() {
             Self::push_inferred_float(value.value(), bufs)?;
         } else {
@@ -3894,6 +4111,10 @@ impl Array {
             // Try as float
             if let Ok(value) = data.extract::<f64>() {
                 return Self::push_inferred_float(value, bufs);
+            }
+
+            if data.hasattr("__complex__")? {
+                return Self::push_inferred_complex(data.extract()?, bufs);
             }
 
             // If we got here, extraction failed
@@ -3976,97 +4197,104 @@ impl Array {
         typestr.extract()
     }
 
-    /// Try to create Array from `NumPy` array
-    fn try_from_numpy(array: &Bound<'_, PyAny>) -> PyResult<Self> {
-        use crate::array_buffer;
+    fn typestr_from_interface(interface: &Bound<'_, PyDict>) -> PyResult<String> {
+        interface
+            .get_item("typestr")?
+            .ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err("Missing 'typestr' in __array_interface__")
+            })?
+            .extract()
+    }
 
-        let typestr = Self::array_interface_typestr(array)?;
-
-        // Try to extract based on dtype
-        // Support little-endian (<), big-endian (>), and native (=) byte orders
-        match typestr.as_str() {
-            "<f8" | ">f8" | "=f8" => {
-                let ndarray = array_buffer::extract_f64_array(array)?;
-                Ok(Self {
-                    data: ArrayData::F64(ndarray),
-                })
-            }
-            "<i8" | ">i8" | "=i8" => {
-                let ndarray = array_buffer::extract_i64_array(array)?;
-                Ok(Self {
-                    data: ArrayData::I64(ndarray),
-                })
-            }
-            "<c16" | ">c16" | "=c16" => {
-                let ndarray = array_buffer::extract_complex64_array(array)?;
-                Ok(Self {
-                    data: ArrayData::Complex128(ndarray),
-                })
-            }
-            "<f4" | ">f4" | "=f4" => {
-                let ndarray = array_buffer::extract_f32_array(array)?;
-                Ok(Self {
-                    data: ArrayData::F32(ndarray),
-                })
-            }
-            "<i4" | ">i4" | "=i4" => {
-                let ndarray = array_buffer::extract_i32_array(array)?;
-                Ok(Self {
-                    data: ArrayData::I32(ndarray),
-                })
-            }
-            "<i2" | ">i2" | "=i2" => {
-                let ndarray = array_buffer::extract_i16_array(array)?;
-                Ok(Self {
-                    data: ArrayData::I16(ndarray),
-                })
-            }
-            "|i1" | "i1" | "=i1" | "<i1" | ">i1" => {
-                let ndarray = array_buffer::extract_i8_array(array)?;
-                Ok(Self {
-                    data: ArrayData::I8(ndarray),
-                })
-            }
-            "|u1" | "u1" | "=u1" | "<u1" | ">u1" => {
-                let ndarray = array_buffer::extract_u8_array(array)?;
-                Ok(Self {
-                    data: ArrayData::U8(ndarray),
-                })
-            }
-            "<u2" | ">u2" | "=u2" => {
-                let ndarray = array_buffer::extract_u16_array(array)?;
-                Ok(Self {
-                    data: ArrayData::U16(ndarray),
-                })
-            }
-            "<u4" | ">u4" | "=u4" => {
-                let ndarray = array_buffer::extract_u32_array(array)?;
-                Ok(Self {
-                    data: ArrayData::U32(ndarray),
-                })
-            }
-            "<u8" | ">u8" | "=u8" => {
-                let ndarray = array_buffer::extract_u64_array(array)?;
-                Ok(Self {
-                    data: ArrayData::U64(ndarray),
-                })
-            }
-            "<c8" | ">c8" | "=c8" => {
-                let ndarray = array_buffer::extract_complex32_array(array)?;
-                Ok(Self {
-                    data: ArrayData::Complex64(ndarray),
-                })
-            }
-            "|b1" | "=b1" | "?1" => {
-                let ndarray = array_buffer::extract_bool_array(array)?;
-                Ok(Self {
-                    data: ArrayData::Bool(ndarray),
-                })
-            }
-            _ => Err(pyo3::exceptions::PyTypeError::new_err(format!(
-                "Unsupported dtype: {typestr}. Supported typestring kinds: 'b', 'i', 'u', 'f', 'c'"
-            ))),
+    fn native_buffer_dtype(typestr: &str) -> Option<DType> {
+        match typestr {
+            "<f8" | ">f8" | "=f8" => Some(DType::F64),
+            "<i8" | ">i8" | "=i8" => Some(DType::I64),
+            "<c16" | ">c16" | "=c16" => Some(DType::Complex128),
+            "<f4" | ">f4" | "=f4" => Some(DType::F32),
+            "<i4" | ">i4" | "=i4" => Some(DType::I32),
+            "<i2" | ">i2" | "=i2" => Some(DType::I16),
+            "|i1" | "i1" | "=i1" | "<i1" | ">i1" => Some(DType::I8),
+            "|u1" | "u1" | "=u1" | "<u1" | ">u1" => Some(DType::U8),
+            "<u2" | ">u2" | "=u2" => Some(DType::U16),
+            "<u4" | ">u4" | "=u4" => Some(DType::U32),
+            "<u8" | ">u8" | "=u8" => Some(DType::U64),
+            "<c8" | ">c8" | "=c8" => Some(DType::Complex64),
+            "|b1" | "=b1" | "?1" => Some(DType::Bool),
+            _ => None,
         }
+    }
+
+    fn unsupported_buffer_dtype(typestr: &str) -> PyErr {
+        pyo3::exceptions::PyTypeError::new_err(format!(
+            "Unsupported dtype: {typestr}. Supported typestring kinds: 'b', 'i', 'u', 'f', 'c'"
+        ))
+    }
+
+    fn require_buffer_sequence(data: &Bound<'_, PyAny>, typestr: &str) -> PyResult<()> {
+        let ty = data.get_type();
+        if !ty.hasattr("__len__")? || !ty.hasattr("__getitem__")? {
+            return Err(Self::unsupported_buffer_dtype(typestr));
+        }
+        Ok(())
+    }
+
+    /// Try to create Array from a NumPy-compatible buffer.
+    fn try_from_numpy(array: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let interface = Self::read_interface(array)?.ok_or_else(|| {
+            pyo3::exceptions::PyTypeError::new_err("Input does not expose __array_interface__")
+        })?;
+        let typestr = Self::typestr_from_interface(&interface)?;
+        Self::try_from_numpy_interface(&interface)?
+            .ok_or_else(|| Self::unsupported_buffer_dtype(&typestr))
+    }
+
+    fn try_from_numpy_interface(interface: &Bound<'_, PyDict>) -> PyResult<Option<Self>> {
+        use crate::array_buffer;
+        let typestr = Self::typestr_from_interface(interface)?;
+        let data = match Self::native_buffer_dtype(&typestr) {
+            Some(DType::F64) => {
+                ArrayData::F64(array_buffer::extract_f64_array_from_interface(interface)?)
+            }
+            Some(DType::I64) => {
+                ArrayData::I64(array_buffer::extract_i64_array_from_interface(interface)?)
+            }
+            Some(DType::Complex128) => ArrayData::Complex128(
+                array_buffer::extract_complex64_array_from_interface(interface)?,
+            ),
+            Some(DType::F32) => {
+                ArrayData::F32(array_buffer::extract_f32_array_from_interface(interface)?)
+            }
+            Some(DType::I32) => {
+                ArrayData::I32(array_buffer::extract_i32_array_from_interface(interface)?)
+            }
+            Some(DType::I16) => {
+                ArrayData::I16(array_buffer::extract_i16_array_from_interface(interface)?)
+            }
+            Some(DType::I8) => {
+                ArrayData::I8(array_buffer::extract_i8_array_from_interface(interface)?)
+            }
+            Some(DType::U8) => {
+                ArrayData::U8(array_buffer::extract_u8_array_from_interface(interface)?)
+            }
+            Some(DType::U16) => {
+                ArrayData::U16(array_buffer::extract_u16_array_from_interface(interface)?)
+            }
+            Some(DType::U32) => {
+                ArrayData::U32(array_buffer::extract_u32_array_from_interface(interface)?)
+            }
+            Some(DType::U64) => {
+                ArrayData::U64(array_buffer::extract_u64_array_from_interface(interface)?)
+            }
+            Some(DType::Complex64) => ArrayData::Complex64(
+                array_buffer::extract_complex32_array_from_interface(interface)?,
+            ),
+            Some(DType::Bool) => {
+                ArrayData::Bool(array_buffer::extract_bool_array_from_interface(interface)?)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(Self { data }))
     }
 
     /// Create a new `Array` from a typed ndarray
@@ -7002,7 +7230,7 @@ impl Array {
             let converted = if matches!(self.data, ArrayData::Pauli(_) | ArrayData::PauliString(_))
             {
                 let sequence = value.call_method0("tolist")?;
-                Self::from_nested_sequence(sequence.as_any(), Some(dtype.bind(py).as_any()))?
+                Self::from_nested_sequence(sequence.as_any(), Some(self.data.dtype()))?
             } else {
                 Self::from_python_value(value, Some(dtype.bind(py).as_any()))?
             };
@@ -7012,9 +7240,9 @@ impl Array {
         let is_scalar = value.cast::<PySequence>().is_err();
         let converted = if is_scalar {
             let singleton = PyTuple::new(py, [value])?;
-            Self::from_nested_sequence(singleton.as_any(), Some(dtype.bind(py).as_any()))?
+            Self::from_nested_sequence(singleton.as_any(), Some(self.data.dtype()))?
         } else {
-            Self::from_nested_sequence(value, Some(dtype.bind(py).as_any()))?
+            Self::from_nested_sequence(value, Some(self.data.dtype()))?
         };
         Ok((converted, is_scalar))
     }

@@ -510,7 +510,7 @@ fn pecos_rslib(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("u64", dtypes.getattr("u64")?.getattr("type")?)?;
     m.add("f32", dtypes.getattr("f32")?.getattr("type")?)?;
     m.add("f64", dtypes.getattr("f64")?.getattr("type")?)?;
-    m.add("complex64", dtypes.getattr("complex64")?.getattr("type")?)?;
+    m.add("complex64", dtypes.getattr("complex64")?)?;
     m.add("complex128", dtypes.getattr("complex128")?.getattr("type")?)?;
     m.add("angle64", m.py().get_type::<dtypes::ScalarAngle64>())?;
 

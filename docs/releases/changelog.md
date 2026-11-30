@@ -12,6 +12,26 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   coherent bit/phase repetition generator. Includes a Guppy/Selene state-vector
   example; conventional DEM construction and decoder APIs are unchanged.
 
+- **Breaking:** Every `pecos_rslib` dtype argument (`array`, `asarray`,
+  `num.array`, `Array`, `zeros`, `ones`, `arange`, `astype`, `issubdtype`, and
+  `DType` comparison) now resolves dtypes the same way. Short strings use PECOS
+  names: `"u8"` is uint8 and `"i8"` is int8 everywhere (`asarray(..., dtype="u8")`
+  used to give uint64). NumPy byte-width typestrings such as `"i4"` or `"<i8"`
+  raise `ValueError` naming the long spelling to use. `pc.zeros`, `pc.ones`,
+  `pc.arange` and `Array.astype` now accept PECOS scalar types (`pc.u8`) and
+  NumPy dtypes, as their stubs promised. `pc.complex64` is now a `DType`, like
+  `pc.bool_`; before, it was silently the complex128 scalar class, so
+  `isinstance(x, pc.complex64)` now raises.
+
+- **Changed:** `asarray`, `num.array`, `sum`, `power` and `where_array` convert
+  lists natively instead of calling NumPy. Nested sequences deeper than 64
+  dimensions, including self-referential lists, raise `ValueError` instead of
+  crashing the interpreter. `power` and `where_array` raise `TypeError` for
+  complex input instead of dropping the imaginary part. `num.array` and `asarray`
+  accept any scalar a list element may be (including PECOS and NumPy scalars) and
+  return a 0-d array. Integer `sum` raises `OverflowError` when the total does
+  not fit, instead of panicking, and the empty float sum is `0.0`.
+
 - **Breaking:** `NoiseConfig` gains the public `measurement_noise_kind` field;
   downstream complete struct literals must supply it (use `StateFlip` to preserve
   previous behavior). `DirectSourceFamily` gains `MeasurementRecordFlip`;

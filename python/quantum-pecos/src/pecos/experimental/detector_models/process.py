@@ -12,6 +12,7 @@ small-system reference with explicit dimension and Kraus-path limits.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from math import prod
 from pathlib import Path
@@ -39,8 +40,6 @@ from pecos.experimental.detector_models._numeric import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     import pecos as pc
 
 SCHEMA_VERSION = 2
@@ -62,8 +61,7 @@ def _save(path: str | Path, manifest: dict[str, object], arrays: dict[str, objec
 def _load(path: str | Path, kind: str) -> dict[str, object]:
     manifest = json.loads(Path(path).read_text(encoding="utf-8"))
     if not isinstance(manifest, dict):
-        message = f"{path}: expected a JSON object at the top level"
-        raise TypeError(message)
+        fail(f"{path}: expected a JSON object at the top level")
     if manifest.get("schema_version") != SCHEMA_VERSION or manifest.get("kind") != kind:
         fail("unsupported experimental detector-model schema")
     claimed = manifest.pop("payload_sha256", None)
@@ -223,6 +221,7 @@ class DetectorProcess:
             ids.add(factor.id)
             if (
                 not factor.targets
+                or any(not isinstance(name, str) for name in factor.targets)
                 or len(set(factor.targets)) != len(factor.targets)
                 or any(name not in lookup for name in factor.targets)
             ):
@@ -235,6 +234,7 @@ class DetectorProcess:
                 if (
                     not isinstance(factor.record_id, str)
                     or not factor.record_id
+                    or not isinstance(factor.outcomes, Mapping)
                     or (factor.record_id in records or not factor.outcomes)
                 ):
                     fail("instruments require distinct record IDs and complete outcomes")
@@ -257,6 +257,8 @@ class DetectorProcess:
                 type(detector.expected_parity) is not int or detector.expected_parity not in (0, 1)
             ):
                 fail("ideal reference parity must be 0, 1, or explicitly unspecified")
+            if not isinstance(detector.bit_values, Mapping):
+                fail(f"detector {detector.id} outcome interpretations must be a mapping")
             if any(
                 value is not None and (type(value) is not int or value not in (0, 1))
                 for value in detector.bit_values.values()
@@ -266,7 +268,7 @@ class DetectorProcess:
             if bad:
                 fail(f"detector {detector.id} outcome labels must be strings; got {bad[0]!r}")
             for name in detector.records:
-                if name not in records:
+                if not isinstance(name, str) or name not in records:
                     fail("detector refers to an undefined observed record")
                 if any(label not in detector.bit_values for label in records[name]):
                     fail("detector must interpret every possible referenced outcome")
@@ -450,8 +452,7 @@ class DetectorInstrument:
         )
         self.metadata = {} if metadata is None else json_metadata(metadata)
         for key in self.branches:
-            if not isinstance(key, tuple) or any(value is not None and type(value) not in (int, str) for value in key):
-                fail("branch keys must be tuples of detector values/record labels")
+            _check_branch_key(key)
         lengths = sorted({len(key) for key in self.branches})
         if len(lengths) != 1:
             fail(
@@ -496,6 +497,7 @@ class DetectorInstrument:
             for item in _field(manifest, "branches", list):
                 row = _row(item, "branches")
                 key = tuple(_field(row, "key", list))
+                _check_branch_key(key)
                 if key in branches:
                     fail("duplicate serialized branch keys")
                 branches[key] = KrausMap(_array_ref(arrays, row["array"]))
@@ -506,6 +508,11 @@ class DetectorInstrument:
         if (result.input_dimension, result.output_dimension) != dimensions:
             fail("serialized instrument dimensions disagree")
         return result
+
+
+def _check_branch_key(key: object) -> None:
+    if not isinstance(key, tuple) or any(value is not None and type(value) not in (int, str) for value in key):
+        fail("branch keys must be tuples of detector values/record labels")
 
 
 def _system_rows(systems: tuple[SystemSpec, ...]) -> list[dict[str, object]]:

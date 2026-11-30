@@ -22,6 +22,7 @@ coherence across rounds. Bit/Rx/ZZ and phase/Rz/XX experiments are Hadamard dual
 
 from __future__ import annotations
 
+import cmath
 import json
 import math
 from dataclasses import asdict, dataclass, fields
@@ -166,7 +167,7 @@ def detector_history(checks: object, final_data: object | None = None) -> pc.Arr
     return pc.array(rows, dtype=pc.dtypes.u8)
 
 
-def _log_abs(value: complex) -> float:
+def _log_abs(value: float) -> float:
     return math.log(abs(value)) if value else -math.inf
 
 
@@ -202,8 +203,25 @@ def _round_terms(angles: tuple[float, ...], code: int) -> tuple[tuple[complex, f
     return tuple(terms)
 
 
-def _round_update(terms: tuple[tuple[complex, float], ...]) -> tuple[float, complex, complex, float, float] | None:
-    """Return log probability, normalized amplitudes and twirled log weights, or None if impossible."""
+def _log_sum(terms: tuple[tuple[complex, float], ...]) -> tuple[complex, float]:
+    """Add complex numbers given as (unit phase, log magnitude), returning the same form."""
+    scale = max(log for _, log in terms)
+    if scale == -math.inf:
+        return 1 + 0j, -math.inf
+    total = sum(phase * math.exp(log - scale) for phase, log in terms)
+    if not total:
+        return 1 + 0j, -math.inf
+    return total / abs(total), scale + math.log(abs(total))
+
+
+def _round_update(
+    terms: tuple[tuple[complex, float], ...],
+) -> tuple[float, tuple[complex, float], tuple[complex, float], float, float] | None:
+    """Return the log probability, normalized alternatives and twirled log weights, or None if impossible.
+
+    The normalized alternatives stay in (phase, log magnitude) form, so their
+    ratio survives even when it is below the float range.
+    """
     (first_phase, first_log), (complement_phase, complement_log) = terms
     log_probability = _log_add(2 * first_log, 2 * complement_log)
     if log_probability == -math.inf:
@@ -211,8 +229,8 @@ def _round_update(terms: tuple[tuple[complex, float], ...]) -> tuple[float, comp
     half = log_probability / 2
     return (
         log_probability,
-        first_phase * math.exp(first_log - half),
-        complement_phase * math.exp(complement_log - half),
+        (first_phase, first_log - half),
+        (complement_phase, complement_log - half),
         2 * first_log - log_probability,
         2 * complement_log - log_probability,
     )
@@ -281,7 +299,7 @@ class RepetitionModel:
         """Return conditional unitary maps, or zero for impossible increments."""
         operators = []
         for update in self._rounds:
-            first, complement = (0j, 0j) if update is None else update[1:3]
+            first, complement = (0j, 0j) if update is None else (phase * math.exp(log) for phase, log in update[1:3])
             operators.append([[first, complement], [complement, first]])
         return pc.array(operators, dtype=pc.dtypes.complex128)
 
@@ -302,8 +320,9 @@ class RepetitionModel:
         detectors = detector_history(array, final_data)
         enhanced, canonical, joint, canonical_joint, evidence = [], [], [], [], []
         for increments in detectors.tolist():
-            # The twirled alternative is tracked as log probabilities.
-            coherent, classical = (1 + 0j, 0j), (0.0, -math.inf)
+            # The coherent state is tracked as (phase, log magnitude) per logical
+            # alternative and the twirled one as log probabilities.
+            coherent, classical = ((1 + 0j, 0.0), (1 + 0j, -math.inf)), (0.0, -math.inf)
             log_evidence = 0.0
             for round_index in range(self.config.rounds):
                 start = round_index * expected[1]
@@ -314,17 +333,23 @@ class RepetitionModel:
                     raise ValueError(message)
                 log_probability, first, complement, log_keep, log_flip = update
                 log_evidence += log_probability
-                left = first * coherent[0] + complement * coherent[1]
-                right = complement * coherent[0] + first * coherent[1]
-                norm = math.hypot(abs(left), abs(right))
-                coherent = (left / norm, right / norm)
+                (first_phase, first_log), (other_phase, other_log) = first, complement
+                (zero_phase, zero_log), (one_phase, one_log) = coherent
+                left = _log_sum(
+                    ((first_phase * zero_phase, first_log + zero_log), (other_phase * one_phase, other_log + one_log)),
+                )
+                right = _log_sum(
+                    ((other_phase * zero_phase, other_log + zero_log), (first_phase * one_phase, first_log + one_log)),
+                )
+                norm = _log_add(2 * left[1], 2 * right[1]) / 2
+                coherent = ((left[0], left[1] - norm), (right[0], right[1] - norm))
                 classical = (
                     _log_add(log_keep + classical[0], log_flip + classical[1]),
                     _log_add(log_flip + classical[0], log_keep + classical[1]),
                 )
                 total = _log_add(*classical)
                 classical = (classical[0] - total, classical[1] - total)
-            log_coherent = [2 * _log_abs(value) for value in coherent]
+            log_coherent = [2 * log for _, log in coherent]
             total = _log_add(*log_coherent)
             log_posterior = [value - total for value in log_coherent]
             enhanced.append([math.exp(value) for value in log_posterior])
@@ -441,11 +466,15 @@ class RepetitionModel:
 
     @classmethod
     def load(cls, path: str | Path) -> RepetitionModel:
-        """Load and validate a snapshot, preserving its saved complex phases."""
+        """Load and validate a snapshot, preserving its saved complex phases.
+
+        Saved amplitudes must match the declared parameters to a relative
+        tolerance of 1e-12. Queries use the log-space form of the same maps.
+        """
         manifest = json.loads(Path(path).read_text(encoding="utf-8"))
         if not isinstance(manifest, dict):
             message = f"{path}: expected a JSON object at the top level"
-            raise TypeError(message)
+            raise ValueError(message)  # noqa: TRY004 - malformed file content, like every other load error
         if (
             manifest.get("schema_version") != SCHEMA_VERSION
             or manifest.get("kind") != "repetition_quantum_detector_instrument"
@@ -463,7 +492,7 @@ class RepetitionModel:
             raise ValueError(message) from error
         if not isinstance(config, dict):
             message = f"{path}: compact model config must be a JSON object"
-            raise TypeError(message)
+            raise ValueError(message)  # noqa: TRY004 - malformed file content, like every other load error
         names = {item.name for item in fields(RepetitionConfig)}
         missing, unknown = sorted(names - config.keys()), sorted(config.keys() - names)
         if missing or unknown:
@@ -480,7 +509,8 @@ class RepetitionModel:
             raise ValueError(message)
         for expected, actual in zip(result._amplitudes, saved, strict=True):
             for left, right in zip(expected, actual, strict=True):
-                if not math.isfinite(right.real) or not math.isfinite(right.imag) or abs(left - right) > 1e-12:
+                # Relative, so that tiny amplitudes are compared as strictly as ordinary ones.
+                if not cmath.isfinite(right) or not cmath.isclose(left, right, rel_tol=1e-12, abs_tol=0):
                     message = "compiled instrument differs from declared parameters"
                     raise ValueError(message)
         result._amplitudes = saved

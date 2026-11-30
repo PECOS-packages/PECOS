@@ -341,6 +341,15 @@ def test_out_of_range_serialized_numbers_are_value_errors(tmp_path, compiled):
         type(value).load(path)
 
 
+@pytest.mark.parametrize("compiled", [False, True])
+def test_top_level_must_be_an_object(tmp_path, compiled):
+    path = tmp_path / "model.json"
+    path.write_text("[]")
+    value_type = DetectorInstrument if compiled else DetectorProcess
+    with pytest.raises(ValueError, match="JSON object at the top level"):
+        value_type.load(path)
+
+
 def _first(payload, field):
     return payload[field][0]
 
@@ -362,6 +371,9 @@ def _first(payload, field):
         (True, lambda p: _first(p, "branches").update(key=0), "'key' must be a JSON array"),
         (True, lambda p: p.update(branches=[0]), "entry of serialized field 'branches'"),
         (True, lambda p: p["arrays"].update(branch_0=[1]), "serialized array must be a JSON object"),
+        (True, lambda p: _first(p, "branches").update(key=[[]]), "branch keys must be tuples"),
+        (False, lambda p: _first(p, "factors").update(targets=[["q"]]), "factor targets"),
+        (False, lambda p: _first(p, "detectors").update(records=[["m"]]), "undefined observed record"),
     ],
 )
 def test_malformed_manifest_fields_are_value_errors(tmp_path, compiled, edit, pattern):
@@ -380,7 +392,7 @@ def test_malformed_manifest_fields_are_value_errors(tmp_path, compiled, edit, pa
     [
         ({"metadata": 42}, "metadata must be a mapping"),
         ({"metadata": {"tags": {1, 2}}}, "metadata must contain only JSON data"),
-        ({"retained_records": ("m", 3)}, "retained records"),
+        ({"retained_records": ("m", ["x"])}, "retained records"),
         ({"retained_records": 5}, "retained records"),
     ],
 )

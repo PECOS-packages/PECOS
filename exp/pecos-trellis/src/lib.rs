@@ -582,9 +582,11 @@ impl Column {
             }
         }
         // Constant-size complete keys need only one append per child.
-        if let ([logical], [logical_toggle]) =
-            (&parent[plan.parent_words..], self.logical_toggle.as_slice())
-        {
+        // A key shorter than the plan falls through to the slice panic below.
+        if let (Some([logical]), [logical_toggle]) = (
+            parent.get(plan.parent_words..),
+            self.logical_toggle.as_slice(),
+        ) {
             let zero = |&(source, _, active): &(usize, u64, u64)| read(source) & active;
             let one =
                 |&(source, toggle, active): &(usize, u64, u64)| (read(source) ^ toggle) & active;
@@ -7393,9 +7395,19 @@ mod bulk_emission_tests {
                     let close: Vec<u64> = (0..width)
                         .map(|_| if trial % 4 == 0 { 0 } else { rng.random() })
                         .collect();
+                    // Every fourth trial has no closing detector, so both children
+                    // are kept; half of those get arbitrary active bits.
                     let active: Vec<u64> = close
                         .iter()
-                        .map(|&mask| if rng.random_bool(0.5) { !mask } else { 0 })
+                        .map(|&mask| {
+                            if trial % 8 == 4 {
+                                rng.random()
+                            } else if rng.random_bool(0.5) {
+                                !mask
+                            } else {
+                                0
+                            }
+                        })
                         .collect();
                     let column = Column {
                         compact: CompactColumn::new((start, end - start), &active, &close, &toggle),

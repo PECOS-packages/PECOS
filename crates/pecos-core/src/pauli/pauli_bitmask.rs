@@ -10,6 +10,7 @@
 //! The default `PauliBitmask` uses `u128` (up to 128 qubits). For
 //! larger qubit counts, use `PauliBitmaskVec` which heap-allocates.
 
+use crate::qubit_support::assert_distinct_qubits;
 use smallvec::SmallVec;
 use std::fmt;
 
@@ -157,24 +158,46 @@ pub trait BitmaskStorage: Clone + PartialEq + Eq + std::hash::Hash + Default + f
     fn highest_set_bit(&self) -> Option<usize>;
 }
 
+/// Single-bit mask for qubit `bit` of the `u128` backend.
+///
+/// A plain shift would wrap to qubit `bit % 128` in release builds, so an
+/// index past the backend's width fails here instead of touching another qubit.
+/// The panic lives in a separate cold function so the hot path is one compare.
+#[inline]
+fn u128_qubit_mask(bit: usize) -> u128 {
+    if bit >= 128 {
+        u128_qubit_out_of_range(bit);
+    }
+    1u128 << bit
+}
+
+#[cold]
+#[inline(never)]
+fn u128_qubit_out_of_range(bit: usize) -> ! {
+    panic!(
+        "qubit {bit} is out of range for the 128-qubit PauliBitmask; \
+         use PauliBitmaskSmall or PauliBitmaskVec for more qubits"
+    );
+}
+
 impl BitmaskStorage for u128 {
     fn zero() -> Self {
         0
     }
     fn set_bit(&mut self, bit: usize) {
-        *self |= 1u128 << bit;
+        *self |= u128_qubit_mask(bit);
     }
     fn clear_bit(&mut self, bit: usize) {
-        *self &= !(1u128 << bit);
+        *self &= !u128_qubit_mask(bit);
     }
     fn get_bit(&self, bit: usize) -> bool {
-        *self & (1u128 << bit) != 0
+        *self & u128_qubit_mask(bit) != 0
     }
     fn xor_assign(&mut self, other: &Self) {
         *self ^= other;
     }
     fn xor_bit(&mut self, bit: usize) {
-        *self ^= 1u128 << bit;
+        *self ^= u128_qubit_mask(bit);
     }
     fn and_count_ones_xor(&self, other_z: &Self, self_z: &Self, other_x: &Self) -> u32 {
         ((*self & other_z) ^ (self_z & other_x)).count_ones()
@@ -408,6 +431,10 @@ fn hash_vec_ignoring_trailing_zeros<H: std::hash::Hasher>(v: &[u64], state: &mut
 }
 
 /// Fixed-size Pauli bitmask for up to 128 qubits (stack-allocated, Copy).
+///
+/// Qubit indices must be below 128: any operation given a larger index panics
+/// with a message naming it. Use [`PauliBitmaskSmall`] or [`PauliBitmaskVec`]
+/// for more qubits.
 pub type PauliBitmask = PauliBitmaskGeneric<u128>;
 
 /// Dynamically-sized Pauli bitmask for unlimited qubits (heap-allocated).
@@ -827,6 +854,10 @@ pub fn conjugate_szdg_in_place<B: BitmaskStorage>(
 ///   `phase_c` = phase(Pc · Z)  if target has Z, else 0
 ///   `phase_t` = phase(X · Pt)  if control has X, else 0
 ///   `sign_negative` = (`phase_c` + `phase_t`) % 4 == 2
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_cx<B: BitmaskStorage>(
     p: &PauliBitmaskGeneric<B>,
@@ -844,12 +875,23 @@ pub fn conjugate_cx<B: BitmaskStorage>(
 /// In-place CX conjugation with control c and target t.
 ///
 /// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_cx_in_place<B: BitmaskStorage>(
     p: &mut PauliBitmaskGeneric<B>,
     c: usize,
     t: usize,
 ) -> bool {
+    assert_distinct_qubits("conjugate_cx", [c, t]);
+    cx_unchecked(p, c, t)
+}
+
+/// CX conjugation for a control and target the caller has already checked
+/// are distinct. Composite gates use it to avoid validating the same pair again.
+fn cx_unchecked<B: BitmaskStorage>(p: &mut PauliBitmaskGeneric<B>, c: usize, t: usize) -> bool {
     const PHASE: [[u8; 4]; 4] = [
         [0, 0, 0, 0], // I·{I,X,Z,Y}
         [0, 0, 3, 1], // X·{I,X,Z,Y}
@@ -878,6 +920,10 @@ pub fn conjugate_cx_in_place<B: BitmaskStorage>(
 }
 
 /// CZ on qubits a, b: XI→XZ, IX→ZX, ZI→ZI, IZ→IZ.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_cz<B: BitmaskStorage>(
     p: &PauliBitmaskGeneric<B>,
@@ -895,12 +941,17 @@ pub fn conjugate_cz<B: BitmaskStorage>(
 /// In-place CZ conjugation on qubits a and b.
 ///
 /// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_cz_in_place<B: BitmaskStorage>(
     p: &mut PauliBitmaskGeneric<B>,
     a: usize,
     b: usize,
 ) -> bool {
+    assert_distinct_qubits("conjugate_cz", [a, b]);
     let ax = p.x_bits.get_bit(a);
     let az = p.z_bits.get_bit(a);
     let bx = p.x_bits.get_bit(b);
@@ -972,6 +1023,10 @@ pub fn conjugate_z_in_place<B: BitmaskStorage>(p: &mut PauliBitmaskGeneric<B>, q
 }
 
 /// SWAP on qubits a, b: exchanges the Pauli at both sites.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_swap<B: BitmaskStorage>(
     p: &PauliBitmaskGeneric<B>,
@@ -989,12 +1044,17 @@ pub fn conjugate_swap<B: BitmaskStorage>(
 /// In-place SWAP conjugation on qubits a and b.
 ///
 /// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_swap_in_place<B: BitmaskStorage>(
     p: &mut PauliBitmaskGeneric<B>,
     a: usize,
     b: usize,
 ) -> bool {
+    assert_distinct_qubits("conjugate_swap", [a, b]);
     let ax = p.x_bits.get_bit(a);
     let az = p.z_bits.get_bit(a);
     let bx = p.x_bits.get_bit(b);
@@ -1134,6 +1194,10 @@ pub fn conjugate_sydg_in_place<B: BitmaskStorage>(
 /// 1. conjugate by `SZdg` on target
 /// 2. conjugate by CX
 /// 3. conjugate by SZ on target
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_cy<B: BitmaskStorage>(
     p: &PauliBitmaskGeneric<B>,
@@ -1151,18 +1215,27 @@ pub fn conjugate_cy<B: BitmaskStorage>(
 /// In-place CY conjugation with control c and target t.
 ///
 /// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_cy_in_place<B: BitmaskStorage>(
     p: &mut PauliBitmaskGeneric<B>,
     c: usize,
     t: usize,
 ) -> bool {
-    conjugate_szdg_in_place(p, t) ^ conjugate_cx_in_place(p, c, t) ^ conjugate_sz_in_place(p, t)
+    assert_distinct_qubits("conjugate_cy", [c, t]);
+    conjugate_szdg_in_place(p, t) ^ cx_unchecked(p, c, t) ^ conjugate_sz_in_place(p, t)
 }
 
 /// Forward SZZ conjugation: P -> U P U†.
 ///
 /// CX, SZ on q1, then CX.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_szz<B: BitmaskStorage>(
     p: &PauliBitmaskGeneric<B>,
@@ -1180,20 +1253,32 @@ pub fn conjugate_szz<B: BitmaskStorage>(
 /// In-place forward SZZ conjugation on q0 and q1.
 ///
 /// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_szz_in_place<B: BitmaskStorage>(
     p: &mut PauliBitmaskGeneric<B>,
     q0: usize,
     q1: usize,
 ) -> bool {
-    conjugate_cx_in_place(p, q0, q1)
-        ^ conjugate_sz_in_place(p, q1)
-        ^ conjugate_cx_in_place(p, q0, q1)
+    assert_distinct_qubits("conjugate_szz", [q0, q1]);
+    szz_unchecked(p, q0, q1)
+}
+
+/// `conjugate_szz_in_place` for qubits the caller has already checked are distinct.
+fn szz_unchecked<B: BitmaskStorage>(p: &mut PauliBitmaskGeneric<B>, q0: usize, q1: usize) -> bool {
+    cx_unchecked(p, q0, q1) ^ conjugate_sz_in_place(p, q1) ^ cx_unchecked(p, q0, q1)
 }
 
 /// Forward `SZZdg` conjugation: P -> U P U†.
 ///
 /// CX, `SZdg` on q1, then CX.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_szzdg<B: BitmaskStorage>(
     p: &PauliBitmaskGeneric<B>,
@@ -1211,20 +1296,36 @@ pub fn conjugate_szzdg<B: BitmaskStorage>(
 /// In-place forward `SZZdg` conjugation on q0 and q1.
 ///
 /// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_szzdg_in_place<B: BitmaskStorage>(
     p: &mut PauliBitmaskGeneric<B>,
     q0: usize,
     q1: usize,
 ) -> bool {
-    conjugate_cx_in_place(p, q0, q1)
-        ^ conjugate_szdg_in_place(p, q1)
-        ^ conjugate_cx_in_place(p, q0, q1)
+    assert_distinct_qubits("conjugate_szzdg", [q0, q1]);
+    szzdg_unchecked(p, q0, q1)
+}
+
+/// `conjugate_szzdg_in_place` for qubits the caller has already checked are distinct.
+fn szzdg_unchecked<B: BitmaskStorage>(
+    p: &mut PauliBitmaskGeneric<B>,
+    q0: usize,
+    q1: usize,
+) -> bool {
+    cx_unchecked(p, q0, q1) ^ conjugate_szdg_in_place(p, q1) ^ cx_unchecked(p, q0, q1)
 }
 
 /// Forward SXX conjugation: P -> U P U†.
 ///
 /// Change basis with H on both qubits, conjugate by SZZ, then undo with H.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_sxx<B: BitmaskStorage>(
     p: &PauliBitmaskGeneric<B>,
@@ -1242,15 +1343,20 @@ pub fn conjugate_sxx<B: BitmaskStorage>(
 /// In-place forward SXX conjugation on q0 and q1.
 ///
 /// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_sxx_in_place<B: BitmaskStorage>(
     p: &mut PauliBitmaskGeneric<B>,
     q0: usize,
     q1: usize,
 ) -> bool {
+    assert_distinct_qubits("conjugate_sxx", [q0, q1]);
     conjugate_h_in_place(p, q0)
         ^ conjugate_h_in_place(p, q1)
-        ^ conjugate_szz_in_place(p, q0, q1)
+        ^ szz_unchecked(p, q0, q1)
         ^ conjugate_h_in_place(p, q0)
         ^ conjugate_h_in_place(p, q1)
 }
@@ -1258,6 +1364,10 @@ pub fn conjugate_sxx_in_place<B: BitmaskStorage>(
 /// Forward `SXXdg` conjugation: P -> U P U†.
 ///
 /// Change basis with H on both qubits, conjugate by `SZZdg`, then undo with H.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_sxxdg<B: BitmaskStorage>(
     p: &PauliBitmaskGeneric<B>,
@@ -1275,15 +1385,20 @@ pub fn conjugate_sxxdg<B: BitmaskStorage>(
 /// In-place forward `SXXdg` conjugation on q0 and q1.
 ///
 /// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_sxxdg_in_place<B: BitmaskStorage>(
     p: &mut PauliBitmaskGeneric<B>,
     q0: usize,
     q1: usize,
 ) -> bool {
+    assert_distinct_qubits("conjugate_sxxdg", [q0, q1]);
     conjugate_h_in_place(p, q0)
         ^ conjugate_h_in_place(p, q1)
-        ^ conjugate_szzdg_in_place(p, q0, q1)
+        ^ szzdg_unchecked(p, q0, q1)
         ^ conjugate_h_in_place(p, q0)
         ^ conjugate_h_in_place(p, q1)
 }
@@ -1291,6 +1406,10 @@ pub fn conjugate_sxxdg_in_place<B: BitmaskStorage>(
 /// Forward SYY conjugation: P -> U P U†.
 ///
 /// Change basis with SX on both qubits, conjugate by SZZ, then undo with `SXdg`.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_syy<B: BitmaskStorage>(
     p: &PauliBitmaskGeneric<B>,
@@ -1308,15 +1427,20 @@ pub fn conjugate_syy<B: BitmaskStorage>(
 /// In-place forward SYY conjugation on q0 and q1.
 ///
 /// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_syy_in_place<B: BitmaskStorage>(
     p: &mut PauliBitmaskGeneric<B>,
     q0: usize,
     q1: usize,
 ) -> bool {
+    assert_distinct_qubits("conjugate_syy", [q0, q1]);
     conjugate_sx_in_place(p, q0)
         ^ conjugate_sx_in_place(p, q1)
-        ^ conjugate_szz_in_place(p, q0, q1)
+        ^ szz_unchecked(p, q0, q1)
         ^ conjugate_sxdg_in_place(p, q0)
         ^ conjugate_sxdg_in_place(p, q1)
 }
@@ -1324,6 +1448,10 @@ pub fn conjugate_syy_in_place<B: BitmaskStorage>(
 /// Forward `SYYdg` conjugation: P -> U P U†.
 ///
 /// Change basis with SX on both qubits, conjugate by `SZZdg`, then undo with `SXdg`.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_syydg<B: BitmaskStorage>(
     p: &PauliBitmaskGeneric<B>,
@@ -1341,15 +1469,20 @@ pub fn conjugate_syydg<B: BitmaskStorage>(
 /// In-place forward `SYYdg` conjugation on q0 and q1.
 ///
 /// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_syydg_in_place<B: BitmaskStorage>(
     p: &mut PauliBitmaskGeneric<B>,
     q0: usize,
     q1: usize,
 ) -> bool {
+    assert_distinct_qubits("conjugate_syydg", [q0, q1]);
     conjugate_sx_in_place(p, q0)
         ^ conjugate_sx_in_place(p, q1)
-        ^ conjugate_szzdg_in_place(p, q0, q1)
+        ^ szzdg_unchecked(p, q0, q1)
         ^ conjugate_sxdg_in_place(p, q0)
         ^ conjugate_sxdg_in_place(p, q1)
 }
@@ -1539,12 +1672,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn two_qubit_conjugations_match_canonical_matrices() {
+    type TwoQubitForward = fn(&PauliBitmask, usize, usize) -> Conjugated;
+    type TwoQubitInPlace = fn(&mut PauliBitmask, usize, usize) -> bool;
+
+    /// Every two-qubit conjugation on the u128 backend, with its gate.
+    fn two_qubit_conjugations() -> [(crate::Clifford, TwoQubitForward, TwoQubitInPlace); 10] {
         use crate::Clifford;
-        type Forward = fn(&PauliBitmask, usize, usize) -> Conjugated;
-        type InPlace = fn(&mut PauliBitmask, usize, usize) -> bool;
-        let cases: [(Clifford, Forward, InPlace); 10] = [
+        [
             (
                 Clifford::CX,
                 conjugate_cx::<u128>,
@@ -1595,8 +1729,12 @@ mod tests {
                 conjugate_syydg::<u128>,
                 conjugate_syydg_in_place::<u128>,
             ),
-        ];
-        for (gate, conjugate, in_place) in cases {
+        ]
+    }
+
+    #[test]
+    fn two_qubit_conjugations_match_canonical_matrices() {
+        for (gate, conjugate, in_place) in two_qubit_conjugations() {
             let u = complex_matrix::<4>(&gate.canonical_2q_matrix().unwrap());
             for qubits in [[0, 1], [2, 65], [65, 2], [127, 0]] {
                 let local = |q| {
@@ -2274,6 +2412,68 @@ mod tests {
         assert_bit_primitives_match_model::<SmallVec<[u64; 8]>>();
     }
 
+    /// The panic message of `operation`, which must panic.
+    fn panic_message(operation: impl FnOnce() + std::panic::UnwindSafe) -> String {
+        let payload = std::panic::catch_unwind(operation).expect_err("operation must panic");
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn u128_backend_rejects_qubits_from_128() {
+        for q in [128, 200, usize::MAX] {
+            let expected = format!("qubit {q} is out of range for the 128-qubit PauliBitmask");
+            let messages = [
+                panic_message(|| {
+                    let _ = 0_u128.get_bit(q);
+                }),
+                panic_message(|| 0_u128.set_bit(q)),
+                panic_message(|| 0_u128.clear_bit(q)),
+                panic_message(|| 0_u128.xor_bit(q)),
+                panic_message(|| {
+                    let _ = PauliBitmask::x(q);
+                }),
+                panic_message(|| {
+                    let _ = conjugate_h(&PauliBitmask::identity(), q);
+                }),
+            ];
+            for message in messages {
+                assert!(message.contains(&expected), "q={q}: {message}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_qubit_conjugations_reject_coinciding_qubits() {
+        for (gate, conjugate, in_place) in two_qubit_conjugations() {
+            let expected = format!(
+                "conjugate_{} requires distinct qubits; duplicated qubits: [3]",
+                format!("{gate:?}").to_lowercase()
+            );
+            let p = PauliBitmask::x(3);
+            let forward = panic_message(|| {
+                let _ = conjugate(&p, 3, 3);
+            });
+            let in_place = panic_message(|| {
+                let mut label = p;
+                let _ = in_place(&mut label, 3, 3);
+            });
+            assert_eq!(forward, expected, "{gate:?}");
+            assert_eq!(in_place, expected, "in-place {gate:?}");
+        }
+        // The check is generic over the backend.
+        let small = PauliBitmaskSmall::x(3);
+        assert!(
+            panic_message(|| {
+                let _ = conjugate_cx(&small, 3, 3);
+            })
+            .contains("conjugate_cx requires distinct qubits")
+        );
+    }
+
     #[test]
     fn multiply_with_phase_handles_unequal_vec_lengths() {
         assert_unequal_length_phase_matches_reference::<Vec<u64>>();
@@ -2620,8 +2820,9 @@ mod verification {
     // every valid position (qubits below 128, and distinct for two-qubit
     // gates): only the target qubits change, they change exactly as at the
     // canonical positions, and the forward and in-place forms agree. Qubits
-    // at or above 128 and coinciding two-qubit operands are excluded inputs,
-    // not proven behavior.
+    // at or above 128 and coinciding two-qubit operands panic instead; the unit
+    // tests `u128_backend_rejects_qubits_from_128` and
+    // `two_qubit_conjugations_reject_coinciding_qubits` check that.
     //
     // The conjugation functions are generic over the storage backend and touch
     // it only through `get_bit`, `xor_bit`, `set_bit` and `clear_bit`. The

@@ -323,6 +323,76 @@ def test_previous_schema_version_is_reported_as_unsupported(tmp_path):
         DetectorProcess.load(path)
 
 
+def test_overflowing_application_is_rejected():
+    root = 2**-0.5
+    with pytest.raises(ValueError, match="overflows"):
+        KrausMap([[root, root], [root, -root]]).apply([[1.7e308, 1.7e308], [1.7e308, -1.7e308]])
+
+
+@pytest.mark.parametrize("compiled", [False, True])
+def test_out_of_range_serialized_numbers_are_value_errors(tmp_path, compiled):
+    path = tmp_path / "model.json"
+    value = compile_instrument(_observed_process()) if compiled else _observed_process()
+    value.save(path)
+    payload = json.loads(path.read_text())
+    next(iter(payload["arrays"].values()))["values"][0] = [10**400, 0]
+    path.write_text(json.dumps(_rehash(payload)))
+    with pytest.raises(ValueError, match="float range"):
+        type(value).load(path)
+
+
+def _first(payload, field):
+    return payload[field][0]
+
+
+@pytest.mark.parametrize(
+    ("compiled", "edit", "pattern"),
+    [
+        (False, lambda p: p.update(metadata=42), "metadata must be a mapping"),
+        (False, lambda p: p.update(retained_records=[["m"]]), "retained records"),
+        (False, lambda p: p.update(retained_records=5), "'retained_records' must be a JSON array"),
+        (False, lambda p: p.update(systems=[5]), "entry of serialized field 'systems'"),
+        (False, lambda p: _first(p, "systems").update(basis="0123"), "'basis' must be a JSON array"),
+        (False, lambda p: _first(p, "systems").update(sectors=[]), "'sectors' must be a JSON object"),
+        (False, lambda p: p.update(factors=[[]]), "entry of serialized field 'factors'"),
+        (False, lambda p: _first(p, "factors").update(array=["x"]), "array reference"),
+        (False, lambda p: _first(p, "detectors").update(bit_values=[0, 1]), "'bit_values' must be a JSON object"),
+        (False, lambda p: p.update(arrays=[]), "'arrays' must be a JSON object"),
+        (True, lambda p: p.update(metadata=42), "metadata must be a mapping"),
+        (True, lambda p: _first(p, "branches").update(key=0), "'key' must be a JSON array"),
+        (True, lambda p: p.update(branches=[0]), "entry of serialized field 'branches'"),
+        (True, lambda p: p["arrays"].update(branch_0=[1]), "serialized array must be a JSON object"),
+    ],
+)
+def test_malformed_manifest_fields_are_value_errors(tmp_path, compiled, edit, pattern):
+    path = tmp_path / "model.json"
+    value = compile_instrument(_observed_process()) if compiled else _observed_process()
+    value.save(path)
+    payload = json.loads(path.read_text())
+    edit(payload)
+    path.write_text(json.dumps(_rehash(payload)))
+    with pytest.raises(ValueError, match=pattern):
+        type(value).load(path)
+
+
+@pytest.mark.parametrize(
+    ("change", "pattern"),
+    [
+        ({"metadata": 42}, "metadata must be a mapping"),
+        ({"metadata": {"tags": {1, 2}}}, "metadata must contain only JSON data"),
+        ({"retained_records": ("m", 3)}, "retained records"),
+        ({"retained_records": 5}, "retained records"),
+    ],
+)
+def test_invalid_declared_metadata_and_records_are_value_errors(change, pattern):
+    with pytest.raises(ValueError, match=pattern):
+        replace(_observed_process(), **change).validate()
+    if "metadata" in change:
+        half = KrausMap([np.eye(2) / np.sqrt(2)])
+        with pytest.raises(ValueError, match=pattern):
+            DetectorInstrument({(0,): half, (1,): half}, change["metadata"])
+
+
 def test_instrument_rejects_branch_keys_of_different_lengths():
     half = KrausMap([np.eye(2) / np.sqrt(2)])
     with pytest.raises(ValueError, match="one length"):

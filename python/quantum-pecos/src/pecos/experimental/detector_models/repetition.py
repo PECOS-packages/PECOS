@@ -82,7 +82,7 @@ class RepetitionConfig:
             raise ValueError(message)
         try:
             angles = tuple(_real_angle(angle) for angle in self.angles)
-        except (TypeError, ValueError) as error:
+        except (TypeError, ValueError, OverflowError) as error:
             message = "angles must be real radian values"
             raise ValueError(message) from error
         if len(angles) != self.distance or not all(math.isfinite(angle) for angle in angles):
@@ -166,20 +166,56 @@ def detector_history(checks: object, final_data: object | None = None) -> pc.Arr
     return pc.array(rows, dtype=pc.dtypes.u8)
 
 
-def _amplitudes(angles: tuple[float, ...], code: int) -> tuple[complex, complex]:
+def _log_abs(value: complex) -> float:
+    return math.log(abs(value)) if value else -math.inf
+
+
+def _log_add(left: float, right: float) -> float:
+    """Return ``log(exp(left) + exp(right))`` without leaving the float range."""
+    high, low = max(left, right), min(left, right)
+    if high == -math.inf:
+        return -math.inf
+    return high + math.log1p(math.exp(low - high))
+
+
+def _round_terms(angles: tuple[float, ...], code: int) -> tuple[tuple[complex, float], ...]:
+    """Return the two error alternatives of one increment as (phase, log magnitude).
+
+    Each alternative is a product of ``cos`` and ``-i sin`` factors. The
+    magnitude is accumulated in log space so that a product below the float
+    range stays distinguishable from an impossible alternative.
+    """
     representative = [0]
     for site in range(len(angles) - 1):
         representative.append(representative[-1] ^ ((code >> site) & 1))
-    first, complement = 1 + 0j, 1 + 0j
-    for angle, bit in zip(angles, representative, strict=True):
-        cosine, sine = math.cos(angle / 2), -1j * math.sin(angle / 2)
-        first *= cosine if bit == 0 else sine
-        complement *= sine if bit == 0 else cosine
-    return first, complement
+    terms = []
+    for flipped in (1, 0):
+        phase, log_magnitude = 1 + 0j, 0.0
+        for angle, bit in zip(angles, representative, strict=True):
+            if bit == flipped:
+                value, phase = math.sin(angle / 2), phase * -1j
+            else:
+                value = math.cos(angle / 2)
+            phase *= math.copysign(1.0, value)
+            log_magnitude += _log_abs(value)
+        terms.append((phase, log_magnitude))
+    return tuple(terms)
 
 
-def _log_probability(value: float) -> float:
-    return math.log(value) if value > 0 else -math.inf
+def _round_update(terms: tuple[tuple[complex, float], ...]) -> tuple[float, complex, complex, float, float] | None:
+    """Return log probability, normalized amplitudes and twirled log weights, or None if impossible."""
+    (first_phase, first_log), (complement_phase, complement_log) = terms
+    log_probability = _log_add(2 * first_log, 2 * complement_log)
+    if log_probability == -math.inf:
+        return None
+    half = log_probability / 2
+    return (
+        log_probability,
+        first_phase * math.exp(first_log - half),
+        complement_phase * math.exp(complement_log - half),
+        2 * first_log - log_probability,
+        2 * complement_log - log_probability,
+    )
 
 
 class RepetitionModel:
@@ -192,28 +228,29 @@ class RepetitionModel:
     Public array properties return copies of the immutable scalar cache.
     """
 
-    __slots__ = ("_amplitudes", "_canonical", "_config", "_probabilities")
+    __slots__ = ("_amplitudes", "_canonical", "_config", "_probabilities", "_rounds")
 
     def __init__(self, config: RepetitionConfig) -> None:
         """Construct the exact per-round maps from the declared rotations."""
         self._config = config
-        self._amplitudes = tuple(_amplitudes(config.angles, code) for code in range(1 << (config.distance - 1)))
+        terms = tuple(_round_terms(config.angles, code) for code in range(1 << (config.distance - 1)))
+        self._amplitudes = tuple(tuple(phase * math.exp(log) for phase, log in pair) for pair in terms)
+        self._rounds = tuple(_round_update(pair) for pair in terms)
         self._refresh_probabilities()
 
     def _refresh_probabilities(self) -> None:
-        probabilities, canonical = [], []
+        probabilities = []
         for first, complement in self._amplitudes:
-            probability = abs(first) ** 2 + abs(complement) ** 2
-            probabilities.append(probability)
-            canonical.append(
-                (abs(first) ** 2 / probability, abs(complement) ** 2 / probability) if probability > 0 else (0.0, 0.0),
-            )
+            probabilities.append(abs(first) ** 2 + abs(complement) ** 2)
             if abs(first.conjugate() * complement + complement.conjugate() * first) > 1e-12:
                 message = "round maps are not proportional to isometries"
                 raise ValueError(message)
         if not math.isclose(sum(probabilities), 1, abs_tol=1e-12):
             message = "round instrument must preserve trace"
             raise ValueError(message)
+        canonical = (
+            (0.0, 0.0) if update is None else (math.exp(update[3]), math.exp(update[4])) for update in self._rounds
+        )
         self._probabilities, self._canonical = tuple(probabilities), tuple(canonical)
 
     @property
@@ -243,9 +280,9 @@ class RepetitionModel:
     def normalized_operators(self) -> pc.Array:
         """Return conditional unitary maps, or zero for impossible increments."""
         operators = []
-        for (first, complement), probability in zip(self._amplitudes, self._probabilities, strict=True):
-            factor = math.sqrt(probability) if probability > 0 else 1
-            operators.append([[first / factor, complement / factor], [complement / factor, first / factor]])
+        for update in self._rounds:
+            first, complement = (0j, 0j) if update is None else update[1:3]
+            operators.append([[first, complement], [complement, first]])
         return pc.array(operators, dtype=pc.dtypes.complex128)
 
     def query(self, checks: object, final_data: object | None = None) -> dict[str, pc.Array]:
@@ -265,32 +302,35 @@ class RepetitionModel:
         detectors = detector_history(array, final_data)
         enhanced, canonical, joint, canonical_joint, evidence = [], [], [], [], []
         for increments in detectors.tolist():
-            coherent, classical = (1 + 0j, 0j), (1.0, 0.0)
+            # The twirled alternative is tracked as log probabilities.
+            coherent, classical = (1 + 0j, 0j), (0.0, -math.inf)
             log_evidence = 0.0
             for round_index in range(self.config.rounds):
                 start = round_index * expected[1]
                 code = sum(bit << site for site, bit in enumerate(increments[start : start + expected[1]]))
-                probability = self._probabilities[code]
-                if probability <= 0:
+                update = self._rounds[code]
+                if update is None:
                     message = "observed syndrome has zero probability under the declared model"
                     raise ValueError(message)
-                log_evidence += math.log(probability)
-                first, complement = (value / math.sqrt(probability) for value in self._amplitudes[code])
+                log_probability, first, complement, log_keep, log_flip = update
+                log_evidence += log_probability
                 left = first * coherent[0] + complement * coherent[1]
                 right = complement * coherent[0] + first * coherent[1]
-                norm = math.sqrt(abs(left) ** 2 + abs(right) ** 2)
+                norm = math.hypot(abs(left), abs(right))
                 coherent = (left / norm, right / norm)
-                keep, flip = self._canonical[code]
-                classical = (keep * classical[0] + flip * classical[1], flip * classical[0] + keep * classical[1])
-                total = sum(classical)
-                classical = (classical[0] / total, classical[1] / total)
-            posterior = [abs(value) ** 2 for value in coherent]
-            total = sum(posterior)
-            posterior = [value / total for value in posterior]
-            enhanced.append(posterior)
-            canonical.append(list(classical))
-            joint.append([_log_probability(value) + log_evidence for value in posterior])
-            canonical_joint.append([_log_probability(value) + log_evidence for value in classical])
+                classical = (
+                    _log_add(log_keep + classical[0], log_flip + classical[1]),
+                    _log_add(log_flip + classical[0], log_keep + classical[1]),
+                )
+                total = _log_add(*classical)
+                classical = (classical[0] - total, classical[1] - total)
+            log_coherent = [2 * _log_abs(value) for value in coherent]
+            total = _log_add(*log_coherent)
+            log_posterior = [value - total for value in log_coherent]
+            enhanced.append([math.exp(value) for value in log_posterior])
+            canonical.append([math.exp(value) for value in classical])
+            joint.append([value + log_evidence for value in log_posterior])
+            canonical_joint.append([value + log_evidence for value in classical])
             evidence.append(log_evidence)
         outputs = {
             name: pc.array(values, dtype=pc.dtypes.f64) if values else pc.zeros((0, 2), dtype=pc.dtypes.f64)
@@ -432,7 +472,7 @@ class RepetitionModel:
         result = cls(RepetitionConfig(**config))
         try:
             saved = tuple(tuple(complex(*value) for value in sector) for sector in amplitudes)
-        except (TypeError, ValueError) as error:
+        except (TypeError, ValueError, OverflowError) as error:
             message = "malformed complex amplitude payload"
             raise ValueError(message) from error
         if len(saved) != len(result._amplitudes) or any(len(sector) != 2 for sector in saved):

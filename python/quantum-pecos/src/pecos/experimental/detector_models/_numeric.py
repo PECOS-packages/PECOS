@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Mapping
 from typing import Never
 
 import pecos as pc
@@ -27,12 +28,15 @@ def json_digest(value: object) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def json_metadata(value: object) -> None:
-    """Require metadata that survives a JSON round trip unchanged in content.
+def json_metadata(value: object) -> dict[str, object]:
+    """Return a copy of metadata that survives a JSON round trip unchanged in content.
 
     JSON object keys are strings, so other key types would be silently
     rewritten on save and would no longer match the saved hash on load.
     """
+    if not isinstance(value, Mapping):
+        fail(f"metadata must be a mapping with string keys, got {type(value).__name__}")
+    value = dict(value)
     pending = [value]
     while pending:
         item = pending.pop()
@@ -43,21 +47,32 @@ def json_metadata(value: object) -> None:
             pending.extend(item.values())
         elif isinstance(item, (list, tuple)):
             pending.extend(item)
-    json.dumps(value, allow_nan=False)
+    try:
+        json.dumps(value, allow_nan=False)
+    except TypeError as error:
+        fail(f"metadata must contain only JSON data: {error}")
+    return value
 
 
 def array(values: object) -> pc.Array:
     """Copy finite complex data into a PECOS array."""
     data = _nested_lists(values)
     result = pc.array(data, dtype=pc.dtypes.complex128)
-    pending = [result.tolist()]
+    if not all_finite(result):
+        fail("operator entries must be finite")
+    return result
+
+
+def all_finite(values: pc.Array) -> bool:
+    """Return whether every complex entry has finite real and imaginary parts."""
+    pending = [values.tolist()]
     while pending:
         value = pending.pop()
         if isinstance(value, list):
             pending.extend(value)
         elif not (math.isfinite(complex(value).real) and math.isfinite(complex(value).imag)):
-            fail("operator entries must be finite")
-    return result
+            return False
+    return True
 
 
 def _nested_lists(value: object) -> object:
@@ -162,6 +177,8 @@ def encode_array(values: object) -> dict[str, object]:
 
 def decode_array(payload: dict[str, object]) -> pc.Array:
     """Decode only the declared nonempty numeric complex-pair representation."""
+    if not isinstance(payload, dict):
+        fail("serialized array must be a JSON object with shape and values")
     shape, values = payload["shape"], payload["values"]
     if not isinstance(shape, list) or not shape or any(type(size) is not int or size < 1 for size in shape):
         fail("serialized array shape must contain positive integer dimensions")
@@ -172,5 +189,9 @@ def decode_array(payload: dict[str, object]) -> pc.Array:
         for pair in values
     ):
         fail("serialized complex values must be real/imaginary numeric pairs")
-    result = array([complex(*pair) for pair in values])
+    try:
+        numbers = [complex(*pair) for pair in values]
+    except OverflowError:
+        fail("serialized complex values must be within the float range")
+    result = array(numbers)
     return result.reshape(tuple(shape))

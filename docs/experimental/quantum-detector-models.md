@@ -63,7 +63,8 @@ inferred from the sector name. No additional leakage/loss flags are required.
 
 Processes, compiled instruments, and compact repetition models save and load
 JSON with explicit complex real/imaginary pairs. Each file carries a SHA-256
-over its whole canonical manifest, so any edit after saving is rejected on load.
+over its whole canonical manifest, so any change to its content after saving is
+rejected on load. Metadata mapping keys must be strings, as JSON requires.
 This experimental format uses
 PECOS arrays and the standard library, with no runtime NumPy or pickle dependency.
 

@@ -237,7 +237,7 @@ def test_compact_model_serialization_preserves_complex_queries(tmp_path):
     for key in left:
         np.testing.assert_array_equal(left[key], right[key])
     manifest = json.loads(path.read_text())
-    assert manifest["schema_version"] >= 1
+    assert manifest["schema_version"] == 2
     assert "payload_sha256" in manifest
 
 
@@ -350,4 +350,31 @@ def test_snapshot_missing_field_names_the_field(tmp_path):
     del manifest["config"]
     path.write_text(json.dumps(_rehash(manifest)))
     with pytest.raises(ValueError, match="missing field 'config'"):
+        RepetitionModel.load(path)
+
+
+@pytest.mark.parametrize(
+    ("edit", "pattern"),
+    [
+        (lambda config: config.pop("rounds"), r"missing fields \['rounds'\]"),
+        (lambda config: config.update(extra=1), r"unknown fields \['extra'\]"),
+    ],
+)
+def test_snapshot_config_fields_must_match_exactly(tmp_path, edit, pattern):
+    path = tmp_path / "model.json"
+    build_model(RepetitionConfig()).save(path)
+    manifest = json.loads(path.read_text())
+    edit(manifest["config"])
+    path.write_text(json.dumps(_rehash(manifest)))
+    with pytest.raises(ValueError, match=pattern):
+        RepetitionModel.load(path)
+
+
+def test_snapshot_previous_schema_version_is_unsupported(tmp_path):
+    path = tmp_path / "model.json"
+    build_model(RepetitionConfig()).save(path)
+    manifest = json.loads(path.read_text())
+    manifest["schema_version"] = 1
+    path.write_text(json.dumps(_rehash(manifest)))
+    with pytest.raises(ValueError, match="unsupported compact model schema"):
         RepetitionModel.load(path)

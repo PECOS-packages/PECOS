@@ -27,6 +27,7 @@ from pecos.experimental.detector_models._numeric import (
     fail,
     identity,
     json_digest,
+    json_metadata,
     matrices,
     positive_semidefinite,
     trace_preserving,
@@ -41,7 +42,7 @@ if TYPE_CHECKING:
 
     import pecos as pc
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 TENSOR_CONVENTION = "most-significant system first; explicit local target order"
 BranchKey = tuple[int | str | None, ...]
 
@@ -200,7 +201,7 @@ class DetectorProcess:
             ):
                 fail("factor targets must be distinct declared systems")
             dimension = prod(lookup[name].dimension for name in factor.targets)
-            json.dumps(dict(factor.metadata), allow_nan=False)
+            json_metadata(dict(factor.metadata))
             if isinstance(factor, ChannelFactor):
                 combined = _kraus_stack(factor.kraus)
             else:
@@ -242,7 +243,7 @@ class DetectorProcess:
         retained = tuple(records) if self.retained_records is None else self.retained_records
         if len(set(retained)) != len(retained) or any(name not in records for name in retained):
             fail("retained records must be distinct observed records")
-        json.dumps(dict(self.metadata), allow_nan=False)
+        json_metadata(dict(self.metadata))
         if self.input_isometry is not None:
             _check_isometry(self.input_isometry, self.dimension)
         return tuple(records), tuple(retained)
@@ -398,7 +399,7 @@ class DetectorInstrument:
             _kraus_stack([matrix for value in self.branches.values() for matrix in value.operators.tolist()]),
         )
         self.metadata = {} if metadata is None else dict(metadata)
-        json.dumps(self.metadata, allow_nan=False)
+        json_metadata(self.metadata)
         for key in self.branches:
             if not isinstance(key, tuple) or any(value is not None and type(value) not in (int, str) for value in key):
                 fail("branch keys must be tuples of detector values/record labels")

@@ -282,6 +282,37 @@ def test_serialized_missing_field_names_the_field(tmp_path, compiled, field):
         type(value).load(path)
 
 
+@pytest.mark.parametrize("compiled", [False, True])
+def test_string_metadata_keys_roundtrip_through_the_hash(tmp_path, compiled):
+    process = replace(_observed_process(), metadata={"10": "b", "2": {"nested": [1, "x"]}})
+    value = compile_instrument(process) if compiled else process
+    path = tmp_path / "model.json"
+    value.save(path)
+    assert type(value).load(path).metadata == value.metadata
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [{2: "a", 10: "b"}, {1: "a", "b": 2}, {"outer": {3: "inner"}}, {"outer": [{None: 1}]}],
+)
+def test_non_string_metadata_keys_are_rejected_before_saving(metadata):
+    with pytest.raises(ValueError, match="keys must be strings"):
+        replace(_observed_process(), metadata=metadata).validate()
+    half = KrausMap([np.eye(2) / np.sqrt(2)])
+    with pytest.raises(ValueError, match="keys must be strings"):
+        DetectorInstrument({(0,): half, (1,): half}, metadata)
+
+
+def test_previous_schema_version_is_reported_as_unsupported(tmp_path):
+    path = tmp_path / "model.json"
+    _observed_process().save(path)
+    payload = json.loads(path.read_text())
+    payload["schema_version"] = 1
+    path.write_text(json.dumps(_rehash(payload)))
+    with pytest.raises(ValueError, match="unsupported"):
+        DetectorProcess.load(path)
+
+
 def test_instrument_rejects_branch_keys_of_different_lengths():
     half = KrausMap([np.eye(2) / np.sqrt(2)])
     with pytest.raises(ValueError, match="one length"):

@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import json
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -40,6 +40,8 @@ from pecos.experimental.detector_models.process import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+SCHEMA_VERSION = 2
 
 
 def _distance(distance: int) -> None:
@@ -375,7 +377,7 @@ class RepetitionModel:
         path = Path(path)
         amplitudes = [[[value.real, value.imag] for value in sector] for sector in self._amplitudes]
         manifest = {
-            "schema_version": 1,
+            "schema_version": SCHEMA_VERSION,
             "kind": "repetition_quantum_detector_instrument",
             "config": asdict(self.config),
             "round_amplitudes": amplitudes,
@@ -408,7 +410,10 @@ class RepetitionModel:
         if claimed is None or json_digest(manifest) != claimed:
             message = f"{path}: compact model payload hash mismatch; the file was modified or truncated after saving"
             raise ValueError(message)
-        if manifest.get("schema_version") != 1 or manifest.get("kind") != "repetition_quantum_detector_instrument":
+        if (
+            manifest.get("schema_version") != SCHEMA_VERSION
+            or manifest.get("kind") != "repetition_quantum_detector_instrument"
+        ):
             message = "unsupported compact model schema"
             raise ValueError(message)
         try:
@@ -416,6 +421,14 @@ class RepetitionModel:
         except KeyError as error:
             message = f"{path}: compact model is missing field {error.args[0]!r}"
             raise ValueError(message) from error
+        if not isinstance(config, dict):
+            message = f"{path}: compact model config must be a JSON object"
+            raise TypeError(message)
+        names = {item.name for item in fields(RepetitionConfig)}
+        missing, unknown = sorted(names - config.keys()), sorted(config.keys() - names)
+        if missing or unknown:
+            message = f"{path}: compact model config is missing fields {missing} or has unknown fields {unknown}"
+            raise ValueError(message)
         result = cls(RepetitionConfig(**config))
         try:
             saved = tuple(tuple(complex(*value) for value in sector) for sector in amplitudes)

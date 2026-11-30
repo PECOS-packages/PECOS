@@ -27,6 +27,25 @@ def json_digest(value: object) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def json_metadata(value: object) -> None:
+    """Require metadata that survives a JSON round trip unchanged in content.
+
+    JSON object keys are strings, so other key types would be silently
+    rewritten on save and would no longer match the saved hash on load.
+    """
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            bad = [key for key in item if not isinstance(key, str)]
+            if bad:
+                fail(f"metadata mapping keys must be strings so they survive JSON; got {bad[0]!r}")
+            pending.extend(item.values())
+        elif isinstance(item, (list, tuple)):
+            pending.extend(item)
+    json.dumps(value, allow_nan=False)
+
+
 def array(values: object) -> pc.Array:
     """Copy finite complex data into a PECOS array."""
     data = _nested_lists(values)

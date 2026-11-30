@@ -581,6 +581,67 @@ impl Column {
                 return;
             }
         }
+        // Constant-size complete keys need only one append per child.
+        // A key shorter than the plan falls through to the general path and panics there.
+        if let (Some([logical]), [logical_toggle]) = (
+            parent.get(plan.parent_words..),
+            self.logical_toggle.as_slice(),
+        ) {
+            let zero = |&(source, _, active): &(usize, u64, u64)| read(source) & active;
+            let one =
+                |&(source, toggle, active): &(usize, u64, u64)| (read(source) ^ toggle) & active;
+            match plan.output.as_slice() {
+                [a] => {
+                    if keep_zero {
+                        destination.words.extend_from_slice(&[zero(a), *logical]);
+                        destination.masses.push(untoggled_mass);
+                    }
+                    if keep_one {
+                        destination
+                            .words
+                            .extend_from_slice(&[one(a), logical ^ logical_toggle]);
+                        destination.masses.push(toggled_mass);
+                    }
+                    return;
+                }
+                [a, b] => {
+                    if keep_zero {
+                        destination
+                            .words
+                            .extend_from_slice(&[zero(a), zero(b), *logical]);
+                        destination.masses.push(untoggled_mass);
+                    }
+                    if keep_one {
+                        destination.words.extend_from_slice(&[
+                            one(a),
+                            one(b),
+                            logical ^ logical_toggle,
+                        ]);
+                        destination.masses.push(toggled_mass);
+                    }
+                    return;
+                }
+                [a, b, c] => {
+                    if keep_zero {
+                        destination
+                            .words
+                            .extend_from_slice(&[zero(a), zero(b), zero(c), *logical]);
+                        destination.masses.push(untoggled_mass);
+                    }
+                    if keep_one {
+                        destination.words.extend_from_slice(&[
+                            one(a),
+                            one(b),
+                            one(c),
+                            logical ^ logical_toggle,
+                        ]);
+                        destination.masses.push(toggled_mass);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         if keep_zero {
             destination.words.extend(
                 plan.output
@@ -7334,9 +7395,19 @@ mod bulk_emission_tests {
                     let close: Vec<u64> = (0..width)
                         .map(|_| if trial % 4 == 0 { 0 } else { rng.random() })
                         .collect();
+                    // Every fourth trial has no closing detector, so both children
+                    // are kept; half of those get arbitrary active bits.
                     let active: Vec<u64> = close
                         .iter()
-                        .map(|&mask| if rng.random_bool(0.5) { !mask } else { 0 })
+                        .map(|&mask| {
+                            if trial % 8 == 4 {
+                                rng.random()
+                            } else if rng.random_bool(0.5) {
+                                !mask
+                            } else {
+                                0
+                            }
+                        })
                         .collect();
                     let column = Column {
                         compact: CompactColumn::new((start, end - start), &active, &close, &toggle),

@@ -77,7 +77,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let started = Instant::now();
-    // Order-sensitive digest of every prediction, for comparing revisions.
+    // Order-sensitive digest of every prediction, mass bit pattern, counter,
+    // status and error message, for comparing revisions bit for bit.
     let mut checksum = DefaultHasher::new();
     let mut failures = 0_usize;
     for _ in 0..repeats {
@@ -87,8 +88,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     for &word in result.predicted.words() {
                         checksum.write_u64(word);
                     }
+                    checksum.write_u64(result.log_evidence.to_bits());
+                    checksum.write_u64(result.runner_up_gap.map_or(u64::MAX, f64::to_bits));
+                    checksum.write_u64(result.transitions);
+                    checksum.write_u64(result.dropped_states);
+                    checksum.write_usize(result.peak_retained_states);
+                    checksum.write_usize(result.processed_columns);
+                    checksum.write_u32(result.bp_runs);
+                    checksum.write_u32(result.escalation_rungs_used);
+                    checksum.write_u64(result.dropped_log_mass.map_or(u64::MAX, f64::to_bits));
+                    checksum.write(format!("{:?}", result.status).as_bytes());
+                    for mass in &result.logical_masses {
+                        for &word in mass.logical.words() {
+                            checksum.write_u64(word);
+                        }
+                        checksum.write_u64(mass.log_mass.to_bits());
+                    }
                 }
-                Err(_) => failures += 1,
+                Err(error) => {
+                    failures += 1;
+                    checksum.write(error.to_string().as_bytes());
+                }
             }
         }
     }

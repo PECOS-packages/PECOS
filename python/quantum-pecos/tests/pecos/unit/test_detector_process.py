@@ -405,6 +405,32 @@ def test_invalid_declared_metadata_and_records_are_value_errors(change, pattern)
             DetectorInstrument({(0,): half, (1,): half}, change["metadata"])
 
 
+@pytest.mark.parametrize(
+    ("change", "pattern"),
+    [
+        (lambda p: replace(p, systems=5), "process systems must be a tuple or list"),
+        (lambda p: replace(p, factors=None), "process factors must be a tuple or list"),
+        (lambda p: replace(p, detectors=7), "process detectors must be a tuple or list"),
+        (lambda p: replace(p, systems=(replace(p.systems[0], basis=5),)), "basis must be a tuple or list"),
+        (lambda p: replace(p, systems=(replace(p.systems[0], sectors=[0, 1]),)), "sectors must be a mapping"),
+        (
+            lambda p: replace(p, systems=(replace(p.systems[0], sectors={"computational": 0}),)),
+            "sector indices must be a tuple or list",
+        ),
+        (lambda p: replace(p, factors=(replace(p.factors[0], targets=5), p.factors[1])), "targets must be a tuple"),
+        (lambda p: replace(p, detectors=(replace(p.detectors[0], records=None),)), "records must be a tuple or list"),
+    ],
+)
+def test_malformed_direct_declarations_are_value_errors(change, pattern):
+    with pytest.raises(ValueError, match=pattern):
+        change(_observed_process()).validate()
+
+
+def test_instrument_branch_values_must_be_kraus_maps():
+    with pytest.raises(ValueError, match="KrausMap instances"):
+        DetectorInstrument({(): None})
+
+
 def test_instrument_rejects_branch_keys_of_different_lengths():
     half = KrausMap([np.eye(2) / np.sqrt(2)])
     with pytest.raises(ValueError, match="one length"):

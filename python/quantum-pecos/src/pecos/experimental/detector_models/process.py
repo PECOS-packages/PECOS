@@ -72,6 +72,11 @@ def _load(path: str | Path, kind: str) -> dict[str, object]:
     return manifest
 
 
+def _require_sequence(value: object, what: str) -> None:
+    if not isinstance(value, (tuple, list)):
+        fail(f"{what} must be a tuple or list, got {type(value).__name__}")
+
+
 def _missing_field(path: str | Path, error: KeyError) -> Never:
     fail(f"{path}: serialized model is missing field {error.args[0]!r}")
 
@@ -118,6 +123,11 @@ class SystemSpec:
 
     def validate(self) -> None:
         """Validate distinct basis labels and an exhaustive sector partition."""
+        _require_sequence(self.basis, f"system {self.id!r} basis")
+        if not isinstance(self.sectors, Mapping):
+            fail(f"system {self.id!r} sectors must be a mapping from names to basis indices")
+        for indices in self.sectors.values():
+            _require_sequence(indices, f"system {self.id!r} sector indices")
         if (
             not isinstance(self.id, str)
             or not self.id
@@ -205,6 +215,9 @@ class DetectorProcess:
 
     def validate(self) -> tuple[tuple[str, ...], tuple[str, ...]]:
         """Validate physical maps, detector definitions and retained-record names."""
+        _require_sequence(self.systems, "process systems")
+        _require_sequence(self.factors, "process factors")
+        _require_sequence(self.detectors, "process detectors")
         if not self.systems:
             fail("at least one persistent system is required")
         for system in self.systems:
@@ -219,6 +232,7 @@ class DetectorProcess:
             if not isinstance(factor.id, str) or not factor.id or factor.id in ids:
                 fail("factor IDs must be distinct")
             ids.add(factor.id)
+            _require_sequence(factor.targets, f"factor {factor.id!r} targets")
             if (
                 not factor.targets
                 or any(not isinstance(name, str) for name in factor.targets)
@@ -253,6 +267,7 @@ class DetectorProcess:
             if not isinstance(detector.id, str) or not detector.id or detector.id in detector_ids:
                 fail("detector IDs must be distinct")
             detector_ids.add(detector.id)
+            _require_sequence(detector.records, f"detector {detector.id!r} records")
             if detector.expected_parity is not None and (
                 type(detector.expected_parity) is not int or detector.expected_parity not in (0, 1)
             ):
@@ -443,6 +458,8 @@ class DetectorInstrument:
         if not branches:
             fail("an instrument must have at least one branch")
         self.branches = MappingProxyType(dict(branches))
+        if any(not isinstance(value, KrausMap) for value in self.branches.values()):
+            fail("instrument branch values must be KrausMap instances")
         shapes = {value.operators.shape[1:] for value in self.branches.values()}
         if len(shapes) != 1:
             fail("branch map input/output dimensions must agree")

@@ -307,8 +307,10 @@ def test_previous_schema_version_is_reported_as_unsupported(tmp_path):
     path = tmp_path / "model.json"
     _observed_process().save(path)
     payload = json.loads(path.read_text())
+    # A schema-1 file carries its hash under another name.
     payload["schema_version"] = 1
-    path.write_text(json.dumps(_rehash(payload)))
+    payload["arrays_sha256"] = payload.pop("payload_sha256")
+    path.write_text(json.dumps(payload))
     with pytest.raises(ValueError, match="unsupported"):
         DetectorProcess.load(path)
 

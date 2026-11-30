@@ -374,7 +374,9 @@ def test_snapshot_previous_schema_version_is_unsupported(tmp_path):
     path = tmp_path / "model.json"
     build_model(RepetitionConfig()).save(path)
     manifest = json.loads(path.read_text())
+    # A schema-1 file carries its hash under another name.
     manifest["schema_version"] = 1
-    path.write_text(json.dumps(_rehash(manifest)))
+    manifest["arrays_sha256"] = manifest.pop("payload_sha256")
+    path.write_text(json.dumps(manifest))
     with pytest.raises(ValueError, match="unsupported compact model schema"):
         RepetitionModel.load(path)

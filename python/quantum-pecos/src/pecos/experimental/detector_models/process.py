@@ -63,11 +63,11 @@ def _load(path: str | Path, kind: str) -> dict[str, object]:
     if not isinstance(manifest, dict):
         message = f"{path}: expected a JSON object at the top level"
         raise TypeError(message)
+    if manifest.get("schema_version") != SCHEMA_VERSION or manifest.get("kind") != kind:
+        fail("unsupported experimental detector-model schema")
     claimed = manifest.pop("payload_sha256", None)
     if claimed is None or json_digest(manifest) != claimed:
         fail(f"{path}: serialized payload hash mismatch; the file was modified or truncated after saving")
-    if manifest.get("schema_version") != SCHEMA_VERSION or manifest.get("kind") != kind:
-        fail("unsupported experimental detector-model schema")
     if manifest.get("complex_encoding") != "shape and flattened real/imaginary pairs":
         fail("unsupported complex encoding")
     return manifest

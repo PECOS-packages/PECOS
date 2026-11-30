@@ -406,15 +406,15 @@ class RepetitionModel:
         if not isinstance(manifest, dict):
             message = f"{path}: expected a JSON object at the top level"
             raise TypeError(message)
-        claimed = manifest.pop("payload_sha256", None)
-        if claimed is None or json_digest(manifest) != claimed:
-            message = f"{path}: compact model payload hash mismatch; the file was modified or truncated after saving"
-            raise ValueError(message)
         if (
             manifest.get("schema_version") != SCHEMA_VERSION
             or manifest.get("kind") != "repetition_quantum_detector_instrument"
         ):
             message = "unsupported compact model schema"
+            raise ValueError(message)
+        claimed = manifest.pop("payload_sha256", None)
+        if claimed is None or json_digest(manifest) != claimed:
+            message = f"{path}: compact model payload hash mismatch; the file was modified or truncated after saving"
             raise ValueError(message)
         try:
             amplitudes, config = manifest["round_amplitudes"], manifest["config"]

@@ -1,0 +1,106 @@
+name: SAT proof tools
+
+permissions:
+  contents: read
+
+env:
+  # The workflow pins the two checker digests listed in cake_lpr.sha256 at the pinned commit.
+  # They detect later changes to that content. Review the commit itself for trustworthiness.
+  # When updating the pins, re-run proof-tools-test with the rebuilt tools.
+  CADICAL_COMMIT: 6b3d70b9ce00ecbce3f829bab76d185f0e92618c
+  CAKE_LPR_COMMIT: 033aad53d1733bd4b8ca41cf6f1b5fb5d84f8de2
+  CAKE_LPR_ASSEMBLY_SHA256: d20ceae0d8fe973a03a1ba8db623b2594161721ab9091305ae60cd581dcc78f7
+  CAKE_LPR_FFI_SHA256: bd498883fdc0577d734a771fe8197c5ff571f2abdd769b8dc95d46818db5cbbc
+  RUSTFLAGS: -C debuginfo=0
+  RUST_BACKTRACE: 1
+  CARGO_HTTP_MULTIPLEXING: "false"
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+  CARGO_NET_RETRY: "10"
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "29 6 * * *"
+  push:
+    tags: [ "py-*", "jl-*", "rs-*" ]
+    branches: [ "main", "master", "development", "dev" ]
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'Justfile'
+      - 'scripts/ci/**'
+      - '.github/workflows/proof-tools.yml'
+  pull_request:
+    branches: [ "main", "master", "development", "dev" ]
+    paths:
+      - 'crates/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'Justfile'
+      - 'scripts/ci/**'
+      - '.github/workflows/proof-tools.yml'
+
+jobs:
+  proof-tools:
+    # The x86-64 runner builds the pinned cake_lpr.S.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Harden the runner (egress audit)
+        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - name: Harden apt against mirror flakiness
+        run: ./scripts/ci/harden-apt.sh
+
+      - name: Set up Rust
+        run: |
+          bash scripts/ci/ensure-rust.sh stable minimal
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup override set stable
+          rustup show
+
+      - name: Install just
+        uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+        with:
+          tool: just@1.59.0
+          fallback: none
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          cache-bin: false
+          prefix-key: v1-rust-no-bin
+          save-if: ${{ github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == 'master' || github.ref_name == 'development' || github.ref_name == 'dev') }}
+
+      - name: Build CaDiCaL
+        run: |
+          git clone --no-checkout https://github.com/arminbiere/cadical "$RUNNER_TEMP/cadical"
+          cd "$RUNNER_TEMP/cadical"
+          git checkout --detach "$CADICAL_COMMIT"
+          test "$(git rev-parse HEAD)" = "$CADICAL_COMMIT"
+          ./configure && make -j "$(nproc)"
+
+      - name: Verify and build cake_lpr
+        run: |
+          git clone --no-checkout https://github.com/tanyongkiam/cake_lpr "$RUNNER_TEMP/cake_lpr"
+          cd "$RUNNER_TEMP/cake_lpr"
+          git checkout --detach "$CAKE_LPR_COMMIT"
+          test "$(git rev-parse HEAD)" = "$CAKE_LPR_COMMIT"
+          sha256sum -c cake_lpr.sha256
+          printf '%s  %s\n' "$CAKE_LPR_ASSEMBLY_SHA256" cake_lpr.S "$CAKE_LPR_FFI_SHA256" basis_ffi.c | sha256sum -c -
+          make
+
+      - name: Run proof-checked SAT tests
+        env:
+          PECOS_CADICAL: ${{ runner.temp }}/cadical/build/cadical
+          PECOS_CAKE_LPR: ${{ runner.temp }}/cake_lpr/cake_lpr
+        run: just proof-tools-test

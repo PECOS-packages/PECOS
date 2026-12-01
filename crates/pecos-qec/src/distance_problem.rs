@@ -18,9 +18,10 @@
 //! formats for external solvers and can also feed the internal clauses directly to batsat.
 //!
 //! Certification has an asymmetric trust boundary. A solver's SAT witness is checked here using
-//! native GF(2) arithmetic, so the SAT half needs no solver trust. UNSAT answers cannot be checked
-//! without a proof checker; exactness therefore rests on trusting every solver UNSAT answer below
-//! the returned distance.
+//! native GF(2) arithmetic, so the SAT half needs no solver trust. The default batsat path trusts
+//! every UNSAT answer below the returned distance. The opt-in
+//! [proof-checked path](crate::proof_checked_sat::proof_checked_distance) uses LRAT proofs to check
+//! UNSAT for the emitted CNF. Both paths rely on the correctness of the encoding.
 
 use crate::fault_tolerance::fault_distance::mechanisms_from_dem;
 use crate::{DetectorErrorModel, ParityCheckMatrix, StabilizerCodeSpec, StabilizerCodeSpecError};
@@ -571,6 +572,14 @@ impl DistanceProblem {
     #[must_use]
     pub fn num_vars(&self) -> usize {
         self.num_vars
+    }
+
+    /// Returns the number of bits or physical qubits that contribute to the weight.
+    pub(crate) fn max_possible_weight(&self) -> usize {
+        match self.weight_mode {
+            WeightMode::Bit => self.num_vars,
+            WeightMode::QubitSupport { num_qubits } => num_qubits,
+        }
     }
 
     /// Emits the DIMACS CNF decision problem with `|e| <= max_weight`.

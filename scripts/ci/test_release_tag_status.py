@@ -26,6 +26,7 @@ EXPECTED = {
     "julia-release.yml",
     "julia-test.yml",
     "julia-version-consistency.yml",
+    "kani.yml",
     "nightly.yml",
     "osv-scanner.yml",
     "pre-commit.yml",

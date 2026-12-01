@@ -43,6 +43,9 @@ pecos := "cargo run --locked -p pecos-cli --"
 # `uv lock --check`.
 uv-pin := `sed -n 's/^required-version = "==\(.*\)"$/\1/p' .github/uv.toml`
 
+# Kani version, single-sourced from the CI workflow's install step.
+kani-pin := `sed -n 's/.*--version \([0-9.]*\) kani-verifier.*/\1/p' .github/workflows/kani.yml`
+
 # =============================================================================
 # Getting Started
 # =============================================================================
@@ -579,6 +582,58 @@ bench profile="release" features="" pattern="": _msvc-bootstrap (validate-bench-
     if [ -n "$FEATURES" ]; then ARGS+=(--features "$FEATURES"); fi
     if [ -n "$PATTERN" ]; then ARGS+=(-- "$PATTERN"); fi
     cargo "${ARGS[@]}"
+
+# Run every benchmark once, untimed, to catch setups that panic or fail validation
+[group('test')]
+bench-smoke: _msvc-bootstrap
+    cargo bench -p benchmarks --bench benchmarks -- --test
+
+# Model-check the Kani proof harnesses in pecos-core (or: just kani <cargo kani args>, e.g. --harness <name>)
+# Runs as many proofs in parallel as fit in half the currently available memory
+# at KANI_MEM_PER_JOB_GB (default 4) each, capped at half the CPUs; pass -j N to override.
+[group('test')]
+kani *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if ! INSTALLED=$(cargo kani --version 2>/dev/null); then
+        echo "cargo-kani not found. Install the version CI uses:"
+        echo "  cargo install --locked --version {{kani-pin}} kani-verifier && cargo kani setup"
+        exit 1
+    fi
+    case "$INSTALLED" in
+        *" {{kani-pin}} "*) ;;
+        *) echo "Warning: CI uses Kani {{kani-pin}}; installed: $INSTALLED" ;;
+    esac
+    JOBS=()
+    case " {{args}} " in
+        *" -j"*|*" --jobs"*) PARALLEL=1 ;;
+        *)
+            # Each proof is a separate CBMC process; the largest current one
+            # peaks near 2.2 GB, so the default budget leaves about 2x headroom.
+            PER_JOB_KB=$(( ${KANI_MEM_PER_JOB_GB:-4} * 1024 * 1024 ))
+            AVAIL_KB=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || true)
+            if [ -n "$AVAIL_KB" ]; then
+                N=$(( AVAIL_KB / 2 / PER_JOB_KB ))
+                MAX_N=$(( $(nproc) / 2 ))
+                if [ "$N" -gt "$MAX_N" ]; then N=$MAX_N; fi
+                if [ "$N" -lt 1 ]; then N=1; fi
+                echo "Kani: $N parallel proofs ($(( AVAIL_KB / 1024 / 1024 )) GB available, ${KANI_MEM_PER_JOB_GB:-4} GB budget each)"
+            else
+                N=1
+                echo "Kani: cannot read available memory; running proofs one at a time"
+            fi
+            if [ "$N" -gt 1 ]; then JOBS=(-j "$N"); fi
+            PARALLEL=$(( N > 1 ))
+            ;;
+    esac
+    # Kani accepts --jobs only together with terse output.
+    if [ "$PARALLEL" = 1 ]; then
+        case " {{args}} " in
+            *" --output-format"*) ;;
+            *) JOBS+=(--output-format terse) ;;
+        esac
+    fi
+    cargo kani -p pecos-core "${JOBS[@]}" {{args}}
 
 # =============================================================================
 # Dev Workflows

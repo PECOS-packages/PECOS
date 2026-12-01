@@ -363,7 +363,9 @@ fn bench_realistic_circuit<M: Measurement>(c: &mut Criterion<M>) {
     let num_qubits = 20;
     let theta = pecos_core::radians!(0.3);
 
-    // Benchmark: Clifford cost at various term counts
+    // Benchmark: H layer on states of various term counts. With no pending RZ,
+    // StabVec folds each H into its per-qubit Clifford frame, so this times the
+    // clone and frame composition rather than applying H to every term.
     for &num_rz in &[2, 4, 6] {
         let terms = 1 << num_rz;
         let theta = pecos_core::radians!(0.3);
@@ -397,7 +399,8 @@ fn bench_realistic_circuit<M: Measurement>(c: &mut Criterion<M>) {
         );
     }
 
-    // Benchmark 1: Clifford-only portion (no term doubling)
+    // Benchmark 1: Clifford-only portion (no term doubling). As above, the H
+    // gates fold into the Clifford frames instead of touching the 4 terms.
     group.bench_function("20q_clifford_only_4terms", |b| {
         // Pre-build a 4-term state
         let mut template = StabVec::new_with_seed(num_qubits, 42);
@@ -584,8 +587,9 @@ fn bench_rz_fusion_opportunity<M: Measurement>(c: &mut Criterion<M>) {
     let theta = pecos_core::radians!(0.3);
 
     // 4 separate RZ gates on the same qubit: StabVec fuses them into one
-    // pending rotation, so this also ends at 2 terms; the gap to the manual
-    // fusion below is the fusion bookkeeping.
+    // pending rotation. MZ on qubit 0 then drops that diagonal rotation as a
+    // branch phase instead of decomposing it, so this and the manual fusion
+    // below both stay at 1 term; the gap between them is the fusion bookkeeping.
     group.bench_function("4_separate_rz_same_qubit", |b| {
         b.iter(|| {
             let mut sim = StabVec::new_with_seed(nq, 42);
@@ -601,7 +605,7 @@ fn bench_rz_fusion_opportunity<M: Measurement>(c: &mut Criterion<M>) {
         });
     });
 
-    // With manual fusion: 1 RZ gate with 4*theta = 2 terms
+    // With manual fusion: 1 RZ gate with 4*theta, also 1 term after MZ
     group.bench_function("1_fused_rz_same_qubit", |b| {
         let fused_theta = pecos_core::radians!(0.3 * 4.0);
         b.iter(|| {

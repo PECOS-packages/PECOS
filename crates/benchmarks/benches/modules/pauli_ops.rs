@@ -11,6 +11,9 @@
 // the License.
 
 use criterion::{BenchmarkGroup, Criterion, measurement::Measurement};
+use pecos_core::pauli::pauli_bitmask::{
+    conjugate_cx_in_place, conjugate_cz_in_place, conjugate_h_in_place, conjugate_sz_in_place,
+};
 use pecos_core::{PauliBitmask, PauliBitmaskSmall, PauliBitmaskVec};
 use std::hint::black_box;
 
@@ -72,6 +75,31 @@ macro_rules! bench_multiply {
     }};
 }
 
+/// One Clifford layer on 128 qubits, conjugated in place: H and SZ on every
+/// qubit, then CX and CZ on neighbouring pairs. The qubit list goes through
+/// `black_box` so per-call index checks cannot be hoisted out of the loop, as
+/// in callers whose indices come from a circuit.
+macro_rules! bench_clifford_layer {
+    ($group:expr, $id:expr, $pauli:expr) => {{
+        let mut pauli = $pauli;
+        let qubits: Vec<usize> = black_box((0..128).collect());
+        $group.bench_function($id, move |b| {
+            b.iter(|| {
+                let mut sign = false;
+                for &q in &qubits {
+                    sign ^= conjugate_h_in_place(&mut pauli, q);
+                    sign ^= conjugate_sz_in_place(&mut pauli, q);
+                }
+                for pair in qubits.chunks_exact(2) {
+                    sign ^= conjugate_cx_in_place(&mut pauli, pair[0], pair[1]);
+                    sign ^= conjugate_cz_in_place(&mut pauli, pair[1], pair[0]);
+                }
+                black_box(sign)
+            });
+        });
+    }};
+}
+
 macro_rules! bench_apply_to_basis_state {
     ($group:expr, $id:expr, $pauli:expr, $state:expr) => {{
         let pauli = $pauli;
@@ -88,6 +116,12 @@ pub fn benchmarks<M: Measurement>(c: &mut Criterion<M>) {
     bench_vec(&mut group);
     bench_small(&mut group);
     bench_basis_state(&mut group);
+    bench_clifford_layer!(group, "conjugate_layer/u128/128q", dense_u128(128, 0));
+    bench_clifford_layer!(
+        group,
+        "conjugate_layer/smallvec_u64/128q",
+        dense_small(128, 0)
+    );
     group.finish();
 }
 

@@ -29,6 +29,7 @@ EXPECTED = {
     "nightly.yml",
     "osv-scanner.yml",
     "pre-commit.yml",
+    "proof-tools.yml",
     "python-release.yml",
     "python-test.yml",
     "python-version-consistency.yml",

@@ -19,7 +19,10 @@ env:
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "29 6 * * *"
   push:
+    tags: [ "py-*", "jl-*", "rs-*" ]
     branches: [ "main", "master", "development", "dev" ]
     paths:
       - 'crates/**'

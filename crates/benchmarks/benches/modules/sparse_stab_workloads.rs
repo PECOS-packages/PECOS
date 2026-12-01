@@ -342,16 +342,11 @@ fn replay<S: CliffordGateable>(sim: &mut S, circuit: &TickCircuit) -> Vec<(bool,
                         .collect();
                     sim.cx(&pairs);
                 }
-                GateType::MX => {
-                    // Match CircuitExecutor: MX rotates into Z and leaves the
-                    // measured ancilla there; the next PX prepares it afresh.
-                    sim.h(&gate.qubits);
-                    results.extend(
-                        sim.mz(&gate.qubits)
-                            .into_iter()
-                            .map(|r| (r.outcome, r.is_deterministic)),
-                    );
-                }
+                GateType::MX => results.extend(
+                    sim.mx(&gate.qubits)
+                        .into_iter()
+                        .map(|r| (r.outcome, r.is_deterministic)),
+                ),
                 GateType::MZ => results.extend(
                     sim.mz(&gate.qubits)
                         .into_iter()

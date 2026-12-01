@@ -371,13 +371,21 @@ fn bench_realistic_circuit<M: Measurement>(c: &mut Criterion<M>) {
             BenchmarkId::new("20_H_gates", format!("{terms}_terms")),
             &num_rz,
             |b, &nrz| {
-                let mut template = StabVec::new_with_seed(num_qubits, 42);
+                // Pruning would drop the smallest terms once there are 64, so
+                // switch it off to keep the labelled term counts exact.
+                let mut template = StabVec::builder(num_qubits)
+                    .pruning_threshold(0.0)
+                    .expect("0.0 is a valid pruning threshold")
+                    .seed(42)
+                    .build();
                 for q in 0..num_qubits {
                     template.h(&[QubitId(q)]);
                 }
                 for i in 0..nrz {
                     template.rz(theta, &[QubitId(i % num_qubits)]);
                 }
+                template.flush_all_pending_rz();
+                assert_eq!(template.num_terms(), terms);
                 b.iter(|| {
                     let mut sim = template.clone();
                     for q in 0..num_qubits {
@@ -398,6 +406,7 @@ fn bench_realistic_circuit<M: Measurement>(c: &mut Criterion<M>) {
         }
         template.rz(theta, &[QubitId(0)]);
         template.rz(theta, &[QubitId(1)]);
+        template.flush_all_pending_rz();
         assert_eq!(template.num_terms(), 4);
 
         b.iter(|| {
@@ -418,10 +427,13 @@ fn bench_realistic_circuit<M: Measurement>(c: &mut Criterion<M>) {
         }
         template.rz(theta, &[QubitId(0)]);
         template.rz(theta, &[QubitId(1)]);
+        template.flush_all_pending_rz();
+        assert_eq!(template.num_terms(), 4);
 
         b.iter(|| {
             let mut sim = template.clone();
             sim.rz(theta, &[QubitId(2)]);
+            sim.flush_all_pending_rz();
             black_box(sim.num_terms());
         });
     });
@@ -434,6 +446,8 @@ fn bench_realistic_circuit<M: Measurement>(c: &mut Criterion<M>) {
         }
         template.rz(theta, &[QubitId(0)]);
         template.rz(theta, &[QubitId(1)]);
+        template.flush_all_pending_rz();
+        assert_eq!(template.num_terms(), 4);
 
         b.iter(|| {
             let mut sim = template.clone();
@@ -569,7 +583,9 @@ fn bench_rz_fusion_opportunity<M: Measurement>(c: &mut Criterion<M>) {
     let nq = 20;
     let theta = pecos_core::radians!(0.3);
 
-    // Without fusion: 4 separate RZ gates on same qubit = 16 terms
+    // 4 separate RZ gates on the same qubit: StabVec fuses them into one
+    // pending rotation, so this also ends at 2 terms; the gap to the manual
+    // fusion below is the fusion bookkeeping.
     group.bench_function("4_separate_rz_same_qubit", |b| {
         b.iter(|| {
             let mut sim = StabVec::new_with_seed(nq, 42);

@@ -115,8 +115,9 @@ pub use parity_check_matrix::{ParityCheckMatrix, ParityCheckMatrixError};
 pub use subsystem_distance::{SubsystemCodeError, subsystem_dressed_distance};
 
 pub use code_distance::{
-    StabilizerDistanceSearchOutcome, connected_cluster_code_distance, stabilizer_code_distance,
-    x_distance, z_distance,
+    CodeSymmetryError, StabilizerDistanceSearchOutcome, block_cyclic_translation,
+    connected_cluster_code_distance, connected_cluster_code_distance_with_symmetry,
+    stabilizer_code_distance, x_distance, z_distance,
 };
 
 pub use distance::{

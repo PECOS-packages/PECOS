@@ -22,6 +22,7 @@
 //! without a proof checker; exactness therefore rests on trusting every solver UNSAT answer below
 //! the returned distance.
 
+use crate::fault_tolerance::fault_distance::mechanisms_from_dem;
 use crate::{DetectorErrorModel, ParityCheckMatrix, StabilizerCodeSpec, StabilizerCodeSpecError};
 use batsat::{BasicSolver, Lit, SolverInterface, lbool};
 use pecos_core::PauliOperator;
@@ -527,31 +528,32 @@ impl DistanceProblem {
     ///
     /// Columns follow [`DetectorErrorModel::to_mechanisms`] order. Detector incidence forms `H`
     /// and observable incidence forms `L`; mechanism probabilities are deliberately ignored.
+    /// Repeated detector and observable targets cancel by XOR parity.
     #[must_use]
     pub fn from_dem(dem: &DetectorErrorModel) -> Self {
-        let (mechanisms, _coordinates) = dem.to_mechanisms();
+        let mechanisms = mechanisms_from_dem(dem);
         let num_vars = mechanisms.len();
         let detector_rows = mechanisms
             .iter()
-            .flat_map(|(_, detectors, _)| detectors)
+            .flat_map(|mechanism| &mechanism.detectors)
             .map(|&id| id as usize + 1)
             .max()
             .unwrap_or(0)
             .max(dem.num_detectors());
         let logical_rows = mechanisms
             .iter()
-            .flat_map(|(_, _, observables)| observables)
+            .flat_map(|mechanism| &mechanism.dem_outputs)
             .map(|&id| id as usize + 1)
             .max()
             .unwrap_or(0)
             .max(dem.num_observables());
         let mut h = F2Matrix::zeros(detector_rows, num_vars);
         let mut l = F2Matrix::zeros(logical_rows, num_vars);
-        for (column, (_, detectors, observables)) in mechanisms.iter().enumerate() {
-            for &detector in detectors {
+        for (column, mechanism) in mechanisms.iter().enumerate() {
+            for &detector in &mechanism.detectors {
                 h.set(detector as usize, column, 1);
             }
-            for &observable in observables {
+            for &observable in &mechanism.dem_outputs {
                 l.set(observable as usize, column, 1);
             }
         }
@@ -1433,8 +1435,12 @@ mod tests {
     #[test]
     fn seeded_matrix_pairs_match_exhaustive_dimacs_minimum() {
         let mut rng = SmallRng::seed_from_u64(0xC0DE_D157_A11C_E5E0);
-        for case in 0..64 {
-            let num_qubits = rng.random_range(1..=8);
+        for case in 0..160 {
+            let num_qubits = if case < 64 {
+                rng.random_range(1..=8)
+            } else {
+                rng.random_range(9..=12)
+            };
             let num_checks = rng.random_range(1..=4);
             let num_logicals = rng.random_range(1..=3);
             let h = ParityCheckMatrix::from_dense(
@@ -1482,6 +1488,14 @@ mod tests {
                     problem.verify_witness(result.witness()),
                     Ok(exhaustive.unwrap())
                 );
+            }
+            if let Some(result) = &connected {
+                let mut witness = vec![false; num_qubits];
+                for &column in &result.mechanism_indices {
+                    witness[column] = true;
+                }
+                // Independently checks H e = 0, L e != 0, and the witness weight.
+                assert_eq!(problem.verify_witness(&witness), Ok(result.distance));
             }
             assert_eq!(connected.is_some(), exhaustive.is_some());
         }

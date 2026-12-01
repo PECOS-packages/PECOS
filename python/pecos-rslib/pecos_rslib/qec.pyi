@@ -487,6 +487,25 @@ def connected_cluster_code_distance(
     l: ParityCheckMatrix,
     max_weight: int,
 ) -> FaultDistanceResult | None: ...
+def block_cyclic_translation(num_qubits: int, period: int) -> list[int]:
+    """Return a within-block cyclic shift, not the general bivariate-bicycle x-shift.
+
+    Raise ValueError if period is zero or does not divide num_qubits.
+    """
+    ...
+
+def connected_cluster_code_distance_with_symmetry(
+    h: ParityCheckMatrix,
+    l: ParityCheckMatrix,
+    max_weight: int,
+    generators: list[list[int]],
+) -> FaultDistanceResult | None:
+    """Return the first minimum witness, not necessarily lexicographically smallest.
+
+    Generators map column j to generators[i][j]; invalid symmetries raise ValueError.
+    """
+    ...
+
 def randomized_code_distance_upper_bound(
     h: ParityCheckMatrix,
     l: ParityCheckMatrix,

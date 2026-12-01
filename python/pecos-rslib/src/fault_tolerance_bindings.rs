@@ -113,12 +113,14 @@ use pecos_qec::{
     ClassicalDistanceSearchOutcome as RustClassicalDistanceSearchOutcome,
     DistanceProblem as RustDistanceProblem, DistanceResult as RustDistanceResult,
     StabilizerDistanceSearchOutcome as RustStabilizerDistanceSearchOutcome,
+    block_cyclic_translation as rust_block_cyclic_translation,
     bounded_enumeration_code_distance as rust_bounded_enumeration_code_distance,
     bounded_enumeration_stabilizer_distance as rust_bounded_enumeration_stabilizer_distance,
     bounded_enumeration_x_distance as rust_bounded_enumeration_x_distance,
     bounded_enumeration_z_distance as rust_bounded_enumeration_z_distance,
     certified_distance as rust_certified_distance,
     connected_cluster_code_distance as rust_connected_cluster_code_distance,
+    connected_cluster_code_distance_with_symmetry as rust_connected_cluster_code_distance_with_symmetry,
     stabilizer_code_distance as rust_stabilizer_code_distance,
     subsystem_dressed_distance as rust_subsystem_dressed_distance, x_distance as rust_x_distance,
     z_distance as rust_z_distance,
@@ -8285,6 +8287,28 @@ fn connected_cluster_code_distance(
         .map(PyFaultDistanceResult::from)
 }
 
+/// Constructs a within-block cyclic shift; this does not express the general BB x-shift.
+#[pyfunction]
+fn block_cyclic_translation(num_qubits: usize, period: usize) -> PyResult<Vec<usize>> {
+    rust_block_cyclic_translation(num_qubits, period)
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+}
+
+/// Computes distance using verified permutation symmetries, returning the first minimum witness.
+///
+/// The sorted witness need not be lexicographically smallest. Invalid symmetries raise ValueError.
+#[pyfunction]
+fn connected_cluster_code_distance_with_symmetry(
+    h: &PyParityCheckMatrix,
+    l: &PyParityCheckMatrix,
+    max_weight: usize,
+    generators: Vec<Vec<usize>>,
+) -> PyResult<Option<PyFaultDistanceResult>> {
+    rust_connected_cluster_code_distance_with_symmetry(&h.inner, &l.inner, max_weight, &generators)
+        .map(|result| result.map(PyFaultDistanceResult::from))
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+}
+
 /// Samples natively verified qubit witnesses for a binary code-distance upper bound.
 ///
 /// Returned ``mechanism_indices`` are qubit indices. A return value is only an upper bound and
@@ -8758,7 +8782,12 @@ pub fn register_qec_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     qec.add_function(wrap_pyfunction!(compare_dems_statistical, &qec)?)?;
     qec.add_function(wrap_pyfunction!(verify_dem_equivalence, &qec)?)?;
     qec.add_function(wrap_pyfunction!(assert_dems_equivalent, &qec)?)?;
+    qec.add_function(wrap_pyfunction!(block_cyclic_translation, &qec)?)?;
     qec.add_function(wrap_pyfunction!(connected_cluster_code_distance, &qec)?)?;
+    qec.add_function(wrap_pyfunction!(
+        connected_cluster_code_distance_with_symmetry,
+        &qec
+    )?)?;
     qec.add_function(wrap_pyfunction!(
         randomized_code_distance_upper_bound,
         &qec

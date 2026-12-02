@@ -35,8 +35,11 @@ for Python ladder forms, no-path reporting, and telemetry.
 The float binary kernel emits paired branches together, merges equal keys as
 they are emitted through a reusable hash table, and groups suffix scoring
 without reassociating its floating-point additions. A key receives at most two
-branches per column and their two-term fold is commutative, so results do not
-depend on the order in which states are stored. The N-ary and integer kernels
+branches per column and their two-term mass fold is commutative; with
+`incremental_score`, the merged state keeps the carried score of the branch
+whose parent key is smaller, and of the untoggled branch when both share a
+parent. Results therefore do not depend on the order in which states are
+stored. The N-ary and integer kernels
 merge through compact sort records whose keys include the arrival index,
 preserving full detector/logical key order and the order in which equal-key
 masses fold.

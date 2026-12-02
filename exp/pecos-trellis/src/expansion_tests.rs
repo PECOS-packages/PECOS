@@ -272,6 +272,45 @@ fn restart_clears_slots_that_alias_live_indices_at_nonzero_widths() {
             second_mass.to_bits(),
             "restarted mass bits, width={width}"
         );
+        // `base + span == u64::MAX` is the last column that fits without a restart.
+        frontier.expansion_base = u64::MAX - 2;
+        expand_focused::<false>(&mut frontier, &column);
+        assert_eq!(
+            frontier.expansion_base,
+            u64::MAX,
+            "no restart at the edge, width={width}"
+        );
+        assert_eq!(frontier.parent.words, key);
+        let third_base = second_mass + column.log_one_minus_probability;
+        let third_mass = logaddexp(third_base, third_base + column.log_odds);
+        assert_eq!(
+            frontier
+                .parent
+                .masses
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            [third_mass.to_bits()],
+            "edge mass bits, width={width}"
+        );
+        expand_focused::<false>(&mut frontier, &column);
+        assert_eq!(
+            frontier.expansion_base, 2,
+            "base restarts after the edge, width={width}"
+        );
+        assert_eq!(frontier.parent.words, key);
+        let fourth_base = third_mass + column.log_one_minus_probability;
+        let fourth_mass = logaddexp(fourth_base, fourth_base + column.log_odds);
+        assert_eq!(
+            frontier
+                .parent
+                .masses
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            [fourth_mass.to_bits()],
+            "mass bits after the edge, width={width}"
+        );
     }
 }
 
@@ -341,13 +380,13 @@ fn reduced_capacity_wraps_probes_inside_the_current_prefix() {
     frontier.expansion_slots.fill(base);
     // Both one-word keys hash to slot 7 at capacity 8. The second must probe
     // across the end of that prefix, even though the backing table has 1024 slots.
-    frontier.parent.words = vec![16, 20];
+    frontier.parent.words = vec![144, 148];
     let masses = [-0.9, -1.3];
     let scores = [-0.4, -0.8];
     frontier.parent.masses = masses.to_vec();
     frontier.parent.suffix_sums = scores.to_vec();
     expand_focused::<true>(&mut frontier, &column);
-    assert_eq!(frontier.parent.words, [16, 20]);
+    assert_eq!(frontier.parent.words, [144, 148]);
     assert_eq!(frontier.parent.masses.len(), 2);
     for i in 0..2 {
         let mass = masses[i] + column.log_one_minus_probability;

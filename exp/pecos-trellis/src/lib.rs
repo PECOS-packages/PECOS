@@ -2230,8 +2230,8 @@ impl FrontierScratch<f64> {
                 };
                 let mut hash = 0x9e37_79b9_7f4a_7c15_u64;
                 for &word in if N == 0 { key } else { &fixed } {
-                    hash = (hash ^ word).wrapping_mul(0xbf58_476d_1ce4_e5b9);
                     hash ^= hash >> 32;
+                    hash = (hash ^ word).wrapping_mul(0xbf58_476d_1ce4_e5b9);
                 }
                 // Index with the top bits: the last multiply spreads every bit of
                 // the last word into them, and each xor-shift feeds the high half of
@@ -2264,8 +2264,11 @@ impl FrontierScratch<f64> {
                         *installed == fixed
                     };
                     if equal {
-                        // Unique parents contribute at most one child of each
-                        // branch type to a key; this two-input fold is commutative.
+                        // Parent keys are unique and every bit a binary column drops
+                        // from the key is a closing bit pinned to the observed
+                        // syndrome, so a key receives at most one child of each branch
+                        // type. This two-input fold is commutative; a third child of
+                        // one key would make the mass depend on arrival order.
                         self.branches.masses[index] =
                             logaddexp(self.branches.masses[index], self.branches.masses[child]);
                         if CARRY
@@ -2867,6 +2870,9 @@ impl TrellisDecoder {
         // per-step projection would erase the bit before that column arrives.
         // Forced-only detectors have no probabilistic closing column and are
         // handled by the precheck instead, so they are not active DP state.
+        // The hash merge of the float binary walk relies on this: a detector bit
+        // leaves the state key only at its closing column, where it is pinned to
+        // the observed syndrome, so one key receives at most two children.
         let mut open_detectors = forced_syndrome.clone();
         and_assign(&mut open_detectors, &touched_detectors);
         let mut columns = Vec::with_capacity(raw_columns.len());
@@ -4706,7 +4712,7 @@ fn score_prune_candidates(
     );
     #[cfg(any(test, feature = "runtime-checks"))]
     {
-        let mut reference = frontier.clone();
+        let mut reference = frontier.clone_frontier();
         score_candidates(&mut reference, score_alpha, compatibility, observed);
         for (&carried, &summed) in frontier.scores.iter().zip(&reference.scores) {
             assert!(
@@ -4973,7 +4979,10 @@ fn prune(
     mode: DecodeMode,
 ) -> PruneResult<f64> {
     #[cfg(any(test, feature = "runtime-checks"))]
-    let mut reference = frontier.clone();
+    let mut reference = frontier.clone_frontier();
+    // A walk that skips rescoring hands its carried scores to the prune.
+    #[cfg(any(test, feature = "runtime-checks"))]
+    reference.scores.clone_from(&frontier.scores);
     let result = prune_impl(
         frontier,
         k,

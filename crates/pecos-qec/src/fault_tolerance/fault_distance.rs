@@ -24,6 +24,7 @@ use super::dem_builder::{DetectorErrorModel, FaultMechanism};
 use pecos_core::BitSet;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::sync::OnceLock;
 
 /// Result of a unit-weight mechanism-distance calculation, including one minimum-size witness.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,6 +130,43 @@ fn peel_unique_detector_mechanisms(
     active
 }
 
+// QEDist hardcodes 16 attempts in even_methods.inc:62.
+const EVEN_REPAIR_ATTEMPTS: usize = 16;
+// QEDist's profile uses even-repairs=4 (the option accepts 0..8).
+const EVEN_REPAIR_CAP: usize = 4;
+const EVEN_KERNEL_MAX_DETECTORS: usize = 4096;
+
+/// Kernel parity, [arXiv:2611.21709](https://arxiv.org/abs/2611.21709): solve
+/// `XOR(a[d], d in detectors[m]) = 1` for every mechanism using dense detector indices.
+/// A contradictory row proves that the detector kernel contains an odd-weight set.
+fn even_kernel(num_detectors: usize, detectors: &[Vec<usize>]) -> bool {
+    let mut basis: Vec<Option<(BitSet, bool)>> = vec![None; num_detectors];
+    for incident in detectors {
+        // An empty row reduces to 0 = 1 below: a detector-free mechanism is an odd kernel set.
+        let mut row = BitSet::with_capacity(num_detectors);
+        for &detector in incident {
+            row.insert(detector);
+        }
+        let mut rhs = true;
+        loop {
+            let Some(pivot) = row.iter().next() else {
+                if rhs {
+                    return false;
+                }
+                break;
+            };
+            if let Some((basis_row, basis_rhs)) = &basis[pivot] {
+                row ^= basis_row;
+                rhs ^= basis_rhs;
+            } else {
+                basis[pivot] = Some((row, rhs));
+                break;
+            }
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 #[derive(Default, Debug)]
 struct SearchStats {
@@ -137,6 +175,9 @@ struct SearchStats {
     packing: usize,
     weighted: usize,
     proposed: usize,
+    even: usize,
+    even_children: usize,
+    nodes: usize,
 }
 
 struct ConnectedClusterSearch<'a> {
@@ -157,6 +198,8 @@ struct ConnectedClusterSearch<'a> {
     packed_touched: Vec<usize>,
     loads: Vec<usize>,
     loads_touched: Vec<usize>,
+    load_changes: Vec<(usize, usize)>,
+    overloaded: Vec<usize>,
     children: Vec<Vec<(usize, bool)>>,
     #[cfg(test)]
     visited: Option<BTreeSet<Vec<usize>>>,
@@ -164,6 +207,10 @@ struct ConnectedClusterSearch<'a> {
     branches: Option<Vec<(Vec<usize>, usize)>>,
     #[cfg(test)]
     stats: SearchStats,
+    #[cfg(test)]
+    even_repairs: bool,
+    #[cfg(test)]
+    even_attempts: Option<Vec<(usize, Vec<usize>)>>,
 }
 
 impl<'a> ConnectedClusterSearch<'a> {
@@ -196,6 +243,8 @@ impl<'a> ConnectedClusterSearch<'a> {
             packed_touched: Vec::with_capacity(mechanism_count),
             loads: vec![0; mechanism_count],
             loads_touched: Vec::with_capacity(mechanism_count),
+            load_changes: Vec::new(),
+            overloaded: Vec::new(),
             // Size every frame once; preparing a node never reallocates its candidate list.
             children: (1..target_weight)
                 .map(|_| Vec::with_capacity(max_candidates))
@@ -206,6 +255,10 @@ impl<'a> ConnectedClusterSearch<'a> {
             branches: None,
             #[cfg(test)]
             stats: SearchStats::default(),
+            #[cfg(test)]
+            even_repairs: true,
+            #[cfg(test)]
+            even_attempts: None,
         }
     }
 
@@ -365,9 +418,86 @@ impl<'a> ConnectedClusterSearch<'a> {
         total
     }
 
+    /// Satisfied-check terms, [arXiv:2611.21709](https://arxiv.org/abs/2611.21709):
+    /// add an unsatisfied term, repairing overloaded v with `sum(x[u], u != v) - x[v] >= 0`
+    /// at a satisfied check. Failed attempts roll back; successful terms keep loads <= 2.
+    fn even_repair_total(&mut self, budget: usize, mut total: usize) -> usize {
+        #[cfg(test)]
+        if !self.even_repairs {
+            return total;
+        }
+        let count = self.ordered_detectors.len();
+        for (attempts, &detector) in self.ordered_detectors.iter().enumerate() {
+            if attempts == EVEN_REPAIR_ATTEMPTS
+                || total + (EVEN_REPAIR_ATTEMPTS - attempts).min(count - attempts)
+                    <= budget.saturating_mul(2)
+            {
+                break;
+            }
+            self.load_changes.clear();
+            self.overloaded.clear();
+            for &m in &self.problem.incidence[detector] {
+                if self.available[m] {
+                    self.load_changes.push((m, self.loads[m]));
+                    if self.loads[m] == 0 {
+                        self.loads_touched.push(m);
+                    }
+                    self.loads[m] += 1;
+                    if self.loads[m] > 2 {
+                        self.overloaded.push(m);
+                    }
+                }
+            }
+            let mut success = self.overloaded.len() <= EVEN_REPAIR_CAP;
+            for &v in &self.overloaded {
+                if !success {
+                    break;
+                }
+                let repair = self.problem.detectors[v].iter().copied().find(|&e| {
+                    self.unsatisfied.binary_search(&e).is_err()
+                        && self.problem.incidence[e]
+                            .iter()
+                            .all(|&u| u == v || !self.available[u] || self.loads[u] < 2)
+                });
+                let Some(repair) = repair else {
+                    success = false;
+                    break;
+                };
+                for &u in &self.problem.incidence[repair] {
+                    if self.available[u] {
+                        self.load_changes.push((u, self.loads[u]));
+                        if u == v {
+                            self.loads[u] -= 1;
+                        } else {
+                            if self.loads[u] == 0 {
+                                self.loads_touched.push(u);
+                            }
+                            self.loads[u] += 1;
+                        }
+                    }
+                }
+            }
+            if success {
+                total += 1;
+            } else {
+                for &(m, previous) in self.load_changes.iter().rev() {
+                    self.loads[m] = previous;
+                }
+            }
+            #[cfg(test)]
+            if let Some(attempts) = &mut self.even_attempts {
+                attempts.push((total, self.loads.clone()));
+            }
+            if total > budget.saturating_mul(2) {
+                break;
+            }
+        }
+        total
+    }
+
     fn clear_loads(&mut self) {
-        // Each load is recorded only on its first increment. No work depends on untouched
-        // mechanisms, and clearing at this node keeps sibling scratch independent.
+        // Record every zero-to-positive load, including repairs. Rollback can leave duplicate
+        // entries; clearing is idempotent and keeps sibling scratch independent.
         for m in self.loads_touched.drain(..) {
             self.loads[m] = 0;
         }
@@ -377,6 +507,8 @@ impl<'a> ConnectedClusterSearch<'a> {
     /// fixing m in C requires `sum(w_u) - load(m) <= 2(b - 1)`. Freeze every flag before
     /// recursion overwrites the loads. Skipped children still become sibling-excluded.
     fn prepare_children(&mut self, detector: usize, budget: usize) -> bool {
+        #[cfg(test)]
+        let mut weighted_only = None;
         let total = if self.unsatisfied.len() > budget {
             self.ordered_detectors
                 .sort_unstable_by_key(|&d| (self.available_counts[d], d));
@@ -396,6 +528,19 @@ impl<'a> ConnectedClusterSearch<'a> {
                 }
                 return false;
             }
+            #[cfg(test)]
+            {
+                weighted_only = Some((total, self.loads.clone()));
+            }
+            let total = self.even_repair_total(budget, total);
+            if total > budget.saturating_mul(2) {
+                self.clear_loads();
+                #[cfg(test)]
+                {
+                    self.stats.even += 1;
+                }
+                return false;
+            }
             Some(total)
         } else {
             None
@@ -404,8 +549,18 @@ impl<'a> ConnectedClusterSearch<'a> {
         children.clear();
         for &m in &self.problem.incidence[detector] {
             if self.available[m] {
-                let impossible = total
-                    .is_some_and(|total| total - self.loads[m] > (budget - 1).saturating_mul(2));
+                let impossible = total.is_some_and(|total| {
+                    debug_assert!(self.loads[m] <= total);
+                    total - self.loads[m] > (budget - 1).saturating_mul(2)
+                });
+                #[cfg(test)]
+                if impossible
+                    && weighted_only.as_ref().is_some_and(|(total, loads)| {
+                        total - loads[m] <= (budget - 1).saturating_mul(2)
+                    })
+                {
+                    self.stats.even_children += 1;
+                }
                 children.push((m, impossible));
             }
         }
@@ -419,6 +574,10 @@ impl<'a> ConnectedClusterSearch<'a> {
     /// [arXiv:2611.21709](https://arxiv.org/abs/2611.21709).
     /// Each connected set has at most one construction branch (some are pruned or unreachable).
     fn extend(&mut self) {
+        #[cfg(test)]
+        {
+            self.stats.nodes += 1;
+        }
         #[cfg(test)]
         if let Some(visited) = &mut self.visited {
             let mut key = self.cluster.clone();
@@ -536,6 +695,9 @@ struct ConnectedClusterProblem<'a> {
     output_ids: Vec<u32>,
     active: Vec<bool>,
     max_degree: usize,
+    even_kernel: OnceLock<bool>,
+    #[cfg(test)]
+    searched_weights: std::cell::RefCell<Vec<usize>>,
 }
 
 impl<'a> ConnectedClusterProblem<'a> {
@@ -587,7 +749,20 @@ impl<'a> ConnectedClusterProblem<'a> {
             output_ids,
             active,
             max_degree,
+            even_kernel: OnceLock::new(),
+            #[cfg(test)]
+            searched_weights: std::cell::RefCell::new(Vec::new()),
         }
+    }
+
+    fn skip_weight(&self, weight: usize) -> bool {
+        weight >= 3
+            && weight % 2 == 1
+            && *self.even_kernel.get_or_init(|| {
+                // Limit the dense basis to 4096 x 64 words (about 2 MB).
+                self.incidence.len() <= EVEN_KERNEL_MAX_DETECTORS
+                    && even_kernel(self.incidence.len(), &self.detectors)
+            })
     }
 
     /// Searches one exact weight. Witness preservation under sibling exclusion is guaranteed
@@ -599,6 +774,8 @@ impl<'a> ConnectedClusterProblem<'a> {
         logical_target: LogicalTarget,
     ) -> Option<Vec<usize>> {
         (weight != 0 && weight <= self.mechanisms.len()).then_some(())?;
+        #[cfg(test)]
+        self.searched_weights.borrow_mut().push(weight);
         ConnectedClusterSearch::new(self, weight, logical_target).run(None)
     }
 
@@ -608,6 +785,9 @@ impl<'a> ConnectedClusterProblem<'a> {
         logical_target: LogicalTarget,
     ) -> Option<FaultDistanceResult> {
         for weight in 1..=max_weight.min(self.mechanisms.len()) {
+            if self.skip_weight(weight) {
+                continue;
+            }
             if let Some(mechanism_indices) = self.first_witness_at_weight(weight, logical_target) {
                 return Some(FaultDistanceResult {
                     distance: weight,
@@ -640,6 +820,9 @@ pub(crate) fn connected_cluster_mechanism_distance_with_seeds(
     debug_assert!(seeds.iter().all(|&seed| seed < mechanisms.len()));
     let problem = ConnectedClusterProblem::new(mechanisms);
     for weight in 1..=max_weight.min(mechanisms.len()) {
+        if problem.skip_weight(weight) {
+            continue;
+        }
         let mut search =
             ConnectedClusterSearch::new(&problem, weight, LogicalTarget::AnyBelow(num_outputs));
         search.stop_at_first = true;
@@ -1160,6 +1343,232 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn even_repairs_preserve_seeded_witnesses() {
+        let mut on_nodes = 0;
+        let mut off_nodes = 0;
+        let mut even_prunes = 0;
+        let mut new_child_flags = 0;
+        for (case, dem) in seeded_search_dems().iter().enumerate() {
+            let mechanisms = mechanisms_from_dem(dem);
+            let problem = ConnectedClusterProblem::new(&mechanisms);
+            for target in [LogicalTarget::AnyBelow(3), LogicalTarget::Observable(1)] {
+                for weight in 1..=7.min(mechanisms.len()) {
+                    let mut on = ConnectedClusterSearch::new(&problem, weight, target);
+                    let mut off = ConnectedClusterSearch::new(&problem, weight, target);
+                    off.even_repairs = false;
+                    assert_eq!(on.run(None), off.run(None), "case {case}, weight {weight}");
+                    on_nodes += on.stats.nodes;
+                    off_nodes += off.stats.nodes;
+                    even_prunes += on.stats.even;
+                    new_child_flags += on.stats.even_children;
+                    assert!(on.loads.iter().all(|&load| load == 0));
+                    assert_eq!(on.loads_touched, [] as [usize; 0]);
+                }
+            }
+            assert_eq!(
+                problem.distance(7, LogicalTarget::AnyBelow(3)),
+                exhaustive_fault_distance(dem, 7),
+                "case {case}"
+            );
+            assert_eq!(
+                problem.distance(7, LogicalTarget::Observable(1)),
+                brute_observable_distance(&mechanisms, 1, 7),
+                "case {case}"
+            );
+        }
+        println!(
+            "even repairs: nodes on={on_nodes}, off={off_nodes}, even prunes={even_prunes}, new child flags={new_child_flags}"
+        );
+        assert!(even_prunes > 0);
+        assert!(new_child_flags > 0);
+        assert!(on_nodes < off_nodes);
+    }
+
+    #[test]
+    fn even_repairs_keep_success_and_rollback_failed_attempts() {
+        // Unsatisfied rows 0,1,2 form a triangle on a,b,c. The weighted pass counts each
+        // once: A=3=2b-1 and loads a=b=c=2. Satisfied rows 3={a,d}, 4={b,e}, 5={a,c}
+        // let row 0 succeed, then block rows 1 and 2 specifically at the fits test for c.
+        let mechanisms = [
+            FaultMechanism::from_unsorted([0, 2, 3, 5], []), // a
+            FaultMechanism::from_unsorted([0, 1, 4], []),    // b
+            FaultMechanism::from_unsorted([1, 2, 5], []),    // c
+            FaultMechanism::from_unsorted([3], []),          // d: touched only by repairs
+            FaultMechanism::from_unsorted([4], []),          // e: touched only by repairs
+        ];
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        let mut search = ConnectedClusterSearch::new(&problem, 3, LogicalTarget::AnyBelow(1));
+        search.available.fill(true);
+        search.unsatisfied = vec![0, 1, 2];
+        search.ordered_detectors = vec![0, 1, 2];
+        search.even_attempts = Some(Vec::new());
+        let total = search.weighted_total();
+        assert_eq!(total, 3);
+        assert_eq!(search.loads, [2, 2, 2, 0, 0]);
+        assert_eq!(search.loads_touched, [0, 1, 2]);
+        let total = search.even_repair_total(2, total);
+        assert_eq!(total, 4); // Equality does not prune: both later attempts must still run.
+        let attempts = search.even_attempts.as_ref().unwrap();
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(attempts[0], (4, vec![2, 2, 2, 1, 1]));
+        assert_eq!(attempts[1], attempts[0]);
+        assert_eq!(attempts[2], attempts[0]);
+        assert_eq!(search.loads, [2, 2, 2, 1, 1]);
+        search.clear_loads();
+        assert_eq!(search.loads, [0; 5]);
+        assert_eq!(search.loads_touched, [] as [usize; 0]);
+        // The caller must also keep equality, freeze child flags, and clear repaired loads.
+        search.cluster.push(0);
+        search.available_counts = problem.incidence.iter().map(Vec::len).collect();
+        assert!(search.prepare_children(0, 2));
+        assert_eq!(search.stats.even, 0);
+        assert_eq!(search.loads, [0; 5]);
+        assert_eq!(search.loads_touched, [] as [usize; 0]);
+    }
+
+    #[test]
+    fn even_kernel_matches_exhaustive_kernel_parity() {
+        use rand::rngs::SmallRng;
+        use rand::{RngExt, SeedableRng};
+
+        assert!(even_kernel(1, &[vec![0], vec![0], vec![0], vec![0]])); // [[4,2,2]] X check
+        assert!(!even_kernel(2, &[vec![0], vec![0, 1], vec![1]]));
+        assert!(!even_kernel(1, &[vec![]]));
+        assert!(even_kernel(0, &[]));
+        // Exercise packed-word boundaries, including the largest permitted dense index.
+        assert!(even_kernel(
+            4096,
+            &[vec![0, 63, 64, 4095], vec![0, 63, 64, 4095]]
+        ));
+        assert!(!even_kernel(65, &[vec![0], vec![0, 64], vec![64]]));
+        let mut rng = SmallRng::seed_from_u64(0xE7E0_0000_5EED_0042);
+        for case in 0..512 {
+            let num_detectors = rng.random_range(0..=9);
+            let detectors: Vec<Vec<usize>> = (0..rng.random_range(0..=10))
+                .map(|_| {
+                    (0..num_detectors)
+                        .filter(|_| rng.random_bool(0.5))
+                        .collect()
+                })
+                .collect();
+            let expected = (0_usize..1 << detectors.len()).all(|mask| {
+                if mask.count_ones().is_multiple_of(2) {
+                    return true;
+                }
+                let mut parity = vec![false; num_detectors];
+                for (m, incident) in detectors.iter().enumerate() {
+                    if mask & (1 << m) != 0 {
+                        for &d in incident {
+                            parity[d] = !parity[d];
+                        }
+                    }
+                }
+                parity.into_iter().any(|bit| bit)
+            });
+            assert_eq!(
+                even_kernel(num_detectors, &detectors),
+                expected,
+                "case {case}"
+            );
+        }
+    }
+
+    #[test]
+    fn even_kernel_skips_odd_levels_lazily() {
+        // Four-edge open chain: the smallest even minimum distance that reaches weight 3.
+        // Sparse detector 900 must be remapped before elimination.
+        let mechanisms = [
+            FaultMechanism::from_unsorted([10], [0]),
+            FaultMechanism::from_unsorted([10, 900], []),
+            FaultMechanism::from_unsorted([900, 1000], []),
+            FaultMechanism::from_unsorted([1000], []),
+        ];
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        let target = LogicalTarget::Observable(0);
+        assert!(problem.even_kernel.get().is_none());
+        assert_eq!(problem.distance(2, target), None);
+        assert_eq!(*problem.searched_weights.borrow(), [1, 2]);
+        assert!(problem.even_kernel.get().is_none());
+        problem.searched_weights.borrow_mut().clear();
+        let expected = brute_observable_distance(&mechanisms, 0, 4);
+        assert_eq!(expected.as_ref().unwrap().distance, 4);
+        assert_eq!(problem.distance(4, target), expected);
+        assert_eq!(problem.even_kernel.get(), Some(&true));
+        assert_eq!(*problem.searched_weights.borrow(), [1, 2, 4]);
+        assert_eq!(
+            connected_cluster_mechanism_distance_with_seeds(&mechanisms, 1, 4, &[0]),
+            expected
+        );
+        let mut skipped_nodes = 0;
+        let mut all_nodes = 0;
+        for weight in 1..=4 {
+            let mut search = ConnectedClusterSearch::new(&problem, weight, target);
+            search.run(None);
+            all_nodes += search.stats.nodes;
+            if problem.searched_weights.borrow().contains(&weight) {
+                skipped_nodes += search.stats.nodes;
+            }
+        }
+        println!("kernel parity: nodes skip={skipped_nodes}, all weights={all_nodes}");
+        assert!(skipped_nodes < all_nodes);
+    }
+
+    #[test]
+    fn even_kernel_uses_detectors_only_and_preserves_odd_answers() {
+        // Stacking output L0 onto H would incorrectly certify even kernel and skip distance 3.
+        let mechanisms = [
+            FaultMechanism::from_unsorted([0], [0]),
+            FaultMechanism::from_unsorted([0, 1], []),
+            FaultMechanism::from_unsorted([1], []),
+        ];
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        let expected = brute_observable_distance(&mechanisms, 0, 3);
+        assert_eq!(expected.as_ref().unwrap().distance, 3);
+        assert_eq!(problem.distance(3, LogicalTarget::Observable(0)), expected);
+        assert_eq!(*problem.searched_weights.borrow(), [1, 2, 3]);
+        assert_eq!(problem.even_kernel.get(), Some(&false));
+        assert_eq!(
+            connected_cluster_mechanism_distance_with_seeds(&mechanisms, 1, 3, &[0]),
+            expected
+        );
+    }
+
+    #[test]
+    fn even_kernel_cost_gate_and_weight_one() {
+        let ids: Vec<_> = (0..=u32::try_from(EVEN_KERNEL_MAX_DETECTORS).unwrap()).collect();
+        let mechanisms = [
+            FaultMechanism::from_unsorted(ids.clone(), [0]),
+            FaultMechanism::from_unsorted(ids, []),
+        ];
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        assert!(problem.even_kernel.get().is_none());
+        assert!(!problem.skip_weight(1));
+        assert!(!problem.skip_weight(2));
+        assert!(problem.even_kernel.get().is_none());
+        assert!(!problem.skip_weight(3));
+        assert_eq!(problem.even_kernel.get(), Some(&false));
+        assert_eq!(
+            problem
+                .distance(2, LogicalTarget::Observable(0))
+                .unwrap()
+                .distance,
+            2
+        );
+
+        let mechanisms = [FaultMechanism::from_unsorted([], [0])];
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        assert_eq!(
+            problem
+                .distance(3, LogicalTarget::Observable(0))
+                .unwrap()
+                .distance,
+            1
+        );
+        assert_eq!(*problem.searched_weights.borrow(), [1]);
+        assert!(problem.even_kernel.get().is_none());
     }
 
     #[test]

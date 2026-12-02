@@ -1284,6 +1284,18 @@ mod tests {
     }
 
     #[test]
+    fn four_two_two_z_distance_matches_enumeration() {
+        let spec =
+            StabilizerCodeSpec::from_stabilizer_code(&StabilizerCode::four_two_two()).unwrap();
+        // Distance 2 returns before the weight-3 parity skip; the skip is tested in fault_distance.
+        assert_eq!(z_distance(&spec, 1).unwrap(), None);
+        let result = z_distance(&spec, 4).unwrap().unwrap();
+        assert_eq!(result.distance, 2);
+        let enumerated = bounded_enumeration_z_distance(&spec, 4).unwrap().unwrap();
+        assert_eq!((enumerated.lower_bound(), enumerated.upper_bound()), (2, 2));
+    }
+
+    #[test]
     fn steane_css_distances_agree_with_sat_and_weight_search() {
         let mut spec = steane_spec();
         let searched = spec.calculate_distance().unwrap().unwrap();

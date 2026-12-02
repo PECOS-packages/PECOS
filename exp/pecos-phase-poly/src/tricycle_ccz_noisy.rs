@@ -72,8 +72,11 @@ use std::time::{Duration, Instant};
 use ndarray::{Array1, Array2};
 use pecos_core::{ChannelExpr, QubitId, channel, unitary_rep};
 use pecos_num::graph::bipartite_edge_coloring;
-use pecos_qec::fault_tolerance::fault_sampler::{FaultCatalog, StochasticNoiseParams};
-use pecos_qec::{BivariateTricycleCode, ParityCheckMatrix, connected_cluster_code_distance};
+#[cfg(test)]
+use pecos_qec::ParityCheckMatrix;
+#[cfg(test)]
+use pecos_qec::fault_tolerance::fault_sampler::FaultCatalog;
+use pecos_qec::{BivariateTricycleCode, connected_cluster_code_distance};
 use pecos_quantum::{F2Matrix, TickCircuit};
 use pecos_random::PecosRng;
 use pecos_relay_bp::{RelayBpDecoder, StoppingCriterion};
@@ -83,6 +86,9 @@ use crate::PhasePoly;
 use crate::distillation::validate_probability;
 use crate::runner::{Program, ShotResult};
 use crate::tricycle_ccz::{Encoder, stage};
+
+mod extraction_distance;
+use extraction_distance::ExtractionDistance;
 
 #[cfg(test)]
 mod tests;
@@ -262,10 +268,16 @@ impl ExtractionSchedule {
     /// if no candidate reaches the block Z distance.
     pub fn hook_safe(code: &BivariateTricycleCode) -> Result<Self, String> {
         let target = block_z_distance(code)?;
+        let search = ExtractionDistance::new(code);
+        let mut seen = BTreeSet::new();
         let mut best = 0;
         for candidate in Self::translation_invariant(code) {
             let schedule = candidate?;
-            let distance = schedule.fault_distance_through(code, target)?;
+            let faults = search.faults(&schedule);
+            if !seen.insert(faults.keys().cloned().collect::<Vec<_>>()) {
+                continue;
+            }
+            let distance = search.distance(&faults, target)?;
             if distance == target {
                 return Ok(schedule);
             }
@@ -284,32 +296,12 @@ impl ExtractionSchedule {
     /// alternative is one unit-weight mechanism.
     ///
     /// # Errors
-    /// Rejects a schedule for a different code, invalid circuits or catalogs,
-    /// or a distance search without a logical witness.
+    /// Rejects a schedule for a different code or an invalid distance problem.
     pub fn fault_distance(&self, code: &BivariateTricycleCode) -> Result<usize, String> {
-        self.fault_distance_through(code, block_z_distance(code)?)
-    }
-
-    fn fault_distance_through(
-        &self,
-        code: &BivariateTricycleCode,
-        target: usize,
-    ) -> Result<usize, String> {
-        let circuit = extraction_circuit(code, self, 1)?;
-        let mut catalog = FaultCatalog::from_circuit(&circuit).map_err(|e| e.to_string())?;
-        // Only positivity matters for distance, not the particular noise rate.
-        catalog.with_noise(&StochasticNoiseParams {
-            p1: 0.0,
-            p2: 0.001,
-            p_meas: 0.001,
-            p_prep: 0.001,
-        });
-        catalog_fault_distance(
-            &catalog,
-            code.hx().num_checks(),
-            code.logical_x().num_checks(),
-            target,
-        )
+        self.validate(code)?;
+        let target = block_z_distance(code)?;
+        let search = ExtractionDistance::new(code);
+        search.distance(&search.faults(self), target)
     }
 
     fn translation_invariant(
@@ -486,6 +478,7 @@ fn block_z_distance(code: &BivariateTricycleCode) -> Result<usize, String> {
 /// for depolarizing locations and single-alternative locations. Otherwise two
 /// mutually exclusive alternatives at one location may be combined, and the
 /// result is only a lower bound.
+#[cfg(test)]
 pub(crate) fn catalog_fault_distance(
     catalog: &FaultCatalog,
     detectors: usize,

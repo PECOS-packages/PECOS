@@ -1022,3 +1022,72 @@ fn hook_safe_reports_best_distance_when_family_fails() {
         "no hook-safe schedule in the 384 candidates: best fault distance 1, block Z distance 2"
     );
 }
+
+#[test]
+fn direct_extraction_signatures_match_propagated_fault_catalogs() {
+    use pecos_qec::fault_tolerance::fault_sampler::StochasticNoiseParams;
+
+    let [c27, _, c81] = codes();
+    for code in [&c27, &c81] {
+        let search = ExtractionDistance::new(code);
+        let checks = code.hx().num_checks();
+        let width = checks + code.logical_x().num_checks();
+        let coloring = ExtractionSchedule::edge_coloring(code).unwrap();
+        // Split the gate layers so the second CNOT on a check can occur after
+        // the second layer. Such schedules are accepted by the public constructor.
+        let split_layers = coloring
+            .layers()
+            .iter()
+            .flat_map(|layer| {
+                let (a, b) = layer.split_at(layer.len() / 2);
+                [a.to_vec(), b.to_vec()]
+            })
+            .collect();
+        let split = ExtractionSchedule::from_layers(code, split_layers).unwrap();
+        let schedules = ExtractionSchedule::translation_invariant(code).chain([Ok(split)]);
+        for (id, schedule) in schedules.enumerate() {
+            let schedule = schedule.unwrap();
+            let circuit = extraction_circuit(code, &schedule, 1).unwrap();
+            let mut catalog = FaultCatalog::from_circuit(&circuit).unwrap();
+            catalog.with_noise(&StochasticNoiseParams {
+                p1: 0.0,
+                p2: 0.001,
+                p_meas: 0.001,
+                p_prep: 0.001,
+            });
+            let expected: BTreeSet<_> = catalog
+                .locations
+                .iter()
+                .flat_map(|loc| &loc.faults)
+                .filter(|fault| fault.absolute_probability > 0.0)
+                .map(|fault| {
+                    let mut bits = vec![0; width];
+                    for &i in &fault.affected_detectors {
+                        bits[i] ^= 1;
+                    }
+                    for &i in &fault.affected_observables {
+                        bits[checks + i] ^= 1;
+                    }
+                    bits
+                })
+                .filter(|bits| bits.contains(&1))
+                .collect();
+            let actual = search
+                .faults(&schedule)
+                .into_keys()
+                .collect::<BTreeSet<_>>();
+            assert_eq!(actual, expected, "C{} schedule {id}", code.num_qubits());
+            // Compare the verified symmetry search with the original unrestricted
+            // catalog search for a grouped, an interleaved, and a split schedule.
+            if [0, 64, 384].contains(&id) {
+                let target = block_z_distance(code).unwrap();
+                assert_eq!(
+                    schedule.fault_distance(code).unwrap(),
+                    catalog_fault_distance(&catalog, checks, width - checks, target).unwrap(),
+                    "C{} schedule {id}",
+                    code.num_qubits()
+                );
+            }
+        }
+    }
+}

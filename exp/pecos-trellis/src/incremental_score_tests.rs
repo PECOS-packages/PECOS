@@ -504,9 +504,9 @@ fn carried_rows_cover_empty_fixed_and_dynamic_keys_across_shots() {
     let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5235);
     for detector_words in [0, 1, 2, 3, 4, 7] {
         for observables in [0, 1, 130] {
-            // One detector per key word, each at a different bit position.
+            // Two detectors per key word, at different bit positions.
             let detectors: Vec<u32> = (0..detector_words)
-                .map(|i| i * 64 + (i * 23 + 5) % 64)
+                .flat_map(|i| [i * 64 + (i * 23 + 5) % 64, i * 64 + (i * 37 + 11) % 64])
                 .collect();
             let logical: Vec<u32> = (0..observables).step_by(64).collect();
             let dem = SparseDem {
@@ -517,7 +517,13 @@ fn carried_rows_cover_empty_fixed_and_dynamic_keys_across_shots() {
                             detectors
                                 .iter()
                                 .copied()
-                                .filter(|_| i == 0 || i == 11 || rng.random_bool(0.5))
+                                .filter(|&detector| {
+                                    // Word 0 closes early, so later columns read
+                                    // keys through a nonzero word offset and a
+                                    // closing column can have a dynamic-width key.
+                                    let last = if detector < 64 { 5 } else { 11 };
+                                    i == 0 || i == last || (i < last && rng.random_bool(0.5))
+                                })
                                 .collect(),
                             logical
                                 .iter()

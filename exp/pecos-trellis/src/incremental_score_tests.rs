@@ -347,50 +347,55 @@ fn rejects_integer_and_nary_but_accepts_binary_factors() {
 }
 
 #[test]
-fn carried_storage_preserves_first_arrival_and_retention() {
-    // Distinct payloads deliberately test the generic storage contract independently
-    // of mathematically equal suffix sums in a decoder's equal-key runs.
-    for width in 0..=7 {
-        for count in [16, 600, 1100] {
-            let mut frontier = FrontierScratch::<f64> {
-                stride: width,
-                detector_words: width,
-                ..Default::default()
-            };
-            for i in 0..count {
-                for _ in 0..width {
-                    frontier
-                        .branches
-                        .words
-                        .push(if i % 2 == 0 { 0 } else { u64::MAX });
-                }
-                frontier.branches.masses.push(-1.0);
-                frontier.branches.suffix_sums.push(f64::from(i));
-            }
-            let mut reference = frontier.clone();
-            frontier.merge(logaddexp);
-            reference.merge_reference(logaddexp);
-            assert_eq!(frontier.parent.suffix_sums, reference.parent.suffix_sums);
-            assert_eq!(
-                frontier.parent.suffix_sums,
-                if width == 0 {
-                    vec![0.0]
-                } else {
-                    vec![0.0, 1.0]
-                }
-            );
-            frontier.retained = (0..frontier.parent.masses.len())
-                .map(|i| i == frontier.parent.masses.len() - 1)
-                .collect();
-            reference.retained.clone_from(&frontier.retained);
-            frontier.retain_in_place();
-            reference.retain();
-            assert_eq!(frontier.parent.suffix_sums, reference.parent.suffix_sums);
-            frontier.reset(&[], &[], &[], 0.0);
-            assert_eq!(frontier.parent.suffix_sums, [] as [f64; 0]);
-            assert_eq!(frontier.branches.suffix_sums, [] as [f64; 0]);
-        }
-    }
+fn carried_storage_preserves_canonical_score_and_retention() {
+    let decoder = TrellisDecoder::from_dem_str("error(0.1) L0", config()).unwrap();
+    let Kernel::Binary(columns) = &decoder.model.kernel else {
+        unreachable!()
+    };
+    let updates = ScoreUpdates {
+        before: vec![],
+        after: vec![],
+    };
+    let mut frontier = FrontierScratch::<f64> {
+        stride: 1,
+        ..Default::default()
+    };
+    frontier.parent.words = vec![1, 0];
+    frontier.parent.masses = vec![-1.0, -2.0];
+    frontier.parent.suffix_sums = vec![-0.7, -0.0];
+    frontier.expand_binary::<true>(
+        &columns[0],
+        &[],
+        &decoder.model.suffix_values,
+        Some(&updates),
+        &mut 0,
+    );
+    assert_eq!(
+        frontier
+            .parent
+            .suffix_sums
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>(),
+        vec![(-0.0_f64).to_bits(); 2]
+    );
+    let mut reference = frontier.clone();
+    frontier.retained = vec![false, true];
+    reference.retained.clone_from(&frontier.retained);
+    frontier.retain_in_place();
+    reference.retain();
+    assert_eq!(frontier.parent.words, reference.parent.words);
+    assert_eq!(
+        frontier.parent.suffix_sums[0].to_bits(),
+        (-0.0_f64).to_bits()
+    );
+    assert_eq!(
+        frontier.parent.suffix_sums[0].to_bits(),
+        reference.parent.suffix_sums[0].to_bits()
+    );
+    frontier.reset(&[], &[], &[], 0.0);
+    assert_eq!(frontier.parent.suffix_sums, [] as [f64; 0]);
+    assert_eq!(frontier.branches.suffix_sums, [] as [f64; 0]);
 }
 
 #[test]

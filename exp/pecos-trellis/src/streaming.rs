@@ -21,7 +21,9 @@ use pecos_decoder_core::check_syndrome_length;
 use std::sync::Arc;
 #[cfg(feature = "experimental-conditional-retirement")]
 use {
-    crate::{Candidate, StateKey, TrellisLogicalMass, logaddexp, sort_candidates},
+    crate::{
+        Candidate, StateKey, TrellisLogicalMass, compare_state_words, logaddexp, sort_candidates,
+    },
     std::collections::BTreeMap,
 };
 
@@ -796,7 +798,7 @@ impl TrellisStreamingDecoder {
     /// are already present in the frontier. This method does not enforce a time
     /// horizon or mechanism ownership; an application must validate those rules.
     ///
-    /// Classes aggregate **base log masses**, in existing retained-key order,
+    /// Classes aggregate **base log masses**, in ascending retained-key order,
     /// using the ordinary exact log-sum-exp routine. Selection uses the existing
     /// descending `f64::total_cmp` ordering and unsigned numeric logical-mask tie
     /// rule. Stable filtering preserves every surviving full key and mass bit.
@@ -1012,7 +1014,17 @@ impl TrellisStreamingDecoder {
         }
         let mut classes = BTreeMap::<StateKey, f64>::new();
         let mut log_evidence_before = f64::NEG_INFINITY;
-        for (index, &mass) in frontier.parent.masses.iter().enumerate() {
+        // Class folds expose rounding bits, so visit full keys in canonical order.
+        let mut indices: Vec<_> = (0..states_before).collect();
+        indices.sort_unstable_by(|&left, &right| {
+            compare_state_words(
+                frontier.parent.key(left, frontier.stride),
+                frontier.parent.key(right, frontier.stride),
+                frontier.detector_words,
+            )
+        });
+        for index in indices {
+            let mass = frontier.parent.masses[index];
             let key = frontier.parent.key(index, frontier.stride);
             let logical = Self::linear_class_words(&key[frontier.detector_words..], rows);
             let class = classes
@@ -1074,7 +1086,17 @@ impl TrellisStreamingDecoder {
         }
         let mut classes = BTreeMap::<StateKey, f64>::new();
         let mut log_evidence_before = f64::NEG_INFINITY;
-        for (index, &mass) in frontier.parent.masses.iter().enumerate() {
+        // Class folds expose rounding bits, so visit full keys in canonical order.
+        let mut indices: Vec<_> = (0..states_before).collect();
+        indices.sort_unstable_by(|&left, &right| {
+            compare_state_words(
+                frontier.parent.key(left, frontier.stride),
+                frontier.parent.key(right, frontier.stride),
+                frontier.detector_words,
+            )
+        });
+        for index in indices {
+            let mass = frontier.parent.masses[index];
             let key = frontier.parent.key(index, frontier.stride);
             let logical = key[frontier.detector_words..]
                 .iter()

@@ -191,6 +191,19 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   including conditional-retirement previews and outcomes. N-ary and integer
   metric decoding are unchanged.
 
+- **Changed:** With `incremental_score` on, Trellis, Frontier and BpTrellis
+  binary decoding with the float metric resolves each column's carried-score
+  rows once (key word, bit mask, and the two values with the observed bit
+  folded in) instead of looking them up for every state. Whole-run instruction
+  counts for three shots, decoder construction included, dropped 18% on a
+  distance-7 surface-code memory model at `k = 512` and 13% at `k = 16`, 18% on
+  distance 5 at `k = 512`, and 5% on the Gross code at `k = 16` and `k = 512`.
+  Measured single-core decode time per shot at `k = 512` dropped 16% on
+  distance 7, 17% on distance 5 and 11% on the Gross code, and 14% on
+  distance 7 at `k = 16`.
+  Results are bit-identical: every carried sum applies the same operations to
+  the same values in the same order.
+
 - **Breaking:** Trellis, Frontier and BpTrellis results no longer report
   `dropped_log_mass` by default, and float metrics no longer pay to accumulate it.
   The integer max-log metric still keeps its cheap running maximum. Set

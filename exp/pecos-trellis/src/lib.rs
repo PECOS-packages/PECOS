@@ -745,6 +745,52 @@ struct SuffixRow {
     bit: u8,
 }
 
+/// Column-local carried-score operands, with the observed bit folded into the pair.
+#[derive(Clone, Copy, Debug)]
+struct CarriedScoreRow {
+    word: usize,
+    mask: u64,
+    zero: f64,
+    one: f64,
+}
+
+impl CarriedScoreRow {
+    fn resolve(
+        buffer: &mut Vec<Self>,
+        rows: &[SuffixRow],
+        offset: usize,
+        observed: &[u64],
+        values: &SuffixValues,
+    ) {
+        buffer.clear();
+        buffer.extend(rows.iter().map(|row| {
+            let word = row.word as usize;
+            let mask = 1_u64 << row.bit;
+            let pair = &values.probabilities[row.epoch as usize];
+            let (zero, one) = if observed[word] & mask == 0 {
+                (pair.zero, pair.one)
+            } else {
+                (pair.one, pair.zero)
+            };
+            Self {
+                word: word - offset,
+                mask,
+                zero,
+                one,
+            }
+        }));
+    }
+
+    #[inline]
+    fn value(&self, key: &[u64]) -> f64 {
+        if key[self.word] & self.mask == 0 {
+            self.zero
+        } else {
+            self.one
+        }
+    }
+}
+
 /// Initial epochs precede updates in reverse-column, ascending-detector order.
 /// A column's rows reference epochs BEFORE that column's toggle is applied.
 #[derive(Clone, Debug)]
@@ -1278,6 +1324,8 @@ struct FrontierScratch<M> {
     expansion_slots: Vec<u64>,
     expansion_base: u64,
     installed_parents: Vec<usize>,
+    carried_before: Vec<CarriedScoreRow>,
+    carried_after: Vec<CarriedScoreRow>,
     merge_keys: Vec<([u64; 4], usize)>,
     merge_keys_one: Vec<(u64, usize)>,
     merge_keys_two: Vec<([u64; 2], usize)>,
@@ -2116,6 +2164,23 @@ impl FrontierScratch<f64> {
         updates: Option<&ScoreUpdates>,
         transitions: &mut u64,
     ) {
+        if CARRY {
+            let updates = updates.expect("carried scoring has column updates");
+            CarriedScoreRow::resolve(
+                &mut self.carried_before,
+                &updates.before,
+                self.detector_word_offset,
+                observed,
+                suffix_values,
+            );
+            CarriedScoreRow::resolve(
+                &mut self.carried_after,
+                &updates.after,
+                column.compact.first_word,
+                observed,
+                suffix_values,
+            );
+        }
         self.branches.clear(self.stride);
         // A Vec<f64> cannot exceed isize::MAX bytes, so these capacity
         // calculations fit usize even for an exact, unpruned frontier.
@@ -2148,9 +2213,20 @@ impl FrontierScratch<f64> {
         let mut scalar = StateBuffer::<f64>::default();
         #[cfg(any(test, feature = "runtime-checks"))]
         let mut scalar_transitions = *transitions;
-        for parent in 0..self.parent.masses.len() {
-            let state = self.parent.key(parent, self.stride);
-            let base_mass = self.parent.masses[parent] + column.log_one_minus_probability;
+        let parent_sums = if CARRY {
+            &self.parent.suffix_sums[..self.parent.masses.len()]
+        } else {
+            &[]
+        };
+        let before = self.carried_before.as_slice();
+        let after = self.carried_after.as_slice();
+        let mut remaining = self.parent.words.as_slice();
+        debug_assert_eq!(remaining.len(), self.parent.masses.len() * self.stride);
+        for (parent, &mass) in self.parent.masses.iter().enumerate() {
+            // split_at also handles zero-width keys: masses still drive the loop.
+            let (state, rest) = remaining.split_at(self.stride);
+            remaining = rest;
+            let base_mass = mass + column.log_one_minus_probability;
             let first = self.branches.masses.len();
             column.emit_compact_pair::<CARRY>(
                 &mut self.branches,
@@ -2193,30 +2269,45 @@ impl FrontierScratch<f64> {
                 );
             }
             if CARRY {
-                let updates = updates.expect("carried scoring has column updates");
-                let mut sum_before = self.parent.suffix_sums[parent];
-                for row in &updates.before {
-                    sum_before -= suffix_row_value(
-                        row,
-                        state,
-                        self.detector_word_offset,
-                        observed,
-                        suffix_values,
-                    );
+                let mut sum_before = parent_sums[parent];
+                for row in before {
+                    sum_before -= row.value(state);
                 }
-                for child in first..self.branches.masses.len() {
-                    let key = self.branches.key(child, stride);
+                let score = |key: &[u64]| {
                     let mut sum = sum_before;
-                    for row in &updates.after {
-                        sum += suffix_row_value(
-                            row,
-                            key,
-                            column.compact.first_word,
-                            observed,
-                            suffix_values,
-                        );
+                    for row in after {
+                        sum += row.value(key);
                     }
-                    self.branches.suffix_sums.push(sum);
+                    sum
+                };
+                let words = &self.branches.words[first * stride..];
+                if N != 0 {
+                    let (keys, remainder) = words.as_chunks::<N>();
+                    debug_assert_eq!(remainder, [] as [u64; 0]);
+                    if let [left, right] = keys {
+                        // Interleave independent sums, preserving each child's row order.
+                        let (mut left_sum, mut right_sum) = (sum_before, sum_before);
+                        for row in after {
+                            left_sum += row.value(left);
+                            right_sum += row.value(right);
+                        }
+                        self.branches
+                            .suffix_sums
+                            .extend_from_slice(&[left_sum, right_sum]);
+                    } else {
+                        self.branches
+                            .suffix_sums
+                            .extend(keys.iter().map(|key| score(key)));
+                    }
+                } else if stride != 0 {
+                    self.branches
+                        .suffix_sums
+                        .extend(words.chunks_exact(stride).map(score));
+                } else {
+                    // No detector or logical words; there may still be two children.
+                    self.branches
+                        .suffix_sums
+                        .extend((first..self.branches.masses.len()).map(|_| score(&[])));
                 }
             }
             let mut child = first;
@@ -2273,7 +2364,7 @@ impl FrontierScratch<f64> {
                             logaddexp(self.branches.masses[index], self.branches.masses[child]);
                         if CARRY
                             && compare_state_words(
-                                self.parent.key(parent, self.stride),
+                                state,
                                 self.parent.key(self.installed_parents[index], self.stride),
                                 self.detector_words,
                             ) == Ordering::Less
@@ -4674,6 +4765,8 @@ fn score_int_metric(log_mass: i64, parity: i64, alpha_int: i64, scale: i32) -> i
     )
 }
 
+// The oracle's scalar row read; the walk reads rows resolved once per column.
+#[cfg(any(test, feature = "runtime-checks"))]
 fn suffix_row_value(
     row: &SuffixRow,
     key: &[u64],

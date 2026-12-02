@@ -498,3 +498,105 @@ fn carried_nan_score_empties_the_frontier() {
     assert_eq!(frontier.parent.suffix_sums, [] as [f64; 0]);
     assert_eq!(result.dropped_states, 1);
 }
+
+#[test]
+fn carried_rows_cover_empty_fixed_and_dynamic_keys_across_shots() {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0x5235);
+    for detector_words in [0, 1, 2, 3, 4, 7] {
+        for observables in [0, 1, 130] {
+            // One detector per key word, each at a different bit position.
+            let detectors: Vec<u32> = (0..detector_words)
+                .map(|i| i * 64 + (i * 23 + 5) % 64)
+                .collect();
+            let logical: Vec<u32> = (0..observables).step_by(64).collect();
+            let dem = SparseDem {
+                mechanisms: (0..12)
+                    .map(|i| {
+                        (
+                            0.05 + f64::from(i) * 0.01,
+                            detectors
+                                .iter()
+                                .copied()
+                                .filter(|_| i == 0 || i == 11 || rng.random_bool(0.5))
+                                .collect(),
+                            logical
+                                .iter()
+                                .copied()
+                                .filter(|_| rng.random_bool(0.5))
+                                .collect(),
+                        )
+                    })
+                    .collect(),
+                num_detectors: detector_words as usize * 64,
+                num_observables: observables as usize,
+                detector_coords: BTreeMap::new(),
+            };
+            for bp_score_iterations in [0, 2] {
+                let cfg = TrellisConfig {
+                    k: 8,
+                    delta: 12.0,
+                    bp_score_iterations,
+                    ..config()
+                };
+                let mut reused = TrellisDecoder::from_sparse_dem(&dem, cfg.clone()).unwrap();
+                for _ in 0..4 {
+                    let shot = sampled(&dem, &mut rng);
+                    // Every expansion also checks against the independent scalar
+                    // oracle; a fresh decoder checks observed/BP refresh on reuse.
+                    let actual = reused.decode(&shot);
+                    let mut fresh = TrellisDecoder::from_sparse_dem(&dem, cfg.clone()).unwrap();
+                    // A reachable sampled syndrome can still lose every path
+                    // under k/delta pruning. Reuse must preserve that outcome too.
+                    match (fresh.decode(&shot), actual) {
+                        (Ok(expected), Ok(actual)) => assert_bits(&expected, &actual),
+                        (Err(expected), Err(actual)) => {
+                            assert_eq!(expected.to_string(), actual.to_string());
+                        }
+                        (expected, actual) => panic!(
+                            "reuse differs: words={detector_words}, observables={observables}, BP={bp_score_iterations}: {expected:?} vs {actual:?}"
+                        ),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn resolved_carried_rows_match_the_scalar_row_read() {
+    let mut rng = Xoshiro256PlusPlus::seed_from_u64(0xCA44);
+    let mut values = SuffixValues::new(16, None);
+    for pair in &mut values.probabilities {
+        pair.zero = rng.random::<f64>().ln();
+        pair.one = rng.random::<f64>().ln();
+    }
+    let mut resolved = vec![CarriedScoreRow {
+        word: usize::MAX,
+        mask: 0,
+        zero: f64::NAN,
+        one: f64::NAN,
+    }];
+    for _ in 0..200 {
+        let offset = rng.random_range(0..4_u32);
+        let key_words = rng.random_range(1..5_u32);
+        let observed: Vec<u64> = (0..offset + key_words).map(|_| rng.random()).collect();
+        let key: Vec<u64> = (0..key_words).map(|_| rng.random()).collect();
+        let rows: Vec<SuffixRow> = (0..rng.random_range(0..6))
+            .map(|_| SuffixRow {
+                word: rng.random_range(offset..offset + key_words),
+                epoch: rng.random_range(0..16),
+                bit: rng.random_range(0..64),
+            })
+            .collect();
+        let offset = offset as usize;
+        // The buffer is reused across columns; stale rows must not survive.
+        CarriedScoreRow::resolve(&mut resolved, &rows, offset, &observed, &values);
+        assert_eq!(resolved.len(), rows.len());
+        for (row, carried) in rows.iter().zip(&resolved) {
+            assert_eq!(
+                carried.value(&key).to_bits(),
+                suffix_row_value(row, &key, offset, &observed, &values).to_bits()
+            );
+        }
+    }
+}

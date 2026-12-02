@@ -1439,3 +1439,88 @@ mod tests {
         run_bb_timing_probe(12, 6, 12, "gross [[144,12,12]]");
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::symmetry_orbit_minima;
+
+    /// Every 0..=4-qubit problem with 0..=2 permutation generators. The independent
+    /// oracle closes the generator relation by Floyd-Warshall, without union-find.
+    fn check_orbits(num_qubits: usize, num_generators: usize) {
+        // Allocate both full vectors before truncating; symbolic allocation histories are
+        // far more expensive for CBMC than symbolic values in fixed allocations.
+        let images: [[u8; 4]; 2] = kani::any();
+        let mut generators = Vec::with_capacity(2);
+        let mut reachable = [[false; 4]; 4];
+        for site in 0..4 {
+            reachable[site][site] = true;
+        }
+        for g in 0..2 {
+            let mut generator = Vec::with_capacity(4);
+            for site in 0..4 {
+                let image = usize::from(images[g][site]);
+                if site < num_qubits {
+                    kani::assume(image < num_qubits);
+                    for earlier in 0..site {
+                        kani::assume(images[g][earlier] != images[g][site]);
+                    }
+                    if g < num_generators {
+                        reachable[site][image] = true;
+                        reachable[image][site] = true;
+                    }
+                }
+                generator.push(image);
+            }
+            generator.truncate(num_qubits);
+            generators.push(generator);
+        }
+        generators.truncate(num_generators);
+        for via in 0..num_qubits {
+            for from in 0..num_qubits {
+                for to in 0..num_qubits {
+                    reachable[from][to] |= reachable[from][via] && reachable[via][to];
+                }
+            }
+        }
+        let mut expected = Vec::with_capacity(4);
+        for site in 0..4 {
+            if site >= num_qubits {
+                continue;
+            }
+            if !(0..site).any(|other| reachable[site][other]) {
+                expected.push(site);
+            }
+        }
+        let actual = symmetry_orbit_minima(num_qubits, &generators);
+        assert_eq!(actual.len(), expected.len());
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert_eq!(actual, expected);
+        }
+    }
+
+    // Fixed sizes avoid symbolic allocation sizes in union-find's parent vector.
+    macro_rules! orbit_proof {
+        ($name:ident, $qubits:expr, $generators:expr) => {
+            #[kani::proof]
+            #[kani::unwind(5)]
+            fn $name() {
+                check_orbits($qubits, $generators);
+            }
+        };
+    }
+    orbit_proof!(orbit_minima_match_closure_0_0, 0, 0);
+    orbit_proof!(orbit_minima_match_closure_0_1, 0, 1);
+    orbit_proof!(orbit_minima_match_closure_0_2, 0, 2);
+    orbit_proof!(orbit_minima_match_closure_1_0, 1, 0);
+    orbit_proof!(orbit_minima_match_closure_1_1, 1, 1);
+    orbit_proof!(orbit_minima_match_closure_1_2, 1, 2);
+    orbit_proof!(orbit_minima_match_closure_2_0, 2, 0);
+    orbit_proof!(orbit_minima_match_closure_2_1, 2, 1);
+    orbit_proof!(orbit_minima_match_closure_2_2, 2, 2);
+    orbit_proof!(orbit_minima_match_closure_3_0, 3, 0);
+    orbit_proof!(orbit_minima_match_closure_3_1, 3, 1);
+    orbit_proof!(orbit_minima_match_closure_3_2, 3, 2);
+    orbit_proof!(orbit_minima_match_closure_4_0, 4, 0);
+    orbit_proof!(orbit_minima_match_closure_4_1, 4, 1);
+    orbit_proof!(orbit_minima_match_closure_4_2, 4, 2);
+}

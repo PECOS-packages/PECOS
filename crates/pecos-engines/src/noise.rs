@@ -110,6 +110,12 @@ pub trait NoiseModel:
         ))
     }
 
+    /// Validate replay after the full shot, never after an individual command message.
+    /// Models without shot-wide replay validation need no additional work.
+    fn validate_replay_completion(&self) -> Result<(), PecosError> {
+        Ok(())
+    }
+
     /// Build this noise model's generic fault catalog for a circuit message.
     fn build_fault_catalog_from_message(
         &self,

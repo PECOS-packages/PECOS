@@ -357,11 +357,15 @@ pub struct GeneralNoiseModel {
     /// If True, cache non-identity faults for most recent run
     sampled_fault_history_enabled: bool,
 
-    /// Realized non-identity faults from the last `start()` call.
+    /// Realized nontrivial outcomes accumulated since the last reset.
     sampled_fault_history: Option<GeneralFaultHistory>,
 
     /// Optional replay history to deterministically inject specific outcomes.
     replay_fault_history: Option<GeneralFaultHistory>,
+
+    /// Helpful trackers of faults
+    next_fault_site_uid: usize,
+    next_gate_index: usize,
 }
 
 impl ControlEngine for GeneralNoiseModel {
@@ -380,6 +384,7 @@ impl ControlEngine for GeneralNoiseModel {
                 "Results builder not empty at start of processing".to_string(),
             ));
         }
+
         // Apply noise to the gates
         let noisy_gates = match self.apply_noise_on_start(&input) {
             Ok(gates) => gates,
@@ -422,6 +427,21 @@ impl ControlEngine for GeneralNoiseModel {
 }
 
 impl NoiseModel for GeneralNoiseModel {
+    fn validate_replay_completion(&self) -> Result<(), PecosError> {
+        // IDs are contiguous across messages. Check only after the entire shot finishes.
+        if let Some(history) = &self.replay_fault_history {
+            for fault in history {
+                if fault.site_uid >= self.next_fault_site_uid {
+                    return Err(PecosError::Input(format!(
+                        "Replay fault site UID {} was not encountered in this shot",
+                        fault.site_uid
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -450,6 +470,50 @@ impl RngManageable for GeneralNoiseModel {
 impl ProbabilityValidator for GeneralNoiseModel {}
 
 impl GeneralNoiseModel {
+    /// Configure replay before a shot. An empty history forces no preparation faults.
+    pub fn set_replay_fault_history(
+        &mut self,
+        history: Option<GeneralFaultHistory>,
+    ) -> Result<(), PecosError> {
+        if let Some(history) = &history {
+            let mut seen = BTreeSet::new();
+            for fault in history {
+                if !seen.insert(fault.site_uid) {
+                    return Err(PecosError::Input(format!(
+                        "Duplicate replay fault site UID: {}", fault.site_uid
+                    )));
+                }
+            }
+        }
+        self.replay_fault_history = history;
+        Ok(())
+    }
+
+    /// Return to random sampling for subsequent preparation operations.
+    pub fn clear_replay_fault_history(&mut self) {
+        self.replay_fault_history = None;
+    }
+
+    /// Enable preparation-site cataloging. Configure before starting a shot.
+    pub fn set_catalog_faults_enabled(&mut self, enabled: bool) {
+        self.catalog_faults_enabled = enabled;
+    }
+
+    /// Preparation sites collected since the last reset.
+    pub fn fault_catalog(&self) -> Option<&GeneralFaultCatalog> {
+        self.catalog.as_ref()
+    }
+
+    /// Enable preparation history recording. Configure before starting a shot.
+    pub fn set_sampled_fault_history_enabled(&mut self, enabled: bool) {
+        self.sampled_fault_history_enabled = enabled;
+    }
+
+    /// Preparation outcomes collected since the last reset.
+    pub fn sampled_fault_history(&self) -> Option<&GeneralFaultHistory> {
+        self.sampled_fault_history.as_ref()
+    }
+
     fn channel_gate_error() -> String {
         "ByteMessage noise models cannot process GateType::Channel; channel operations carry typed payloads and must use a channel-aware circuit path"
             .to_string()
@@ -554,6 +618,24 @@ impl GeneralNoiseModel {
     pub fn apply_noise_on_start(&mut self, input: &ByteMessage) -> Result<ByteMessage, String> {
         let mut builder = NoiseUtils::create_quantum_builder();
         let mut err = None;
+        
+        // Prepare a mapping from site uids to the fault outcomes for replaying faults
+        let replay_outcomes_by_site = match &self.replay_fault_history {
+            None => None,
+            Some(history) => {
+                let mut outcomes = BTreeMap::new();
+                for fault in history {
+                    // Add all site uids and throw an error if a duplicate is found
+                    if outcomes.insert(fault.site_uid, fault.outcome).is_some() {
+                        return Err(format!(
+                            "Duplicate replay fault site UID: {}",
+                            fault.site_uid
+                        ));
+                    }
+                }
+                Some(outcomes)
+            }
+        };
 
         // Parse the input as quantum operations
         let gates = input
@@ -563,7 +645,19 @@ impl GeneralNoiseModel {
             return Err(Self::channel_gate_error());
         }
 
+        // Also support the first message when no explicit reset preceded it.
+        // Existing buffers are retained so later messages append to the same shot.
+        if self.sampled_fault_history_enabled {
+            self.sampled_fault_history.get_or_insert_with(Vec::new);
+        }
+        if self.catalog_faults_enabled {
+            self.catalog.get_or_insert_with(GeneralFaultCatalog::default);
+        }
+
         for gate in gates {
+            // Count circuit operations, including noiseless gates, across messages.
+            let gate_index = self.next_gate_index;
+            self.next_gate_index += 1;
             // Track which qubits are being measured for leakage handling
             if matches!(
                 gate.gate_type,
@@ -595,7 +689,73 @@ impl GeneralNoiseModel {
                     for &q in &gate.qubits {
                         self.prepared_qubits.insert(usize::from(q));
                     }
-                    self.apply_prep_faults(&gate, &mut builder, None);
+
+                    // Figure out what outcomes need to be applied (if supplied)
+                    let forced_outcomes = match &replay_outcomes_by_site {
+                        None => None,
+                        Some(replay) => {
+                            let mut outcomes = Vec::with_capacity(gate.qubits.len());
+                            for offset in 0..gate.qubits.len() {
+                                let site_uid = self.next_fault_site_uid + offset;
+                                let outcome = match replay.get(&site_uid) {
+                                    Some(GeneralSampledOutcome::Prep(outcome)) => *outcome,
+                                    None => PrepFaultOutcome::NoFault,
+                                };
+                                outcomes.push(outcome);
+                            }
+                            Some(outcomes)
+                        }
+                    };
+
+                    let outcomes = self.apply_prep_faults(&gate, &mut builder, forced_outcomes);
+
+                    // Allocate a site for every prepared qubit, including no-fault outcomes.
+                    for (outcome, qubit) in outcomes.into_iter().zip(&gate.qubits) {
+                        let site_uid = self.next_fault_site_uid;
+                        self.next_fault_site_uid += 1;
+
+                        if self.sampled_fault_history_enabled && outcome != PrepFaultOutcome::NoFault {
+                            let history = self.sampled_fault_history.get_or_insert_with(Vec::new);
+                            history.push(GeneralSampledFault {
+                                site_uid,
+                                outcome: GeneralSampledOutcome::Prep(outcome),
+                            });
+                        }
+
+                        if self.catalog_faults_enabled {
+                            // Compute probabilities of various things
+                            let probabilities = [
+                                1.0 - self.p_prep, // No fault probability
+                                self.p_prep * (1.0 - self.p_prep_leak_ratio), // bit flip probability
+                                self.p_prep * self.p_prep_leak_ratio * self.leakage_scale, // leakage probability
+                            ];
+                            let replacement_probability = self.p_prep * self.p_prep_leak_ratio
+                                * (1.0 - self.leakage_scale) / 4.0; // Depolarizing leakage probabilities
+                            let mut possible_outcomes = Vec::new();
+                            for index in 0..7 {
+                                let possible = PrepFaultOutcome::from_index(index)
+                                    .expect("Preparation outcome index is valid");
+                                let probability = if index < 3 {
+                                    probabilities[index]
+                                } else {
+                                    replacement_probability
+                                };
+                                possible_outcomes.push(GeneralFaultOutcome {
+                                    label: possible.label(),
+                                    log_probability: probability.ln(),
+                                });
+                            }
+                            let catalog = self.catalog.get_or_insert_with(GeneralFaultCatalog::default);
+                            Arc::make_mut(&mut catalog.sites).push(GeneralFaultSite {
+                                uid: site_uid,
+                                gate_index,
+                                kind: GeneralFaultSiteKind::Prep,
+                                gate_type: gate.gate_type,
+                                qubits: vec![usize::from(*qubit)],
+                                outcomes: possible_outcomes.into(),
+                            });
+                        }
+                    }
                     self.apply_simple_crosstalk_faults(&gate, self.p_prep_crosstalk, &mut builder);
                 }
                 GateType::MZ | GateType::MeasureLeaked => {
@@ -741,7 +901,7 @@ impl GeneralNoiseModel {
                         self.p_meas_crosstalk_model
                             .sample_gates(&mut self.rng, qubit, outcome);
                     if transition.has_leakage() {
-                        if let Some(gate) = self.leak(qubit, None) {
+                        if let Some((gate, _)) = self.leak(qubit, None) {
                             ops_builder.add_gate_command(&gate);
                         }
                     } else if let Some(gate) = transition.gate {
@@ -856,7 +1016,7 @@ impl GeneralNoiseModel {
                 let result = self.p_idle_linear_model.sample_gates(&mut self.rng, *qubit);
 
                 if result.has_leakage() {
-                    if let Some(gate) = self.leak(*qubit, None) {
+                    if let Some((gate, _)) = self.leak(*qubit, None) {
                         builder.add_gate_command(&gate);
                     }
                 } else if let Some(gate) = result.gate {
@@ -904,7 +1064,7 @@ impl GeneralNoiseModel {
                 }
                 "L" => {
                     for qubit in affected {
-                        if let Some(gate) = self.leak(qubit, None) {
+                        if let Some((gate, _)) = self.leak(qubit, None) {
                             builder.add_gate_command(&gate);
                         }
                     }
@@ -974,7 +1134,12 @@ impl GeneralNoiseModel {
     ///
     /// In ion trap systems, this models imperfect optical pumping or errors in the initial
     /// state preparation process that fails to correctly initialize the qubit.
-    pub fn apply_prep_faults(&mut self, gate: &Gate, builder: &mut ByteMessageBuilder, forced_outcomes: Option<Vec<PrepFaultOutcome>>) {
+    pub fn apply_prep_faults(
+        &mut self,
+        gate: &Gate,
+        builder: &mut ByteMessageBuilder,
+        forced_outcomes: Option<Vec<PrepFaultOutcome>>
+    ) -> Vec<PrepFaultOutcome> {
 
         // Validate the entire replay request before changing qubits or emitting commands.
         if let Some(ref outcomes) = forced_outcomes {
@@ -1015,10 +1180,12 @@ impl GeneralNoiseModel {
 
         // Skip if probability is zero
         if self.p_prep <= 0.0 {
-            return;
+            // Return a vector of NoFault PrepFaultOutcomes
+            return vec![PrepFaultOutcome::NoFault; gate.qubits.len()];
         }
 
         // Apply state prep faults
+        let mut applied_outcomes = Vec::with_capacity(gate.qubits.len());
         for (qubit_idx, &qubit) in gate.qubits.iter().enumerate() {
 
             // Decide whether to apply any fault
@@ -1041,8 +1208,11 @@ impl GeneralNoiseModel {
                         Some(PrepFaultOutcome::Leak(outcome)) => Some(outcome),
                         _ => None,
                     };
-                    if let Some(gate) = self.leak(usize::from(qubit), leakage_outcome) {
+                    if let Some((gate, applied_outcome)) = self.leak(usize::from(qubit), leakage_outcome) {
                         builder.add_gate_command(&gate);
+                        applied_outcomes.push(PrepFaultOutcome::Leak(applied_outcome));
+                    } else {
+                        applied_outcomes.push(PrepFaultOutcome::Leak(LeakageFaultOutcome::NoFault));
                     }
                     trace!("Qubit {qubit} leaked during preparation");
                 } else {
@@ -1053,10 +1223,14 @@ impl GeneralNoiseModel {
                         }
                     }
                     builder.x(&[*qubit]);
+                    applied_outcomes.push(PrepFaultOutcome::X);
                     trace!("Preparation error on qubit {qubit}");
                 }
+            } else {
+                applied_outcomes.push(PrepFaultOutcome::NoFault);
             }
         }
+        applied_outcomes
     }
 
     /// Apply simple crosstalk noise
@@ -1175,7 +1349,7 @@ impl GeneralNoiseModel {
 
                         if result.has_leakage() {
                             // Handle leakage
-                            if let Some(gate) = self.leak(usize::from(qubit), None) {
+                            if let Some((gate, _)) = self.leak(usize::from(qubit), None) {
                                 noise.push(gate);
                             }
                         } else if let Some(gate) = result.gate {
@@ -1283,7 +1457,7 @@ impl GeneralNoiseModel {
 
                         if result.has_leakage() {
                             for (qubit, leaked) in qubits.iter().zip(result.has_leakages().iter()) {
-                                if *leaked && let Some(gate) = self.leak(usize::from(*qubit), None) {
+                                if *leaked && let Some((gate, _)) = self.leak(usize::from(*qubit), None) {
                                     noise.push(gate);
                                 }
                             }
@@ -1362,7 +1536,7 @@ impl GeneralNoiseModel {
     /// Here we have the chance to replace the leakage event with completely depolarizing noise...
     /// `self.leakage_scale` acts like the probability to apply leakage instead of completely
     /// depolarizing noise.
-    fn leak(&mut self, qubit: usize, outcome: Option<&LeakageFaultOutcome>) -> Option<Gate> {
+    fn leak(&mut self, qubit: usize, outcome: Option<&LeakageFaultOutcome>) -> Option<(Gate, LeakageFaultOutcome)> {
 
         // Determine if the qubit should leak or depolarizing noise should be applied
         let mark_as_leaked = match outcome {
@@ -1384,16 +1558,26 @@ impl GeneralNoiseModel {
         if mark_as_leaked {
             trace!("Marking qubit {qubit} as leaked");
             self.mark_as_leaked(qubit);
-            Some(Gate::pz(&[qubit]))
+            Some((Gate::pz(&[qubit]), LeakageFaultOutcome::Leak))
         } else {
             // Determine pauli gate to apply
             match outcome {
                 // If no outcome is specified, then pick a random pauli gate
-                None => self.rng.random_pauli_or_none(qubit),
+                None => {
+                    // None represents the identity replacement; otherwise report the chosen Pauli.
+                    let pauli = self.rng.random_pauli_or_none(qubit)?;
+                    let applied_outcome = match pauli.gate_type {
+                        GateType::X => LeakageFaultOutcome::X,
+                        GateType::Y => LeakageFaultOutcome::Y,
+                        GateType::Z => LeakageFaultOutcome::Z,
+                        _ => unreachable!("random_pauli_or_none only returns Pauli gates"),
+                    };
+                    Some((pauli, applied_outcome))
+                },
                 Some(LeakageFaultOutcome::NoFault) => None,
-                Some(LeakageFaultOutcome::X) => Some(Gate::x(&[qubit])),
-                Some(LeakageFaultOutcome::Y) => Some(Gate::y(&[qubit])),
-                Some(LeakageFaultOutcome::Z) => Some(Gate::z(&[qubit])),
+                Some(LeakageFaultOutcome::X) => Some((Gate::x(&[qubit]), LeakageFaultOutcome::X)),
+                Some(LeakageFaultOutcome::Y) => Some((Gate::y(&[qubit]), LeakageFaultOutcome::Y)),
+                Some(LeakageFaultOutcome::Z) => Some((Gate::z(&[qubit]), LeakageFaultOutcome::Z)),
                 _ => panic!("Unexpected LeakageFaultOutcome"),
             }
         }
@@ -1492,11 +1676,32 @@ impl GeneralNoiseModel {
     fn reset_noise_model(&mut self) {
         // Clear leaked qubits
         self.leaked_qubits.clear();
+        self.prepared_qubits.clear();
+
         // Clear measured qubits
         self.measured_qubits.clear();
+
+        // reset fault trackers
+        self.next_fault_site_uid = 0;
+        self.next_gate_index = 0;
+
+        // clear the fault history
+        self.sampled_fault_history = if self.sampled_fault_history_enabled {
+            // Create an empty GeneralFaultHistory
+            Some(GeneralFaultHistory::default())
+        } else {
+            None
+        };
+
+        // clear the fault catalog
+        self.catalog = if self.catalog_faults_enabled {
+            Some(GeneralFaultCatalog::default())
+        } else {
+            None
+        };
+
         // RNG state is intentionally not reset to maintain natural randomness
     }
-
     /// Calculate the two-qubit gate error rate based on the rotation angle
     ///
     /// with additional support for asymmetric scaling and power-law scaling
@@ -1619,24 +1824,6 @@ pub struct GeneralFaultOutcome {
     pub log_probability: f64,
 }
 
-/// Possible outcomes for preparation faults
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PrepFaultOutcome {
-    NoFault,
-    X,
-    Leak(LeakageFaultOutcome),
-}
-
-/// Leakage outcomes
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LeakageFaultOutcome {
-    Leak,
-    X,
-    Y,
-    Z,
-    NoFault,
-}
-
 impl GeneralFaultOutcome {
     #[must_use]
     pub fn label(&self) -> &'static str {
@@ -1654,6 +1841,66 @@ impl GeneralFaultOutcome {
     }
 }
 
+/// Possible outcomes for preparation faults
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrepFaultOutcome {
+    NoFault,
+    X,
+    Leak(LeakageFaultOutcome),
+}
+
+impl PrepFaultOutcome {
+    /// Decode the stable preparation catalog index, including identity replacement.
+    fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::NoFault),
+            1 => Some(Self::X),
+            2 => Some(Self::Leak(LeakageFaultOutcome::Leak)),
+            3 => Some(Self::Leak(LeakageFaultOutcome::X)),
+            4 => Some(Self::Leak(LeakageFaultOutcome::Y)),
+            5 => Some(Self::Leak(LeakageFaultOutcome::Z)),
+            6 => Some(Self::Leak(LeakageFaultOutcome::NoFault)),
+            _ => None,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        // Match each variant to its readable label.
+        match self {
+            PrepFaultOutcome::NoFault => "NoFault",
+            PrepFaultOutcome::X => "X",
+            PrepFaultOutcome::Leak(LeakageFaultOutcome::Leak) => "Leak",
+            PrepFaultOutcome::Leak(LeakageFaultOutcome::X) => "LeakX",
+            PrepFaultOutcome::Leak(LeakageFaultOutcome::Y) => "LeakY",
+            PrepFaultOutcome::Leak(LeakageFaultOutcome::Z) => "LeakZ",
+            PrepFaultOutcome::Leak(LeakageFaultOutcome::NoFault) => "LeakNoFault",
+        }
+    }
+
+    pub fn outcome_index(&self) -> u8 {
+        // Match each variant to its stable catalog index.
+        match self {
+            PrepFaultOutcome::NoFault => 0,
+            PrepFaultOutcome::X => 1,
+            PrepFaultOutcome::Leak(LeakageFaultOutcome::Leak) => 2,
+            PrepFaultOutcome::Leak(LeakageFaultOutcome::X) => 3,
+            PrepFaultOutcome::Leak(LeakageFaultOutcome::Y) => 4,
+            PrepFaultOutcome::Leak(LeakageFaultOutcome::Z) => 5,
+            PrepFaultOutcome::Leak(LeakageFaultOutcome::NoFault) => 6,
+        }
+    }
+}
+
+/// Leakage outcomes
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeakageFaultOutcome {
+    Leak,
+    X,
+    Y,
+    Z,
+    NoFault,
+}
+
 /// Sites at which faults can occur
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeneralFaultSite {
@@ -1668,27 +1915,28 @@ pub struct GeneralFaultSite {
     pub outcomes: Arc<[GeneralFaultOutcome]>,
 }
 
+/// Typed sampled outcomes. Add variants here as other channels gain recording support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GeneralSampledOutcome {
+    Prep(PrepFaultOutcome),
+}
+
 /// A single fault-site sampled fault (not a history of faults)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GeneralSampledFault {
     /// Deterministic site identifier from traversal order.
     pub site_uid: usize,
-    /// Outcome index for this fault, excludes 0 (no-fault) outcome.
-    pub outcome_index: u8,
-    /// Human-readable outcome label (for example `X`, `YZ`, `IX`).
-    pub outcome_label: &'static str,
+    /// Outcome for this fault
+    pub outcome: GeneralSampledOutcome,
 }
 
 impl GeneralSampledFault {
+    /// Count nontrivial sampled sites, not characters in descriptive outcome labels.
     pub fn weight(&self) -> usize {
-        let mut weight = 0;
-        // Loop over outcome label, any non-identity elements do not count towards weight
-        for c in self.outcome_label.chars() {
-            if c != 'I' {
-                weight += 1;
-            }
+        match self.outcome {
+            GeneralSampledOutcome::Prep(PrepFaultOutcome::NoFault) => 0,
+            GeneralSampledOutcome::Prep(_) => 1,
         }
-        weight
     }
 }
 
@@ -1700,7 +1948,7 @@ pub type GeneralFaultHistory = Vec<GeneralSampledFault>;
 pub struct GeneralFaultCatalog {
     /// Ordered fault sites, shared when a catalog is cloned.
     /// Use `Arc::make_mut` for independent edits to a cloned catalog.
-    pub sites: Arc<[GeneralFaultSite]>,
+    pub sites: Arc<Vec<GeneralFaultSite>>,
     // Each clone keeps its own RNG so sampling streams remain independent.
     pub(crate) rng: Option<PecosRng>,
 }
@@ -1708,7 +1956,7 @@ pub struct GeneralFaultCatalog {
 impl Default for GeneralFaultCatalog {
     fn default() -> Self {
         Self {
-            sites: Arc::from([]),
+            sites: Arc::new(Vec::new()),
             rng: None,
         }
     }
@@ -1718,6 +1966,7 @@ impl GeneralFaultCatalog {
     /// Build a sparse history from the selected outcome at each site.
     pub(crate) fn fault_history_from_digits(&self, digits: &[usize]) -> GeneralFaultHistory {
         let mut history = Vec::new();
+        assert_eq!(digits.len(), self.sites.len(), "Expected one outcome per site");
         for (site, &digit) in self.sites.iter().zip(digits) {
             let outcome = &site.outcomes[digit];
             if outcome.label == "NoFault" {
@@ -1725,8 +1974,12 @@ impl GeneralFaultCatalog {
             }
             history.push(GeneralSampledFault {
                 site_uid: site.uid,
-                outcome_index: u8::try_from(digit).expect("Fault outcome index must fit in a u8"),
-                outcome_label: outcome.label,
+                outcome: match site.kind {
+                    GeneralFaultSiteKind::Prep => GeneralSampledOutcome::Prep(
+                        PrepFaultOutcome::from_index(digit).expect("Invalid preparation outcome index"),
+                    ),
+                    _ => panic!("History construction is currently supported only for preparation"),
+                },
             });
         }
         history
@@ -2002,7 +2255,7 @@ mod tests {
         let _ = builder.for_quantum_operations();
 
         // Add the gate and apply prep faults - this should cause leakage
-        noise.apply_prep_faults(&gate, &mut builder, None);
+        let _ = noise.apply_prep_faults(&gate, &mut builder, None);
 
         // Verify qubit 0 is now leaked
         assert!(noise.is_leaked(0), "Qubit 0 should be marked as leaked");
@@ -2022,7 +2275,7 @@ mod tests {
         let _ = builder.for_quantum_operations();
 
         // Apply noise - this should NOT cause leakage
-        noise.apply_prep_faults(&gate, &mut builder, None);
+        let _ = noise.apply_prep_faults(&gate, &mut builder, None);
 
         // Verify qubit 0 is not leaked
         assert!(
@@ -2187,7 +2440,7 @@ mod tests {
             meas_ids: vec![].into(),
             channel: None,
         };
-        noise.apply_prep_faults(&prep_gate, &mut builder, None);
+        let _ = noise.apply_prep_faults(&prep_gate, &mut builder, None);
 
         // Verify that the qubit is now unleaked
         assert!(
@@ -4023,7 +4276,7 @@ mod tests {
         let _ = builder.for_quantum_operations();
 
         // Apply leak which should now use depolarizing errors instead
-        noise.leak(0, None);
+        let _ = noise.leak(0, None);
 
         // Verify the qubit is not marked as leaked
         assert!(!noise.is_leaked(0), "Qubit should not be marked as leaked");
@@ -4040,7 +4293,7 @@ mod tests {
         let _ = builder.for_quantum_operations();
 
         // Apply leak which should now mark the qubit as leaked
-        noise.leak(0, None);
+        let _ = noise.leak(0, None);
 
         // Verify the qubit is marked as leaked
         assert!(noise.is_leaked(0), "Qubit should be marked as leaked");

@@ -123,6 +123,8 @@ impl Default for GeneralNoiseModel {
             sampled_fault_history_enabled: false,
             sampled_fault_history: None,
             replay_fault_history: None,
+            next_fault_site_uid: 0,
+            next_gate_index: 0,
         }
     }
 }

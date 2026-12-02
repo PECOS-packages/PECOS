@@ -133,6 +133,7 @@ impl HybridEngine {
                 "HybridEngine::run_shot() completed immediately (no commands) - Thread {:?}",
                 std::thread::current().id()
             );
+            self.quantum_system.noise_model_mut().validate_replay_completion()?;
             return Ok(results);
         }
 
@@ -170,6 +171,7 @@ impl HybridEngine {
                     iteration_count,
                     std::thread::current().id()
                 );
+                self.quantum_system.noise_model_mut().validate_replay_completion()?;
                 Ok(results)
             }
             EngineStage::NeedsProcessing(_) => unreachable!(),

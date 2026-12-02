@@ -588,13 +588,21 @@ bench profile="release" features="" pattern="": _msvc-bootstrap (validate-bench-
 bench-smoke: _msvc-bootstrap
     cargo bench -p benchmarks --bench benchmarks -- --test
 
+# Without -j/--jobs or --output-format, runs as many proofs in parallel as fit in
+# half the currently available memory at KANI_MEM_PER_JOB_GB (default 4) each,
+# capped at half the CPUs; at least one proof always runs. With -j and no
+# --output-format, adds the terse output Kani requires for parallel runs.
 # Model-check the Kani proof harnesses in pecos-core (or: just kani <cargo kani args>, e.g. --harness <name>)
-# Runs as many proofs in parallel as fit in half the currently available memory
-# at KANI_MEM_PER_JOB_GB (default 4) each, capped at half the CPUs; pass -j N to override.
 [group('test')]
+[positional-arguments]
 kani *args:
     #!/usr/bin/env bash
     set -euo pipefail
+    if ! [[ "{{kani-pin}}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        echo "Could not read one Kani version from .github/workflows/kani.yml (got '{{kani-pin}}');"
+        echo "the kani-pin variable in this Justfile must match its install step."
+        exit 2
+    fi
     if ! INSTALLED=$(cargo kani --version 2>/dev/null); then
         echo "cargo-kani not found. Install the version CI uses:"
         echo "  cargo install --locked --version {{kani-pin}} kani-verifier && cargo kani setup"
@@ -604,36 +612,47 @@ kani *args:
         *" {{kani-pin}} "*) ;;
         *) echo "Warning: CI uses Kani {{kani-pin}}; installed: $INSTALLED" ;;
     esac
-    JOBS=()
-    case " {{args}} " in
-        *" -j"*|*" --jobs"*) PARALLEL=1 ;;
-        *)
-            # Each proof is a separate CBMC process; the largest current one
-            # peaks near 2.2 GB, so the default budget leaves about 2x headroom.
-            PER_JOB_KB=$(( ${KANI_MEM_PER_JOB_GB:-4} * 1024 * 1024 ))
-            AVAIL_KB=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || true)
-            if [ -n "$AVAIL_KB" ]; then
-                N=$(( AVAIL_KB / 2 / PER_JOB_KB ))
-                MAX_N=$(( $(nproc) / 2 ))
-                if [ "$N" -gt "$MAX_N" ]; then N=$MAX_N; fi
-                if [ "$N" -lt 1 ]; then N=1; fi
-                echo "Kani: $N parallel proofs ($(( AVAIL_KB / 1024 / 1024 )) GB available, ${KANI_MEM_PER_JOB_GB:-4} GB budget each)"
-            else
-                N=1
-                echo "Kani: cannot read available memory; running proofs one at a time"
-            fi
-            if [ "$N" -gt 1 ]; then JOBS=(-j "$N"); fi
-            PARALLEL=$(( N > 1 ))
-            ;;
-    esac
-    # Kani accepts --jobs only together with terse output.
-    if [ "$PARALLEL" = 1 ]; then
-        case " {{args}} " in
-            *" --output-format"*) ;;
-            *) JOBS+=(--output-format terse) ;;
+    # Inspect whole arguments, so option-looking text inside a value (a harness
+    # filter such as 'foo -jbar') is not mistaken for an option.
+    JOBS_CHOSEN=false
+    FORMAT_CHOSEN=false
+    for ARG in ${1+"$@"}; do
+        case "$ARG" in
+            --jobs|--jobs=*) JOBS_CHOSEN=true ;;
+            --output-format|--output-format=*) FORMAT_CHOSEN=true ;;
+            --*) ;;
+            -*j*) JOBS_CHOSEN=true ;;
         esac
+    done
+    EXTRA=()
+    if [ "$JOBS_CHOSEN" = true ]; then
+        # Kani accepts --jobs only together with terse output.
+        if [ "$FORMAT_CHOSEN" = false ]; then EXTRA=(--output-format terse); fi
+    elif [ "$FORMAT_CHOSEN" = false ]; then
+        BUDGET_GB="${KANI_MEM_PER_JOB_GB:-4}"
+        if ! [[ "$BUDGET_GB" =~ ^[1-9][0-9]{0,5}$ ]]; then
+            echo "KANI_MEM_PER_JOB_GB must be a whole number of GB from 1 to 999999, got '$BUDGET_GB'"
+            exit 2
+        fi
+        # Each proof is a separate CBMC process; the largest current one peaks
+        # near 2.2 GB, so the default budget leaves about 2x headroom.
+        AVAIL_KB=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo 2>/dev/null || true)
+        if [ -n "$AVAIL_KB" ]; then
+            N=$(( AVAIL_KB / 2 / (BUDGET_GB * 1024 * 1024) ))
+            MAX_N=$(( $(nproc) / 2 ))
+            if [ "$N" -gt "$MAX_N" ]; then N=$MAX_N; fi
+            if [ "$N" -lt 1 ]; then N=1; fi
+            echo "Kani: $N proof(s) at a time ($(( AVAIL_KB / 1024 / 1024 )) GB available, $BUDGET_GB GB budget each)"
+        else
+            N=1
+            echo "Kani: cannot read available memory; running proofs one at a time"
+        fi
+        # Kani accepts --jobs only together with terse output.
+        if [ "$N" -gt 1 ]; then EXTRA=(-j "$N" --output-format terse); fi
     fi
-    cargo kani -p pecos-core "${JOBS[@]}" {{args}}
+    # macOS bash 3.2: ${arr[@]+"${arr[@]}"} expands to nothing when arr is
+    # empty under `set -u`.
+    cargo kani -p pecos-core ${EXTRA[@]+"${EXTRA[@]}"} ${1+"$@"}
 
 # =============================================================================
 # Dev Workflows

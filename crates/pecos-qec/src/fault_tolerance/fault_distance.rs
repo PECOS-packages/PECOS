@@ -2218,6 +2218,7 @@ mod kani_proofs {
             output_ids: Vec::new(),
             active: vec![true; mechanisms.len()],
             max_degree,
+            even_kernel: OnceLock::new(),
         }
     }
 
@@ -2271,6 +2272,8 @@ mod kani_proofs {
             packed_touched: Vec::with_capacity(problem.mechanisms.len()),
             loads: vec![0; problem.mechanisms.len()],
             loads_touched: Vec::with_capacity(problem.mechanisms.len()),
+            load_changes: Vec::new(),
+            overloaded: Vec::new(),
             children: (0..problem.mechanisms.len())
                 .map(|_| Vec::with_capacity(problem.mechanisms.len()))
                 .collect(),

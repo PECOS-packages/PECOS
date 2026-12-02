@@ -118,6 +118,11 @@ impl Default for GeneralNoiseModel {
             p_meas_max: p_meas_0.max(p_meas_1),
             leakage_scale: 1.0,
             results_builder: ByteMessage::outcomes_builder(),
+            catalog_faults_enabled: false,
+            catalog: None,
+            sampled_fault_history_enabled: false,
+            sampled_fault_history: None,
+            replay_fault_history: None,
         }
     }
 }

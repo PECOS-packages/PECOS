@@ -936,6 +936,49 @@ mod tests {
     use super::*;
     use crate::DemOutput;
 
+    /// Boundary regression, not the universal K1 contracts: this is the reachable
+    /// state after root 0 of a weight-three witness. The other two columns exactly
+    /// cover U, with packing 2, weighted total 4, and child residual 2 at budget 2.
+    #[test]
+    fn pruning_accepts_tight_cover() {
+        let mechanisms = [
+            FaultMechanism::from_unsorted_parity([0, 1, 2], [0]),
+            FaultMechanism::from_unsorted_parity([0], []),
+            FaultMechanism::from_unsorted_parity([1, 2], []),
+        ];
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        let mut search = ConnectedClusterSearch::new(&problem, 3, LogicalTarget::AnyBelow(1));
+        search.set_available(0, false);
+        search.cluster.push(0);
+        // The parity state produced by root 0; toggle_sorted is proved separately under cfg(kani).
+        search.unsatisfied = vec![0, 1, 2];
+        search.outputs = vec![0];
+        let detector = search
+            .branch_detector()
+            .expect("all available degrees are one");
+        assert_eq!(search.ordered_detectors.len(), 3);
+        for (d, &detector) in search.ordered_detectors.iter().enumerate() {
+            assert_eq!(detector, d);
+        }
+        search.ordered_detectors = vec![0, 1, 2];
+        assert!(search.prepare_children(detector, 2));
+        assert_eq!(search.children[0].len(), 1);
+        assert_eq!(search.children[0][0], (1, false));
+    }
+
+    /// Passing a root excludes it even when it is not a selected seed. Empty mechanisms
+    /// isolate this bookkeeping invariant, which output-only minimum-distance checks can miss.
+    #[test]
+    fn run_excludes_passed_roots() {
+        let mechanisms = [FaultMechanism::from_unsorted_parity([], [])];
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        for seeds in [&[][..], &[0][..]] {
+            let mut search = ConnectedClusterSearch::new(&problem, 1, LogicalTarget::AnyBelow(0));
+            assert!(search.run(Some(seeds)).is_none());
+            assert!(search.available.iter().all(|&available| !available));
+        }
+    }
+
     #[test]
     fn symmetry_seed_walk_disables_nonseeds() {
         let mechanisms = [
@@ -1727,4 +1770,248 @@ mod tests {
         );
         assert_eq!(expected.as_ref().map(|result| result.distance), Some(2));
     }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    const RULE_MECHANISMS: usize = 3;
+
+    /// Incidence matrices on up to three mechanisms and three detectors, including empty columns.
+    /// Keep even isolated detector rows: arbitrary U and availability are stronger than the
+    /// reachable search states. Peeling is not part of these local bound contracts.
+    fn rule_problem(
+        mechanisms: &[FaultMechanism],
+        num_detectors: usize,
+    ) -> ConnectedClusterProblem<'_> {
+        assert!(mechanisms.len() <= 3 && num_detectors <= 3);
+        let mut incidence: Vec<_> = (0..num_detectors)
+            .map(|_| Vec::with_capacity(mechanisms.len()))
+            .collect();
+        let mut detectors = Vec::with_capacity(mechanisms.len());
+        let mut max_degree = 0;
+        for (m, mechanism) in mechanisms.iter().enumerate() {
+            let mut column = Vec::with_capacity(num_detectors);
+            for &d in &mechanism.detectors {
+                let d = usize::try_from(d).expect("small detector id");
+                incidence[d].push(m);
+                column.push(d);
+            }
+            max_degree = max_degree.max(column.len());
+            detectors.push(column);
+        }
+        ConnectedClusterProblem {
+            mechanisms,
+            incidence,
+            detectors,
+            outputs: vec![Vec::new(); mechanisms.len()],
+            output_ids: Vec::new(),
+            active: vec![true; mechanisms.len()],
+            max_degree,
+        }
+    }
+
+    /// Canonical subsets of three detector ids, including empty. Outputs are irrelevant
+    /// to these cover bounds; normalization itself is outside these contracts.
+    fn mechanism_from_mask(detectors: u8) -> FaultMechanism {
+        assert!(detectors < 8);
+        let mut mechanism = FaultMechanism::from_unsorted_parity([], []);
+        mechanism.detectors = match detectors {
+            0 => smallvec::SmallVec::from_buf_and_len([0, 0, 0, 0], 0),
+            1 => smallvec::SmallVec::from_buf_and_len([0, 0, 0, 0], 1),
+            2 => smallvec::SmallVec::from_buf_and_len([1, 0, 0, 0], 1),
+            3 => smallvec::SmallVec::from_buf_and_len([0, 1, 0, 0], 2),
+            4 => smallvec::SmallVec::from_buf_and_len([2, 0, 0, 0], 1),
+            5 => smallvec::SmallVec::from_buf_and_len([0, 2, 0, 0], 2),
+            6 => smallvec::SmallVec::from_buf_and_len([1, 2, 0, 0], 2),
+            _ => smallvec::SmallVec::from_buf_and_len([0, 1, 2, 0], 3),
+        };
+        mechanism
+    }
+
+    fn any_mechanisms(count: usize, num_detectors: u32) -> Vec<FaultMechanism> {
+        assert!(count <= 3 && num_detectors <= 3);
+        let mut mechanisms = Vec::with_capacity(count);
+        for _ in 0..count {
+            let detectors = kani::any::<u8>() & ((1 << num_detectors) - 1);
+            mechanisms.push(mechanism_from_mask(detectors));
+        }
+        mechanisms
+    }
+
+    fn initial_rule_state<'a>(
+        problem: &'a ConnectedClusterProblem<'a>,
+    ) -> ConnectedClusterSearch<'a> {
+        // These arbitrary U/availability states need not be reachable from a root. Initialize
+        // the real search directly, with fixed scratch capacities, to avoid symbolic allocator
+        // sizes. No pruning calculation is reproduced here; all active columns start available.
+        ConnectedClusterSearch {
+            problem,
+            logical_target: LogicalTarget::AnyBelow(0),
+            target_weight: problem.mechanisms.len() + 1,
+            stop_at_first: false,
+            best: None,
+            cluster: Vec::with_capacity(problem.mechanisms.len() + 1),
+            unsatisfied: Vec::with_capacity(problem.incidence.len()),
+            outputs: Vec::new(),
+            available: vec![true; problem.mechanisms.len()],
+            available_counts: problem.incidence.iter().map(Vec::len).collect(),
+            ordered_detectors: Vec::with_capacity(problem.incidence.len()),
+            packed: BitSet::with_capacity(problem.mechanisms.len()),
+            packed_touched: Vec::with_capacity(problem.mechanisms.len()),
+            loads: vec![0; problem.mechanisms.len()],
+            loads_touched: Vec::with_capacity(problem.mechanisms.len()),
+            children: (0..problem.mechanisms.len())
+                .map(|_| Vec::with_capacity(problem.mechanisms.len()))
+                .collect(),
+        }
+    }
+
+    fn rule_state<'a>(problem: &'a ConnectedClusterProblem<'a>) -> ConnectedClusterSearch<'a> {
+        let mut search = initial_rule_state(problem);
+        for m in 0..problem.mechanisms.len() {
+            if kani::any() {
+                search.set_available(m, false);
+            }
+        }
+        for d in 0..problem.incidence.len() {
+            if kani::any() {
+                search.unsatisfied.push(d);
+            }
+        }
+        // Model a nonempty prefix as in extend. These two bounds do not read its contents;
+        // U and availability above remain independently symbolic.
+        search.cluster.push(0);
+        search
+    }
+
+    fn any_budget(mechanism_count: usize) -> usize {
+        let budget = usize::from(kani::any::<u8>() & 3);
+        kani::assume(budget <= mechanism_count);
+        budget
+    }
+
+    /// Independent set-cover oracle: enumerate every available subset within the budget.
+    /// A required child restricts the oracle to completions that contain that child.
+    fn assert_no_cover(
+        search: &ConnectedClusterSearch<'_>,
+        budget: usize,
+        required: Option<usize>,
+    ) {
+        let detectors = detector_masks(search.problem.mechanisms);
+        let mut available = 0_u8;
+        let mut unsatisfied = 0_u8;
+        for m in 0..search.problem.mechanisms.len() {
+            if search.available[m] {
+                available |= 1 << m;
+            }
+        }
+        for &d in &search.unsatisfied {
+            unsatisfied |= 1 << d;
+        }
+        for high in 0_u8..2 {
+            for middle in 0_u8..2 {
+                for low in 0_u8..2 {
+                    let mask = high * 4 + middle * 2 + low;
+                    if usize::try_from(mask.count_ones()).expect("small subset") > budget
+                        || mask & available != mask
+                        || required.is_some_and(|m| mask & (1 << m) == 0)
+                    {
+                        continue;
+                    }
+                    let mut hit = 0;
+                    for (m, &column) in detectors
+                        .iter()
+                        .enumerate()
+                        .take(search.problem.mechanisms.len())
+                    {
+                        if mask & (1 << m) != 0 {
+                            hit |= column;
+                        }
+                    }
+                    assert!(hit & unsatisfied != unsatisfied);
+                }
+            }
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn degree_bound_preserves_covers() {
+        let mechanisms = any_mechanisms(RULE_MECHANISMS, 3);
+        let problem = rule_problem(&mechanisms, 3);
+        let search = rule_state(&problem);
+        let budget = any_budget(mechanisms.len());
+        if search.degree_impossible(budget) {
+            assert_no_cover(&search, budget, None);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn zero_available_degree_preserves_covers() {
+        let mechanisms = any_mechanisms(RULE_MECHANISMS, 3);
+        let problem = rule_problem(&mechanisms, 3);
+        let mut search = rule_state(&problem);
+        let budget = any_budget(mechanisms.len());
+        // An empty U is success, not a zero-degree prune (extend checks it first).
+        if !search.unsatisfied.is_empty() && search.branch_detector().is_none() {
+            assert_no_cover(&search, budget, None);
+        }
+    }
+
+    /// Encode original incidence directly, without any search helper.
+    fn detector_masks(mechanisms: &[FaultMechanism]) -> [u8; 3] {
+        assert!(mechanisms.len() <= 3);
+        let mut detectors = [0; 3];
+        for (m, mechanism) in mechanisms.iter().enumerate() {
+            for &d in &mechanism.detectors {
+                detectors[m] |= 1 << d;
+            }
+        }
+        detectors
+    }
+
+    /// Full usize id domain, including ids absent from the original list and usize::MAX.
+    fn check_toggle(len: usize) {
+        let values: [usize; 4] = kani::any();
+        let mut original = values.to_vec();
+        original.truncate(len);
+        kani::assume(original.windows(2).all(|p| p[0] < p[1]));
+        let id: usize = kani::any();
+        let mut parity = Vec::with_capacity(5);
+        parity.extend_from_slice(&values);
+        parity.truncate(len);
+        ConnectedClusterSearch::toggle_sorted(&mut parity, id);
+        assert!(parity.windows(2).all(|p| p[0] < p[1]));
+        assert_eq!(parity.contains(&id), !original.contains(&id));
+        // A symbolic query proves membership equivalence for every other usize, not only
+        // values present in either list.
+        let query: usize = kani::any();
+        assert_eq!(
+            parity.contains(&query),
+            original.contains(&query) ^ (query == id)
+        );
+        ConnectedClusterSearch::toggle_sorted(&mut parity, id);
+        assert_eq!(parity.len(), original.len());
+        for (actual, expected) in parity.iter().zip(&original) {
+            assert_eq!(actual, expected);
+        }
+    }
+
+    macro_rules! toggle_proof {
+        ($name:ident, $len:expr) => {
+            #[kani::proof]
+            #[kani::unwind(6)]
+            fn $name() {
+                check_toggle($len);
+            }
+        };
+    }
+    toggle_proof!(toggle_sorted_has_exact_undo_0, 0);
+    toggle_proof!(toggle_sorted_has_exact_undo_1, 1);
+    toggle_proof!(toggle_sorted_has_exact_undo_2, 2);
+    toggle_proof!(toggle_sorted_has_exact_undo_3, 3);
+    toggle_proof!(toggle_sorted_has_exact_undo_4, 4);
 }

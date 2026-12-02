@@ -4,8 +4,8 @@ permissions:
   contents: read
 
 # Kani model-checks the `#[cfg(kani)]` proof harnesses. They currently live in
-# pecos-core only, so the job runs when that crate, its one workspace
-# dependency (pecos-random), or the workspace manifest changes, plus nightly to
+# pecos-core and pecos-qec, so the job runs when those crates, pecos-random,
+# or the workspace manifest changes, plus nightly to
 # catch toolchain or dependency drift. Like every validation workflow it also
 # runs on release tags. Kani uses its own pinned toolchain.
 on:
@@ -14,6 +14,7 @@ on:
     branches: [ "main", "master", "development", "dev" ]
     paths:
       - 'crates/pecos-core/**'
+      - 'crates/pecos-qec/**'
       - 'crates/pecos-random/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -22,6 +23,7 @@ on:
     branches: [ "main", "master", "development", "dev" ]
     paths:
       - 'crates/pecos-core/**'
+      - 'crates/pecos-qec/**'
       - 'crates/pecos-random/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -63,3 +65,7 @@ jobs:
 
       - name: Verify pecos-core proof harnesses
         run: cargo kani -p pecos-core -j 4 --output-format terse
+
+      # QEC proofs reach roughly 7 GB each locally; serialize for the 16 GB runner.
+      - name: Verify pecos-qec proof harnesses
+        run: cargo kani -p pecos-qec -j 1 --output-format terse

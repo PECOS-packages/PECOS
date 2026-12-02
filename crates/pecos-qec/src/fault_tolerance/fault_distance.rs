@@ -22,9 +22,12 @@
 
 use super::dem_builder::{DetectorErrorModel, FaultMechanism};
 use pecos_core::BitSet;
+use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// Result of a unit-weight mechanism-distance calculation, including one minimum-size witness.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +138,31 @@ const EVEN_REPAIR_ATTEMPTS: usize = 16;
 // QEDist's profile uses even-repairs=4 (the option accepts 0..8).
 const EVEN_REPAIR_CAP: usize = 4;
 const EVEN_KERNEL_MAX_DETECTORS: usize = 4096;
+// Tuned by measurement: split sparse root sets and amortize state setup across root chunks.
+const SPLIT_ROOTS_PER_THREAD: usize = 16;
+// Tuned by measurement: retain enough consecutive chunks for work stealing.
+const CHUNKS_PER_THREAD: usize = 8;
+// Tuned by measurement: >=10x growth per weight lets the next weight repay rayon's 0.1-0.3 ms fixed overhead.
+const PARALLEL_AFTER: Duration = Duration::from_micros(200);
+
+#[derive(Clone, Copy)]
+struct SearchCancellation<'a> {
+    watermark: &'a AtomicUsize,
+    key: usize,
+}
+
+impl SearchCancellation<'_> {
+    fn cancelled(self) -> bool {
+        self.key > self.watermark.load(Ordering::Relaxed)
+    }
+}
+
+// Only a complete node may be undone and reused. Abandoned nodes retain partial exclusions.
+enum PreparedNode {
+    Complete,
+    Children,
+    Abandoned,
+}
 
 /// Kernel parity, [arXiv:2611.21709](https://arxiv.org/abs/2611.21709): solve
 /// `XOR(a[d], d in detectors[m]) = 1` for every mechanism using dense detector indices.
@@ -186,6 +214,8 @@ struct ConnectedClusterSearch<'a> {
     target_weight: usize,
     stop_at_first: bool,
     best: Option<Vec<usize>>,
+    prefix_bound: usize,
+    cancellation: Option<SearchCancellation<'a>>,
     cluster: Vec<usize>,
     // Sorted sparse parity lists: length/emptiness are O(1), and iteration visits only set ids.
     unsatisfied: Vec<usize>,
@@ -229,6 +259,8 @@ impl<'a> ConnectedClusterSearch<'a> {
             target_weight,
             stop_at_first: false,
             best: None,
+            prefix_bound: 0,
+            cancellation: None,
             cluster: Vec::with_capacity(target_weight),
             unsatisfied: Vec::with_capacity(max_unsatisfied),
             outputs: Vec::with_capacity(problem.output_ids.len()),
@@ -262,6 +294,7 @@ impl<'a> ConnectedClusterSearch<'a> {
         }
     }
 
+    #[cfg(test)]
     fn run(&mut self, seeds: Option<&[usize]>) -> Option<Vec<usize>> {
         for seed in 0..self.problem.mechanisms.len() {
             if !self.problem.active[seed] {
@@ -569,11 +602,26 @@ impl<'a> ConnectedClusterSearch<'a> {
         true
     }
 
-    /// Inherited sibling exclusion: Appendix A of
-    /// [arXiv:2610.06820](https://arxiv.org/abs/2610.06820), refined in
-    /// [arXiv:2611.21709](https://arxiv.org/abs/2611.21709).
-    /// Each connected set has at most one construction branch (some are pruned or unreachable).
-    fn extend(&mut self) {
+    /// Move only the changed active prefix; inactive mechanisms were never available.
+    fn move_prefix(&mut self, bound: usize) {
+        for index in self.prefix_bound..bound {
+            if self.problem.active[index] {
+                self.set_available(index, false);
+            }
+        }
+        for index in (bound..self.prefix_bound).rev() {
+            if self.problem.active[index] {
+                self.set_available(index, true);
+            }
+        }
+        self.prefix_bound = bound;
+    }
+
+    /// Prepare a node once, including the cancellation check and all pruning/witness logic.
+    fn prepare_node(&mut self) -> PreparedNode {
+        if self.cancellation.is_some_and(SearchCancellation::cancelled) {
+            return PreparedNode::Abandoned;
+        }
         #[cfg(test)]
         {
             self.stats.nodes += 1;
@@ -587,35 +635,74 @@ impl<'a> ConnectedClusterSearch<'a> {
         if self.unsatisfied.is_empty() {
             if self.cluster.len() == self.target_weight {
                 self.consider_witness();
+                if self.stop_at_first && self.best.is_some() {
+                    return PreparedNode::Abandoned;
+                }
             }
             // A detector-free proper prefix is a closed component. Either it flips the target,
             // or removing it leaves a lighter target-flipping witness: support irreducibility
             // in DKP (arXiv:1405.0348, arXiv:1611.07164; also arXiv:1412.6172), surveyed in
             // arXiv:2603.22532.
-            return;
+            return PreparedNode::Complete;
         }
         let budget = self.target_weight - self.cluster.len();
         if budget == 0 {
-            return;
+            return PreparedNode::Complete;
         }
         if self.degree_impossible(budget) {
             #[cfg(test)]
             {
                 self.stats.degree += 1;
             }
-            return;
+            return PreparedNode::Complete;
         }
         let Some(detector) = self.branch_detector() else {
-            return;
+            return PreparedNode::Complete;
         };
         #[cfg(test)]
         if let Some(branches) = &mut self.branches {
             branches.push((self.cluster.clone(), detector));
         }
         if !self.prepare_children(detector, budget) {
-            return;
+            return PreparedNode::Complete;
         }
 
+        PreparedNode::Children
+    }
+
+    /// Inherited sibling exclusion: Appendix A of
+    /// [arXiv:2610.06820](https://arxiv.org/abs/2610.06820), refined in
+    /// [arXiv:2611.21709](https://arxiv.org/abs/2611.21709).
+    /// Each connected set has at most one construction branch (some are pruned or unreachable).
+    /// Returns false when the state was abandoned and must not be reused.
+    fn extend(&mut self) -> bool {
+        match self.prepare_node() {
+            PreparedNode::Complete => true,
+            PreparedNode::Children => self.extend_children(),
+            PreparedNode::Abandoned => false,
+        }
+    }
+
+    // The caller disables this candidate and all earlier siblings before entering this step.
+    fn extend_child(&mut self, candidate: usize, impossible: bool) -> bool {
+        if impossible {
+            #[cfg(test)]
+            {
+                self.stats.proposed += 1;
+            }
+            return true;
+        }
+        self.cluster.push(candidate);
+        self.toggle(candidate);
+        if !self.extend() {
+            return false;
+        }
+        self.toggle(candidate);
+        self.cluster.pop();
+        true
+    }
+
+    fn extend_children(&mut self) -> bool {
         // Let z be a minimum witness with smallest index seed and nonempty S subset z the
         // current cluster. Every proper nonempty subset of z has nonzero syndrome: a target-
         // flipping subset is lighter, and removing a non-flipping subset gives a lighter z.
@@ -627,29 +714,16 @@ impl<'a> ConnectedClusterSearch<'a> {
         for index in 0..self.children[depth].len() {
             let (candidate, impossible) = self.children[depth][index];
             self.set_available(candidate, false);
-            if impossible {
-                #[cfg(test)]
-                {
-                    self.stats.proposed += 1;
-                }
-                continue;
+            if !self.extend_child(candidate, impossible) {
+                return false;
             }
-            self.cluster.push(candidate);
-            self.toggle(candidate);
-            self.extend();
-            if self.stop_at_first && self.best.is_some() {
-                // Abandon this search state. Later siblings were never disabled, so the full
-                // sibling undo loop must not run. The next weight creates a fresh search.
-                return;
-            }
-            self.toggle(candidate);
-            self.cluster.pop();
             // Retain the candidate's exclusion for all later siblings, explored or skipped.
         }
         // Undo exactly in reverse order, including proposed additions that were skipped.
         for index in (0..self.children[depth].len()).rev() {
             self.set_available(self.children[depth][index].0, true);
         }
+        true
     }
 
     fn consider_witness(&mut self) {
@@ -659,6 +733,14 @@ impl<'a> ConnectedClusterSearch<'a> {
             .any(|&output| self.logical_target.matches(self.problem.output_ids[output]))
         {
             return;
+        }
+        let cancellation = self.cancellation;
+        #[cfg(test)]
+        let cancellation = cancellation.filter(|_| !self.problem.suppress_witness_publication);
+        if let Some(cancellation) = cancellation {
+            cancellation
+                .watermark
+                .fetch_min(cancellation.key, Ordering::Relaxed);
         }
         let mut candidate = self.cluster.clone();
         candidate.sort_unstable();
@@ -687,6 +769,163 @@ impl LogicalTarget {
     }
 }
 
+/// States are checked out only while executing sequential search work, never across a nested
+/// parallel iterator. Returning a state requires ownership and a completed undo path.
+struct SearchPool<'a> {
+    problem: &'a ConnectedClusterProblem<'a>,
+    weight: usize,
+    logical_target: LogicalTarget,
+    stop_at_first: bool,
+    watermark: &'a AtomicUsize,
+    states: Mutex<Vec<ConnectedClusterSearch<'a>>>,
+    #[cfg(test)]
+    nodes: AtomicUsize,
+}
+
+impl<'a> SearchPool<'a> {
+    fn checkout(&self, root: usize, key: usize) -> ConnectedClusterSearch<'a> {
+        let mut states = self.states.lock().expect("search pool lock");
+        let nearest = states
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, state)| state.prefix_bound.abs_diff(root + 1))
+            .map(|(index, _)| index);
+        let state = nearest.map(|index| states.swap_remove(index));
+        drop(states);
+        let mut state = state.unwrap_or_else(|| {
+            ConnectedClusterSearch::new(self.problem, self.weight, self.logical_target)
+        });
+        state.stop_at_first = self.stop_at_first;
+        self.start_root(&mut state, root, key);
+        state
+    }
+
+    fn start_root(&self, state: &mut ConnectedClusterSearch<'a>, root: usize, key: usize) {
+        state.move_prefix(root + 1);
+        state.cancellation = Some(SearchCancellation {
+            watermark: self.watermark,
+            key,
+        });
+        state.cluster.push(root);
+        state.toggle(root);
+    }
+
+    fn put(&self, state: ConnectedClusterSearch<'a>) {
+        debug_assert_eq!(state.cluster, [] as [usize; 0]);
+        debug_assert!(state.best.is_none());
+        self.states.lock().expect("search pool lock").push(state);
+    }
+
+    // Consume the state: only the clean path can hand ownership back to the caller/pool.
+    fn finish(
+        &self,
+        mut state: ConnectedClusterSearch<'a>,
+        clean: bool,
+    ) -> (Option<Vec<usize>>, Option<ConnectedClusterSearch<'a>>) {
+        #[cfg(test)]
+        self.nodes
+            .fetch_add(std::mem::take(&mut state.stats.nodes), Ordering::Relaxed);
+        let best = state.best.take();
+        if clean {
+            debug_assert!(!self.stop_at_first || best.is_none());
+            let root = state.cluster.pop().expect("root is still present");
+            state.toggle(root);
+            (best, Some(state))
+        } else {
+            (best, None)
+        }
+    }
+
+    fn cancelled(&self, key: usize) -> bool {
+        key > self.watermark.load(Ordering::Relaxed)
+    }
+
+    fn child_unit(
+        &self,
+        root: usize,
+        root_key: usize,
+        children: &[(usize, bool)],
+        index: usize,
+    ) -> Option<Vec<usize>> {
+        let key = if self.stop_at_first {
+            root_key.saturating_add(index)
+        } else {
+            root_key
+        };
+        if self.cancelled(key) {
+            return None;
+        }
+        let mut state = self.checkout(root, key);
+        for &(candidate, _) in &children[..=index] {
+            state.set_available(candidate, false);
+        }
+        let (candidate, impossible) = children[index];
+        let clean = state.extend_child(candidate, impossible);
+        if clean {
+            for &(candidate, _) in children[..=index].iter().rev() {
+                state.set_available(candidate, true);
+            }
+        }
+        let (best, state) = self.finish(state, clean);
+        if let Some(state) = state {
+            self.put(state);
+        }
+        best
+    }
+
+    fn root_chunk(&self, roots: &[(usize, usize)], split: bool) -> Option<Vec<usize>> {
+        let mut retained = None;
+        let mut best = None;
+        for &(root, key) in roots {
+            if self.cancelled(key) {
+                break;
+            }
+            let mut state = if let Some(mut state) = retained.take() {
+                self.start_root(&mut state, root, key);
+                state
+            } else {
+                self.checkout(root, key)
+            };
+            let clean = if split {
+                match state.prepare_node() {
+                    PreparedNode::Complete => true,
+                    PreparedNode::Abandoned => false,
+                    PreparedNode::Children if state.children[0].len() > 1 => {
+                        let children = state.children[0].clone();
+                        let (_, state) = self.finish(state, true);
+                        self.put(state.expect("prepared root is clean"));
+                        let units = (0..children.len()).into_par_iter();
+                        best = if self.stop_at_first {
+                            units.find_map_first(|index| {
+                                self.child_unit(root, key, &children, index)
+                            })
+                        } else {
+                            units
+                                .filter_map(|index| self.child_unit(root, key, &children, index))
+                                .min()
+                        };
+                        if best.is_some() {
+                            break;
+                        }
+                        continue;
+                    }
+                    PreparedNode::Children => state.extend_children(),
+                }
+            } else {
+                state.extend()
+            };
+            (best, retained) = self.finish(state, clean);
+            if best.is_some() || retained.is_none() {
+                break;
+            }
+        }
+        if let Some(state) = retained {
+            self.put(state);
+        }
+        best
+    }
+}
+
 struct ConnectedClusterProblem<'a> {
     mechanisms: &'a [FaultMechanism],
     incidence: Vec<Vec<usize>>,
@@ -697,7 +936,17 @@ struct ConnectedClusterProblem<'a> {
     max_degree: usize,
     even_kernel: OnceLock<bool>,
     #[cfg(test)]
-    searched_weights: std::cell::RefCell<Vec<usize>>,
+    searched_weights: Mutex<Vec<usize>>,
+    #[cfg(test)]
+    parallel_nodes: AtomicUsize,
+    #[cfg(test)]
+    split_roots: Option<bool>,
+    #[cfg(test)]
+    suppress_witness_publication: bool,
+    #[cfg(test)]
+    parallel_after: Option<Duration>,
+    #[cfg(test)]
+    searched_dispatches: Mutex<Vec<(usize, bool)>>,
 }
 
 impl<'a> ConnectedClusterProblem<'a> {
@@ -751,8 +1000,94 @@ impl<'a> ConnectedClusterProblem<'a> {
             max_degree,
             even_kernel: OnceLock::new(),
             #[cfg(test)]
-            searched_weights: std::cell::RefCell::new(Vec::new()),
+            searched_weights: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            parallel_nodes: AtomicUsize::new(0),
+            #[cfg(test)]
+            split_roots: None,
+            #[cfg(test)]
+            suppress_witness_publication: false,
+            #[cfg(test)]
+            parallel_after: None,
+            #[cfg(test)]
+            searched_dispatches: Mutex::new(Vec::new()),
         }
+    }
+
+    /// Execute exact-weight work in root order, preserving either exhaustive minima or DFS
+    /// first witnesses. Weight skipping remains the responsibility of the caller.
+    fn search_weight(
+        &self,
+        weight: usize,
+        logical_target: LogicalTarget,
+        seeds: Option<&[usize]>,
+        stop_at_first: bool,
+        parallel: bool,
+    ) -> Option<Vec<usize>> {
+        #[cfg(test)]
+        self.searched_dispatches
+            .lock()
+            .expect("searched dispatches lock")
+            .push((weight, parallel));
+        let roots: Vec<_> = if let Some(seeds) = seeds {
+            seeds
+                .iter()
+                .copied()
+                .filter(|&root| self.active[root])
+                .collect()
+        } else {
+            self.active
+                .iter()
+                .enumerate()
+                .filter_map(|(root, &active)| active.then_some(root))
+                .collect()
+        };
+        let (split, chunk_size) = if parallel {
+            let threads = rayon::current_num_threads();
+            let split = roots.len() <= SPLIT_ROOTS_PER_THREAD.saturating_mul(threads);
+            #[cfg(test)]
+            let split = self.split_roots.unwrap_or(split);
+            let chunk_size = (roots.len() / CHUNKS_PER_THREAD.saturating_mul(threads)).max(1);
+            (split, chunk_size)
+        } else {
+            (false, roots.len().max(1))
+        };
+        // Child indices are below the mechanism count. Saturation preserves order even if the
+        // conceptual key space overflows usize; equal keys merely forgo some cancellation.
+        let stride = if split && stop_at_first {
+            self.mechanisms.len().max(1)
+        } else {
+            1
+        };
+        let roots: Vec<_> = roots
+            .into_iter()
+            .enumerate()
+            .map(|(rank, root)| (root, rank.saturating_mul(stride)))
+            .collect();
+        let watermark = AtomicUsize::new(usize::MAX);
+        let pool = SearchPool {
+            problem: self,
+            weight,
+            logical_target,
+            stop_at_first,
+            watermark: &watermark,
+            states: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            nodes: AtomicUsize::new(0),
+        };
+        let best = if parallel {
+            roots
+                .par_chunks(chunk_size)
+                .find_map_first(|chunk| pool.root_chunk(chunk, split))
+        } else {
+            // Even a single parallel chunk would inject work from a non-worker caller.
+            // Run the entire root list here, retaining one state throughout the chunk.
+            pool.root_chunk(&roots, false)
+        };
+        #[cfg(test)]
+        self.parallel_nodes
+            .store(pool.nodes.load(Ordering::Relaxed), Ordering::Relaxed);
+        best
     }
 
     fn skip_weight(&self, weight: usize) -> bool {
@@ -772,11 +1107,15 @@ impl<'a> ConnectedClusterProblem<'a> {
         &self,
         weight: usize,
         logical_target: LogicalTarget,
+        parallel: bool,
     ) -> Option<Vec<usize>> {
         (weight != 0 && weight <= self.mechanisms.len()).then_some(())?;
         #[cfg(test)]
-        self.searched_weights.borrow_mut().push(weight);
-        ConnectedClusterSearch::new(self, weight, logical_target).run(None)
+        self.searched_weights
+            .lock()
+            .expect("searched weights lock")
+            .push(weight);
+        self.search_weight(weight, logical_target, None, false, parallel)
     }
 
     fn distance(
@@ -784,11 +1123,51 @@ impl<'a> ConnectedClusterProblem<'a> {
         max_weight: usize,
         logical_target: LogicalTarget,
     ) -> Option<FaultDistanceResult> {
+        let parallel_after = PARALLEL_AFTER;
+        #[cfg(test)]
+        let parallel_after = self.parallel_after.unwrap_or(parallel_after);
+        let mut parallel = false;
         for weight in 1..=max_weight.min(self.mechanisms.len()) {
             if self.skip_weight(weight) {
                 continue;
             }
-            if let Some(mechanism_indices) = self.first_witness_at_weight(weight, logical_target) {
+            let started = Instant::now();
+            let witness = self.first_witness_at_weight(weight, logical_target, parallel);
+            parallel = started.elapsed() >= parallel_after;
+            if let Some(mechanism_indices) = witness {
+                return Some(FaultDistanceResult {
+                    distance: weight,
+                    mechanism_indices,
+                });
+            }
+        }
+        None
+    }
+
+    fn distance_with_seeds(
+        &self,
+        num_outputs: u32,
+        max_weight: usize,
+        seeds: &[usize],
+    ) -> Option<FaultDistanceResult> {
+        let parallel_after = PARALLEL_AFTER;
+        #[cfg(test)]
+        let parallel_after = self.parallel_after.unwrap_or(parallel_after);
+        let mut parallel = false;
+        for weight in 1..=max_weight.min(self.mechanisms.len()) {
+            if self.skip_weight(weight) {
+                continue;
+            }
+            let started = Instant::now();
+            let witness = self.search_weight(
+                weight,
+                LogicalTarget::AnyBelow(num_outputs),
+                Some(seeds),
+                true,
+                parallel,
+            );
+            parallel = started.elapsed() >= parallel_after;
+            if let Some(mechanism_indices) = witness {
                 return Some(FaultDistanceResult {
                     distance: weight,
                     mechanism_indices,
@@ -819,21 +1198,7 @@ pub(crate) fn connected_cluster_mechanism_distance_with_seeds(
     debug_assert!(seeds.windows(2).all(|pair| pair[0] < pair[1]));
     debug_assert!(seeds.iter().all(|&seed| seed < mechanisms.len()));
     let problem = ConnectedClusterProblem::new(mechanisms);
-    for weight in 1..=max_weight.min(mechanisms.len()) {
-        if problem.skip_weight(weight) {
-            continue;
-        }
-        let mut search =
-            ConnectedClusterSearch::new(&problem, weight, LogicalTarget::AnyBelow(num_outputs));
-        search.stop_at_first = true;
-        if let Some(mechanism_indices) = search.run(Some(seeds)) {
-            return Some(FaultDistanceResult {
-                distance: weight,
-                mechanism_indices,
-            });
-        }
-    }
-    None
+    problem.distance_with_seeds(num_outputs, max_weight, seeds)
 }
 
 /// Exact-weight test entry point. Sibling exclusion preserves every minimum-weight witness;
@@ -846,7 +1211,7 @@ pub(crate) fn connected_cluster_mechanism_distance_at_weight(
     weight: usize,
 ) -> Option<FaultDistanceResult> {
     ConnectedClusterProblem::new(mechanisms)
-        .first_witness_at_weight(weight, LogicalTarget::AnyBelow(num_outputs))
+        .first_witness_at_weight(weight, LogicalTarget::AnyBelow(num_outputs), true)
         .map(|mechanism_indices| FaultDistanceResult {
             distance: weight,
             mechanism_indices,
@@ -1307,6 +1672,231 @@ mod tests {
         search.run(None);
     }
 
+    /// Compare the exact witness, including weights above the minimum, and count every node
+    /// when no witness can trigger either the watermark or ordered iterator short-circuiting.
+    #[test]
+    fn parallel_search_matches_sequential_and_node_counts() {
+        use rand::rngs::SmallRng;
+        use rand::{RngExt, SeedableRng};
+
+        let dems = seeded_search_dems();
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("test thread pool");
+            pool.install(|| {
+                let mut rng = SmallRng::seed_from_u64(0xCC00_A11C_5EED_0042);
+                for (case, dem) in dems.iter().enumerate() {
+                    let mechanisms = mechanisms_from_dem(dem);
+                    let all: Vec<_> = (0..mechanisms.len()).collect();
+                    let subset: Vec<_> = all.iter().copied().filter(|_| rng.random_bool(0.5)).collect();
+                    let mut problem = ConnectedClusterProblem::new(&mechanisms);
+                    for split in [false, true] {
+                        problem.split_roots = Some(split);
+                        for target in [LogicalTarget::AnyBelow(3), LogicalTarget::Observable(1)] {
+                            for weight in 1..=7.min(mechanisms.len()) {
+                                for seeds in [None, Some(&[][..]), Some(all.as_slice()), Some(subset.as_slice())] {
+                                    for stop_at_first in [false, true] {
+                                        let mut sequential = ConnectedClusterSearch::new(&problem, weight, target);
+                                        sequential.stop_at_first = stop_at_first;
+                                        let expected = sequential.run(seeds);
+                                        for parallel in [false, true] {
+                                            let actual = problem.search_weight(weight, target, seeds, stop_at_first, parallel);
+                                            assert_eq!(actual, expected,
+                                                "case {case}, weight {weight}, seeds {seeds:?}, first {stop_at_first}, split {split}, threads {threads}, parallel {parallel}");
+                                            if expected.is_none() {
+                                                assert_eq!(problem.parallel_nodes.load(Ordering::Relaxed), sequential.stats.nodes,
+                                                    "node count: case {case}, weight {weight}, seeds {seeds:?}, first {stop_at_first}, split {split}, threads {threads}, parallel {parallel}");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    fn check_parallel_witness_order(
+        mechanisms: &[FaultMechanism],
+        weight: usize,
+        first: &[usize],
+        minimum: &[usize],
+        root_children: &[(usize, bool)],
+        within_unit: bool,
+    ) {
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("test thread pool");
+            pool.install(|| {
+                let mut problem = ConnectedClusterProblem::new(mechanisms);
+                let target = LogicalTarget::AnyBelow(1);
+                for split in [false, true] {
+                    problem.split_roots = Some(split);
+                    for seeds in [None, Some(&[0][..])] {
+                        for stop_at_first in [false, true] {
+                            let mut sequential =
+                                ConnectedClusterSearch::new(&problem, weight, target);
+                            sequential.stop_at_first = stop_at_first;
+                            let expected = sequential.run(seeds);
+                            assert_eq!(
+                                expected.as_deref(),
+                                Some(if stop_at_first { first } else { minimum })
+                            );
+                            for parallel in [false, true] {
+                                // Keep both competing witnesses visible to a minimum reducer,
+                                // even when child units execute on the same worker.
+                                problem.suppress_witness_publication =
+                                    parallel && !within_unit && split && stop_at_first;
+                                let actual =
+                                    problem.search_weight(weight, target, seeds, stop_at_first, parallel);
+                                problem.suppress_witness_publication = false;
+                                assert_eq!(
+                                    actual, expected,
+                                    "first {stop_at_first}, split {split}, threads {threads}, parallel {parallel}"
+                                );
+                            }
+                        }
+                    }
+                }
+                // Verify the actual split, and, for T2b, both witness orders within unit zero.
+                for stop_at_first in [false, true] {
+                    let mut unit = ConnectedClusterSearch::new(&problem, weight, target);
+                    unit.stop_at_first = stop_at_first;
+                    unit.move_prefix(1);
+                    unit.cluster.push(0);
+                    unit.toggle(0);
+                    assert!(matches!(unit.prepare_node(), PreparedNode::Children));
+                    assert_eq!(unit.children[0], root_children);
+                    if within_unit {
+                        let (candidate, impossible) = root_children[0];
+                        unit.set_available(candidate, false);
+                        unit.extend_child(candidate, impossible);
+                        assert_eq!(
+                            unit.best.as_deref(),
+                            Some(if stop_at_first { first } else { minimum })
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn parallel_first_child_order_differs_from_lexicographic_order() {
+        let mechanisms = [
+            FaultMechanism::from_unsorted_parity([0, 1], [0]),
+            FaultMechanism::from_unsorted_parity([1, 3], []),
+            FaultMechanism::from_unsorted_parity([0, 2], []),
+            FaultMechanism::from_unsorted_parity([0, 3], []),
+            FaultMechanism::from_unsorted_parity([1, 2], []),
+        ];
+        check_parallel_witness_order(
+            &mechanisms,
+            3,
+            &[0, 2, 4],
+            &[0, 1, 3],
+            &[(2, false), (3, false)],
+            false,
+        );
+    }
+
+    #[test]
+    fn parallel_unit_minimum_differs_from_first_witness() {
+        let mechanisms = [
+            FaultMechanism::from_unsorted_parity([0, 4], [0]),
+            FaultMechanism::from_unsorted_parity([1, 4], []),
+            FaultMechanism::from_unsorted_parity([1, 3], []),
+            FaultMechanism::from_unsorted_parity([0, 2], []),
+            FaultMechanism::from_unsorted_parity([0, 3], []),
+            FaultMechanism::from_unsorted_parity([1, 2], []),
+            // Give detector 4 a second child while keeping its degree below detector 0's.
+            // Also keep the degree tie at unit zero, so its DFS branches on detector 0.
+            FaultMechanism::from_unsorted_parity([0, 1, 4], []),
+        ];
+        check_parallel_witness_order(
+            &mechanisms,
+            4,
+            &[0, 1, 3, 5],
+            &[0, 1, 2, 4],
+            &[(1, false), (6, false)],
+            true,
+        );
+    }
+
+    #[test]
+    fn adaptive_weight_entry_points_match_sequential() {
+        let grid = sparse_grid_mechanisms(4, 9);
+        // This four-edge chain has an even kernel: weight three is skipped between two and four.
+        let chain = vec![
+            FaultMechanism::from_unsorted([10], [0]),
+            FaultMechanism::from_unsorted([10, 900], []),
+            FaultMechanism::from_unsorted([900, 1000], []),
+            FaultMechanism::from_unsorted([1000], []),
+        ];
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("test thread pool");
+            pool.install(|| {
+                for (mechanisms, max_weight, distance, searched_weights) in [
+                    (&grid, 8, None, (1..=8).collect::<Vec<_>>()),
+                    (&grid, 10, Some(10), (1..=10).collect()),
+                    (&chain, 4, Some(4), vec![1, 2, 4]),
+                ] {
+                    let oracle = ConnectedClusterProblem::new(mechanisms);
+                    let target = LogicalTarget::AnyBelow(1);
+                    for seeds in [None, Some(&[0][..])] {
+                        // The oracle searches every weight, independently of the skip certificate.
+                        let expected = (1..=max_weight).find_map(|weight| {
+                            let mut search = ConnectedClusterSearch::new(&oracle, weight, target);
+                            search.stop_at_first = seeds.is_some();
+                            search
+                                .run(seeds)
+                                .map(|mechanism_indices| FaultDistanceResult {
+                                    distance: weight,
+                                    mechanism_indices,
+                                })
+                        });
+                        assert_eq!(expected.as_ref().map(|result| result.distance), distance);
+                        for threshold in [Duration::ZERO, Duration::MAX] {
+                            let mut problem = ConnectedClusterProblem::new(mechanisms);
+                            problem.parallel_after = Some(threshold);
+                            let actual = if let Some(seeds) = seeds {
+                                problem.distance_with_seeds(1, max_weight, seeds)
+                            } else {
+                                problem.distance(max_weight, target)
+                            };
+                            assert_eq!(actual, expected);
+                            // Both entry points start inline. Zero forces every subsequent
+                            // searched weight onto rayon; MAX keeps all of them inline.
+                            // The grid skips no weights; the chain's trace must omit weight three.
+                            let dispatches: Vec<_> = searched_weights
+                                .iter()
+                                .enumerate()
+                                .map(|(index, &weight)| (weight, index != 0 && threshold.is_zero()))
+                                .collect();
+                            assert_eq!(
+                                *problem
+                                    .searched_dispatches
+                                    .lock()
+                                    .expect("searched dispatches lock"),
+                                dispatches,
+                                "seeds {seeds:?}, threshold {threshold:?}, threads {threads}"
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     fn seeded_search_dems() -> Vec<DetectorErrorModel> {
         use rand::rngs::SmallRng;
         use rand::{RngExt, SeedableRng};
@@ -1533,14 +2123,30 @@ mod tests {
         let target = LogicalTarget::Observable(0);
         assert!(problem.even_kernel.get().is_none());
         assert_eq!(problem.distance(2, target), None);
-        assert_eq!(*problem.searched_weights.borrow(), [1, 2]);
+        assert_eq!(
+            *problem
+                .searched_weights
+                .lock()
+                .expect("searched weights lock"),
+            [1, 2]
+        );
         assert!(problem.even_kernel.get().is_none());
-        problem.searched_weights.borrow_mut().clear();
+        problem
+            .searched_weights
+            .lock()
+            .expect("searched weights lock")
+            .clear();
         let expected = brute_observable_distance(&mechanisms, 0, 4);
         assert_eq!(expected.as_ref().unwrap().distance, 4);
         assert_eq!(problem.distance(4, target), expected);
         assert_eq!(problem.even_kernel.get(), Some(&true));
-        assert_eq!(*problem.searched_weights.borrow(), [1, 2, 4]);
+        assert_eq!(
+            *problem
+                .searched_weights
+                .lock()
+                .expect("searched weights lock"),
+            [1, 2, 4]
+        );
         assert_eq!(
             connected_cluster_mechanism_distance_with_seeds(&mechanisms, 1, 4, &[0]),
             expected
@@ -1551,7 +2157,12 @@ mod tests {
             let mut search = ConnectedClusterSearch::new(&problem, weight, target);
             search.run(None);
             all_nodes += search.stats.nodes;
-            if problem.searched_weights.borrow().contains(&weight) {
+            if problem
+                .searched_weights
+                .lock()
+                .expect("searched weights lock")
+                .contains(&weight)
+            {
                 skipped_nodes += search.stats.nodes;
             }
         }
@@ -1571,7 +2182,13 @@ mod tests {
         let expected = brute_observable_distance(&mechanisms, 0, 3);
         assert_eq!(expected.as_ref().unwrap().distance, 3);
         assert_eq!(problem.distance(3, LogicalTarget::Observable(0)), expected);
-        assert_eq!(*problem.searched_weights.borrow(), [1, 2, 3]);
+        assert_eq!(
+            *problem
+                .searched_weights
+                .lock()
+                .expect("searched weights lock"),
+            [1, 2, 3]
+        );
         assert_eq!(problem.even_kernel.get(), Some(&false));
         assert_eq!(
             connected_cluster_mechanism_distance_with_seeds(&mechanisms, 1, 3, &[0]),
@@ -1610,7 +2227,13 @@ mod tests {
                 .distance,
             1
         );
-        assert_eq!(*problem.searched_weights.borrow(), [1]);
+        assert_eq!(
+            *problem
+                .searched_weights
+                .lock()
+                .expect("searched weights lock"),
+            [1]
+        );
         assert!(problem.even_kernel.get().is_none());
     }
 
@@ -2262,6 +2885,8 @@ mod kani_proofs {
             target_weight: problem.mechanisms.len() + 1,
             stop_at_first: false,
             best: None,
+            prefix_bound: 0,
+            cancellation: None,
             cluster: Vec::with_capacity(problem.mechanisms.len() + 1),
             unsatisfied: Vec::with_capacity(problem.incidence.len()),
             outputs: Vec::new(),

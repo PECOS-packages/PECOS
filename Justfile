@@ -621,7 +621,20 @@ kani *args:
             --jobs|--jobs=*) JOBS_CHOSEN=true ;;
             --output-format|--output-format=*) FORMAT_CHOSEN=true ;;
             --*) ;;
-            -*j*) JOBS_CHOSEN=true ;;
+            -?*)
+                # A short-option cluster such as -qj4: walk it the way Kani's
+                # parser does. -Z, -e, -F and -p take the rest as their value
+                # (so -Fjson names a feature), and -j ends the cluster with its
+                # optional job count.
+                I=1
+                while [ "$I" -lt "${#ARG}" ]; do
+                    case "${ARG:I:1}" in
+                        j) JOBS_CHOSEN=true; break ;;
+                        Z|e|F|p) break ;;
+                    esac
+                    I=$((I + 1))
+                done
+                ;;
         esac
     done
     EXTRA=()

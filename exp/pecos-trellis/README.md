@@ -32,10 +32,14 @@ for Python ladder forms, no-path reporting, and telemetry.
 
 ## Exact runtime fast paths
 
-The binary kernel reuses compact sort records and retention buffers, emits
-paired branches together, and groups suffix scoring without reassociating its
-floating-point additions. Compact keys include the arrival index, preserving
-full detector/logical key order and the order in which equal-key masses fold.
+The float binary kernel emits paired branches together, merges equal keys as
+they are emitted through a reusable hash table, and groups suffix scoring
+without reassociating its floating-point additions. A key receives at most two
+branches per column and their two-term fold is commutative, so results do not
+depend on the order in which states are stored. The N-ary and integer kernels
+merge through compact sort records whose keys include the arrival index,
+preserving full detector/logical key order and the order in which equal-key
+masses fold.
 Scratch records and prefix plans trade additional retained memory for less
 per-column work. Unsupported key shapes use the general comparison path. Fixed-lag streams
 cache scoring-prefix ends for their configured schedule; delayed advances use

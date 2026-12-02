@@ -34,6 +34,8 @@ pub mod factor;
 pub mod streaming;
 
 #[cfg(test)]
+mod expansion_tests;
+#[cfg(test)]
 mod incremental_score_tests;
 #[cfg(test)]
 mod prune_wide_delta_tests;
@@ -544,8 +546,8 @@ impl CompactColumn {
 }
 
 impl Column {
-    // Check both branches together, but append untoggled then toggled exactly
-    // as before. Mass arithmetic is performed by the unchanged caller.
+    // Check both branches together, appending untoggled then toggled.
+    // The caller computes both masses.
     // Specialize with the walk so each mode retains one inlinable emission site.
     #[inline]
     fn emit_compact_pair<const CARRY: bool>(
@@ -915,7 +917,7 @@ fn append_merged_key(destination: &mut Vec<u64>, key: &[u64]) {
 /// original left-to-right fold. All omitted words are zero in every branch.
 /// Wide keys using only a comparison prefix must use the full-key fallback.
 #[inline]
-fn merge_sorted_records<const CARRY: bool, K: Eq, M: Copy>(
+fn merge_sorted_records<K: Eq, M: Copy>(
     parent: &mut StateBuffer<M>,
     branches: &StateBuffer<M>,
     records: impl IntoIterator<Item = (K, usize)>,
@@ -933,9 +935,6 @@ fn merge_sorted_records<const CARRY: bool, K: Eq, M: Copy>(
         } else {
             append_merged_key(&mut parent.words, branches.key(first, stride));
             parent.masses.push(mass);
-            if CARRY {
-                parent.suffix_sums.push(branches.suffix_sums[first]);
-            }
             key = next_key;
             first = index;
             mass = branches.masses[index];
@@ -943,9 +942,6 @@ fn merge_sorted_records<const CARRY: bool, K: Eq, M: Copy>(
     }
     append_merged_key(&mut parent.words, branches.key(first, stride));
     parent.masses.push(mass);
-    if CARRY {
-        parent.suffix_sums.push(branches.suffix_sums[first]);
-    }
 }
 
 // Expansion interleaves records whose parity subsequences can have different
@@ -1263,8 +1259,10 @@ fn final_score_group_matches_reference() {
 
 /// Both arenas and all sorting/scoring workspaces survive columns and shots.
 /// Their buffers keep their high-water capacity for the decoder's lifetime by design.
-/// `parent` is always in ascending key order at a column boundary: expansion
-/// order determines the load-bearing left-to-right floating-point merge fold.
+/// The float binary frontier keeps first-installation order, determined only by
+/// parent order and emission order, never by table capacity or earlier columns.
+/// The N-ary float and integer frontiers keep ascending key order so their
+/// multi-child merges preserve the left-to-right floating-point fold.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(
     any(test, feature = "runtime-checks"),
@@ -1277,6 +1275,9 @@ struct FrontierScratch<M> {
     parent: StateBuffer<M>,
     branches: StateBuffer<M>,
     indices: Vec<usize>,
+    expansion_slots: Vec<u64>,
+    expansion_base: u64,
+    installed_parents: Vec<usize>,
     merge_keys: Vec<([u64; 4], usize)>,
     merge_keys_one: Vec<(u64, usize)>,
     merge_keys_two: Vec<([u64; 2], usize)>,
@@ -1319,18 +1320,9 @@ impl<M: Copy> FrontierScratch<M> {
     }
 
     fn merge(&mut self, fold: impl Fn(M, M) -> M) {
+        debug_assert_eq!(self.branches.suffix_sums, [] as [f64; 0]);
         self.sort_merge_indices();
-        if self.branches.suffix_sums.is_empty() {
-            self.merge_sorted::<false>(fold);
-        } else {
-            self.merge_carried(fold);
-        }
-    }
-
-    // Keep carried merging out of the default merge's register allocation.
-    #[inline(never)]
-    fn merge_carried(&mut self, fold: impl Fn(M, M) -> M) {
-        self.merge_sorted::<true>(fold);
+        self.merge_sorted(fold);
     }
 
     /// Sorting preserves arrival order within each equal-key run. The
@@ -1340,13 +1332,13 @@ impl<M: Copy> FrontierScratch<M> {
         clippy::cast_possible_truncation,
         reason = "Packed arrival indices are masked to at most ten bits and fit both 32-bit and 64-bit usize"
     )]
-    fn merge_sorted<const CARRY: bool>(&mut self, fold: impl Fn(M, M) -> M) {
+    fn merge_sorted(&mut self, fold: impl Fn(M, M) -> M) {
         self.parent.clear(self.stride);
         // Packed records hold a complete key above the original arrival index.
         let arrival_bits = self.merge_record_arrival_bits;
         let arrival_mask = (1_u64 << arrival_bits) - 1;
         if self.use_narrow_merge_records {
-            merge_sorted_records::<CARRY, _, _>(
+            merge_sorted_records(
                 &mut self.parent,
                 &self.branches,
                 self.narrow_merge_records
@@ -1358,7 +1350,7 @@ impl<M: Copy> FrontierScratch<M> {
             return;
         }
         if self.use_compact_merge_records {
-            merge_sorted_records::<CARRY, _, _>(
+            merge_sorted_records(
                 &mut self.parent,
                 &self.branches,
                 self.compact_merge_records.iter().map(|&record| {
@@ -1379,28 +1371,28 @@ impl<M: Copy> FrontierScratch<M> {
             self.merge_word_indices.len()
         };
         match record_width {
-            0 | 1 => merge_sorted_records::<CARRY, _, _>(
+            0 | 1 => merge_sorted_records(
                 &mut self.parent,
                 &self.branches,
                 self.merge_keys_one.iter().copied(),
                 self.stride,
                 fold,
             ),
-            2 => merge_sorted_records::<CARRY, _, _>(
+            2 => merge_sorted_records(
                 &mut self.parent,
                 &self.branches,
                 self.merge_keys_two.iter().copied(),
                 self.stride,
                 fold,
             ),
-            3 => merge_sorted_records::<CARRY, _, _>(
+            3 => merge_sorted_records(
                 &mut self.parent,
                 &self.branches,
                 self.merge_keys_three.iter().copied(),
                 self.stride,
                 fold,
             ),
-            4 => merge_sorted_records::<CARRY, _, _>(
+            4 => merge_sorted_records(
                 &mut self.parent,
                 &self.branches,
                 self.merge_keys.iter().copied(),
@@ -1418,7 +1410,7 @@ impl<M: Copy> FrontierScratch<M> {
                         self.parent.masses[count - 1] =
                             fold(self.parent.masses[count - 1], self.branches.masses[index]);
                     } else {
-                        self.parent.copy_state_with_score::<CARRY>(
+                        self.parent.copy_state_with_score::<false>(
                             &self.branches,
                             index,
                             self.stride,
@@ -1996,7 +1988,7 @@ impl<M: Copy> FrontierScratch<M> {
         }
     }
 
-    /// Copy in merged key order, never score order, for the next expansion.
+    /// Copy survivors in input storage order for the next expansion.
     fn retain(&mut self) {
         self.branches.clear(self.stride);
         if self.parent.suffix_sums.is_empty() {
@@ -2014,6 +2006,409 @@ impl<M: Copy> FrontierScratch<M> {
                     .copy_state_with_score::<CARRY>(&self.parent, index, self.stride);
             }
         }
+    }
+}
+
+impl FrontierScratch<f64> {
+    fn expand_binary<const CARRY: bool>(
+        &mut self,
+        column: &Column,
+        observed: &[u64],
+        suffix_values: &SuffixValues,
+        updates: Option<&ScoreUpdates>,
+        transitions: &mut u64,
+    ) {
+        #[cfg(any(test, feature = "runtime-checks"))]
+        let mut reference = self.clone_frontier();
+        #[cfg(any(test, feature = "runtime-checks"))]
+        let mut reference_transitions = *transitions;
+        let stride = column.compact.output.len() + self.stride - self.detector_words;
+        match stride {
+            1 => self.expand_binary_fixed::<CARRY, 1>(
+                column,
+                observed,
+                suffix_values,
+                updates,
+                transitions,
+            ),
+            2 => self.expand_binary_fixed::<CARRY, 2>(
+                column,
+                observed,
+                suffix_values,
+                updates,
+                transitions,
+            ),
+            3 => self.expand_binary_fixed::<CARRY, 3>(
+                column,
+                observed,
+                suffix_values,
+                updates,
+                transitions,
+            ),
+            4 => self.expand_binary_fixed::<CARRY, 4>(
+                column,
+                observed,
+                suffix_values,
+                updates,
+                transitions,
+            ),
+            _ => self.expand_binary_fixed::<CARRY, 0>(
+                column,
+                observed,
+                suffix_values,
+                updates,
+                transitions,
+            ),
+        }
+        #[cfg(any(test, feature = "runtime-checks"))]
+        {
+            reference.expand_binary_reference::<CARRY>(
+                column,
+                observed,
+                suffix_values,
+                updates,
+                &mut reference_transitions,
+            );
+            assert_eq!(
+                *transitions, reference_transitions,
+                "scalar column transition count"
+            );
+            let mut actual = self.clone_frontier();
+            actual.sort_parent_by_key();
+            assert_eq!(
+                actual.parent.words, reference.parent.words,
+                "merged state keys"
+            );
+            assert!(
+                actual
+                    .parent
+                    .masses
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(reference.parent.masses.iter().map(|x| x.to_bits())),
+                "merged mass bits"
+            );
+            assert!(
+                actual
+                    .parent
+                    .suffix_sums
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(reference.parent.suffix_sums.iter().map(|x| x.to_bits())),
+                "canonical carried score bits"
+            );
+            assert!(
+                (1..actual.parent.masses.len()).all(|i| compare_state_words(
+                    actual.parent.key(i - 1, stride),
+                    actual.parent.key(i, stride),
+                    actual.detector_words
+                ) == Ordering::Less),
+                "distinct output keys"
+            );
+        }
+    }
+
+    fn expand_binary_fixed<const CARRY: bool, const N: usize>(
+        &mut self,
+        column: &Column,
+        observed: &[u64],
+        suffix_values: &SuffixValues,
+        updates: Option<&ScoreUpdates>,
+        transitions: &mut u64,
+    ) {
+        self.branches.clear(self.stride);
+        // A Vec<f64> cannot exceed isize::MAX bytes, so these capacity
+        // calculations fit usize even for an exact, unpruned frontier.
+        let children_max = self.parent.masses.len() * 2;
+        let capacity = (children_max * 2).max(2).next_power_of_two();
+        if self.expansion_slots.len() < capacity {
+            self.expansion_slots.resize(capacity, 0);
+        }
+        // A live slot holds `base + index + 1`, in an interval of slot values
+        // reserved for this column. Zeroed slots and slots written by earlier
+        // columns hold at most `base`, so they are stale without clearing the table.
+        let span = children_max as u64;
+        if self.expansion_base.checked_add(span).is_none() {
+            self.expansion_slots.fill(0);
+            self.expansion_base = 0;
+        }
+        let base = self.expansion_base;
+        self.expansion_base += span;
+        self.installed_parents.clear();
+        let stride = if N == 0 {
+            column.compact.output.len() + self.stride - self.detector_words
+        } else {
+            N
+        };
+        // Probe only this column's capacity so a small frontier stays compact
+        // after a large one; stale slots are stale at any position.
+        let mask = capacity - 1;
+        let shift = u64::BITS - capacity.trailing_zeros();
+        #[cfg(any(test, feature = "runtime-checks"))]
+        let mut scalar = StateBuffer::<f64>::default();
+        #[cfg(any(test, feature = "runtime-checks"))]
+        let mut scalar_transitions = *transitions;
+        for parent in 0..self.parent.masses.len() {
+            let state = self.parent.key(parent, self.stride);
+            let base_mass = self.parent.masses[parent] + column.log_one_minus_probability;
+            let first = self.branches.masses.len();
+            column.emit_compact_pair::<CARRY>(
+                &mut self.branches,
+                state,
+                observed,
+                base_mass,
+                base_mass + column.log_odds,
+                transitions,
+            );
+            #[cfg(any(test, feature = "runtime-checks"))]
+            {
+                scalar.clear(stride);
+                column.emit_compact(
+                    &mut scalar,
+                    state,
+                    observed,
+                    false,
+                    base_mass,
+                    &mut scalar_transitions,
+                );
+                column.emit_compact(
+                    &mut scalar,
+                    state,
+                    observed,
+                    true,
+                    base_mass + column.log_odds,
+                    &mut scalar_transitions,
+                );
+                assert_eq!(
+                    &self.branches.words[first * stride..],
+                    scalar.words,
+                    "per-parent emitted keys and arrival order"
+                );
+                assert!(
+                    self.branches.masses[first..]
+                        .iter()
+                        .map(|x| x.to_bits())
+                        .eq(scalar.masses.iter().map(|x| x.to_bits())),
+                    "per-parent emitted mass bits"
+                );
+            }
+            if CARRY {
+                let updates = updates.expect("carried scoring has column updates");
+                let mut sum_before = self.parent.suffix_sums[parent];
+                for row in &updates.before {
+                    sum_before -= suffix_row_value(
+                        row,
+                        state,
+                        self.detector_word_offset,
+                        observed,
+                        suffix_values,
+                    );
+                }
+                for child in first..self.branches.masses.len() {
+                    let key = self.branches.key(child, stride);
+                    let mut sum = sum_before;
+                    for row in &updates.after {
+                        sum += suffix_row_value(
+                            row,
+                            key,
+                            column.compact.first_word,
+                            observed,
+                            suffix_values,
+                        );
+                    }
+                    self.branches.suffix_sums.push(sum);
+                }
+            }
+            let mut child = first;
+            while child < self.branches.masses.len() {
+                let key = self.branches.key(child, stride);
+                let fixed: [u64; N] = if N == 0 {
+                    [0; N]
+                } else {
+                    key.try_into()
+                        .expect("specialized key width matches column stride")
+                };
+                let mut hash = 0x9e37_79b9_7f4a_7c15_u64;
+                for &word in if N == 0 { key } else { &fixed } {
+                    hash = (hash ^ word).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    hash ^= hash >> 32;
+                }
+                // Index with the top bits: the last multiply spreads every bit of
+                // the last word into them, and each xor-shift feeds the high half of
+                // an earlier product into the next multiply.
+                let mut slot =
+                    usize::try_from(hash >> shift).expect("hash index is below the table capacity");
+                loop {
+                    // Test age in u64 before converting: stale differences can
+                    // exceed usize on 32-bit targets.
+                    let decoded = self.expansion_slots[slot]
+                        .wrapping_sub(base)
+                        .wrapping_sub(1);
+                    if decoded >= children_max as u64 {
+                        self.expansion_slots[slot] = base + child as u64 + 1;
+                        if CARRY {
+                            self.installed_parents.push(parent);
+                        }
+                        child += 1;
+                        break;
+                    }
+                    let index =
+                        usize::try_from(decoded).expect("live slot index is below child count");
+                    let installed = self.branches.key(index, stride);
+                    let equal = if N == 0 {
+                        installed == key
+                    } else {
+                        let installed: &[u64; N] = installed
+                            .try_into()
+                            .expect("specialized key width matches column stride");
+                        *installed == fixed
+                    };
+                    if equal {
+                        // Unique parents contribute at most one child of each
+                        // branch type to a key; this two-input fold is commutative.
+                        self.branches.masses[index] =
+                            logaddexp(self.branches.masses[index], self.branches.masses[child]);
+                        if CARRY
+                            && compare_state_words(
+                                self.parent.key(parent, self.stride),
+                                self.parent.key(self.installed_parents[index], self.stride),
+                                self.detector_words,
+                            ) == Ordering::Less
+                        {
+                            self.branches.suffix_sums[index] = self.branches.suffix_sums[child];
+                            self.installed_parents[index] = parent;
+                        }
+                        // Equal parents keep the installed untoggled child's score.
+                        // At most one unresolved sibling follows this tail child.
+                        let last = self.branches.masses.len() - 1;
+                        if child != last {
+                            self.branches
+                                .words
+                                .copy_within(last * stride..(last + 1) * stride, child * stride);
+                            self.branches.masses[child] = self.branches.masses[last];
+                            if CARRY {
+                                self.branches.suffix_sums[child] = self.branches.suffix_sums[last];
+                            }
+                        }
+                        self.branches.words.truncate(last * stride);
+                        self.branches.masses.pop();
+                        if CARRY {
+                            self.branches.suffix_sums.pop();
+                        }
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
+            }
+        }
+        #[cfg(any(test, feature = "runtime-checks"))]
+        assert_eq!(
+            *transitions, scalar_transitions,
+            "per-parent scalar transition count"
+        );
+        // Clear with the old stride before handing over either buffer, including
+        // an empty output. Both buffers are consistent with the new layout.
+        self.parent.clear(self.stride);
+        std::mem::swap(&mut self.parent, &mut self.branches);
+        self.stride = stride;
+        self.detector_words = column.compact.output.len();
+        self.detector_word_offset = column.compact.first_word;
+    }
+
+    // The oracles need the states and their layout, not the sorting and hashing workspaces.
+    #[cfg(any(test, feature = "runtime-checks"))]
+    fn clone_frontier(&self) -> Self {
+        Self {
+            parent: self.parent.clone(),
+            stride: self.stride,
+            detector_words: self.detector_words,
+            detector_word_offset: self.detector_word_offset,
+            ..Self::default()
+        }
+    }
+
+    #[cfg(any(test, feature = "runtime-checks"))]
+    fn sort_parent_by_key(&mut self) {
+        let mut indices: Vec<_> = (0..self.parent.masses.len()).collect();
+        indices.sort_unstable_by(|&left, &right| {
+            compare_state_words(
+                self.parent.key(left, self.stride),
+                self.parent.key(right, self.stride),
+                self.detector_words,
+            )
+        });
+        let mut sorted = StateBuffer::default();
+        for index in indices {
+            sorted.copy_state(&self.parent, index, self.stride);
+        }
+        self.parent = sorted;
+    }
+
+    #[cfg(any(test, feature = "runtime-checks"))]
+    fn expand_binary_reference<const CARRY: bool>(
+        &mut self,
+        column: &Column,
+        observed: &[u64],
+        suffix_values: &SuffixValues,
+        updates: Option<&ScoreUpdates>,
+        transitions: &mut u64,
+    ) {
+        self.sort_parent_by_key();
+        self.branches.clear(self.stride);
+        let stride = column.compact.output.len() + self.stride - self.detector_words;
+        for parent in 0..self.parent.masses.len() {
+            let state = self.parent.key(parent, self.stride);
+            let first = self.branches.masses.len();
+            let mass = self.parent.masses[parent] + column.log_one_minus_probability;
+            column.emit_compact(
+                &mut self.branches,
+                state,
+                observed,
+                false,
+                mass,
+                transitions,
+            );
+            column.emit_compact(
+                &mut self.branches,
+                state,
+                observed,
+                true,
+                mass + column.log_odds,
+                transitions,
+            );
+            if CARRY {
+                let updates = updates.expect("carried reference has column updates");
+                let mut base = self.parent.suffix_sums[parent];
+                for row in &updates.before {
+                    base -= suffix_row_value(
+                        row,
+                        state,
+                        self.detector_word_offset,
+                        observed,
+                        suffix_values,
+                    );
+                }
+                for child in first..self.branches.masses.len() {
+                    let key = self.branches.key(child, stride);
+                    let mut sum = base;
+                    for row in &updates.after {
+                        sum += suffix_row_value(
+                            row,
+                            key,
+                            column.compact.first_word,
+                            observed,
+                            suffix_values,
+                        );
+                    }
+                    self.branches.suffix_sums.push(sum);
+                }
+            }
+        }
+        self.parent.clear(self.stride);
+        self.stride = stride;
+        self.detector_words = column.compact.output.len();
+        self.detector_word_offset = column.compact.first_word;
+        self.merge_reference(logaddexp);
     }
 }
 
@@ -3038,7 +3433,7 @@ impl TrellisResumableDecoder {
 
     /// Process at most `max_columns` consecutive columns of the pending attempt.
     ///
-    /// The same full-syndrome range walk, suffix values, merge/prune order and
+    /// The same full-syndrome range walk, suffix values, expansion, pruning and
     /// telemetry accumulation are used by the unbounded batch decoder. A ready
     /// attempt is unchanged by another positive-budget step. Engine failures
     /// make the attempt ready and remain structured until `finish` consumes it.
@@ -3343,144 +3738,12 @@ impl TrellisModel {
         let updates = &self.score_updates;
         let start = range.start;
         for (offset, column) in columns[range].iter().enumerate() {
-            debug_assert!((1..frontier.parent.masses.len()).all(|index| {
-                compare_state_words(
-                    frontier.parent.key(index - 1, frontier.stride),
-                    frontier.parent.key(index, frontier.stride),
-                    frontier.detector_words,
-                ) == Ordering::Less
-            }));
-            frontier.branches.clear(frontier.stride);
-            #[cfg(any(test, feature = "runtime-checks"))]
-            let before_transitions = *transitions;
             let updates = if CARRY {
                 Some(&updates[start + offset])
             } else {
                 None
             };
-            for (index, &log_mass) in frontier.parent.masses.iter().enumerate() {
-                let state = frontier.parent.key(index, frontier.stride);
-                let branch_base = log_mass + column.log_one_minus_probability;
-                let first_child = if CARRY {
-                    frontier.branches.masses.len()
-                } else {
-                    0
-                };
-                column.emit_compact_pair::<CARRY>(
-                    &mut frontier.branches,
-                    state,
-                    observed,
-                    branch_base,
-                    branch_base + column.log_odds,
-                    transitions,
-                );
-                if CARRY {
-                    let updates = updates.expect("carried scoring has column updates");
-                    let mut base = frontier.parent.suffix_sums[index];
-                    for row in &updates.before {
-                        base -= suffix_row_value(
-                            row,
-                            state,
-                            frontier.detector_word_offset,
-                            observed,
-                            suffix_values,
-                        );
-                    }
-                    let child_stride =
-                        column.compact.output.len() + frontier.stride - frontier.detector_words;
-                    for child in first_child..frontier.branches.masses.len() {
-                        let key = frontier.branches.key(child, child_stride);
-                        let mut sum = base;
-                        for row in &updates.after {
-                            sum += suffix_row_value(
-                                row,
-                                key,
-                                column.compact.first_word,
-                                observed,
-                                suffix_values,
-                            );
-                        }
-                        frontier.branches.suffix_sums.push(sum);
-                    }
-                }
-            }
-            #[cfg(any(test, feature = "runtime-checks"))]
-            {
-                let mut reference_branches = StateBuffer::<f64>::default();
-                let mut reference_transitions = before_transitions;
-                for (index, &log_mass) in frontier.parent.masses.iter().enumerate() {
-                    let state = frontier.parent.key(index, frontier.stride);
-                    let branch_base = log_mass + column.log_one_minus_probability;
-                    column.emit_compact(
-                        &mut reference_branches,
-                        state,
-                        observed,
-                        false,
-                        branch_base,
-                        &mut reference_transitions,
-                    );
-                    column.emit_compact(
-                        &mut reference_branches,
-                        state,
-                        observed,
-                        true,
-                        branch_base + column.log_odds,
-                        &mut reference_transitions,
-                    );
-                }
-                assert_eq!(
-                    frontier.branches.words, reference_branches.words,
-                    "exact emitted keys and arrival order"
-                );
-                assert!(
-                    frontier
-                        .branches
-                        .masses
-                        .iter()
-                        .map(|x| x.to_bits())
-                        .eq(reference_branches.masses.iter().map(|x| x.to_bits())),
-                    "emitted mass bits"
-                );
-                assert_eq!(*transitions, reference_transitions, "transition count");
-            }
-            let logical_words = frontier.stride - frontier.detector_words;
-            frontier.parent.clear(frontier.stride);
-            frontier.detector_words = column.compact.output.len();
-            frontier.detector_word_offset = column.compact.first_word;
-            frontier.stride = frontier.detector_words + logical_words;
-            #[cfg(any(test, feature = "runtime-checks"))]
-            let mut merge_reference = frontier.clone();
-            frontier.merge(logaddexp);
-            #[cfg(any(test, feature = "runtime-checks"))]
-            {
-                merge_reference.merge_reference(logaddexp);
-                assert_eq!(
-                    frontier.parent.words, merge_reference.parent.words,
-                    "merged state keys"
-                );
-                assert!(
-                    frontier
-                        .parent
-                        .masses
-                        .iter()
-                        .map(|x| x.to_bits())
-                        .eq(merge_reference.parent.masses.iter().map(|x| x.to_bits())),
-                    "merged mass bits and fold order"
-                );
-                assert!(
-                    frontier
-                        .parent
-                        .suffix_sums
-                        .iter()
-                        .map(|x| x.to_bits())
-                        .eq(merge_reference
-                            .parent
-                            .suffix_sums
-                            .iter()
-                            .map(|x| x.to_bits())),
-                    "suffix sum bits"
-                );
-            }
+            frontier.expand_binary::<CARRY>(column, observed, suffix_values, updates, transitions);
             if frontier.parent.masses.is_empty() {
                 return Err(BinaryFailure::NoPath);
             }
@@ -3710,19 +3973,6 @@ impl TrellisModel {
                         .map(|x| x.to_bits())
                         .eq(merge_reference.parent.masses.iter().map(|x| x.to_bits())),
                     "merged mass bits and fold order"
-                );
-                assert!(
-                    frontier
-                        .parent
-                        .suffix_sums
-                        .iter()
-                        .map(|x| x.to_bits())
-                        .eq(merge_reference
-                            .parent
-                            .suffix_sums
-                            .iter()
-                            .map(|x| x.to_bits())),
-                    "suffix sum bits"
                 );
             }
             if frontier.parent.masses.is_empty() {
@@ -6620,19 +6870,6 @@ mod tests {
                             .eq(merge_reference.parent.masses.iter().map(|x| x.to_bits())),
                         "merged mass bits and fold order"
                     );
-                    assert!(
-                        frontier
-                            .parent
-                            .suffix_sums
-                            .iter()
-                            .map(|x| x.to_bits())
-                            .eq(merge_reference
-                                .parent
-                                .suffix_sums
-                                .iter()
-                                .map(|x| x.to_bits())),
-                        "suffix sum bits"
-                    );
                 }
                 assert_eq!(frontier.indices, indices);
                 assert_eq!(frontier.parent.words, expected.words);
@@ -6786,16 +7023,6 @@ mod tests {
                                     .map(|x| x.to_bits())
                                     .eq(merge_reference.parent.masses.iter().map(|x| x.to_bits())),
                                 "merged mass bits and fold order"
-                            );
-                            assert!(
-                                frontier.parent.suffix_sums.iter().map(|x| x.to_bits()).eq(
-                                    merge_reference
-                                        .parent
-                                        .suffix_sums
-                                        .iter()
-                                        .map(|x| x.to_bits())
-                                ),
-                                "suffix sum bits"
                             );
                         }
                         assert_eq!(frontier.indices, expected);

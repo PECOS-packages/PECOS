@@ -180,6 +180,17 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   time dropped 3% to 7% on distance-3 to distance-7 surface-code and Gross-code
   memory models, with and without `incremental_score`. Results are bit-identical.
 
+- **Changed:** Trellis, Frontier and BpTrellis binary decoding with the float
+  metric (the default) merges states that reach the same key while it expands
+  each column, through a reusable hash table, and no longer sorts every column's
+  branches. Decode instruction counts dropped 25% on a distance-7 surface-code
+  memory model at `k = 512` and 15% at `k = 16`, 15% on distance 5 at `k = 512`
+  and 8% on the Gross code, with `incremental_score` on; measured single-core
+  decode time on distance 7 dropped by a fifth to a third at `k = 64` to
+  `k = 512` and by a few percent at `k = 16`. Results are bit-identical,
+  including conditional-retirement previews and outcomes. N-ary and integer
+  metric decoding are unchanged.
+
 - **Breaking:** Trellis, Frontier and BpTrellis results no longer report
   `dropped_log_mass` by default, and float metrics no longer pay to accumulate it.
   The integer max-log metric still keeps its cheap running maximum. Set

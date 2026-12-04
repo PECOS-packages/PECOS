@@ -201,14 +201,14 @@ const NEUTRAL_NEIGHBOUR_CAP: usize = 20_000_000;
 
 #[derive(Debug)]
 struct NeutralRelations {
-    sizes: Vec<u8>,
+    thresholds: Vec<u8>,
     incidence: Vec<Vec<usize>>,
 }
 
 impl NeutralRelations {
     fn validated(problem: &ConnectedClusterProblem<'_>, relations: &[Vec<usize>]) -> Self {
         let mut result = Self {
-            sizes: Vec::with_capacity(relations.len()),
+            thresholds: Vec::with_capacity(relations.len()),
             incidence: vec![Vec::new(); problem.mechanisms.len()],
         };
         for (id, relation) in relations.iter().enumerate() {
@@ -241,8 +241,8 @@ impl NeutralRelations {
                 "non-neutral relation: {relation:?}"
             );
             result
-                .sizes
-                .push(u8::try_from(relation.len()).expect("relation size is 2 or 3"));
+                .thresholds
+                .push(u8::try_from(relation.len() / 2 + 1).expect("relation size is 2 or 3"));
         }
         result
     }
@@ -416,18 +416,20 @@ fn sorted_xor_equals(left: &[usize], right: &[usize], expected: &[usize]) -> boo
 fn update_neutral_overlaps(
     overlaps: &mut [u8],
     violations: &mut usize,
-    sizes: &[u8],
+    thresholds: &[u8],
     relation_ids: &[usize],
     joining: bool,
 ) {
-    for &id in relation_ids {
-        *violations -= usize::from(2 * overlaps[id] > sizes[id]);
-        if joining {
+    if joining {
+        for &id in relation_ids {
             overlaps[id] += 1;
-        } else {
+            *violations += usize::from(overlaps[id] == thresholds[id]);
+        }
+    } else {
+        for &id in relation_ids {
+            *violations -= usize::from(overlaps[id] == thresholds[id]);
             overlaps[id] -= 1;
         }
-        *violations += usize::from(2 * overlaps[id] > sizes[id]);
     }
 }
 
@@ -465,8 +467,8 @@ struct ConnectedClusterSearch<'a> {
     available_counts: Vec<usize>,
     // Node preparation scratch is shared; only the frozen child decisions survive recursion.
     ordered_detectors: Vec<usize>,
-    packed: BitSet,
-    packed_touched: Vec<usize>,
+    packing_marks: Vec<u32>,
+    packing_stamp: u32,
     loads: Vec<usize>,
     loads_touched: Vec<usize>,
     load_changes: Vec<(usize, usize)>,
@@ -507,7 +509,7 @@ impl<'a> ConnectedClusterSearch<'a> {
             cancellation: None,
             cluster: Vec::with_capacity(target_weight),
             relations,
-            overlaps: vec![0; relations.map_or(0, |relations| relations.sizes.len())],
+            overlaps: vec![0; relations.map_or(0, |relations| relations.thresholds.len())],
             neutral_violations: 0,
             selected: vec![false; mechanism_count],
             unsatisfied: Vec::with_capacity(max_unsatisfied),
@@ -519,8 +521,8 @@ impl<'a> ConnectedClusterSearch<'a> {
                 .map(|indices| indices.iter().filter(|&&m| problem.active[m]).count())
                 .collect(),
             ordered_detectors: Vec::with_capacity(max_unsatisfied),
-            packed: BitSet::with_capacity(mechanism_count),
-            packed_touched: Vec::with_capacity(mechanism_count),
+            packing_marks: vec![0; mechanism_count],
+            packing_stamp: 0,
             loads: vec![0; mechanism_count],
             loads_touched: Vec::with_capacity(mechanism_count),
             load_changes: Vec::new(),
@@ -590,7 +592,7 @@ impl<'a> ConnectedClusterSearch<'a> {
             update_neutral_overlaps(
                 &mut self.overlaps,
                 &mut self.neutral_violations,
-                &relations.sizes,
+                &relations.thresholds,
                 &relations.incidence[mechanism],
                 self.selected[mechanism],
             );
@@ -646,12 +648,19 @@ impl<'a> ConnectedClusterSearch<'a> {
     /// Packing bound (b), [arXiv:2611.21709](https://arxiv.org/abs/2611.21709):
     /// pairwise disjoint available neighborhoods require distinct additions, so packing <= b.
     fn packing_impossible(&mut self, budget: usize) -> bool {
+        // Advance on every call, including when the state was retained or returned to the pool.
+        if self.packing_stamp == u32::MAX {
+            self.packing_marks.fill(0);
+            self.packing_stamp = 1;
+        } else {
+            self.packing_stamp += 1;
+        }
         let mut count = 0;
         for &detector in &self.ordered_detectors {
             let incident = &self.problem.incidence[detector];
             if incident
                 .iter()
-                .any(|&m| self.available[m] && self.packed.contains(m))
+                .any(|&m| self.available[m] && self.packing_marks[m] == self.packing_stamp)
             {
                 continue;
             }
@@ -661,15 +670,9 @@ impl<'a> ConnectedClusterSearch<'a> {
             }
             for &m in incident {
                 if self.available[m] {
-                    self.packed.insert(m);
-                    self.packed_touched.push(m);
+                    self.packing_marks[m] = self.packing_stamp;
                 }
             }
-        }
-        // Accepted neighborhoods are disjoint, so every marked mechanism occurs once here.
-        // Clean up even on a prune, in O(this node's touched neighborhood), without a full clear.
-        for m in self.packed_touched.drain(..) {
-            self.packed.remove(m);
         }
         count > budget
     }
@@ -727,19 +730,28 @@ impl<'a> ConnectedClusterSearch<'a> {
             }
             self.load_changes.clear();
             self.overloaded.clear();
+            // Incidence rows are duplicate-free: each tentative increment is exactly one.
+            // Collect overloads before writing so over-cap attempts need no rollback.
             for &m in &self.problem.incidence[detector] {
-                if self.available[m] {
-                    self.load_changes.push((m, self.loads[m]));
-                    if self.loads[m] == 0 {
-                        self.loads_touched.push(m);
-                    }
-                    self.loads[m] += 1;
-                    if self.loads[m] > 2 {
-                        self.overloaded.push(m);
+                if self.available[m] && self.loads[m] >= 2 {
+                    self.overloaded.push(m);
+                    if self.overloaded.len() > EVEN_REPAIR_CAP {
+                        break;
                     }
                 }
             }
             let mut success = self.overloaded.len() <= EVEN_REPAIR_CAP;
+            if success {
+                for &m in &self.problem.incidence[detector] {
+                    if self.available[m] {
+                        self.load_changes.push((m, self.loads[m]));
+                        if self.loads[m] == 0 {
+                            self.loads_touched.push(m);
+                        }
+                        self.loads[m] += 1;
+                    }
+                }
+            }
             for &v in &self.overloaded {
                 if !success {
                     break;
@@ -1804,13 +1816,55 @@ mod tests {
     }
 
     fn relation_members(relations: &NeutralRelations) -> Vec<Vec<usize>> {
-        let mut members = vec![Vec::new(); relations.sizes.len()];
+        let mut members = vec![Vec::new(); relations.thresholds.len()];
         for (m, ids) in relations.incidence.iter().enumerate() {
             for &id in ids {
                 members[id].push(m);
             }
         }
         members
+    }
+
+    #[test]
+    fn neutral_overlap_random_toggles_match_majority_recount() {
+        use rand::rngs::SmallRng;
+        use rand::{RngExt, SeedableRng};
+
+        let members = [vec![0, 1], vec![1, 2, 3], vec![0, 2, 3, 4]];
+        let sizes = members.each_ref().map(Vec::len);
+        let thresholds = sizes.map(|size| u8::try_from(size / 2 + 1).unwrap());
+        let mut selected = [false; 5];
+        let mut overlaps = [0; 3];
+        let mut violations = 0;
+        let mut rng = SmallRng::seed_from_u64(0xCC00_0A11_5EED_0042);
+        for _ in 0..10_000 {
+            let m = rng.random_range(0..selected.len());
+            selected[m] = !selected[m];
+            let ids: Vec<_> = members
+                .iter()
+                .enumerate()
+                .filter_map(|(id, relation)| relation.contains(&m).then_some(id))
+                .collect();
+            update_neutral_overlaps(
+                &mut overlaps,
+                &mut violations,
+                &thresholds,
+                &ids,
+                selected[m],
+            );
+            let expected = members
+                .each_ref()
+                .map(|relation| relation.iter().filter(|&&m| selected[m]).count());
+            assert_eq!(overlaps.map(usize::from), expected);
+            assert_eq!(
+                violations,
+                expected
+                    .iter()
+                    .zip(sizes)
+                    .filter(|&(overlap, size)| 2 * overlap > size)
+                    .count()
+            );
+        }
     }
 
     #[test]
@@ -1958,6 +2012,8 @@ mod tests {
             relation_members(problem.neutral_relations()),
             [vec![2, 3], vec![0, 1, 2], vec![0, 1, 3]]
         );
+        // Strict majority: two members of a pair or of a triple.
+        assert_eq!(problem.neutral_relations().thresholds, [2, 2, 2]);
     }
 
     #[test]
@@ -2905,6 +2961,35 @@ mod tests {
     }
 
     #[test]
+    fn packing_stamp_wraparound_discards_stale_marks() {
+        let mechanisms = [
+            FaultMechanism::from_unsorted([0], []),
+            FaultMechanism::from_unsorted([0], []),
+            FaultMechanism::from_unsorted([1], []),
+            FaultMechanism::from_unsorted([1], []),
+        ];
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        let mut search = ConnectedClusterSearch::new(&problem, 2, LogicalTarget::AnyBelow(1));
+        search.ordered_detectors = vec![0];
+        assert!(!search.packing_impossible(1));
+        assert_eq!(search.packing_stamp, 1);
+        assert_eq!(search.packing_marks, [1, 1, 0, 0]);
+
+        // Both disjoint rows must count. Stale stamp-1 marks would skip row 0 after wrapping,
+        // incorrectly accepting a one-mechanism budget for this two-mechanism cover.
+        search.packing_stamp = u32::MAX;
+        search.ordered_detectors = vec![0, 1];
+        let mut fresh = ConnectedClusterSearch::new(&problem, 2, LogicalTarget::AnyBelow(1));
+        fresh.ordered_detectors = vec![0, 1];
+        let expected = fresh.packing_impossible(1);
+        assert!(expected);
+        assert_eq!(search.packing_impossible(1), expected);
+        assert_eq!(search.packing_stamp, 1);
+        assert_eq!(search.packing_impossible(1), expected);
+        assert_eq!(search.packing_stamp, 2);
+    }
+
+    #[test]
     fn even_repairs_keep_success_and_rollback_failed_attempts() {
         // Unsatisfied rows 0,1,2 form a triangle on a,b,c. The weighted pass counts each
         // once: A=3=2b-1 and loads a=b=c=2. Satisfied rows 3={a,d}, 4={b,e}, 5={a,c}
@@ -2944,6 +3029,56 @@ mod tests {
         assert_eq!(search.stats.even, 0);
         assert_eq!(search.loads, [0; 5]);
         assert_eq!(search.loads_touched, [] as [usize; 0]);
+    }
+
+    #[test]
+    fn even_repair_cap_preserves_loads_and_attempt_traces() {
+        for count in [EVEN_REPAIR_CAP, EVEN_REPAIR_CAP + 1] {
+            // Rows 0 and 1 contain all core mechanisms. Row 2 also contains a spare with
+            // load zero. Each core has its own satisfied row with a fresh repair partner.
+            // The weighted pass gives both rows weight 1: total=2, every core load=2.
+            let mut mechanisms: Vec<_> = (0..count)
+                .map(|m| {
+                    FaultMechanism::from_unsorted([0, 1, 2, u32::try_from(3 + m).unwrap()], [])
+                })
+                .collect();
+            mechanisms.extend(
+                (0..count)
+                    .map(|m| FaultMechanism::from_unsorted([u32::try_from(3 + m).unwrap()], [])),
+            );
+            mechanisms.push(FaultMechanism::from_unsorted([2], []));
+            let problem = ConnectedClusterProblem::new(&mechanisms);
+            let mut search = ConnectedClusterSearch::new(&problem, 2, LogicalTarget::AnyBelow(1));
+            search.unsatisfied = vec![0, 1, 2];
+            search.ordered_detectors = vec![0, 1, 2];
+            search.even_attempts = Some(Vec::new());
+            let total = search.weighted_total();
+            let mut expected_loads = vec![0; mechanisms.len()];
+            expected_loads[..count].fill(2);
+            assert_eq!(total, 2);
+            assert_eq!(search.loads, expected_loads);
+            assert_eq!(search.loads_touched, (0..count).collect::<Vec<_>>());
+
+            // At the cap, row 0 succeeds: repair each core back to 2 and its partner to 1.
+            // Total=3 exceeds 2b, so stop. Above the cap, all three attempts fail and leave
+            // total=2 and loads unchanged. The old row-2 attempt touched the spare then
+            // rolled it back to zero; skipping those writes must have the same clear effect.
+            let (expected_total, attempts) = if count == EVEN_REPAIR_CAP {
+                expected_loads[count..2 * count].fill(1);
+                (3, 1)
+            } else {
+                (2, 3)
+            };
+            assert_eq!(search.even_repair_total(1, total), expected_total);
+            assert_eq!(search.loads, expected_loads);
+            assert_eq!(
+                search.even_attempts.as_ref().unwrap(),
+                &vec![(expected_total, expected_loads); attempts]
+            );
+            search.clear_loads();
+            assert_eq!(search.loads, vec![0; mechanisms.len()]);
+            assert_eq!(search.loads_touched, [] as [usize; 0]);
+        }
     }
 
     #[test]
@@ -3237,8 +3372,6 @@ mod tests {
                 assert_eq!(search.cluster, [] as [usize; 0]);
                 assert_eq!(search.unsatisfied, [] as [usize; 0]);
                 assert_eq!(search.outputs, [] as [usize; 0]);
-                assert!(search.packed.is_empty());
-                assert_eq!(search.packed_touched, [] as [usize; 0]);
                 assert_eq!(search.loads_touched, [] as [usize; 0]);
                 assert!(search.loads.iter().all(|&load| load == 0));
                 for (detector, incident) in problem.incidence.iter().enumerate() {
@@ -3697,13 +3830,16 @@ mod kani_proofs {
     fn neutral_overlap_join_leave_restores_counts() {
         let count = usize::from(kani::any::<u8>() & 3);
         let mut sizes = [0_u8; 3];
+        let mut thresholds = [0_u8; 3];
         let mut overlaps = [0_u8; 3];
         let mut ids = [0_usize; 3];
         let id_count = usize::from(kani::any::<u8>() & 3);
         kani::assume(id_count <= count);
         let mut violations = 0;
         for id in 0..count {
-            sizes[id] = if kani::any() { 2 } else { 3 };
+            sizes[id] = kani::any();
+            kani::assume((2..=4).contains(&sizes[id]));
+            thresholds[id] = sizes[id] / 2 + 1;
             overlaps[id] = kani::any();
             kani::assume(overlaps[id] < sizes[id]);
             violations += usize::from(2 * overlaps[id] > sizes[id]);
@@ -3721,7 +3857,7 @@ mod kani_proofs {
             update_neutral_overlaps(
                 &mut overlaps[..count],
                 &mut violations,
-                &sizes[..count],
+                &thresholds[..count],
                 &ids[..id_count],
                 joining,
             );
@@ -3825,8 +3961,8 @@ mod kani_proofs {
             available: vec![true; problem.mechanisms.len()],
             available_counts: problem.incidence.iter().map(Vec::len).collect(),
             ordered_detectors: Vec::with_capacity(problem.incidence.len()),
-            packed: BitSet::with_capacity(problem.mechanisms.len()),
-            packed_touched: Vec::with_capacity(problem.mechanisms.len()),
+            packing_marks: vec![0; problem.mechanisms.len()],
+            packing_stamp: 0,
             loads: vec![0; problem.mechanisms.len()],
             loads_touched: Vec::with_capacity(problem.mechanisms.len()),
             load_changes: Vec::new(),

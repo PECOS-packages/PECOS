@@ -201,17 +201,14 @@ const NEUTRAL_NEIGHBOUR_CAP: usize = 20_000_000;
 
 #[derive(Debug)]
 struct NeutralRelations {
-    thresholds: Vec<u8>,
-    incidence: Vec<Vec<usize>>,
+    partners: Vec<Vec<usize>>,
+    #[cfg(test)]
+    members: Vec<Vec<usize>>,
 }
 
 impl NeutralRelations {
     fn validated(problem: &ConnectedClusterProblem<'_>, relations: &[Vec<usize>]) -> Self {
-        let mut result = Self {
-            thresholds: Vec::with_capacity(relations.len()),
-            incidence: vec![Vec::new(); problem.mechanisms.len()],
-        };
-        for (id, relation) in relations.iter().enumerate() {
+        for relation in relations {
             assert!(
                 matches!(relation.len(), 2 | 3)
                     && relation.windows(2).all(|pair| pair[0] < pair[1])
@@ -234,17 +231,17 @@ impl NeutralRelations {
                         }
                     }
                 }
-                result.incidence[m].push(id);
             }
             assert!(
                 detectors.is_empty() && outputs.is_empty(),
                 "non-neutral relation: {relation:?}"
             );
-            result
-                .thresholds
-                .push(u8::try_from(relation.len() / 2 + 1).expect("relation size is 2 or 3"));
         }
-        result
+        Self {
+            partners: neutral_partners(problem.mechanisms.len(), relations),
+            #[cfg(test)]
+            members: relations.to_vec(),
+        }
     }
 
     fn discover(problem: &ConnectedClusterProblem<'_>) -> Self {
@@ -342,6 +339,21 @@ impl NeutralRelations {
     }
 }
 
+// Two selected members violate either a validated pair or a validated triple.
+fn neutral_partners(mechanism_count: usize, relations: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let mut partners = vec![Vec::new(); mechanism_count];
+    for relation in relations {
+        for &m in relation {
+            partners[m].extend(relation.iter().copied().filter(|&p| p != m));
+        }
+    }
+    for partners in &mut partners {
+        partners.sort_unstable();
+        partners.dedup();
+    }
+    partners
+}
+
 // Dense ids originate from u32 ids: detectors use [0, 2^32), outputs use [2^32, 2^33).
 fn neutral_member_key(index: usize, output: bool) -> u64 {
     let input = u64::try_from(index).expect("dense id fits u64") + (u64::from(output) << 32);
@@ -411,28 +423,6 @@ fn sorted_xor_equals(left: &[usize], right: &[usize], expected: &[usize]) -> boo
     expected[k..] == *tail
 }
 
-// QEDist native_circuit/README.txt rule 4; arXiv:2611.21709.
-// A strict majority overlap makes E xor A lighter with identical detector and output parity.
-fn update_neutral_overlaps(
-    overlaps: &mut [u8],
-    violations: &mut usize,
-    thresholds: &[u8],
-    relation_ids: &[usize],
-    joining: bool,
-) {
-    if joining {
-        for &id in relation_ids {
-            overlaps[id] += 1;
-            *violations += usize::from(overlaps[id] == thresholds[id]);
-        }
-    } else {
-        for &id in relation_ids {
-            *violations -= usize::from(overlaps[id] == thresholds[id]);
-            overlaps[id] -= 1;
-        }
-    }
-}
-
 #[cfg(test)]
 #[derive(Default, Debug)]
 struct SearchStats {
@@ -457,8 +447,6 @@ struct ConnectedClusterSearch<'a> {
     cancellation: Option<SearchCancellation<'a>>,
     cluster: Vec<usize>,
     relations: Option<&'a NeutralRelations>,
-    overlaps: Vec<u8>,
-    neutral_violations: usize,
     selected: Vec<bool>,
     // Sorted sparse parity lists: length/emptiness are O(1), and iteration visits only set ids.
     unsatisfied: Vec<usize>,
@@ -509,8 +497,6 @@ impl<'a> ConnectedClusterSearch<'a> {
             cancellation: None,
             cluster: Vec::with_capacity(target_weight),
             relations,
-            overlaps: vec![0; relations.map_or(0, |relations| relations.thresholds.len())],
-            neutral_violations: 0,
             selected: vec![false; mechanism_count],
             unsatisfied: Vec::with_capacity(max_unsatisfied),
             outputs: Vec::with_capacity(problem.output_ids.len()),
@@ -588,15 +574,6 @@ impl<'a> ConnectedClusterSearch<'a> {
 
     fn toggle(&mut self, mechanism: usize) {
         self.selected[mechanism] = !self.selected[mechanism];
-        if let Some(relations) = self.relations {
-            update_neutral_overlaps(
-                &mut self.overlaps,
-                &mut self.neutral_violations,
-                &relations.thresholds,
-                &relations.incidence[mechanism],
-                self.selected[mechanism],
-            );
-        }
         for &detector in &self.problem.detectors[mechanism] {
             Self::toggle_sorted(&mut self.unsatisfied, detector);
         }
@@ -903,7 +880,26 @@ impl<'a> ConnectedClusterSearch<'a> {
             assert!(visited.insert(key.clone()), "duplicate cluster: {key:?}");
         }
         // Neutral overlap: QEDist native_circuit/README.txt rule 4; arXiv:2611.21709.
-        if self.neutral_violations != 0 {
+        // The parent passed this check, or is empty/a singleton at a root/split child.
+        // Only a partner of the newest member can introduce a violation.
+        let neutral = self.relations.is_some_and(|relations| {
+            let newest = *self
+                .cluster
+                .last()
+                .expect("a prepared node has a nonempty cluster");
+            let violated = relations.partners[newest].iter().any(|&p| self.selected[p]);
+            #[cfg(test)]
+            assert_eq!(
+                violated,
+                relations.members.iter().any(|relation| {
+                    relation.iter().filter(|&&m| self.selected[m]).count() >= 2
+                }),
+                "neutral partner check for cluster {:?}",
+                self.cluster
+            );
+            violated
+        });
+        if neutral {
             #[cfg(test)]
             {
                 self.stats.neutral += 1;
@@ -1079,7 +1075,6 @@ impl<'a> SearchPool<'a> {
     }
 
     fn start_root(&self, state: &mut ConnectedClusterSearch<'a>, root: usize, key: usize) {
-        debug_assert_eq!(state.neutral_violations, 0);
         debug_assert!(!state.selected[root]);
         debug_assert_eq!(state.cluster, [] as [usize; 0]);
         state.move_prefix(root + 1);
@@ -1111,9 +1106,7 @@ impl<'a> SearchPool<'a> {
             debug_assert!(!self.stop_at_first || best.is_none());
             let root = state.cluster.pop().expect("root is still present");
             state.toggle(root);
-            // Every reused state (pooled or retained) passes here; a sub-majority leftover
-            // overlap would not trip the O(1) checks in start_root.
-            debug_assert!(state.overlaps.iter().all(|&overlap| overlap == 0));
+            // Every reused state (pooled or retained) must have undone all selections.
             debug_assert!(state.selected.iter().all(|&selected| !selected));
             (best, Some(state))
         } else {
@@ -1794,9 +1787,112 @@ mod tests {
     use super::*;
     use crate::DemOutput;
 
+    // Capture exact traversal identities, including searches above the minimum distance.
+    #[test]
+    fn neutral_search_identity_baseline() {
+        let mut actual = Vec::new();
+        for (case, dem) in seeded_search_dems().iter().enumerate() {
+            let mechanisms = mechanisms_from_dem(dem);
+            let problem = ConnectedClusterProblem::new(&mechanisms);
+            for (target_id, target) in [LogicalTarget::AnyBelow(3), LogicalTarget::Observable(1)]
+                .into_iter()
+                .enumerate()
+            {
+                for weight in 1..=7.min(mechanisms.len()) {
+                    let mut search = ConnectedClusterSearch::new(&problem, weight, target);
+                    let witness = search.run(None);
+                    actual.push(format!(
+                        "(seeded/{case}/{target_id}, {weight}, {}, {}, {witness:?})",
+                        search.stats.nodes, search.stats.neutral
+                    ));
+                }
+            }
+        }
+        // The strict/lazy fixture and the supplied-triple production-path fixture.
+        for supplied in [false, true] {
+            let mechanisms = if supplied {
+                vec![
+                    FaultMechanism::from_unsorted_parity([10, 11], []),
+                    FaultMechanism::from_unsorted_parity([10, 12], []),
+                    FaultMechanism::from_unsorted_parity([11, 12], []),
+                    FaultMechanism::from_unsorted_parity([0], [0]),
+                    FaultMechanism::from_unsorted_parity([0, 1], []),
+                    FaultMechanism::from_unsorted_parity([1], []),
+                ]
+            } else {
+                vec![
+                    FaultMechanism::from_unsorted_parity([0], [0]),
+                    FaultMechanism::from_unsorted_parity([0, 1], []),
+                    FaultMechanism::from_unsorted_parity([1], []),
+                    FaultMechanism::from_unsorted_parity([1], []),
+                ]
+            };
+            let problem = ConnectedClusterProblem::new(&mechanisms);
+            if supplied {
+                problem.supply_neutral_relations(&[vec![0, 1, 2]]);
+            }
+            // A single worker makes split traversal counts deterministic even with a witness.
+            let workers = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            workers.install(|| {
+                for split in [false, true] {
+                    for weight in 1..=mechanisms.len() {
+                        let watermark = AtomicUsize::new(usize::MAX);
+                        let pool = SearchPool {
+                            problem: &problem,
+                            weight,
+                            logical_target: LogicalTarget::Observable(0),
+                            stop_at_first: false,
+                            watermark: &watermark,
+                            states: Mutex::new(Vec::new()),
+                            nodes: AtomicUsize::new(0),
+                        };
+                        let roots: Vec<_> = problem
+                            .active
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(m, &active)| active.then_some((m, m)))
+                            .collect();
+                        let witness = pool.root_chunk(&roots, split);
+                        let neutral: usize = pool
+                            .states
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|state| state.stats.neutral)
+                            .sum();
+                        actual.push(format!(
+                            "(production/{supplied}/{split}, {weight}, {}, {neutral}, {witness:?})",
+                            pool.nodes.load(Ordering::Relaxed)
+                        ));
+                    }
+                }
+            });
+        }
+        // Values captured with the incremental overlap counters (#1813): the line count,
+        // node and neutral sums, and FNV-1a over each line plus a newline, in traversal order.
+        // A per-node change that keeps pruning identical must keep all four.
+        let mut nodes = 0_usize;
+        let mut neutral = 0_usize;
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        for line in &actual {
+            let mut fields = line.split(", ").skip(2);
+            nodes += fields.next().unwrap().parse::<usize>().unwrap();
+            neutral += fields.next().unwrap().parse::<usize>().unwrap();
+            for byte in line.bytes().chain(std::iter::once(b'\n')) {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+        assert_eq!(actual.len(), 7048);
+        assert_eq!(nodes, 115_488);
+        assert_eq!(neutral, 4087);
+        assert_eq!(hash, 0xffcd_a57e_a461_d646);
+    }
+
     fn assert_neutral_clean(search: &ConnectedClusterSearch<'_>) {
-        assert!(search.overlaps.iter().all(|&overlap| overlap == 0));
-        assert_eq!(search.neutral_violations, 0);
+        assert_eq!(search.cluster, [] as [usize; 0]);
         assert!(search.selected.iter().all(|&selected| !selected));
     }
 
@@ -1816,54 +1912,65 @@ mod tests {
     }
 
     fn relation_members(relations: &NeutralRelations) -> Vec<Vec<usize>> {
-        let mut members = vec![Vec::new(); relations.thresholds.len()];
-        for (m, ids) in relations.incidence.iter().enumerate() {
-            for &id in ids {
-                members[id].push(m);
-            }
-        }
-        members
+        relations.members.clone()
     }
 
     #[test]
-    fn neutral_overlap_random_toggles_match_majority_recount() {
+    fn neutral_partners_match_brute_force_comembership() {
+        let relations = [vec![0, 2], vec![0, 1, 2], vec![1, 3, 4], vec![0, 4]];
+        let partners = neutral_partners(6, &relations);
+        let expected: Vec<Vec<_>> = (0..6)
+            .map(|m| {
+                (0..6)
+                    .filter(|&p| {
+                        p != m && relations.iter().any(|r| r.contains(&m) && r.contains(&p))
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(partners, expected);
+        assert_eq!(partners[5], [] as [usize; 0]);
+        assert_eq!(partners[0], [1, 2, 4]);
+        assert!(
+            partners
+                .iter()
+                .all(|ps| ps.windows(2).all(|pair| pair[0] < pair[1]))
+        );
+    }
+
+    #[test]
+    fn neutral_partner_random_depth_first_walk_matches_majority_recount() {
         use rand::rngs::SmallRng;
         use rand::{RngExt, SeedableRng};
 
-        let members = [vec![0, 1], vec![1, 2, 3], vec![0, 2, 3, 4]];
-        let sizes = members.each_ref().map(Vec::len);
-        let thresholds = sizes.map(|size| u8::try_from(size / 2 + 1).unwrap());
-        let mut selected = [false; 5];
-        let mut overlaps = [0; 3];
-        let mut violations = 0;
+        let members = [vec![0, 1], vec![1, 2, 3], vec![0, 3, 4]];
         let mut rng = SmallRng::seed_from_u64(0xCC00_0A11_5EED_0042);
-        for _ in 0..10_000 {
-            let m = rng.random_range(0..selected.len());
-            selected[m] = !selected[m];
-            let ids: Vec<_> = members
-                .iter()
-                .enumerate()
-                .filter_map(|(id, relation)| relation.contains(&m).then_some(id))
-                .collect();
-            update_neutral_overlaps(
-                &mut overlaps,
-                &mut violations,
-                &thresholds,
-                &ids,
-                selected[m],
-            );
-            let expected = members
-                .each_ref()
-                .map(|relation| relation.iter().filter(|&&m| selected[m]).count());
-            assert_eq!(overlaps.map(usize::from), expected);
-            assert_eq!(
-                violations,
-                expected
-                    .iter()
-                    .zip(sizes)
-                    .filter(|&(overlap, size)| 2 * overlap > size)
-                    .count()
-            );
+        for mechanism_count in 5..=8 {
+            let partners = neutral_partners(mechanism_count, &members);
+            let mut selected = vec![false; mechanism_count];
+            let mut stack = Vec::new();
+            let mut violated = false;
+            let mut joins = [0; 2];
+            for _ in 0..10_000 {
+                let unselected: Vec<_> = (0..mechanism_count).filter(|&m| !selected[m]).collect();
+                if violated || unselected.is_empty() || (!stack.is_empty() && rng.random_bool(0.5))
+                {
+                    let newest = stack.pop().expect("only a nonempty stack can leave");
+                    selected[newest] = false;
+                    violated = false;
+                } else {
+                    let newest = unselected[rng.random_range(0..unselected.len())];
+                    stack.push(newest);
+                    selected[newest] = true;
+                    let actual = partners[newest].iter().any(|&p| selected[p]);
+                    violated = members
+                        .iter()
+                        .any(|relation| relation.iter().filter(|&&m| selected[m]).count() >= 2);
+                    assert_eq!(actual, violated, "cluster {stack:?}");
+                    joins[usize::from(actual)] += 1;
+                }
+            }
+            assert!(joins.iter().all(|&count| count >= 100), "joins: {joins:?}");
         }
     }
 
@@ -2012,8 +2119,10 @@ mod tests {
             relation_members(problem.neutral_relations()),
             [vec![2, 3], vec![0, 1, 2], vec![0, 1, 3]]
         );
-        // Strict majority: two members of a pair or of a triple.
-        assert_eq!(problem.neutral_relations().thresholds, [2, 2, 2]);
+        assert_eq!(
+            problem.neutral_relations().partners,
+            [vec![1, 2, 3], vec![0, 2, 3], vec![0, 1, 3], vec![0, 1, 2]]
+        );
     }
 
     #[test]
@@ -3827,48 +3936,25 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(4)]
-    fn neutral_overlap_join_leave_restores_counts() {
+    fn neutral_partner_lemma() {
         let count = usize::from(kani::any::<u8>() & 3);
-        let mut sizes = [0_u8; 3];
-        let mut thresholds = [0_u8; 3];
-        let mut overlaps = [0_u8; 3];
-        let mut ids = [0_usize; 3];
-        let id_count = usize::from(kani::any::<u8>() & 3);
-        kani::assume(id_count <= count);
-        let mut violations = 0;
-        for id in 0..count {
-            sizes[id] = kani::any();
-            kani::assume((2..=4).contains(&sizes[id]));
-            thresholds[id] = sizes[id] / 2 + 1;
-            overlaps[id] = kani::any();
-            kani::assume(overlaps[id] < sizes[id]);
-            violations += usize::from(2 * overlaps[id] > sizes[id]);
-        }
-        for index in 0..id_count {
-            ids[index] = usize::from(kani::any::<u8>() & 3);
-            kani::assume(ids[index] < count);
-            for previous in 0..index {
-                kani::assume(ids[previous] != ids[index]);
+        let mut relations = [0_u8; 3];
+        let selected = kani::any::<u8>() & 15;
+        let newest = kani::any::<u8>() & 3;
+        let bit = 1_u8 << newest;
+        kani::assume(selected & bit == 0);
+        let mut partners = 0_u8;
+        let mut violated = false;
+        for relation in &mut relations[..count] {
+            *relation = kani::any::<u8>() & 15;
+            kani::assume(matches!(relation.count_ones(), 2 | 3));
+            kani::assume((*relation & selected).count_ones() < 2);
+            if *relation & bit != 0 {
+                partners |= *relation & !bit;
             }
+            violated |= (*relation & (selected | bit)).count_ones() >= 2;
         }
-        let original = overlaps;
-        let original_violations = violations;
-        for joining in [true, false] {
-            update_neutral_overlaps(
-                &mut overlaps[..count],
-                &mut violations,
-                &thresholds[..count],
-                &ids[..id_count],
-                joining,
-            );
-            let mut expected = 0;
-            for id in 0..count {
-                expected += usize::from(2 * overlaps[id] > sizes[id]);
-            }
-            assert_eq!(violations, expected);
-        }
-        assert_eq!(overlaps, original);
-        assert_eq!(violations, original_violations);
+        assert_eq!(partners & selected != 0, violated);
     }
 
     const RULE_MECHANISMS: usize = 3;
@@ -3953,8 +4039,6 @@ mod kani_proofs {
             cancellation: None,
             cluster: Vec::with_capacity(problem.mechanisms.len() + 1),
             relations: None,
-            overlaps: Vec::new(),
-            neutral_violations: 0,
             selected: vec![false; problem.mechanisms.len()],
             unsatisfied: Vec::with_capacity(problem.incidence.len()),
             outputs: Vec::new(),

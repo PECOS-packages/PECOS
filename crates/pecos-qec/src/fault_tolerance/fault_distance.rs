@@ -23,7 +23,7 @@
 use super::dem_builder::{DetectorErrorModel, FaultMechanism};
 use pecos_core::BitSet;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -195,6 +195,242 @@ fn even_kernel(num_detectors: usize, detectors: &[Vec<usize>]) -> bool {
     true
 }
 
+// Both caps only omit valid pruning opportunities; completeness does not require all relations.
+const NEUTRAL_RELATION_CAP: usize = 1_000_000;
+const NEUTRAL_NEIGHBOUR_CAP: usize = 20_000_000;
+
+#[derive(Debug)]
+struct NeutralRelations {
+    sizes: Vec<u8>,
+    incidence: Vec<Vec<usize>>,
+}
+
+impl NeutralRelations {
+    fn validated(problem: &ConnectedClusterProblem<'_>, relations: &[Vec<usize>]) -> Self {
+        let mut result = Self {
+            sizes: Vec::with_capacity(relations.len()),
+            incidence: vec![Vec::new(); problem.mechanisms.len()],
+        };
+        for (id, relation) in relations.iter().enumerate() {
+            assert!(
+                matches!(relation.len(), 2 | 3)
+                    && relation.windows(2).all(|pair| pair[0] < pair[1])
+                    && relation
+                        .iter()
+                        .all(|&m| problem.active.get(m) == Some(&true)),
+                "invalid neutral relation: {relation:?}"
+            );
+            // Recompute independently of signature lookup, using the problem's actual tables.
+            let mut detectors = BTreeSet::new();
+            let mut outputs = BTreeSet::new();
+            for &m in relation {
+                for (parity, column) in [
+                    (&mut detectors, &problem.detectors[m]),
+                    (&mut outputs, &problem.outputs[m]),
+                ] {
+                    for &id in column {
+                        if !parity.insert(id) {
+                            parity.remove(&id);
+                        }
+                    }
+                }
+                result.incidence[m].push(id);
+            }
+            assert!(
+                detectors.is_empty() && outputs.is_empty(),
+                "non-neutral relation: {relation:?}"
+            );
+            result
+                .sizes
+                .push(u8::try_from(relation.len()).expect("relation size is 2 or 3"));
+        }
+        result
+    }
+
+    fn discover(problem: &ConnectedClusterProblem<'_>) -> Self {
+        let keys = neutral_mechanism_keys(problem, neutral_member_key);
+        Self::discover_with_keys(problem, &keys)
+    }
+
+    #[cfg(test)]
+    fn discover_with_key_function(
+        problem: &ConnectedClusterProblem<'_>,
+        member_key: impl Fn(usize, bool) -> u64,
+    ) -> Self {
+        let keys = neutral_mechanism_keys(problem, member_key);
+        Self::discover_with_keys(problem, &keys)
+    }
+
+    fn discover_with_keys(problem: &ConnectedClusterProblem<'_>, keys: &[u64]) -> Self {
+        let eligible = |m: usize| {
+            problem.active[m] && !(problem.detectors[m].is_empty() && problem.outputs[m].is_empty())
+        };
+        let mut signatures: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .filter_map(|(m, &key)| eligible(m).then_some((key, m)))
+            .collect();
+        signatures.sort_unstable();
+        let mut relations = Vec::new();
+        // Emit pairs by mechanism index, pairing each exact class with its first member.
+        for (m, &key) in keys.iter().enumerate() {
+            if !eligible(m) {
+                continue;
+            }
+            let first = neutral_key_matches(&signatures, key)
+                .iter()
+                .take_while(|&&(_, candidate)| candidate < m)
+                .find(|&&(_, candidate)| {
+                    problem.detectors[candidate] == problem.detectors[m]
+                        && problem.outputs[candidate] == problem.outputs[m]
+                });
+            if let Some(&(_, first)) = first {
+                relations.push(vec![first, m]);
+                if relations.len() == NEUTRAL_RELATION_CAP {
+                    return Self::validated(problem, &relations);
+                }
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut neighbours = vec![usize::MAX; problem.mechanisms.len()];
+        let mut attempts = 0;
+        // Emit in index/incidence order, then candidate index order; the index is for lookup only.
+        'triples: for c in 0..problem.mechanisms.len() {
+            if !problem.active[c] {
+                continue;
+            }
+            for &detector in &problem.detectors[c] {
+                for &a in &problem.incidence[detector] {
+                    // Budget every incidence visit, including skipped and repeated neighbours.
+                    if attempts == NEUTRAL_NEIGHBOUR_CAP {
+                        break 'triples;
+                    }
+                    attempts += 1;
+                    if a <= c || !problem.active[a] || neighbours[a] == c {
+                        continue;
+                    }
+                    neighbours[a] = c;
+                    for &(_, b) in neutral_key_matches(&signatures, keys[c] ^ keys[a]) {
+                        if b == a
+                            || b == c
+                            || !sorted_xor_equals(
+                                &problem.detectors[c],
+                                &problem.detectors[a],
+                                &problem.detectors[b],
+                            )
+                            || !sorted_xor_equals(
+                                &problem.outputs[c],
+                                &problem.outputs[a],
+                                &problem.outputs[b],
+                            )
+                        {
+                            continue;
+                        }
+                        let mut relation = [a, b, c];
+                        relation.sort_unstable();
+                        if seen.insert(relation) {
+                            relations.push(relation.to_vec());
+                            if relations.len() == NEUTRAL_RELATION_CAP {
+                                break 'triples;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Self::validated(problem, &relations)
+    }
+}
+
+// Dense ids originate from u32 ids: detectors use [0, 2^32), outputs use [2^32, 2^33).
+fn neutral_member_key(index: usize, output: bool) -> u64 {
+    let input = u64::try_from(index).expect("dense id fits u64") + (u64::from(output) << 32);
+    pecos_random::nth_derived_seed(0, input)
+}
+
+fn neutral_mechanism_keys(
+    problem: &ConnectedClusterProblem<'_>,
+    member_key: impl Fn(usize, bool) -> u64,
+) -> Vec<u64> {
+    let detectors: Vec<_> = (0..problem.incidence.len())
+        .map(|d| member_key(d, false))
+        .collect();
+    let outputs: Vec<_> = (0..problem.output_ids.len())
+        .map(|o| member_key(o, true))
+        .collect();
+    problem
+        .detectors
+        .iter()
+        .zip(&problem.outputs)
+        .map(|(ds, os)| {
+            ds.iter()
+                .map(|&d| detectors[d])
+                .chain(os.iter().map(|&o| outputs[o]))
+                .fold(0, |key, member| key ^ member)
+        })
+        .collect()
+}
+
+fn neutral_key_matches(signatures: &[(u64, usize)], key: u64) -> &[(u64, usize)] {
+    let start = signatures.partition_point(|&(candidate, _)| candidate < key);
+    let end = start + signatures[start..].partition_point(|&(candidate, _)| candidate == key);
+    &signatures[start..end]
+}
+
+// Compare against a streaming merge-XOR; key collisions must never reach validation.
+fn sorted_xor_equals(left: &[usize], right: &[usize], expected: &[usize]) -> bool {
+    let (mut i, mut j, mut k) = (0, 0, 0);
+    while i < left.len() && j < right.len() {
+        let value = match left[i].cmp(&right[j]) {
+            std::cmp::Ordering::Less => {
+                let value = left[i];
+                i += 1;
+                value
+            }
+            std::cmp::Ordering::Greater => {
+                let value = right[j];
+                j += 1;
+                value
+            }
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+                continue;
+            }
+        };
+        if expected.get(k) != Some(&value) {
+            return false;
+        }
+        k += 1;
+    }
+    let tail = if i == left.len() {
+        &right[j..]
+    } else {
+        &left[i..]
+    };
+    expected[k..] == *tail
+}
+
+// QEDist native_circuit/README.txt rule 4; arXiv:2611.21709.
+// A strict majority overlap makes E xor A lighter with identical detector and output parity.
+fn update_neutral_overlaps(
+    overlaps: &mut [u8],
+    violations: &mut usize,
+    sizes: &[u8],
+    relation_ids: &[usize],
+    joining: bool,
+) {
+    for &id in relation_ids {
+        *violations -= usize::from(2 * overlaps[id] > sizes[id]);
+        if joining {
+            overlaps[id] += 1;
+        } else {
+            overlaps[id] -= 1;
+        }
+        *violations += usize::from(2 * overlaps[id] > sizes[id]);
+    }
+}
+
 #[cfg(test)]
 #[derive(Default, Debug)]
 struct SearchStats {
@@ -205,6 +441,7 @@ struct SearchStats {
     proposed: usize,
     even: usize,
     even_children: usize,
+    neutral: usize,
     nodes: usize,
 }
 
@@ -217,6 +454,10 @@ struct ConnectedClusterSearch<'a> {
     prefix_bound: usize,
     cancellation: Option<SearchCancellation<'a>>,
     cluster: Vec<usize>,
+    relations: Option<&'a NeutralRelations>,
+    overlaps: Vec<u8>,
+    neutral_violations: usize,
+    selected: Vec<bool>,
     // Sorted sparse parity lists: length/emptiness are O(1), and iteration visits only set ids.
     unsatisfied: Vec<usize>,
     outputs: Vec<usize>,
@@ -253,6 +494,9 @@ impl<'a> ConnectedClusterSearch<'a> {
         let mechanism_count = problem.mechanisms.len();
         let max_candidates = problem.incidence.iter().map(Vec::len).max().unwrap_or(0);
         let max_unsatisfied = detector_count.min(target_weight.saturating_mul(problem.max_degree));
+        let relations = (target_weight >= 3).then(|| problem.neutral_relations());
+        #[cfg(test)]
+        let relations = relations.filter(|_| problem.neutral_pruning);
         Self {
             problem,
             logical_target,
@@ -262,6 +506,10 @@ impl<'a> ConnectedClusterSearch<'a> {
             prefix_bound: 0,
             cancellation: None,
             cluster: Vec::with_capacity(target_weight),
+            relations,
+            overlaps: vec![0; relations.map_or(0, |relations| relations.sizes.len())],
+            neutral_violations: 0,
+            selected: vec![false; mechanism_count],
             unsatisfied: Vec::with_capacity(max_unsatisfied),
             outputs: Vec::with_capacity(problem.output_ids.len()),
             available: problem.active.clone(),
@@ -337,6 +585,16 @@ impl<'a> ConnectedClusterSearch<'a> {
     }
 
     fn toggle(&mut self, mechanism: usize) {
+        self.selected[mechanism] = !self.selected[mechanism];
+        if let Some(relations) = self.relations {
+            update_neutral_overlaps(
+                &mut self.overlaps,
+                &mut self.neutral_violations,
+                &relations.sizes,
+                &relations.incidence[mechanism],
+                self.selected[mechanism],
+            );
+        }
         for &detector in &self.problem.detectors[mechanism] {
             Self::toggle_sorted(&mut self.unsatisfied, detector);
         }
@@ -632,6 +890,14 @@ impl<'a> ConnectedClusterSearch<'a> {
             key.sort_unstable();
             assert!(visited.insert(key.clone()), "duplicate cluster: {key:?}");
         }
+        // Neutral overlap: QEDist native_circuit/README.txt rule 4; arXiv:2611.21709.
+        if self.neutral_violations != 0 {
+            #[cfg(test)]
+            {
+                self.stats.neutral += 1;
+            }
+            return PreparedNode::Complete;
+        }
         if self.unsatisfied.is_empty() {
             if self.cluster.len() == self.target_weight {
                 self.consider_witness();
@@ -801,6 +1067,9 @@ impl<'a> SearchPool<'a> {
     }
 
     fn start_root(&self, state: &mut ConnectedClusterSearch<'a>, root: usize, key: usize) {
+        debug_assert_eq!(state.neutral_violations, 0);
+        debug_assert!(!state.selected[root]);
+        debug_assert_eq!(state.cluster, [] as [usize; 0]);
         state.move_prefix(root + 1);
         state.cancellation = Some(SearchCancellation {
             watermark: self.watermark,
@@ -830,6 +1099,10 @@ impl<'a> SearchPool<'a> {
             debug_assert!(!self.stop_at_first || best.is_none());
             let root = state.cluster.pop().expect("root is still present");
             state.toggle(root);
+            // Every reused state (pooled or retained) passes here; a sub-majority leftover
+            // overlap would not trip the O(1) checks in start_root.
+            debug_assert!(state.overlaps.iter().all(|&overlap| overlap == 0));
+            debug_assert!(state.selected.iter().all(|&selected| !selected));
             (best, Some(state))
         } else {
             (best, None)
@@ -935,6 +1208,7 @@ struct ConnectedClusterProblem<'a> {
     active: Vec<bool>,
     max_degree: usize,
     even_kernel: OnceLock<bool>,
+    relations: OnceLock<NeutralRelations>,
     #[cfg(test)]
     searched_weights: Mutex<Vec<usize>>,
     #[cfg(test)]
@@ -943,6 +1217,8 @@ struct ConnectedClusterProblem<'a> {
     split_roots: Option<bool>,
     #[cfg(test)]
     suppress_witness_publication: bool,
+    #[cfg(test)]
+    neutral_pruning: bool,
     #[cfg(test)]
     parallel_after: Option<Duration>,
     #[cfg(test)]
@@ -999,6 +1275,7 @@ impl<'a> ConnectedClusterProblem<'a> {
             active,
             max_degree,
             even_kernel: OnceLock::new(),
+            relations: OnceLock::new(),
             #[cfg(test)]
             searched_weights: Mutex::new(Vec::new()),
             #[cfg(test)]
@@ -1008,14 +1285,29 @@ impl<'a> ConnectedClusterProblem<'a> {
             #[cfg(test)]
             suppress_witness_publication: false,
             #[cfg(test)]
+            neutral_pruning: true,
+            #[cfg(test)]
             parallel_after: None,
             #[cfg(test)]
             searched_dispatches: Mutex::new(Vec::new()),
         }
     }
 
+    fn neutral_relations(&self) -> &NeutralRelations {
+        self.relations
+            .get_or_init(|| NeutralRelations::discover(self))
+    }
+
+    #[cfg(test)]
+    fn supply_neutral_relations(&self, relations: &[Vec<usize>]) {
+        self.relations
+            .set(NeutralRelations::validated(self, relations))
+            .expect("neutral relations have not been built yet");
+    }
+
     /// Execute exact-weight work in root order, preserving either exhaustive minima or DFS
-    /// first witnesses. Weight skipping remains the responsibility of the caller.
+    /// first witnesses at weights <= the distance. Above it, a heavier witness may be pruned
+    /// (returning None). Weight skipping remains the responsibility of the caller.
     fn search_weight(
         &self,
         weight: usize,
@@ -1100,8 +1392,8 @@ impl<'a> ConnectedClusterProblem<'a> {
             })
     }
 
-    /// Searches one exact weight. Witness preservation under sibling exclusion is guaranteed
-    /// at the minimum weight; a direct call above the distance may return a different witness.
+    /// Searches one exact weight. Results are guaranteed only at weights <= the distance;
+    /// above it, a heavier witness may be pruned (returning None) or a different witness returned.
     /// See [arXiv:2611.21709](https://arxiv.org/abs/2611.21709).
     fn first_witness_at_weight(
         &self,
@@ -1131,6 +1423,9 @@ impl<'a> ConnectedClusterProblem<'a> {
             if self.skip_weight(weight) {
                 continue;
             }
+            if weight >= 3 {
+                self.neutral_relations();
+            }
             let started = Instant::now();
             let witness = self.first_witness_at_weight(weight, logical_target, parallel);
             parallel = started.elapsed() >= parallel_after;
@@ -1157,6 +1452,9 @@ impl<'a> ConnectedClusterProblem<'a> {
         for weight in 1..=max_weight.min(self.mechanisms.len()) {
             if self.skip_weight(weight) {
                 continue;
+            }
+            if weight >= 3 {
+                self.neutral_relations();
             }
             let started = Instant::now();
             let witness = self.search_weight(
@@ -1201,8 +1499,8 @@ pub(crate) fn connected_cluster_mechanism_distance_with_seeds(
     problem.distance_with_seeds(num_outputs, max_weight, seeds)
 }
 
-/// Exact-weight test entry point. Sibling exclusion preserves every minimum-weight witness;
-/// above the distance, a direct call may return a different witness than the original search.
+/// Exact-weight test entry point. Results are guaranteed only at weights <= the distance;
+/// above it, a heavier witness may be pruned (returning None) or a different witness returned.
 /// See [arXiv:2611.21709](https://arxiv.org/abs/2611.21709).
 #[cfg(test)]
 pub(crate) fn connected_cluster_mechanism_distance_at_weight(
@@ -1483,6 +1781,592 @@ pub fn connected_cluster_fault_distance(
 mod tests {
     use super::*;
     use crate::DemOutput;
+
+    fn assert_neutral_clean(search: &ConnectedClusterSearch<'_>) {
+        assert!(search.overlaps.iter().all(|&overlap| overlap == 0));
+        assert_eq!(search.neutral_violations, 0);
+        assert!(search.selected.iter().all(|&selected| !selected));
+    }
+
+    fn assert_neutral_witness(
+        mechanisms: &[FaultMechanism],
+        witness: &[usize],
+        weight: usize,
+        target: LogicalTarget,
+    ) {
+        assert_eq!(witness.len(), weight);
+        assert!(witness.windows(2).all(|pair| pair[0] < pair[1]));
+        let effect = witness.iter().fold(FaultMechanism::new(), |effect, &m| {
+            effect.xor(&mechanisms[m])
+        });
+        assert!(effect.detectors.is_empty());
+        assert!(effect.dem_outputs.iter().any(|&o| target.matches(o)));
+    }
+
+    fn relation_members(relations: &NeutralRelations) -> Vec<Vec<usize>> {
+        let mut members = vec![Vec::new(); relations.sizes.len()];
+        for (m, ids) in relations.incidence.iter().enumerate() {
+            for &id in ids {
+                members[id].push(m);
+            }
+        }
+        members
+    }
+
+    #[test]
+    fn neutral_pruning_preserves_seeded_witnesses() {
+        let mut prunes = 0;
+        for (case, dem) in seeded_search_dems().iter().enumerate() {
+            let mechanisms = mechanisms_from_dem(dem);
+            let on = ConnectedClusterProblem::new(&mechanisms);
+            let mut off = ConnectedClusterProblem::new(&mechanisms);
+            off.neutral_pruning = false;
+            for target in [LogicalTarget::AnyBelow(3), LogicalTarget::Observable(1)] {
+                let mut distance = None;
+                for weight in 1..=7.min(mechanisms.len()) {
+                    let mut off_search = ConnectedClusterSearch::new(&off, weight, target);
+                    let expected = off_search.run(None);
+                    assert_neutral_clean(&off_search);
+                    if expected.is_some() && distance.is_none() {
+                        distance = Some(weight);
+                    }
+                    let mut on_search = ConnectedClusterSearch::new(&on, weight, target);
+                    let actual = on_search.run(None);
+                    assert_neutral_clean(&on_search);
+                    if distance.is_none_or(|d| weight <= d) {
+                        assert_eq!(actual, expected, "case {case}, weight {weight}");
+                        assert!(on_search.stats.nodes <= off_search.stats.nodes);
+                        prunes += on_search.stats.neutral;
+                    } else if let Some(witness) = actual {
+                        assert_neutral_witness(&mechanisms, &witness, weight, target);
+                    }
+                }
+                assert_eq!(on.distance(7, target), off.distance(7, target));
+            }
+        }
+        assert!(prunes > 0);
+        println!("neutral corpus prunes: {prunes}");
+    }
+
+    #[test]
+    fn neutral_pruning_is_strict() {
+        let mechanisms = [
+            FaultMechanism::from_unsorted_parity([0], [0]),
+            FaultMechanism::from_unsorted_parity([0, 1], []),
+            FaultMechanism::from_unsorted_parity([1], []),
+            FaultMechanism::from_unsorted_parity([1], []),
+        ];
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        assert_eq!(
+            problem.distance(4, LogicalTarget::AnyBelow(1)),
+            Some(FaultDistanceResult {
+                distance: 3,
+                mechanism_indices: vec![0, 1, 2],
+            })
+        );
+    }
+
+    #[test]
+    fn neutral_pruning_fires_at_distance() {
+        let mechanisms = [
+            FaultMechanism::from_unsorted_parity([10, 11], []),
+            FaultMechanism::from_unsorted_parity([10, 12], []),
+            FaultMechanism::from_unsorted_parity([11, 12], []),
+            FaultMechanism::from_unsorted_parity([0], [0]),
+            FaultMechanism::from_unsorted_parity([0, 1], []),
+            FaultMechanism::from_unsorted_parity([1], []),
+        ];
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        problem.supply_neutral_relations(&[vec![0, 1, 2]]);
+        let target = LogicalTarget::Observable(0);
+        assert_eq!(
+            problem.distance(6, target),
+            Some(FaultDistanceResult {
+                distance: 3,
+                mechanism_indices: vec![3, 4, 5],
+            })
+        );
+        let mut search = ConnectedClusterSearch::new(&problem, 3, target);
+        assert_eq!(search.run(None), Some(vec![3, 4, 5]));
+        assert!(search.stats.neutral > 0);
+        assert_neutral_clean(&search);
+
+        let mut off = ConnectedClusterProblem::new(&mechanisms);
+        off.neutral_pruning = false;
+        assert_eq!(
+            problem.search_weight(3, target, None, false, false),
+            off.search_weight(3, target, None, false, false)
+        );
+        let on_nodes = problem.parallel_nodes.load(Ordering::Relaxed);
+        let off_nodes = off.parallel_nodes.load(Ordering::Relaxed);
+        assert!(
+            on_nodes < off_nodes,
+            "SearchPool nodes: {on_nodes} >= {off_nodes}"
+        );
+        println!("neutral SearchPool nodes: on={on_nodes}, off={off_nodes}");
+    }
+
+    #[test]
+    fn neutral_discovery_validates_pairs_and_triples() {
+        let dem = seeded_search_dems().pop().unwrap();
+        let mechanisms = mechanisms_from_dem(&dem);
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        let relations = problem.neutral_relations();
+        let members = relation_members(relations);
+        NeutralRelations::validated(&problem, &members);
+        let n = mechanisms.len();
+        assert!(members.contains(&vec![n - 3, n - 2, n - 1]));
+        println!(
+            "chain corpus DEM: {} pairs, {} triples",
+            members
+                .iter()
+                .filter(|relation| relation.len() == 2)
+                .count(),
+            members
+                .iter()
+                .filter(|relation| relation.len() == 3)
+                .count()
+        );
+
+        let mechanisms = [
+            FaultMechanism::from_unsorted_parity([0], [0]),
+            FaultMechanism::from_unsorted_parity([0], [0]),
+            FaultMechanism::from_unsorted_parity([0], [0]),
+            FaultMechanism::from_unsorted_parity([0], []),
+            FaultMechanism::from_unsorted_parity([], []),
+            FaultMechanism::from_unsorted_parity([], []),
+            FaultMechanism::from_unsorted_parity([99], []),
+        ];
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        assert!(!problem.active[6]);
+        assert_eq!(
+            relation_members(problem.neutral_relations()),
+            [vec![0, 1], vec![0, 2]]
+        );
+    }
+
+    #[test]
+    fn neutral_discovery_keeps_all_signature_matches() {
+        let mechanisms = [
+            FaultMechanism::from_unsorted_parity([0], []),
+            FaultMechanism::from_unsorted_parity([0, 1], []),
+            FaultMechanism::from_unsorted_parity([1], []),
+            FaultMechanism::from_unsorted_parity([1], []),
+        ];
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        assert_eq!(
+            relation_members(problem.neutral_relations()),
+            [vec![2, 3], vec![0, 1, 2], vec![0, 1, 3]]
+        );
+    }
+
+    #[test]
+    fn neutral_discovery_matches_brute_force_triples() {
+        let mut dems = seeded_search_dems();
+        // The smallest member can be detector-free; three detector-free members are not enumerated.
+        dems.push(dem_from_effects(&[
+            (vec![], vec![0]),
+            (vec![0], vec![0]),
+            (vec![0], vec![]),
+        ]));
+        dems.push(dem_from_effects(&[
+            (vec![], vec![0]),
+            (vec![], vec![1]),
+            (vec![], vec![0, 1]),
+        ]));
+        let mut triples = 0;
+        for (case, dem) in dems.iter().enumerate() {
+            let mechanisms = mechanisms_from_dem(dem);
+            let problem = ConnectedClusterProblem::new(&mechanisms);
+            let eligible: Vec<_> = mechanisms
+                .iter()
+                .enumerate()
+                .filter_map(|(m, mechanism)| {
+                    (problem.active[m]
+                        && !(mechanism.detectors.is_empty() && mechanism.dem_outputs.is_empty()))
+                    .then_some(m)
+                })
+                .collect();
+            let mut expected = BTreeSet::new();
+            for (i, &a) in eligible.iter().enumerate() {
+                for (j, &b) in eligible.iter().enumerate().skip(i + 1) {
+                    for &c in eligible.iter().skip(j + 1) {
+                        if [a, b, c]
+                            .iter()
+                            .all(|&m| mechanisms[m].detectors.is_empty())
+                        {
+                            continue;
+                        }
+                        let effect = mechanisms[a].xor(&mechanisms[b]).xor(&mechanisms[c]);
+                        if effect.detectors.is_empty() && effect.dem_outputs.is_empty() {
+                            expected.insert(vec![a, b, c]);
+                        }
+                    }
+                }
+            }
+            let emitted: Vec<_> = relation_members(problem.neutral_relations())
+                .into_iter()
+                .filter(|relation| relation.len() == 3)
+                .collect();
+            let actual: BTreeSet<_> = emitted.iter().cloned().collect();
+            assert_eq!(emitted.len(), actual.len(), "case {case}: duplicate triple");
+            assert_eq!(actual, expected, "case {case}");
+            triples += actual.len();
+        }
+        assert!(triples > 0);
+        println!(
+            "neutral triple equality: {} cases, {triples} triples",
+            dems.len()
+        );
+    }
+
+    #[test]
+    fn neutral_discovery_preserves_order_under_key_collisions() {
+        let mut dems = seeded_search_dems();
+        // Include the detector-free edge cases from the brute-force discovery corpus.
+        dems.push(dem_from_effects(&[
+            (vec![], vec![0]),
+            (vec![0], vec![0]),
+            (vec![0], vec![]),
+        ]));
+        dems.push(dem_from_effects(&[
+            (vec![], vec![0]),
+            (vec![], vec![1]),
+            (vec![], vec![0, 1]),
+        ]));
+        let mut relations = 0;
+        for (case, dem) in dems.iter().enumerate() {
+            let mechanisms = mechanisms_from_dem(dem);
+            let problem = ConnectedClusterProblem::new(&mechanisms);
+            let expected = relation_members(problem.neutral_relations());
+            relations += expected.len();
+            // Zero forces every nonempty signature into key 0; two bits create mixed buckets.
+            for mask in [0, 3] {
+                let actual =
+                    NeutralRelations::discover_with_key_function(&problem, |id, output| {
+                        neutral_member_key(id, output) & mask
+                    });
+                assert_eq!(
+                    relation_members(&actual),
+                    expected,
+                    "case {case}, mask {mask}"
+                );
+            }
+        }
+        assert!(relations > 0);
+        println!(
+            "neutral collision order: {} cases, {relations} relations, two collision functions",
+            dems.len()
+        );
+    }
+
+    #[test]
+    fn neutral_collision_buckets_keep_exact_signature_classes() {
+        let mechanisms = [
+            FaultMechanism::from_unsorted_parity([0], [0]),
+            FaultMechanism::from_unsorted_parity([0], []),
+            FaultMechanism::from_unsorted_parity([0], [0]),
+            FaultMechanism::from_unsorted_parity([0], []),
+            FaultMechanism::from_unsorted_parity([0], [0]),
+            FaultMechanism::from_unsorted_parity([0], []),
+            FaultMechanism::from_unsorted_parity([0, 1], []),
+            FaultMechanism::from_unsorted_parity([1], []),
+            FaultMechanism::from_unsorted_parity([], []),
+            FaultMechanism::from_unsorted_parity([], []),
+            FaultMechanism::from_unsorted_parity([99], []),
+        ];
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        assert!(!problem.active[10]);
+        let expected = vec![
+            vec![0, 2],
+            vec![1, 3],
+            vec![0, 4],
+            vec![1, 5],
+            vec![1, 6, 7],
+            vec![3, 6, 7],
+            vec![5, 6, 7],
+        ];
+        assert_eq!(relation_members(problem.neutral_relations()), expected);
+        let collisions = NeutralRelations::discover_with_key_function(&problem, |_, _| 0);
+        assert_eq!(relation_members(&collisions), expected);
+    }
+
+    #[test]
+    fn neutral_streaming_xor_matches_exhaustive_parities() {
+        let signatures: Vec<Vec<usize>> = (0_u8..16)
+            .map(|mask| (0..4).filter(|&id| mask & (1 << id) != 0).collect())
+            .collect();
+        for (left, left_signature) in signatures.iter().enumerate() {
+            for (right, right_signature) in signatures.iter().enumerate() {
+                for (expected, expected_signature) in signatures.iter().enumerate() {
+                    assert_eq!(
+                        sorted_xor_equals(left_signature, right_signature, expected_signature),
+                        left ^ right == expected,
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "non-neutral relation: [0, 1]")]
+    fn neutral_validator_rejects_non_neutral_detectors() {
+        let mechanisms = [
+            FaultMechanism::from_unsorted_parity([0], []),
+            FaultMechanism::from_unsorted_parity([0, 1], []),
+            FaultMechanism::from_unsorted_parity([1], []),
+        ];
+        ConnectedClusterProblem::new(&mechanisms).supply_neutral_relations(&[vec![0, 1]]);
+    }
+
+    #[test]
+    #[should_panic(expected = "non-neutral relation: [0, 1]")]
+    fn neutral_validator_rejects_non_neutral_outputs() {
+        let mechanisms = [
+            FaultMechanism::from_unsorted_parity([0], [0]),
+            FaultMechanism::from_unsorted_parity([0], []),
+        ];
+        ConnectedClusterProblem::new(&mechanisms).supply_neutral_relations(&[vec![0, 1]]);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid neutral relation: [0, 2]")]
+    fn neutral_validator_rejects_inactive_member() {
+        let mechanisms = [
+            FaultMechanism::from_unsorted_parity([0], []),
+            FaultMechanism::from_unsorted_parity([0], []),
+            FaultMechanism::from_unsorted_parity([1], []),
+        ];
+        ConnectedClusterProblem::new(&mechanisms).supply_neutral_relations(&[vec![0, 2]]);
+    }
+
+    fn supply_neutral_indices(indices: &[usize]) {
+        let mechanisms: [FaultMechanism; 4] =
+            std::array::from_fn(|_| FaultMechanism::from_unsorted_parity([0], []));
+        ConnectedClusterProblem::new(&mechanisms).supply_neutral_relations(&[indices.to_vec()]);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid neutral relation: [1, 0]")]
+    fn neutral_validator_rejects_unsorted_indices() {
+        supply_neutral_indices(&[1, 0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid neutral relation: [0, 0]")]
+    fn neutral_validator_rejects_duplicate_indices() {
+        supply_neutral_indices(&[0, 0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid neutral relation: [0]")]
+    fn neutral_validator_rejects_size_one() {
+        supply_neutral_indices(&[0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "invalid neutral relation: [0, 1, 2, 3]")]
+    fn neutral_validator_rejects_size_four() {
+        supply_neutral_indices(&[0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn neutral_relations_are_lazy_and_weight_gated() {
+        let mechanisms = [
+            FaultMechanism::from_unsorted_parity([0], [0]),
+            FaultMechanism::from_unsorted_parity([0, 1], []),
+            FaultMechanism::from_unsorted_parity([1], []),
+            FaultMechanism::from_unsorted_parity([1], []),
+        ];
+        let target = LogicalTarget::Observable(0);
+        for seeded in [false, true] {
+            let problem = ConnectedClusterProblem::new(&mechanisms);
+            let all = [0, 1, 2, 3];
+            let distance = |weight| {
+                if seeded {
+                    problem.distance_with_seeds(1, weight, &all)
+                } else {
+                    problem.distance(weight, target)
+                }
+            };
+            assert!(distance(2).is_none());
+            assert!(problem.relations.get().is_none());
+            assert_eq!(distance(3).unwrap().distance, 3);
+            assert!(problem.relations.get().is_some());
+            let search = ConnectedClusterSearch::new(&problem, 2, target);
+            assert!(search.relations.is_none());
+        }
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        let search = ConnectedClusterSearch::new(&problem, 3, target);
+        assert!(search.relations.is_some());
+        assert!(problem.relations.get().is_some());
+    }
+
+    #[test]
+    fn neutral_parallel_matches_unpruned_minimum_searches() {
+        for threads in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                for dem in seeded_search_dems() {
+                    let mechanisms = mechanisms_from_dem(&dem);
+                    let all: Vec<_> = (0..mechanisms.len()).collect();
+                    let mut on = ConnectedClusterProblem::new(&mechanisms);
+                    let mut off = ConnectedClusterProblem::new(&mechanisms);
+                    off.neutral_pruning = false;
+                    for target in [LogicalTarget::AnyBelow(3), LogicalTarget::Observable(1)] {
+                        let bound = off.distance(7, target).map_or(7, |result| result.distance);
+                        for split in [false, true] {
+                            on.split_roots = Some(split);
+                            off.split_roots = Some(split);
+                            for weight in 1..=bound.min(mechanisms.len()) {
+                                for seeds in [None, Some(all.as_slice())] {
+                                    for first in [false, true] {
+                                        for parallel in [false, true] {
+                                            assert_eq!(
+                                                on.search_weight(
+                                                    weight, target, seeds, first, parallel
+                                                ),
+                                                off.search_weight(
+                                                    weight, target, seeds, first, parallel
+                                                )
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    fn brute_neutral_distance(
+        mechanisms: &[FaultMechanism],
+        target: LogicalTarget,
+    ) -> Option<usize> {
+        for weight in 1..=mechanisms.len() {
+            for mask in 1_usize..1 << mechanisms.len() {
+                if mask.count_ones() as usize != weight {
+                    continue;
+                }
+                let effect = mechanisms
+                    .iter()
+                    .enumerate()
+                    .filter(|(m, _)| mask & (1 << m) != 0)
+                    .fold(FaultMechanism::new(), |effect, (_, mechanism)| {
+                        effect.xor(mechanism)
+                    });
+                if effect.detectors.is_empty()
+                    && effect.dem_outputs.iter().any(|&o| target.matches(o))
+                {
+                    return Some(weight);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn neutral_random_mechanisms_match_brute_force() {
+        use rand::rngs::SmallRng;
+        use rand::seq::SliceRandom;
+        use rand::{RngExt, SeedableRng};
+        let mut rng = SmallRng::seed_from_u64(0xCC04_5EED_0042_0001);
+        let mut nontrivial = [0; 2];
+        for case in 0..1024 {
+            let detector_count = rng.random_range(4..=7);
+            let base_count = rng.random_range(6..=9);
+            let mut mechanisms: Vec<_> = (0..base_count)
+                .map(|_| {
+                    let mut detectors: Vec<_> = (0..detector_count).collect();
+                    detectors.shuffle(&mut rng);
+                    detectors.truncate(rng.random_range(1..=3));
+                    let outputs: Vec<_> = (0..2).filter(|_| rng.random_bool(0.15)).collect();
+                    FaultMechanism::from_unsorted_parity(detectors, outputs)
+                })
+                .collect();
+            mechanisms.push(mechanisms[rng.random_range(0..base_count)].clone());
+            let a = rng.random_range(0..base_count);
+            let b = (a + rng.random_range(1..base_count)) % base_count;
+            mechanisms.push(FaultMechanism::from_unsorted_parity(
+                mechanisms[a]
+                    .detectors
+                    .iter()
+                    .chain(&mechanisms[b].detectors)
+                    .copied(),
+                mechanisms[a]
+                    .dem_outputs
+                    .iter()
+                    .chain(&mechanisms[b].dem_outputs)
+                    .copied(),
+            ));
+            if case % 4 == 0 {
+                // Differ only in output 1, leaving Observable(0) without a planted weight-2 witness.
+                let m = rng.random_range(0..base_count);
+                mechanisms.push(FaultMechanism::from_unsorted_parity(
+                    mechanisms[m].detectors.iter().copied(),
+                    mechanisms[m].dem_outputs.iter().copied().chain([1]),
+                ));
+            }
+            mechanisms.shuffle(&mut rng);
+            assert!(mechanisms.len() <= 12);
+            let on = ConnectedClusterProblem::new(&mechanisms);
+            let mut off = ConnectedClusterProblem::new(&mechanisms);
+            off.neutral_pruning = false;
+            let all: Vec<_> = (0..mechanisms.len()).collect();
+            for (index, (target, outputs)) in [
+                (LogicalTarget::AnyBelow(2), 2),
+                (LogicalTarget::Observable(0), 1),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let expected = brute_neutral_distance(&mechanisms, target);
+                if let Some(distance) = expected.filter(|&distance| distance >= 3) {
+                    let mut saves_nodes = false;
+                    for weight in 1..=distance {
+                        let mut on_search = ConnectedClusterSearch::new(&on, weight, target);
+                        let mut off_search = ConnectedClusterSearch::new(&off, weight, target);
+                        assert_eq!(on_search.run(None), off_search.run(None));
+                        assert_neutral_clean(&on_search);
+                        assert_neutral_clean(&off_search);
+                        assert!(on_search.stats.nodes <= off_search.stats.nodes);
+                        saves_nodes |= on_search.stats.nodes < off_search.stats.nodes;
+                    }
+                    nontrivial[index] += usize::from(saves_nodes);
+                }
+                let actual = on.distance(mechanisms.len(), target);
+                assert_eq!(actual, off.distance(mechanisms.len(), target));
+                let seeded = on.distance_with_seeds(outputs, mechanisms.len(), &all);
+                assert_eq!(
+                    seeded,
+                    off.distance_with_seeds(outputs, mechanisms.len(), &all)
+                );
+                for result in [actual, seeded] {
+                    assert_eq!(result.as_ref().map(|r| r.distance), expected, "case {case}");
+                    if let Some(result) = result {
+                        assert_neutral_witness(
+                            &mechanisms,
+                            &result.mechanism_indices,
+                            result.distance,
+                            target,
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            nontrivial.iter().all(|&count| count >= 100),
+            "random cases saving nodes, per target: {nontrivial:?}"
+        );
+        println!(
+            "random cases saving nodes at distance >= 3 (AnyBelow(2), Observable(0)): {nontrivial:?}"
+        );
+    }
 
     /// Boundary regression, not the universal K1 contracts: this is the reachable
     /// state after root 0 of a weight-three witness. The other two columns exactly
@@ -2808,6 +3692,49 @@ mod tests {
 mod kani_proofs {
     use super::*;
 
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn neutral_overlap_join_leave_restores_counts() {
+        let count = usize::from(kani::any::<u8>() & 3);
+        let mut sizes = [0_u8; 3];
+        let mut overlaps = [0_u8; 3];
+        let mut ids = [0_usize; 3];
+        let id_count = usize::from(kani::any::<u8>() & 3);
+        kani::assume(id_count <= count);
+        let mut violations = 0;
+        for id in 0..count {
+            sizes[id] = if kani::any() { 2 } else { 3 };
+            overlaps[id] = kani::any();
+            kani::assume(overlaps[id] < sizes[id]);
+            violations += usize::from(2 * overlaps[id] > sizes[id]);
+        }
+        for index in 0..id_count {
+            ids[index] = usize::from(kani::any::<u8>() & 3);
+            kani::assume(ids[index] < count);
+            for previous in 0..index {
+                kani::assume(ids[previous] != ids[index]);
+            }
+        }
+        let original = overlaps;
+        let original_violations = violations;
+        for joining in [true, false] {
+            update_neutral_overlaps(
+                &mut overlaps[..count],
+                &mut violations,
+                &sizes[..count],
+                &ids[..id_count],
+                joining,
+            );
+            let mut expected = 0;
+            for id in 0..count {
+                expected += usize::from(2 * overlaps[id] > sizes[id]);
+            }
+            assert_eq!(violations, expected);
+        }
+        assert_eq!(overlaps, original);
+        assert_eq!(violations, original_violations);
+    }
+
     const RULE_MECHANISMS: usize = 3;
 
     /// Incidence matrices on up to three mechanisms and three detectors, including empty columns.
@@ -2842,6 +3769,7 @@ mod kani_proofs {
             active: vec![true; mechanisms.len()],
             max_degree,
             even_kernel: OnceLock::new(),
+            relations: OnceLock::new(),
         }
     }
 
@@ -2888,6 +3816,10 @@ mod kani_proofs {
             prefix_bound: 0,
             cancellation: None,
             cluster: Vec::with_capacity(problem.mechanisms.len() + 1),
+            relations: None,
+            overlaps: Vec::new(),
+            neutral_violations: 0,
+            selected: vec![false; problem.mechanisms.len()],
             unsatisfied: Vec::with_capacity(problem.incidence.len()),
             outputs: Vec::new(),
             available: vec![true; problem.mechanisms.len()],
@@ -2920,6 +3852,7 @@ mod kani_proofs {
         // Model a nonempty prefix as in extend. These two bounds do not read its contents;
         // U and availability above remain independently symbolic.
         search.cluster.push(0);
+        search.selected[0] = true;
         search
     }
 

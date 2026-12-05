@@ -345,6 +345,13 @@ pub struct GeneralNoiseModel {
     /// as crosstalk.
     measured_qubits: Vec<(usize, GateType)>,
 
+    /// Pending readout sites, keyed by position in the measurement batch.
+    /// Keep repeated measurements of the same qubit distinct.
+    measurement_fault_sites: BTreeMap<usize, (usize, Option<MeasurementFaultOutcome>)>,
+
+    /// Selected crosstalk sites awaiting the injected measurement result.
+    crosstalk_fault_sites: BTreeMap<usize, (usize, Option<CrosstalkFaultOutcome>)>,
+
     /// Stored outcome builder
     results_builder: ByteMessageBuilder,
 
@@ -663,11 +670,74 @@ impl GeneralNoiseModel {
                 gate.gate_type,
                 GateType::MZ | GateType::MeasureLeaked | GateType::MPZ
             ) {
+
+                // Figure out what the first qubit is being measured here
+                let first_measurement = self.measured_qubits.len();
+
+                // Perform the measurements
                 self.measured_qubits.extend(
                     gate.qubits
                         .iter()
                         .map(|q| (usize::from(*q), gate.gate_type)),
                 );
+
+                // Figure out what kinds of noise to add to the history and catalog
+                if (matches!(gate.gate_type, GateType::MZ | GateType::MPZ)
+                    && !self.noiseless_gates.contains(&GateType::MZ))
+                    || (gate.gate_type == GateType::MeasureLeaked
+                        && !self.noiseless_gates.contains(&GateType::MeasureLeaked))
+                {
+                    for (offset, qubit) in gate.qubits.iter().enumerate() {
+                        // Determine the fault site uid
+                        let site_uid = self.next_fault_site_uid;
+
+                        // Extract the replay outcome for this measurement site
+                        let forced = match &replay_outcomes_by_site {
+                            None => None,
+                            Some(replay) => Some(match replay.get(&site_uid) {
+                                Some(GeneralSampledOutcome::Meas(outcome)) => *outcome,
+                                Some(_) => return Err(format!("Wrong replay outcome kind at measurement site {site_uid}")),
+                                None => MeasurementFaultOutcome::NoFault,
+                            }),
+                        };
+
+                        // Increment the fault site uid
+                        self.next_fault_site_uid += 1;
+
+                        // Record the measurement and its uid/outcome
+                        self.measurement_fault_sites.insert(first_measurement + offset, (site_uid, forced));
+
+                        // Add the measurement faults to the catalog (if enabled)
+                        if self.catalog_faults_enabled {
+                            let mut possible_outcomes = Vec::new();
+                            for possible in [MeasurementFaultOutcome::NoFault, MeasurementFaultOutcome::Flip] {
+                                let probability_zero = possible.probability(self.p_meas_0);
+                                let probability_one = possible.probability(self.p_meas_1);
+                                possible_outcomes.push(GeneralFaultOutcome {
+                                    label: possible.label(),
+                                    // MeasureLeaked returns two without readout noise when leaked.
+                                    log_probability_if_leaked: if gate.gate_type == GateType::MeasureLeaked {
+                                        possible.probability(0.0).ln()
+                                    } else {
+                                        probability_one.ln()
+                                    },
+                                    log_probability_if_not_leaked: probability_zero.ln(), // Measured zero probability
+                                    log_probability_if_not_leaked_measured_one: Some(probability_one.ln()), 
+                                    log_probability_if_one_leaked: None,
+                                });
+                            }
+                            let catalog = self.catalog.get_or_insert_with(GeneralFaultCatalog::default);
+                            Arc::make_mut(&mut catalog.sites).push(GeneralFaultSite {
+                                uid: site_uid,
+                                gate_index,
+                                kind: GeneralFaultSiteKind::Meas,
+                                gate_type: gate.gate_type,
+                                qubits: vec![usize::from(*qubit)],
+                                outcomes: possible_outcomes.into(),
+                            });
+                        }
+                    }
+                }
             }
 
             // Skip noise application for noiseless gates
@@ -748,6 +818,7 @@ impl GeneralNoiseModel {
                                     replacement_probability
                                 };
                                 possible_outcomes.push(GeneralFaultOutcome {
+                                    log_probability_if_not_leaked_measured_one: None,
                                     label: possible.label(),
                                     log_probability_if_one_leaked: None,
                                     // Preparation clears leakage before applying preparation faults.
@@ -818,6 +889,7 @@ impl GeneralNoiseModel {
                             for possible in [PrepCrosstalkFaultOutcome::NoFault, PrepCrosstalkFaultOutcome::Measure] {
                                 let probability = possible.probability(self.p_prep_crosstalk);
                                 possible_outcomes.push(GeneralFaultOutcome {
+                                    log_probability_if_not_leaked_measured_one: None,
                                     label: possible.label(),
                                     // Preparation crosstalk selects leaked spectators too.
                                     log_probability_if_leaked: probability.ln(),
@@ -869,7 +941,9 @@ impl GeneralNoiseModel {
                         gate.gate_type,
                         potential_victims,
                         &mut builder,
-                    );
+                        gate_index,
+                        &replay_outcomes_by_site,
+                    )?;
                 }
                 GateType::MeasCrosstalkLocalPayload => {
                     let potential_victims = gate.qubits.iter().map(|q| usize::from(*q)).collect();
@@ -879,7 +953,9 @@ impl GeneralNoiseModel {
                         gate.gate_type,
                         potential_victims,
                         &mut builder,
-                    );
+                        gate_index,
+                        &replay_outcomes_by_site,
+                    )?;
                 }
                 GateType::I => {
                     let err_msg = format!(
@@ -935,6 +1011,7 @@ impl GeneralNoiseModel {
                                 let possible = SingleQubitFaultOutcome::from_index(index)
                                     .expect("Single-qubit outcome index is valid");
                                 possible_outcomes.push(GeneralFaultOutcome {
+                                    log_probability_if_not_leaked_measured_one: None,
                                     label: possible.label(),
                                     log_probability_if_one_leaked: None,
                                     log_probability_if_leaked: possible.probability(self, true).ln(),
@@ -1026,6 +1103,7 @@ impl GeneralNoiseModel {
                                 let possible = TwoQubitFaultOutcome::from_index(index)
                                     .expect("Two-qubit outcome index is valid");
                                 possible_outcomes.push(GeneralFaultOutcome {
+                                    log_probability_if_not_leaked_measured_one: None,
                                     label: possible.label(),
                                     log_probability_if_not_leaked: possible.probability(self, p2, [false, false]).ln(),
                                     log_probability_if_leaked: possible.probability(self, p2, [true, true]).ln(),
@@ -1184,6 +1262,7 @@ impl GeneralNoiseModel {
                         let possible = IdleFaultOutcome::from_index(index)
                             .expect("Idle outcome index is valid");
                         possible_outcomes.push(GeneralFaultOutcome {
+                            log_probability_if_not_leaked_measured_one: None,
                             label: possible.label(),
                             log_probability_if_one_leaked: None,
                             // Idle noise is skipped when the qubit is already leaked.
@@ -1254,61 +1333,93 @@ impl GeneralNoiseModel {
             let (qubit, gate_type) = self.measured_qubits[idx];
             match gate_type {
                 GateType::MeasCrosstalkGlobalPayload | GateType::MeasCrosstalkLocalPayload => {
-                    // It is not a measurement destined for the user, but one we
-                    // injected in order to model crosstalk. Use the measurement result
-                    // to determine any transitions to apply.
-                    let transition =
-                        self.p_meas_crosstalk_model
-                            .sample_gates(&mut self.rng, qubit, outcome);
-                    if transition.has_leakage() {
-                        if let Some((gate, _)) = self.leak(qubit, None) {
-                            ops_builder.add_gate_command(&gate);
+                    // We already selected qubits for crosstalk, here we apply the fault after unintended measurement
+                    let (site_uid, forced) = self.crosstalk_fault_sites.get(&idx).copied()
+                        .expect("Crosstalk site must be queued before its measurement result");
+                    let mut sampled = if let Some(forced) = forced {
+                        assert!(forced.probability(self, 1.0, outcome) > 0.0,
+                            "Forced crosstalk transition has zero probability for this measurement");
+                        forced
+                    } else {
+                        // Make a random selection if not specified
+                        let key = self.p_meas_crosstalk_model.sample_keys(&mut self.rng, outcome);
+                        match key.as_str() {
+                            "0->0" | "1->1" => CrosstalkFaultOutcome::Stay,
+                            "0->1" | "1->0" => CrosstalkFaultOutcome::Flip,
+                            "0->L" | "1->L" => CrosstalkFaultOutcome::Leak(LeakageFaultOutcome::Leak),
+                            _ => unreachable!("Crosstalk sampler only contains valid transitions"),
                         }
-                    } else if let Some(gate) = transition.gate {
-                        ops_builder.add_gate_command(&gate);
+                    };
+
+                    // Select the post-measurement fault
+                    match sampled {
+                        CrosstalkFaultOutcome::Stay => {},
+                        CrosstalkFaultOutcome::Flip => {
+                            ops_builder.add_gate_command(&Gate::x(&[qubit]));
+                        }
+                        CrosstalkFaultOutcome::Leak(leakage) => {
+                            let forced_leak = if forced.is_some() { Some(&leakage) } else { None };
+                            let resolved = if let Some((gate, resolved)) = self.leak(qubit, forced_leak) {
+                                ops_builder.add_gate_command(&gate);
+                                resolved
+                            } else {
+                                LeakageFaultOutcome::NoFault
+                            };
+                            sampled = CrosstalkFaultOutcome::Leak(resolved);
+                        }
+                        CrosstalkFaultOutcome::NoFault => unreachable!("NoFault does not inject a measurement"),
+                    }
+
+                    // Cache the sampled fault in history
+                    if self.sampled_fault_history_enabled {
+                        self.sampled_fault_history.get_or_insert_with(Vec::new).push(GeneralSampledFault {
+                            site_uid,
+                            outcome: GeneralSampledOutcome::Crosstalk(sampled),
+                        });
                     }
                 }
-                GateType::MeasureLeaked => {
-                    let mut val = outcome as usize;
-                    if self.is_leaked(qubit) {
-                        trace!("Qubit {qubit} is leaked, MeasureLeaked returns 2");
-                        // For MeasureLeaked, return 2 for leaked qubits
-                        val = 2;
-                    } else if !self.noiseless_gates.contains(&GateType::MeasureLeaked) {
-                        // For non-leaked qubits, apply measurement noise below
-                        // Apply asymmetric measurement noise to each outcome
-                        if val == 1 {
-                            if self.rng.occurs(self.p_meas_1) {
-                                trace!("Flipped measurement outcome 1->0");
-                                val = 0;
-                            }
-                        } else if self.rng.occurs(self.p_meas_0) {
-                            trace!("Flipped measurement outcome 0->1");
-                            val = 1;
-                        }
-                    }
-                    outcomes.push(val);
-                }
-                GateType::MZ | GateType::MPZ => {
+                GateType::MZ | GateType::MPZ | GateType::MeasureLeaked => {
                     // Apply biased measurement noise to each outcome
                     // Check if we have leaked qubits that were measured
                     let mut val = outcome as usize;
                     if self.is_leaked(qubit) {
-                        trace!("Qubit {qubit} is leaked, Measure returns 1");
-                        // For regular Measure, force the measurement outcome to be 1
-                        val = 1;
+                        // Leak-aware measurement returns two; ordinary measurement returns one.
+                        val = if gate_type == GateType::MeasureLeaked { 2 } else { 1 };
                     }
                     // NOTE: we still apply bit-flip noise to the outcome 1 of leaked
                     // qubits that measure as 1. This has been the approach since H1/H2.
-                    if !self.noiseless_gates.contains(&GateType::MZ) {
-                        if val == 1 {
-                            if self.rng.occurs(self.p_meas_1) {
-                                trace!("Flipped measurement outcome 1->0");
-                                val = 0;
+                    let noise_gate = if gate_type == GateType::MeasureLeaked { gate_type } else { GateType::MZ };
+                    if !self.noiseless_gates.contains(&noise_gate) {
+
+                        // Pull out the measurement fault site and its forced outcome (if any)
+                        let (site_uid, forced) = self.measurement_fault_sites.get(&idx).copied()
+                            .expect("Readout site must be queued before processing its result");
+                        
+                        // Figure out the probability of a bit-flip happening
+                        let probability = if val == 2 { 0.0 } else if val == 1 { self.p_meas_1 } else { self.p_meas_0 };
+
+                        // Grab the replay outcome or decide whether to do a flip at the set probability
+                        let sampled = if let Some(forced) = forced {
+                            assert!(forced.probability(probability) > 0.0,
+                                "Forced measurement outcome has zero probability");
+                            forced
+                        } else if val != 2 && self.rng.occurs(probability) {
+                            MeasurementFaultOutcome::Flip
+                        } else {
+                            MeasurementFaultOutcome::NoFault
+                        };
+
+                        // Actually perform the flip
+                        if sampled == MeasurementFaultOutcome::Flip {
+                            val = if val == 1 { 0 } else { 1 };
+
+                            // Insert the flip into the fault history
+                            if self.sampled_fault_history_enabled {
+                                self.sampled_fault_history.get_or_insert_with(Vec::new).push(GeneralSampledFault {
+                                    site_uid,
+                                    outcome: GeneralSampledOutcome::Meas(sampled),
+                                });
                             }
-                        } else if self.rng.occurs(self.p_meas_0) {
-                            trace!("Flipped measurement outcome 0->1");
-                            val = 1;
                         }
                     }
                     outcomes.push(val);
@@ -1326,7 +1437,11 @@ impl GeneralNoiseModel {
                 }
             }
         }
+
+        // Reset the measurement tracking for these operations
         self.measured_qubits.clear();
+        self.measurement_fault_sites.clear();
+        self.crosstalk_fault_sites.clear();
         self.results_builder.add_outcomes(&outcomes);
         Ok(ops_builder.build())
     }
@@ -1830,33 +1945,84 @@ impl GeneralNoiseModel {
         gate_type: GateType,
         qubits: Vec<usize>,
         builder: &mut ByteMessageBuilder,
-    ) {
+        gate_index: usize,
+        replay: &Option<BTreeMap<usize, GeneralSampledOutcome>>,
+    ) -> Result<(), String> {
         let probability = match gate_type {
             GateType::MeasCrosstalkGlobalPayload => self.p_meas_crosstalk_global,
             GateType::MeasCrosstalkLocalPayload => self.p_meas_crosstalk_local,
             _ => unreachable!(),
         };
-
         let mut affected_qubits = Vec::new();
+        for qubit in qubits {
+            if !self.prepared_qubits.contains(&qubit) {
+                continue;
+            }
 
-        for q in qubits {
-            // TODO: We should include a seepage component to crosstalk in the future.
-            if self.prepared_qubits.contains(&q)
-                && !self.is_leaked(q) // If q is already leaked, we currently skip
-                && self.rng.occurs(probability)
-            {
-                affected_qubits.push(q);
-                trace!("Qubit {q} affected by crosstalk error");
+            // Track the fault site and extract the forced outcome if available.
+            let site_uid = self.next_fault_site_uid;
+            let forced = match replay {
+                None => None,
+                Some(replay) => Some(match replay.get(&site_uid) {
+                    Some(GeneralSampledOutcome::Crosstalk(outcome)) => *outcome,
+                    Some(_) => return Err(format!("Wrong replay outcome kind at crosstalk site {site_uid}")),
+                    None => CrosstalkFaultOutcome::NoFault,
+                }),
+            };
+            let leaked = self.is_leaked(qubit);
+
+            // Check that the selected outcome is valid given the probabilities
+            let selected = if let Some(forced) = forced {
+                if leaked {
+                    assert_eq!(forced, CrosstalkFaultOutcome::NoFault,
+                        "Cannot force crosstalk on an already leaked qubit");
+                } else if forced == CrosstalkFaultOutcome::NoFault {
+                    assert!(probability < 1.0, "NoFault has zero crosstalk probability");
+                } else {
+                    // The bit-dependent transition is checked when the result arrives.
+                    assert!(probability > 0.0, "Cannot force crosstalk with zero probability");
+                }
+                forced != CrosstalkFaultOutcome::NoFault
+            } else {
+                !leaked && self.rng.occurs(probability)
+            };
+            self.next_fault_site_uid += 1;
+
+            // Add the fault site to the catalog
+            // Note that the fault history is recorded when the actual faults are applied, not when the site is cataloged.
+            if self.catalog_faults_enabled {
+                let mut possible_outcomes = Vec::new();
+                for index in 0..CrosstalkFaultOutcome::COUNT {
+                    let possible = CrosstalkFaultOutcome::from_index(index).expect("Valid crosstalk index");
+                    possible_outcomes.push(GeneralFaultOutcome {
+                        label: possible.label(),
+                        log_probability_if_leaked: if index == 0 { 0.0 } else { f64::NEG_INFINITY },
+                        log_probability_if_not_leaked: possible.probability(self, probability, 0).ln(),
+                        log_probability_if_not_leaked_measured_one: Some(possible.probability(self, probability, 1).ln()),
+                        log_probability_if_one_leaked: None,
+                    });
+                }
+                let catalog = self.catalog.get_or_insert_with(GeneralFaultCatalog::default);
+                Arc::make_mut(&mut catalog.sites).push(GeneralFaultSite {
+                    uid: site_uid,
+                    gate_index,
+                    kind: GeneralFaultSiteKind::Crosstalk,
+                    gate_type,
+                    qubits: vec![qubit],
+                    outcomes: possible_outcomes.into(),
+                });
+            }
+
+            // Actually apply the crosstalk fault if selected
+            if selected {
+                let measurement_index = self.measured_qubits.len();
+                self.crosstalk_fault_sites.insert(measurement_index, (site_uid, forced));
+                self.measured_qubits.push((qubit, gate_type));
+                affected_qubits.push(qubit);
             }
         }
-
         builder.mz(&affected_qubits);
-        // We need to mark these measurements as being introduced by crosstalk rather
-        // than the user's program so that we can discard the results in
-        // apply_noise_on_continue_processing.
-        self.measured_qubits
-            .extend(affected_qubits.iter().map(|&q| (q, gate_type)));
-        // NOTE: Crosstalk transitions are carried out by apply_noise_on_continue_processing
+        Ok(())
     }
 
     /// Apply single-qubit gate noise faults
@@ -2361,6 +2527,8 @@ impl GeneralNoiseModel {
 
         // Clear measured qubits
         self.measured_qubits.clear();
+        self.measurement_fault_sites.clear();
+        self.crosstalk_fault_sites.clear();
 
         // reset fault trackers
         self.next_fault_site_uid = 0;
@@ -2494,6 +2662,7 @@ pub enum GeneralFaultSiteKind {
     Prep,
     PrepCrosstalk,
     Meas,
+    Crosstalk,
     SingleQubit,
     TwoQubit,
 
@@ -2506,7 +2675,11 @@ pub struct GeneralFaultOutcome {
     pub label: &'static str,
     /// Outcome log probabilities at this site, depends on whether the qubit is leaked
     pub log_probability_if_leaked: f64,
+    /// For measurement sites, this is conditional on a zero pre-noise bit.
+    /// A one pre-noise bit uses `log_probability_if_not_leaked_measured_one` instead.
     pub log_probability_if_not_leaked: f64,
+    /// Measurement and crosstalk sites: log probability for a non-leaked qubit measured as one.
+    pub log_probability_if_not_leaked_measured_one: Option<f64>,
     /// Two-qubit sites only: [only first leaked, only second leaked].
     /// For these sites, `log_probability_if_leaked` means both qubits leaked.
     pub log_probability_if_one_leaked: Option<[f64; 2]>,
@@ -2992,6 +3165,118 @@ impl PrepCrosstalkFaultOutcome {
     }
 }
 
+/// A joint crosstalk outcome includes selection, measurement, and the resolved transition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrosstalkFaultOutcome {
+    NoFault,
+    /// The injected measurement happened but no subsequent gate is applied.
+    Stay,
+    Flip,
+    Leak(LeakageFaultOutcome),
+}
+
+impl CrosstalkFaultOutcome {
+    const COUNT: usize = 8;
+
+    fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::NoFault),
+            1 => Some(Self::Stay),
+            2 => Some(Self::Flip),
+            3 => Some(Self::Leak(LeakageFaultOutcome::Leak)),
+            4 => Some(Self::Leak(LeakageFaultOutcome::X)),
+            5 => Some(Self::Leak(LeakageFaultOutcome::Y)),
+            6 => Some(Self::Leak(LeakageFaultOutcome::Z)),
+            7 => Some(Self::Leak(LeakageFaultOutcome::NoFault)),
+            _ => None,
+        }
+    }
+
+    pub fn outcome_index(&self) -> u8 {
+        match self {
+            Self::NoFault => 0,
+            Self::Stay => 1,
+            Self::Flip => 2,
+            Self::Leak(LeakageFaultOutcome::Leak) => 3,
+            Self::Leak(LeakageFaultOutcome::X) => 4,
+            Self::Leak(LeakageFaultOutcome::Y) => 5,
+            Self::Leak(LeakageFaultOutcome::Z) => 6,
+            Self::Leak(LeakageFaultOutcome::NoFault) => 7,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::NoFault => "NoFault",
+            Self::Stay => "Stay",
+            Self::Flip => "Flip",
+            Self::Leak(LeakageFaultOutcome::Leak) => "Leak",
+            Self::Leak(LeakageFaultOutcome::X) => "LeakX",
+            Self::Leak(LeakageFaultOutcome::Y) => "LeakY",
+            Self::Leak(LeakageFaultOutcome::Z) => "LeakZ",
+            Self::Leak(LeakageFaultOutcome::NoFault) => "LeakI",
+        }
+    }
+
+    /// Conditional on the measured bit; `selection` is the chance of disturbing the qubit.
+    fn probability(&self, model: &GeneralNoiseModel, selection: f64, bit: u32) -> f64 {
+        let key = match self {
+            Self::NoFault => return 1.0 - selection,
+            Self::Stay => if bit == 0 { "0->0" } else { "1->1" },
+            Self::Flip => if bit == 0 { "0->1" } else { "1->0" },
+            Self::Leak(_) => if bit == 0 { "0->L" } else { "1->L" },
+        };
+        let mut probability = selection * model.p_meas_crosstalk_model
+            .get_weighted_map(bit).get(key).copied().unwrap_or(0.0);
+        if let Self::Leak(leakage) = self {
+            probability *= if *leakage == LeakageFaultOutcome::Leak {
+                model.leakage_scale
+            } else {
+                (1.0 - model.leakage_scale) / 4.0
+            };
+        }
+        probability
+    }
+}
+
+/// Classical readout noise, applied after leakage handling of the measured bit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MeasurementFaultOutcome {
+    NoFault,
+    Flip,
+}
+
+impl MeasurementFaultOutcome {
+    fn from_index(index: usize) -> Option<Self> {
+        match index {
+            0 => Some(Self::NoFault),
+            1 => Some(Self::Flip),
+            _ => None,
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::NoFault => "NoFault",
+            Self::Flip => "Flip",
+        }
+    }
+
+    pub fn outcome_index(&self) -> u8 {
+        match self {
+            Self::NoFault => 0,
+            Self::Flip => 1,
+        }
+    }
+
+    fn probability(&self, flip_probability: f64) -> f64 {
+        match self {
+            Self::NoFault => 1.0 - flip_probability,
+            Self::Flip => flip_probability,
+        }
+    }
+}
+
 /// Leakage outcomes
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeakageFaultOutcome {
@@ -3020,6 +3305,8 @@ pub struct GeneralFaultSite {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeneralSampledOutcome {
     Prep(PrepFaultOutcome),
+    Meas(MeasurementFaultOutcome),
+    Crosstalk(CrosstalkFaultOutcome),
     PrepCrosstalk(PrepCrosstalkFaultOutcome),
     IdleLinear(IdleFaultOutcome),
     IdleSin(IdleFaultOutcome),
@@ -3041,6 +3328,8 @@ impl GeneralSampledFault {
     pub fn weight(&self) -> usize {
         match self.outcome {
             GeneralSampledOutcome::Prep(PrepFaultOutcome::NoFault)
+            | GeneralSampledOutcome::Meas(MeasurementFaultOutcome::NoFault)
+            | GeneralSampledOutcome::Crosstalk(CrosstalkFaultOutcome::NoFault)
             | GeneralSampledOutcome::PrepCrosstalk(PrepCrosstalkFaultOutcome::NoFault)
             | GeneralSampledOutcome::SingleQubit(SingleQubitFaultOutcome::NoFault)
             | GeneralSampledOutcome::TwoQubit(TwoQubitFaultOutcome::NoFault) => 0,
@@ -3086,6 +3375,12 @@ impl GeneralFaultCatalog {
             history.push(GeneralSampledFault {
                 site_uid: site.uid,
                 outcome: match site.kind {
+                    GeneralFaultSiteKind::Crosstalk => GeneralSampledOutcome::Crosstalk(
+                        CrosstalkFaultOutcome::from_index(digit).expect("Invalid crosstalk outcome index"),
+                    ),
+                    GeneralFaultSiteKind::Meas => GeneralSampledOutcome::Meas(
+                        MeasurementFaultOutcome::from_index(digit).expect("Invalid measurement outcome index"),
+                    ),
                     GeneralFaultSiteKind::Prep => GeneralSampledOutcome::Prep(
                         PrepFaultOutcome::from_index(digit).expect("Invalid preparation outcome index"),
                     ),
@@ -3104,7 +3399,6 @@ impl GeneralFaultCatalog {
                     GeneralFaultSiteKind::TwoQubit => GeneralSampledOutcome::TwoQubit(
                         TwoQubitFaultOutcome::from_index(digit).expect("Invalid two-qubit outcome index"),
                     ),
-                    _ => panic!("History construction is not supported for this channel"),
                 },
             });
         }

@@ -110,6 +110,8 @@ impl Default for GeneralNoiseModel {
             rng: NoiseRng::default(),
             prepared_qubits: BTreeSet::new(),
             measured_qubits: Vec::new(),
+            measurement_fault_sites: Default::default(),
+            crosstalk_fault_sites: Default::default(),
             p_meas_crosstalk_global: 0.0,
             p_meas_crosstalk_local: 0.0,
             p_meas_crosstalk_model: CrosstalkWeightedSampler::new(&p_meas_crosstalk_model),

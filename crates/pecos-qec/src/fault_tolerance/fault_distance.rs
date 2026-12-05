@@ -142,6 +142,8 @@ const EVEN_KERNEL_MAX_DETECTORS: usize = 4096;
 const SPLIT_ROOTS_PER_THREAD: usize = 16;
 // Tuned by measurement: retain enough consecutive chunks for work stealing.
 const CHUNKS_PER_THREAD: usize = 8;
+// Tuned by measurement: the minimum witness sits at low roots, which must all finish.
+const SPLIT_FRONT_PER_THREAD: usize = 2;
 // Tuned by measurement: >=10x growth per weight lets the next weight repay rayon's 0.1-0.3 ms fixed overhead.
 const PARALLEL_AFTER: Duration = Duration::from_micros(200);
 
@@ -1221,6 +1223,11 @@ struct ConnectedClusterProblem<'a> {
     #[cfg(test)]
     split_roots: Option<bool>,
     #[cfg(test)]
+    split_front: Option<usize>,
+    // Ordered dispatch: first root, cancellation key, chunk length, split flag.
+    #[cfg(test)]
+    parallel_units: Mutex<Vec<(usize, usize, usize, bool)>>,
+    #[cfg(test)]
     suppress_witness_publication: bool,
     #[cfg(test)]
     neutral_pruning: bool,
@@ -1288,6 +1295,10 @@ impl<'a> ConnectedClusterProblem<'a> {
             #[cfg(test)]
             split_roots: None,
             #[cfg(test)]
+            split_front: None,
+            #[cfg(test)]
+            parallel_units: Mutex::new(Vec::new()),
+            #[cfg(test)]
             suppress_witness_publication: false,
             #[cfg(test)]
             neutral_pruning: true,
@@ -1349,9 +1360,17 @@ impl<'a> ConnectedClusterProblem<'a> {
         } else {
             (false, roots.len().max(1))
         };
+        let front = if parallel && !split {
+            let front = SPLIT_FRONT_PER_THREAD.saturating_mul(rayon::current_num_threads());
+            #[cfg(test)]
+            let front = self.split_front.unwrap_or(front);
+            front.min(roots.len())
+        } else {
+            0
+        };
         // Child indices are below the mechanism count. Saturation preserves order even if the
         // conceptual key space overflows usize; equal keys merely forgo some cancellation.
-        let stride = if split && stop_at_first {
+        let stride = if (split || front > 0) && stop_at_first {
             self.mechanisms.len().max(1)
         } else {
             1
@@ -1373,9 +1392,25 @@ impl<'a> ConnectedClusterProblem<'a> {
             nodes: AtomicUsize::new(0),
         };
         let best = if parallel {
-            roots
-                .par_chunks(chunk_size)
-                .find_map_first(|chunk| pool.root_chunk(chunk, split))
+            let units: Vec<_> = roots[..front]
+                .chunks(1)
+                .map(|chunk| (chunk, true))
+                .chain(
+                    roots[front..]
+                        .chunks(chunk_size)
+                        .map(|chunk| (chunk, split)),
+                )
+                .collect();
+            #[cfg(test)]
+            {
+                *self.parallel_units.lock().expect("parallel units lock") = units
+                    .iter()
+                    .map(|(chunk, split)| (chunk[0].0, chunk[0].1, chunk.len(), *split))
+                    .collect();
+            }
+            units
+                .into_par_iter()
+                .find_map_first(|(chunk, split)| pool.root_chunk(chunk, split))
         } else {
             // Even a single parallel chunk would inject work from a non-worker caller.
             // Run the entire root list here, retaining one state throughout the chunk.
@@ -1786,6 +1821,14 @@ pub fn connected_cluster_fault_distance(
 mod tests {
     use super::*;
     use crate::DemOutput;
+
+    const PARALLEL_MODES: [(&str, bool, Option<usize>); 4] = [
+        ("whole-root", false, Some(0)),
+        // Split mode ignores the front override; the override is set to exercise that.
+        ("all-split", true, Some(1)),
+        ("front-1", false, Some(1)),
+        ("front-3", false, Some(3)),
+    ];
 
     // Capture exact traversal identities, including searches above the minimum distance.
     #[test]
@@ -2383,9 +2426,11 @@ mod tests {
                     off.neutral_pruning = false;
                     for target in [LogicalTarget::AnyBelow(3), LogicalTarget::Observable(1)] {
                         let bound = off.distance(7, target).map_or(7, |result| result.distance);
-                        for split in [false, true] {
+                        for (mode, split, front) in PARALLEL_MODES {
                             on.split_roots = Some(split);
+                            on.split_front = front;
                             off.split_roots = Some(split);
+                            off.split_front = front;
                             for weight in 1..=bound.min(mechanisms.len()) {
                                 for seeds in [None, Some(all.as_slice())] {
                                     for first in [false, true] {
@@ -2396,7 +2441,8 @@ mod tests {
                                                 ),
                                                 off.search_weight(
                                                     weight, target, seeds, first, parallel
-                                                )
+                                                ),
+                                                "mode {mode}, threads {threads}"
                                             );
                                         }
                                     }
@@ -2741,8 +2787,9 @@ mod tests {
                     let all: Vec<_> = (0..mechanisms.len()).collect();
                     let subset: Vec<_> = all.iter().copied().filter(|_| rng.random_bool(0.5)).collect();
                     let mut problem = ConnectedClusterProblem::new(&mechanisms);
-                    for split in [false, true] {
+                    for (mode, split, front) in PARALLEL_MODES {
                         problem.split_roots = Some(split);
+                        problem.split_front = front;
                         for target in [LogicalTarget::AnyBelow(3), LogicalTarget::Observable(1)] {
                             for weight in 1..=7.min(mechanisms.len()) {
                                 for seeds in [None, Some(&[][..]), Some(all.as_slice()), Some(subset.as_slice())] {
@@ -2753,10 +2800,10 @@ mod tests {
                                         for parallel in [false, true] {
                                             let actual = problem.search_weight(weight, target, seeds, stop_at_first, parallel);
                                             assert_eq!(actual, expected,
-                                                "case {case}, weight {weight}, seeds {seeds:?}, first {stop_at_first}, split {split}, threads {threads}, parallel {parallel}");
+                                                "case {case}, weight {weight}, seeds {seeds:?}, first {stop_at_first}, mode {mode}, threads {threads}, parallel {parallel}");
                                             if expected.is_none() {
                                                 assert_eq!(problem.parallel_nodes.load(Ordering::Relaxed), sequential.stats.nodes,
-                                                    "node count: case {case}, weight {weight}, seeds {seeds:?}, first {stop_at_first}, split {split}, threads {threads}, parallel {parallel}");
+                                                    "node count: case {case}, weight {weight}, seeds {seeds:?}, first {stop_at_first}, mode {mode}, threads {threads}, parallel {parallel}");
                                             }
                                         }
                                     }
@@ -2767,6 +2814,69 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn parallel_default_dispatch_splits_front_roots() {
+        let workers = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .expect("test thread pool");
+        workers.install(|| {
+            let mechanisms = sparse_grid_mechanisms(4, 5);
+            let problem = ConnectedClusterProblem::new(&mechanisms);
+            let active: Vec<_> = problem
+                .active
+                .iter()
+                .enumerate()
+                .filter_map(|(root, &active)| active.then_some(root))
+                .collect();
+            // Dropping two early roots makes ranks differ from root indices, and the root count
+            // differ from the mechanism count, so a key or stride built from either fails.
+            let subset: Vec<_> = active
+                .iter()
+                .copied()
+                .filter(|&root| root != 1 && root != 3)
+                .collect();
+            let target = LogicalTarget::AnyBelow(1);
+            for seeds in [None, Some(subset.as_slice())] {
+                let roots = seeds.unwrap_or(&active);
+                assert!(roots.len() > SPLIT_ROOTS_PER_THREAD * 2);
+                let front = SPLIT_FRONT_PER_THREAD * 2;
+                assert!(front > 0 && front < roots.len());
+                let chunk_size = (roots.len() / (CHUNKS_PER_THREAD * 2)).max(1);
+                for stop_at_first in [false, true] {
+                    for weight in [5, 6] {
+                        let mut sequential = ConnectedClusterSearch::new(&problem, weight, target);
+                        sequential.stop_at_first = stop_at_first;
+                        let expected = sequential.run(seeds);
+                        assert_eq!(
+                            problem.search_weight(weight, target, seeds, stop_at_first, true),
+                            expected
+                        );
+                        let stride = if stop_at_first { mechanisms.len() } else { 1 };
+                        let expected_units: Vec<_> = (0..front)
+                            .map(|rank| (roots[rank], rank * stride, 1, true))
+                            .chain((front..roots.len()).step_by(chunk_size).map(|rank| {
+                                (
+                                    roots[rank],
+                                    rank * stride,
+                                    chunk_size.min(roots.len() - rank),
+                                    false,
+                                )
+                            }))
+                            .collect();
+                        assert_eq!(*problem.parallel_units.lock().unwrap(), expected_units);
+                        if expected.is_none() {
+                            assert_eq!(
+                                problem.parallel_nodes.load(Ordering::Relaxed),
+                                sequential.stats.nodes
+                            );
+                        }
+                    }
+                }
+            }
+        });
     }
 
     fn check_parallel_witness_order(
@@ -2785,8 +2895,9 @@ mod tests {
             pool.install(|| {
                 let mut problem = ConnectedClusterProblem::new(mechanisms);
                 let target = LogicalTarget::AnyBelow(1);
-                for split in [false, true] {
+                for (mode, split, front) in PARALLEL_MODES {
                     problem.split_roots = Some(split);
+                    problem.split_front = front;
                     for seeds in [None, Some(&[0][..])] {
                         for stop_at_first in [false, true] {
                             let mut sequential =
@@ -2801,13 +2912,13 @@ mod tests {
                                 // Keep both competing witnesses visible to a minimum reducer,
                                 // even when child units execute on the same worker.
                                 problem.suppress_witness_publication =
-                                    parallel && !within_unit && split && stop_at_first;
+                                    parallel && !within_unit && (split || front.is_some_and(|n| n > 0)) && stop_at_first;
                                 let actual =
                                     problem.search_weight(weight, target, seeds, stop_at_first, parallel);
                                 problem.suppress_witness_publication = false;
                                 assert_eq!(
                                     actual, expected,
-                                    "first {stop_at_first}, split {split}, threads {threads}, parallel {parallel}"
+                                    "first {stop_at_first}, mode {mode}, threads {threads}, parallel {parallel}"
                                 );
                             }
                         }

@@ -19,25 +19,26 @@ from qec.helix.test_cnot import PAIRS
 from qec.helix.test_memory_distance import PINNED_WITNESS_SET_SIZE, UNIFORM_NOISE
 
 
-def _cluster(pair: str, max_weight: int) -> None:
+def _cluster(pair: str, max_weight: int, distance: int | None) -> None:
+    """PECOS connected-cluster search: `distance` per observable, or None for none through `max_weight`."""
     dem = DetectorErrorModel.from_circuit(cnot_circuit(*pair), **UNIFORM_NOISE)
     start = perf_counter()
     distances = dem.per_observable_fault_distances(max_weight)
     values = [None if result is None else result.distance for result in distances]
     print(f"CNOT {pair}: cluster max_weight={max_weight}: {values}, {perf_counter() - start:.3f}s", flush=True)
-    assert values == [None] * 4, str(distances)
+    assert values == [distance] * 4, str(distances)
 
 
 @pytest.mark.parametrize("pair", PAIRS)
 def test_cluster_weight_three(pair: str) -> None:
     """Exhaust weight three in the default lane; the slow lane pins d = 6."""
-    _cluster(pair, 3)
+    _cluster(pair, 3, None)
 
 
 @pytest.mark.slow
 @pytest.mark.parametrize("pair", PAIRS)
 def test_stim_weight_six(pair: str) -> None:
-    """A weight-six witness supplies the upper bound in d = 6."""
+    """Stim's weight-six witness cross-checks the d = 6 that PECOS proves."""
     circuit = stim.Circuit(tick_circuit_to_stim(cnot_circuit(*pair), **UNIFORM_NOISE))
     start = perf_counter()
     witness = circuit.search_for_undetectable_logical_errors(
@@ -52,6 +53,6 @@ def test_stim_weight_six(pair: str) -> None:
 
 @pytest.mark.slow
 @pytest.mark.parametrize("pair", PAIRS)
-def test_cluster_weight_five(pair: str) -> None:
-    """Exhaust weight five for all four observables, supplying 6 <= d in d = 6."""
-    _cluster(pair, 5)
+def test_cluster_exact_six(pair: str) -> None:
+    """PECOS proves d = 6 for all four observables."""
+    _cluster(pair, 6, 6)

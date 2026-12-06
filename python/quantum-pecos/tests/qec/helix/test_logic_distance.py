@@ -39,13 +39,14 @@ def _witness(circuit, expected, label, max_set_size=6):
     assert len(witness) == expected, str(witness)
 
 
-def _cluster(circuit, max_weight, label):
+def _cluster(circuit, distance, label):
+    """PECOS connected-cluster search proves `distance` exactly for both observables."""
     dem = DetectorErrorModel.from_circuit(circuit, **UNIFORM_NOISE)
     start = perf_counter()
-    distances = dem.per_observable_fault_distances(max_weight)
+    distances = dem.per_observable_fault_distances(distance)
     values = [None if result is None else result.distance for result in distances]
-    print(f"{label}: cluster max_weight={max_weight}: {values}, {perf_counter() - start:.3f}s", flush=True)
-    assert values == [None, None], str(distances)
+    print(f"{label}: cluster max_weight={distance}: {values}, {perf_counter() - start:.3f}s", flush=True)
+    assert values == [distance, distance], str(distances)
 
 
 def test_logic_gate_fault_upper_bound():
@@ -90,17 +91,17 @@ def test_logic_gate_fault_upper_bound():
 def test_logic_full_noise_z_exact_six():
     """For prepare, round, S0S1, round, S0S1, round, Z readout: exactly six.
 
-    Weight five is exhausted and stim supplies a weight-six witness, so both a drop to five
-    and a rise fail this test.
+    PECOS proves the distance and stim's weight-six witness cross-checks it, so both a drop
+    to five and a rise fail this test.
     """
     circuit = logic_circuit("Z", ("S0S1", "S0S1"))
+    _cluster(circuit, 6, "full-noise Z")
     _witness(
         stim.Circuit(tick_circuit_to_stim(circuit, **UNIFORM_NOISE)),
         6,
         "full-noise Z",
         PINNED_WITNESS_SET_SIZE,
     )
-    _cluster(circuit, 5, "full-noise Z")
 
 
 def test_logic_full_noise_x_floor():
@@ -115,8 +116,8 @@ def test_logic_full_noise_x_floor():
     this test.
     """
     circuit = logic_circuit("X", ("S0S1", "S0S1"))
+    _cluster(circuit, 4, "full-noise X")
     _witness(stim.Circuit(tick_circuit_to_stim(circuit, **UNIFORM_NOISE)), 4, "full-noise X")
-    _cluster(circuit, 3, "full-noise X")
 
 
 @pytest.mark.slow
@@ -143,10 +144,10 @@ def test_logic_full_noise_x_padded_exact_five():
         [records[(f"data:{q}", 0)] for q, axis in enumerate(row) if axis != "I"] for row in c4_helix_code().logical_x
     ]
     set_discovered_metadata(circuit, discover_detectors(circuit, observables, logic_conjugates("X", tokens)))
+    _cluster(circuit, 5, "padded full-noise X")
     _witness(
         stim.Circuit(tick_circuit_to_stim(circuit, **UNIFORM_NOISE)),
         5,
         "padded full-noise X",
         PINNED_WITNESS_SET_SIZE,
     )
-    _cluster(circuit, 4, "padded full-noise X")

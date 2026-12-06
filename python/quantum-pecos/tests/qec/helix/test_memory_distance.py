@@ -12,6 +12,11 @@ from pecos.qec.helix import memory_circuit
 from pecos.qec.surface.circuit_builder import tick_circuit_to_stim
 
 UNIFORM_NOISE = {"p1": 0.001, "p2": 0.001, "p_meas": 0.001, "p_prep": 0.001}
+# Stim set-size cap for witnesses whose lower bound an exhaustive cluster search pins: the
+# witness only has to reach that bound, so a smaller cap cannot hide a regression. Size 4
+# reaches it on every pinned circuit here under 1 GB; size 6 peaked at 11 GB per search and
+# ran the hosted runner out of memory (#1773).
+PINNED_WITNESS_SET_SIZE = 4
 
 
 def _cluster(basis: str, rounds: int, max_weight: int) -> None:
@@ -25,11 +30,11 @@ def _cluster(basis: str, rounds: int, max_weight: int) -> None:
     assert values == [None, None]
 
 
-def _stim_witness(basis: str, rounds: int) -> None:
+def _stim_witness(basis: str, rounds: int, max_set_size: int = 6) -> None:
     circuit = stim.Circuit(tick_circuit_to_stim(memory_circuit(basis, rounds), **UNIFORM_NOISE))
     start = perf_counter()
     witness = circuit.search_for_undetectable_logical_errors(
-        dont_explore_detection_event_sets_with_size_above=6,
+        dont_explore_detection_event_sets_with_size_above=max_set_size,
         dont_explore_edges_with_degree_above=6,
         dont_explore_edges_increasing_symptom_degree=False,
         canonicalize_circuit_errors=True,
@@ -54,4 +59,4 @@ def test_uniform_noise_stim_upper_bound(basis: str) -> None:
 @pytest.mark.parametrize("basis", ["X", "Z"])
 def test_uniform_noise_two_round_distance_six(basis: str) -> None:
     _cluster(basis, 2, 5)
-    _stim_witness(basis, 2)
+    _stim_witness(basis, 2, PINNED_WITNESS_SET_SIZE)

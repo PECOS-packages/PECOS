@@ -450,8 +450,10 @@ struct ConnectedClusterSearch<'a> {
     cluster: Vec<usize>,
     relations: Option<&'a NeutralRelations>,
     selected: Vec<bool>,
-    // Sorted sparse parity lists: length/emptiness are O(1), and iteration visits only set ids.
+    // Sparse parities: indexed detectors toggle in O(1); short output lists stay sorted.
     unsatisfied: Vec<usize>,
+    // Each detector's index in `unsatisfied`, or usize::MAX when it is satisfied.
+    unsatisfied_position: Vec<usize>,
     outputs: Vec<usize>,
     available: Vec<bool>,
     available_counts: Vec<usize>,
@@ -501,6 +503,7 @@ impl<'a> ConnectedClusterSearch<'a> {
             relations,
             selected: vec![false; mechanism_count],
             unsatisfied: Vec::with_capacity(max_unsatisfied),
+            unsatisfied_position: vec![usize::MAX; detector_count],
             outputs: Vec::with_capacity(problem.output_ids.len()),
             available: problem.active.clone(),
             available_counts: problem
@@ -577,16 +580,45 @@ impl<'a> ConnectedClusterSearch<'a> {
     fn toggle(&mut self, mechanism: usize) {
         self.selected[mechanism] = !self.selected[mechanism];
         for &detector in &self.problem.detectors[mechanism] {
-            Self::toggle_sorted(&mut self.unsatisfied, detector);
+            Self::toggle_indexed(
+                &mut self.unsatisfied,
+                &mut self.unsatisfied_position,
+                detector,
+            );
         }
         for &output in &self.problem.outputs[mechanism] {
             Self::toggle_sorted(&mut self.outputs, output);
         }
     }
 
-    // Binary search and shifts touch only the current parity list, never the full id space.
-    // Keeping it sorted also means toggling a mechanism again restores the exact previous
-    // list (including its order), so backtracking needs no permutation or position-map undo.
+    fn toggle_indexed(list: &mut Vec<usize>, positions: &mut [usize], id: usize) {
+        let position = positions[id];
+        if position == usize::MAX {
+            positions[id] = list.len();
+            list.push(id);
+        } else {
+            list.swap_remove(position);
+            if position < list.len() {
+                positions[list[position]] = position;
+            }
+            positions[id] = usize::MAX;
+        }
+    }
+
+    #[cfg(any(test, kani))]
+    fn set_unsatisfied(&mut self, detectors: &[usize]) {
+        self.unsatisfied.clear();
+        self.unsatisfied_position.fill(usize::MAX);
+        for &detector in detectors {
+            Self::toggle_indexed(
+                &mut self.unsatisfied,
+                &mut self.unsatisfied_position,
+                detector,
+            );
+        }
+    }
+
+    // Sorting the short output parity list preserves its exact order through backtracking.
     fn toggle_sorted(parity: &mut Vec<usize>, id: usize) {
         match parity.binary_search(&id) {
             Ok(position) => {
@@ -616,7 +648,9 @@ impl<'a> ConnectedClusterSearch<'a> {
                 }
                 return None;
             }
-            if best.is_none_or(|previous| degree < self.available_counts[previous]) {
+            if best.is_none_or(|previous| {
+                (degree, detector) < (self.available_counts[previous], previous)
+            }) {
                 best = Some(detector);
             }
             self.ordered_detectors.push(detector);
@@ -736,7 +770,7 @@ impl<'a> ConnectedClusterSearch<'a> {
                     break;
                 }
                 let repair = self.problem.detectors[v].iter().copied().find(|&e| {
-                    self.unsatisfied.binary_search(&e).is_err()
+                    self.unsatisfied_position[e] == usize::MAX
                         && self.problem.incidence[e]
                             .iter()
                             .all(|&u| u == v || !self.available[u] || self.loads[u] < 2)
@@ -1934,9 +1968,43 @@ mod tests {
         assert_eq!(hash, 0xffcd_a57e_a461_d646);
     }
 
+    #[test]
+    fn branch_trace_identity_baseline() {
+        // Values captured on dev 32b71b302 (sorted unsatisfied list): FNV-1a over every
+        // (cluster, branch detector) pair of every seeded search in traversal order, then its
+        // witness. A per-node change that keeps the traversal identical must keep both.
+        let mut count = 0_usize;
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        let mut feed = |line: String| {
+            for byte in line.bytes() {
+                hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        for dem in &seeded_search_dems() {
+            let mechanisms = mechanisms_from_dem(dem);
+            let problem = ConnectedClusterProblem::new(&mechanisms);
+            for target in [LogicalTarget::AnyBelow(3), LogicalTarget::Observable(1)] {
+                for weight in 1..=7.min(mechanisms.len()) {
+                    let mut search = ConnectedClusterSearch::new(&problem, weight, target);
+                    search.branches = Some(Vec::new());
+                    let witness = search.run(None);
+                    for (cluster, detector) in search.branches.take().unwrap() {
+                        count += 1;
+                        feed(format!("{cluster:?} {detector}\n"));
+                    }
+                    feed(format!("{witness:?}\n"));
+                }
+            }
+        }
+        assert_eq!(count, 50_259);
+        assert_eq!(hash, 0x5319_59bd_0a95_5f71);
+    }
+
     fn assert_neutral_clean(search: &ConnectedClusterSearch<'_>) {
         assert_eq!(search.cluster, [] as [usize; 0]);
         assert!(search.selected.iter().all(|&selected| !selected));
+        assert_eq!(search.unsatisfied, [] as [usize; 0]);
+        assert!(search.unsatisfied_position.iter().all(|&p| p == usize::MAX));
     }
 
     fn assert_neutral_witness(
@@ -2593,8 +2661,8 @@ mod tests {
         let mut search = ConnectedClusterSearch::new(&problem, 3, LogicalTarget::AnyBelow(1));
         search.set_available(0, false);
         search.cluster.push(0);
-        // The parity state produced by root 0; toggle_sorted is proved separately under cfg(kani).
-        search.unsatisfied = vec![0, 1, 2];
+        // The parity state produced by root 0; toggle_indexed is proved separately under cfg(kani).
+        search.set_unsatisfied(&[0, 1, 2]);
         search.outputs = vec![0];
         let detector = search
             .branch_detector()
@@ -2680,19 +2748,74 @@ mod tests {
         let mut snapshots = Vec::new();
         let sequence = [0, 1, 2, 1];
         for m in sequence {
-            snapshots.push((search.unsatisfied.clone(), search.outputs.clone()));
+            snapshots.push((sorted_unsatisfied(&search), search.outputs.clone()));
             search.toggle(m);
             effect = effect.xor(&mechanisms[m]);
             // Every detector/output id in these mechanisms is also its dense index.
             let detectors: Vec<_> = effect.detectors.iter().map(|&d| d as usize).collect();
             let outputs: Vec<_> = effect.dem_outputs.iter().map(|&o| o as usize).collect();
-            assert_eq!(search.unsatisfied, detectors);
+            assert_eq!(sorted_unsatisfied(&search), detectors);
             assert_eq!(search.outputs, outputs);
+            assert_unsatisfied_positions(&search);
         }
         for (m, (detectors, outputs)) in sequence.into_iter().zip(snapshots).rev() {
             search.toggle(m);
-            assert_eq!(search.unsatisfied, detectors);
+            assert_eq!(sorted_unsatisfied(&search), detectors);
             assert_eq!(search.outputs, outputs);
+            assert_unsatisfied_positions(&search);
+        }
+    }
+
+    fn sorted_unsatisfied(search: &ConnectedClusterSearch<'_>) -> Vec<usize> {
+        let mut detectors = search.unsatisfied.clone();
+        detectors.sort_unstable();
+        detectors
+    }
+
+    fn assert_unsatisfied_positions(search: &ConnectedClusterSearch<'_>) {
+        assert_eq!(
+            search.unsatisfied_position.len(),
+            search.problem.incidence.len()
+        );
+        for (position, &detector) in search.unsatisfied.iter().enumerate() {
+            assert_eq!(search.unsatisfied_position[detector], position);
+        }
+        for (detector, &position) in search.unsatisfied_position.iter().enumerate() {
+            assert_eq!(
+                position,
+                search
+                    .unsatisfied
+                    .iter()
+                    .position(|&d| d == detector)
+                    .unwrap_or(usize::MAX)
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_parity_random_walk_matches_selected_recount() {
+        use rand::rngs::SmallRng;
+        use rand::{RngExt, SeedableRng};
+
+        let mut rng = SmallRng::seed_from_u64(0xCC00_0A11_5EED_0043);
+        for dem in seeded_search_dems().iter().take(8) {
+            let mechanisms = mechanisms_from_dem(dem);
+            let problem = ConnectedClusterProblem::new(&mechanisms);
+            let mut search = ConnectedClusterSearch::new(&problem, 7, LogicalTarget::AnyBelow(3));
+            for _ in 0..10_000 {
+                search.toggle(rng.random_range(0..mechanisms.len()));
+                let mut parity = vec![false; problem.incidence.len()];
+                for (m, &selected) in search.selected.iter().enumerate() {
+                    if selected {
+                        for &detector in &problem.detectors[m] {
+                            parity[detector] = !parity[detector];
+                        }
+                    }
+                }
+                let expected: Vec<_> = (0..parity.len()).filter(|&d| parity[d]).collect();
+                assert_eq!(sorted_unsatisfied(&search), expected);
+                assert_unsatisfied_positions(&search);
+            }
         }
     }
 
@@ -3210,6 +3333,28 @@ mod tests {
     }
 
     #[test]
+    fn even_repairs_reject_unsatisfied_checks() {
+        // The only available column closes both rows. Treating either unsatisfied row as
+        // a satisfied repair would raise the total to 3 and incorrectly reject budget 1.
+        let mechanisms = [
+            FaultMechanism::from_unsorted([0, 1], []),
+            FaultMechanism::from_unsorted([0, 1], [0]),
+        ];
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        let mut search = ConnectedClusterSearch::new(&problem, 2, LogicalTarget::AnyBelow(1));
+        search.set_available(1, false);
+        search.set_unsatisfied(&[0, 1]);
+        search.ordered_detectors = vec![0, 1];
+        let total = search.weighted_total();
+        assert_eq!(total, 2);
+        assert_eq!(search.loads, [2, 0]);
+        assert_eq!(search.even_repair_total(1, total), 2);
+        assert_eq!(search.loads, [2, 0]);
+        search.clear_loads();
+        assert_eq!(search.loads, [0, 0]);
+    }
+
+    #[test]
     fn even_repairs_keep_success_and_rollback_failed_attempts() {
         // Unsatisfied rows 0,1,2 form a triangle on a,b,c. The weighted pass counts each
         // once: A=3=2b-1 and loads a=b=c=2. Satisfied rows 3={a,d}, 4={b,e}, 5={a,c}
@@ -3224,7 +3369,7 @@ mod tests {
         let problem = ConnectedClusterProblem::new(&mechanisms);
         let mut search = ConnectedClusterSearch::new(&problem, 3, LogicalTarget::AnyBelow(1));
         search.available.fill(true);
-        search.unsatisfied = vec![0, 1, 2];
+        search.set_unsatisfied(&[0, 1, 2]);
         search.ordered_detectors = vec![0, 1, 2];
         search.even_attempts = Some(Vec::new());
         let total = search.weighted_total();
@@ -3269,7 +3414,7 @@ mod tests {
             mechanisms.push(FaultMechanism::from_unsorted([2], []));
             let problem = ConnectedClusterProblem::new(&mechanisms);
             let mut search = ConnectedClusterSearch::new(&problem, 2, LogicalTarget::AnyBelow(1));
-            search.unsatisfied = vec![0, 1, 2];
+            search.set_unsatisfied(&[0, 1, 2]);
             search.ordered_detectors = vec![0, 1, 2];
             search.even_attempts = Some(Vec::new());
             let total = search.weighted_total();
@@ -3573,6 +3718,21 @@ mod tests {
     }
 
     #[test]
+    fn branch_detector_breaks_ties_in_unordered_list() {
+        let mechanisms = [
+            FaultMechanism::from_unsorted([0, 1], []),
+            FaultMechanism::from_unsorted([0, 1], [0]),
+        ];
+        let problem = ConnectedClusterProblem::new(&mechanisms);
+        let mut search = ConnectedClusterSearch::new(&problem, 2, LogicalTarget::AnyBelow(1));
+        search.set_unsatisfied(&[1, 0]);
+        assert_eq!(search.unsatisfied, [1, 0]);
+        assert_eq!(search.available_counts, [2, 2]);
+        assert_eq!(search.branch_detector(), Some(0));
+        assert_unsatisfied_positions(&search);
+    }
+
+    #[test]
     fn connected_cluster_pruning_rules_are_exercised() {
         let mut totals = SearchStats::default();
         // Cases 0, 2, 3, and 6 exercise packing/zero, proposed additions, weighted, and degree
@@ -3591,6 +3751,7 @@ mod tests {
                 totals.proposed += search.stats.proposed;
                 assert_eq!(search.cluster, [] as [usize; 0]);
                 assert_eq!(search.unsatisfied, [] as [usize; 0]);
+                assert!(search.unsatisfied_position.iter().all(|&p| p == usize::MAX));
                 assert_eq!(search.outputs, [] as [usize; 0]);
                 assert_eq!(search.loads_touched, [] as [usize; 0]);
                 assert!(search.loads.iter().all(|&load| load == 0));
@@ -4152,6 +4313,7 @@ mod kani_proofs {
             relations: None,
             selected: vec![false; problem.mechanisms.len()],
             unsatisfied: Vec::with_capacity(problem.incidence.len()),
+            unsatisfied_position: vec![usize::MAX; problem.incidence.len()],
             outputs: Vec::new(),
             available: vec![true; problem.mechanisms.len()],
             available_counts: problem.incidence.iter().map(Vec::len).collect(),
@@ -4175,11 +4337,13 @@ mod kani_proofs {
                 search.set_available(m, false);
             }
         }
+        let mut unsatisfied = Vec::with_capacity(problem.incidence.len());
         for d in 0..problem.incidence.len() {
             if kani::any() {
-                search.unsatisfied.push(d);
+                unsatisfied.push(d);
             }
         }
+        search.set_unsatisfied(&unsatisfied);
         // Model a nonempty prefix as in extend. These two bounds do not read its contents;
         // U and availability above remain independently symbolic.
         search.cluster.push(0);
@@ -4272,6 +4436,49 @@ mod kani_proofs {
             }
         }
         detectors
+    }
+
+    fn check_indexed_toggle(list: &mut Vec<usize>, positions: &mut [usize; 3], id: usize) {
+        ConnectedClusterSearch::toggle_indexed(list, positions, id);
+        assert!(list.len() <= positions.len());
+        // A symbolic query covers every detector id and every occupied list slot.
+        let query = usize::from(kani::any::<u8>() & 3);
+        kani::assume(query < positions.len());
+        if query < list.len() {
+            assert_eq!(positions[list[query]], query);
+        }
+        if positions[query] != usize::MAX {
+            assert_eq!(list[positions[query]], query);
+        }
+    }
+
+    fn check_indexed_sequence(sequence: &[u8]) {
+        // Reserve for every forward/undo call so symbolic execution needs no reallocation.
+        let mut list = Vec::with_capacity(6);
+        let mut positions = [usize::MAX; 3];
+        for &id in sequence {
+            check_indexed_toggle(&mut list, &mut positions, usize::from(id));
+        }
+        for &id in sequence.iter().rev() {
+            check_indexed_toggle(&mut list, &mut positions, usize::from(id));
+        }
+        assert_eq!(list, [] as [usize; 0]);
+        assert!(positions.iter().all(|&p| p == usize::MAX));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn toggle_indexed_preserves_positions_and_undo() {
+        let sequence: [u8; 2] = kani::any();
+        for &id in &sequence {
+            kani::assume(id < 3);
+        }
+        check_indexed_sequence(&sequence);
+        // Also cover removal from a non-tail slot and undoing that permutation, including
+        // swaps into the first and middle slots of a three-element list.
+        check_indexed_sequence(&[0, 1, 0]);
+        check_indexed_sequence(&[0, 1, 2, 0]);
+        check_indexed_sequence(&[0, 1, 2, 1]);
     }
 
     /// Full usize id domain, including ids absent from the original list and usize::MAX.

@@ -10,8 +10,8 @@ is deterministic. Discovery conjugates are pulled back through the inverse
 logical action to the boundary just after preparation, using dense products.
 For two S0S1 gates, full-noise X distance is the owner-accepted floor of four
 (2026-10-29): round faults feeding a gate spread through its CZs. Gate faults
-alone give a weight-six upper bound (a stim witness); full-noise Z bounds
-are 5 <= d <= 6.
+alone give a weight-six upper bound (a stim witness); full-noise Z distance
+is exactly six.
 """
 
 from __future__ import annotations

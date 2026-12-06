@@ -24,13 +24,13 @@ from pecos.qec.helix import (
 from pecos.qec.helix.gadgets import memory_gadgets
 from pecos.qec.surface.circuit_builder import tick_circuit_to_stim
 
-from qec.helix.test_memory_distance import UNIFORM_NOISE
+from qec.helix.test_memory_distance import PINNED_WITNESS_SET_SIZE, UNIFORM_NOISE
 
 
-def _witness(circuit, expected, label):
+def _witness(circuit, expected, label, max_set_size=6):
     start = perf_counter()
     witness = circuit.search_for_undetectable_logical_errors(
-        dont_explore_detection_event_sets_with_size_above=6,
+        dont_explore_detection_event_sets_with_size_above=max_set_size,
         dont_explore_edges_with_degree_above=6,
         dont_explore_edges_increasing_symptom_degree=False,
         canonicalize_circuit_errors=True,
@@ -39,13 +39,14 @@ def _witness(circuit, expected, label):
     assert len(witness) == expected, str(witness)
 
 
-def _cluster(circuit, max_weight, label):
+def _cluster(circuit, distance, label):
+    """PECOS connected-cluster search proves `distance` exactly for both observables."""
     dem = DetectorErrorModel.from_circuit(circuit, **UNIFORM_NOISE)
     start = perf_counter()
-    distances = dem.per_observable_fault_distances(max_weight)
+    distances = dem.per_observable_fault_distances(distance)
     values = [None if result is None else result.distance for result in distances]
-    print(f"{label}: cluster max_weight={max_weight}: {values}, {perf_counter() - start:.3f}s", flush=True)
-    assert values == [None, None], str(distances)
+    print(f"{label}: cluster max_weight={distance}: {values}, {perf_counter() - start:.3f}s", flush=True)
+    assert values == [distance, distance], str(distances)
 
 
 def test_logic_gate_fault_upper_bound():
@@ -87,14 +88,20 @@ def test_logic_gate_fault_upper_bound():
 
 
 @pytest.mark.slow
-def test_logic_full_noise_z_bounds():
-    """For prepare, round, S0S1, round, S0S1, round, Z readout: 5 <= d <= 6.
+def test_logic_full_noise_z_exact_six():
+    """For prepare, round, S0S1, round, S0S1, round, Z readout: exactly six.
 
-    Weight four is exhausted; the expensive weight-five cluster search is not attempted.
+    PECOS proves the distance and stim's weight-six witness cross-checks it, so both a drop
+    to five and a rise fail this test.
     """
     circuit = logic_circuit("Z", ("S0S1", "S0S1"))
-    _witness(stim.Circuit(tick_circuit_to_stim(circuit, **UNIFORM_NOISE)), 6, "full-noise Z")
-    _cluster(circuit, 4, "full-noise Z")
+    _cluster(circuit, 6, "full-noise Z")
+    _witness(
+        stim.Circuit(tick_circuit_to_stim(circuit, **UNIFORM_NOISE)),
+        6,
+        "full-noise Z",
+        PINNED_WITNESS_SET_SIZE,
+    )
 
 
 def test_logic_full_noise_x_floor():
@@ -109,8 +116,8 @@ def test_logic_full_noise_x_floor():
     this test.
     """
     circuit = logic_circuit("X", ("S0S1", "S0S1"))
+    _cluster(circuit, 4, "full-noise X")
     _witness(stim.Circuit(tick_circuit_to_stim(circuit, **UNIFORM_NOISE)), 4, "full-noise X")
-    _cluster(circuit, 3, "full-noise X")
 
 
 @pytest.mark.slow
@@ -137,5 +144,10 @@ def test_logic_full_noise_x_padded_exact_five():
         [records[(f"data:{q}", 0)] for q, axis in enumerate(row) if axis != "I"] for row in c4_helix_code().logical_x
     ]
     set_discovered_metadata(circuit, discover_detectors(circuit, observables, logic_conjugates("X", tokens)))
-    _witness(stim.Circuit(tick_circuit_to_stim(circuit, **UNIFORM_NOISE)), 5, "padded full-noise X")
-    _cluster(circuit, 4, "padded full-noise X")
+    _cluster(circuit, 5, "padded full-noise X")
+    _witness(
+        stim.Circuit(tick_circuit_to_stim(circuit, **UNIFORM_NOISE)),
+        5,
+        "padded full-noise X",
+        PINNED_WITNESS_SET_SIZE,
+    )

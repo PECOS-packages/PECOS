@@ -225,8 +225,14 @@ def test_analysis_validates_tick_attributes_before_dag(entry, idle_rz):
 
 
 @pytest.mark.parametrize("idle_rz", [0.0, 0.1])
-def test_adaptive_rejects_noiseless_blind_eeg_targets(idle_rz):
+def test_adaptive_rejects_noiseless_blind_eeg_targets(idle_rz, monkeypatch):
+    import pecos_rslib_exp as exp
     from pecos.qec.analysis import build_adaptive_dem
 
-    with pytest.raises(ValueError, match=r"noiseless.*tick 1 gate 0.*EEG"):
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("build_adaptive_dem must reject before calling EEG")
+
+    monkeypatch.setattr(exp, "exact_correlation_table", forbidden)
+    monkeypatch.setattr(exp, "noise_characterization", forbidden)
+    with pytest.raises(ValueError, match=r"noiseless.*tick 1 gate 0.*build_adaptive_dem.*EEG"):
         build_adaptive_dem(_noiseless_memory(True), {"p1": 0.2, "idle_rz": idle_rz})

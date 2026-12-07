@@ -2463,16 +2463,6 @@ impl PyTick {
             .map(|attr| attribute_to_py(py, attr))
     }
 
-    /// Return every attribute of a stored gate batch.
-    fn gate_attrs(&self, gate_idx: usize, py: Python<'_>) -> PyResult<Py<PyDict>> {
-        let attrs = self
-            .inner
-            .gate_attrs(gate_idx)
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        attrs_to_py_dict(py, &attrs)
-    }
-
     /// Set metadata on a gate.
     fn set_gate_attr(
         &mut self,

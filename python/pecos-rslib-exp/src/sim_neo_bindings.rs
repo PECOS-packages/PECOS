@@ -32,7 +32,7 @@ use pecos_neo::tool::sim_neo;
 use pecos_quantum::Attribute;
 use pecos_simulators::measurement_sampler::SampleResult;
 use pyo3::prelude::*;
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 // ============================================================================
 // Columnar raw measurement result (stays in Rust memory)
@@ -781,8 +781,9 @@ pub struct PySimNeoBuilder {
     /// Original Rust TickCircuit for meas_sampling (avoids reconstruction).
     /// Wrapped in Arc for Clone compatibility with pyo3.
     tick_circuit: std::sync::Arc<pecos_quantum::TickCircuit>,
-    /// First marked batch in original Python tick/batch coordinates.
+    /// First marked executable batch in original Python tick/batch coordinates.
     noiseless_batch: Option<(usize, usize)>,
+    noiseless_channel_batch: Option<(usize, usize)>,
     /// Sampling strategy. None until `.sampling()`.
     sampling: Option<PySampling>,
     /// Shot count from the deprecated top-level `.shots()` forwarder.
@@ -920,25 +921,27 @@ impl PySimNeoBuilder {
     /// All backends return `RawMeasurementResult` which supports:
     /// `result[shot]`, `result.get(shot, meas)`, `len(result)`, iteration.
     fn run(&self, py: Python<'_>) -> PyResult<PyRawMeasurementResult> {
-        let backend = self.resolved_backend()?;
-        if backend != "meas_sampling" {
-            reject_noiseless(
-                self.noiseless_batch,
-                "engine noise models do not read per-batch noiseless; use meas_sampling, or noise-model exemptions",
-            )?;
-        }
         if self.tick_circuit.has_channel_operations() {
             return self.run_inline_channel_circuit();
         }
+        let backend = self.resolved_backend()?;
 
         if backend == "meas_sampling" {
             return self.run_meas_sampling();
         }
 
-        match self.resolved_sampling()? {
-            PySampling::PathEnumeration { max_measurements } => {
-                return self.run_path_enumeration(&backend, max_measurements);
-            }
+        let sampling = self.resolved_sampling()?;
+        if let PySampling::PathEnumeration { max_measurements } = sampling {
+            return self.run_path_enumeration(&backend, max_measurements);
+        }
+        if self.noise_config.is_some() {
+            reject_noiseless(
+                self.noiseless_batch,
+                "engine noise models do not read per-batch noiseless; use meas_sampling for stochastic noise, noise-model exemptions, or remove .noise()",
+            )?;
+        }
+        match sampling {
+            PySampling::PathEnumeration { .. } => unreachable!(),
             PySampling::SubsetSimulation { config } => {
                 return self.run_subset_simulation(py, &backend, &config);
             }
@@ -1269,6 +1272,10 @@ impl PySimNeoBuilder {
                 "sim_neo received a TickCircuit with inline channel operations; do not also pass .noise()",
             ));
         }
+        reject_noiseless(
+            self.noiseless_channel_batch,
+            "inline-channel execution does not support per-batch noiseless; remove marked channel batches from the circuit to omit their noise",
+        )?;
         let backend = self.resolved_backend()?;
         match backend.as_str() {
             "statevec" | "stabilizer" => {}
@@ -1510,6 +1517,7 @@ pub fn py_sim_neo(tick_circuit: &Bound<'_, PyAny>) -> PyResult<PySimNeoBuilder> 
         commands,
         tick_circuit: std::sync::Arc::new(tc),
         noiseless_batch: rebuilt.noiseless_batch,
+        noiseless_channel_batch: rebuilt.noiseless_channel_batch,
         sampling: None,
         legacy_shots: None,
         seed: None,
@@ -1581,66 +1589,63 @@ pub(crate) fn reject_noiseless(batch: Option<(usize, usize)>, fix: &str) -> PyRe
 struct RebuiltTickCircuit {
     circuit: pecos_quantum::TickCircuit,
     noiseless_batch: Option<(usize, usize)>,
+    noiseless_channel_batch: Option<(usize, usize)>,
 }
 
-type AttributedGate = (Gate, BTreeMap<String, Attribute>);
+type MarkedGate = (Gate, bool);
 
-// Match the native Tick attribute setter's supported Python value types.
-pub(crate) fn batch_attributes(
-    tick: &Bound<'_, PyAny>,
-    batch: usize,
-) -> PyResult<BTreeMap<String, Attribute>> {
-    use pyo3::types::{PyDict, PyList};
-    if !tick.hasattr("gate_attrs")? {
-        if tick.hasattr("get_gate_attr")? {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "tick exposes get_gate_attr without gate_attrs; provide gate_attrs(batch) so all batch attributes can be preserved",
-            ));
+/// Resolve all source batches before gate construction can lose their provenance.
+pub(crate) fn noiseless_python_batches(
+    circuit: &Bound<'_, PyAny>,
+) -> PyResult<BTreeSet<(usize, usize)>> {
+    let mut marked = BTreeSet::new();
+    let num_ticks: usize = circuit.call_method0("num_ticks")?.extract()?;
+    for tick_idx in 0..num_ticks {
+        let tick = circuit.call_method1("get_tick", (tick_idx,))?;
+        let gates: Vec<Bound<'_, PyAny>> = tick.call_method0("gate_batches")?.extract()?;
+        for (batch, gate) in gates.iter().enumerate() {
+            // Minimal duck-typed ticks have no metadata interface.
+            let attribute = if tick.hasattr("get_gate_attr")? {
+                let value = tick.call_method1("get_gate_attr", (batch, "noiseless"))?;
+                if value.is_none() {
+                    None
+                } else if let Ok(value) = value.extract::<bool>() {
+                    Some(Attribute::Bool(value))
+                } else {
+                    // Preserve the Python value in the shared resolver's diagnostic.
+                    Some(Attribute::String(value.repr()?.extract()?))
+                }
+            } else {
+                None
+            };
+            let name = format!("{:?}", gate.getattr("gate_type")?);
+            if pecos_qec::fault_tolerance::noise_attributes::resolve_noiseless(
+                attribute.as_ref(),
+                name,
+                pecos_qec::fault_tolerance::propagator::UnsupportedGateLocation::Tick {
+                    tick: tick_idx,
+                    gate_in_tick: batch,
+                },
+            )
+            .map_err(pyo3::exceptions::PyValueError::new_err)?
+            {
+                marked.insert((tick_idx, batch));
+            }
         }
-        // Minimal duck-typed ticks have no attribute interface.
-        return Ok(BTreeMap::new());
     }
-    let values = tick.call_method1("gate_attrs", (batch,))?;
-    let values = values.cast::<PyDict>()?;
-    let mut attrs = BTreeMap::new();
-    for (key, value) in values.iter() {
-        let key: String = key.extract()?;
-        let attr = if let Ok(v) = value.extract::<bool>() {
-            Attribute::Bool(v)
-        } else if let Ok(v) = value.extract::<i64>() {
-            Attribute::Int(v)
-        } else if let Ok(v) = value.extract::<f64>() {
-            Attribute::Float(v)
-        } else if let Ok(v) = value.extract::<String>() {
-            Attribute::String(v)
-        } else if value.is_instance_of::<PyList>() && value.extract::<Vec<i64>>().is_ok() {
-            Attribute::IntList(value.extract()?)
-        } else if value.is_instance_of::<PyList>() && value.extract::<Vec<String>>().is_ok() {
-            Attribute::StringList(value.extract()?)
-        } else {
-            let json: String = tick
-                .py()
-                .import("json")?
-                .call_method1("dumps", (&value,))?
-                .extract()?;
-            Attribute::Json(serde_json::from_str(&json).map_err(|error| {
-                pyo3::exceptions::PyValueError::new_err(format!(
-                    "batch attribute {key:?} = {value:?} is not representable: {error}; use a native scalar, list or JSON value"
-                ))
-            })?)
-        };
-        attrs.insert(key, attr);
-    }
-    Ok(attrs)
+    Ok(marked)
 }
 
 /// Reconstruct TickCircuit from Python gate iteration, preserving tick structure.
 ///
 /// Within each source tick, emits prep, other gates, then measurements. Source
 /// measurement batches retain their order and stamped ids; unstamped batches
-/// allocate ids from the rebuilt circuit's measurement counter.
+/// allocate ids from the rebuilt circuit's measurement counter. Only true
+/// `noiseless` marks are carried; unmarked batches retain historical batching.
 fn build_rust_tick_circuit_from_gates(py_tc: &Bound<'_, PyAny>) -> PyResult<RebuiltTickCircuit> {
+    let marked_batches = noiseless_python_batches(py_tc)?;
     let mut noiseless_batch = None;
+    let mut noiseless_channel_batch = None;
     let num_ticks: usize = py_tc.call_method0("num_ticks")?.extract()?;
     let mut tc = pecos_quantum::TickCircuit::default();
 
@@ -1652,7 +1657,7 @@ fn build_rust_tick_circuit_from_gates(py_tc: &Bound<'_, PyAny>) -> PyResult<Rebu
         // Separate gates by type: MZ, PZ, and other
         let mut mz_batches = Vec::new();
         let mut pz_batches = Vec::new();
-        let mut other_gate_stages: Vec<Vec<AttributedGate>> = vec![Vec::new()];
+        let mut other_gate_stages: Vec<Vec<MarkedGate>> = vec![Vec::new()];
 
         for (batch, gate) in gates.iter().enumerate() {
             let gate_type_obj = gate.getattr("gate_type")?;
@@ -1662,18 +1667,12 @@ fn build_rust_tick_circuit_from_gates(py_tc: &Bound<'_, PyAny>) -> PyResult<Rebu
                 .next_back()
                 .unwrap_or(&gate_name)
                 .to_string();
-            let attrs = batch_attributes(&py_tick, batch)?;
-            if pecos_qec::fault_tolerance::noise_attributes::resolve_noiseless(
-                attrs.get("noiseless"),
-                &gate_name,
-                pecos_qec::fault_tolerance::propagator::UnsupportedGateLocation::Tick {
-                    tick: tick_idx,
-                    gate_in_tick: batch,
-                },
-            )
-            .map_err(pyo3::exceptions::PyValueError::new_err)?
-            {
+            let marked = marked_batches.contains(&(tick_idx, batch));
+            if marked && !matches!(gate_name.as_str(), "TrackedPauli" | "TrackedPauliMeta") {
                 noiseless_batch.get_or_insert((tick_idx, batch));
+                if gate_name == "Channel" {
+                    noiseless_channel_batch.get_or_insert((tick_idx, batch));
+                }
             }
             let py_qubits = gate.getattr("qubits")?;
             let qubits: Vec<usize> = py_qubits.extract()?;
@@ -1698,11 +1697,11 @@ fn build_rust_tick_circuit_from_gates(py_tc: &Bound<'_, PyAny>) -> PyResult<Rebu
                             .map(pecos_core::MeasId::from_raw)
                             .collect();
                     }
-                    mz_batches.push((measurement, attrs));
+                    mz_batches.push((measurement, marked));
                 }
 
                 "QAlloc" | "PZ" | "Prep" => {
-                    pz_batches.push((Gate::pz(&qubit_ids), attrs));
+                    pz_batches.push((Gate::pz(&qubit_ids), marked));
                 }
                 "TrackedPauli" | "TrackedPauliMeta" => {}
                 "CRX" | "CRY" | "CRZ" => {
@@ -1741,24 +1740,34 @@ fn build_rust_tick_circuit_from_gates(py_tc: &Bound<'_, PyAny>) -> PyResult<Rebu
                             other_gate_stages.resize_with(lowered.len(), Vec::new);
                         }
                         for (stage, lowered_gate) in lowered.into_iter().enumerate() {
-                            other_gate_stages[stage].push((lowered_gate, attrs.clone()));
+                            other_gate_stages[stage].push((lowered_gate, marked));
                         }
                     }
                 }
                 _ => {
                     let core_gate = build_gate_from_python(gate, &gate_name, &qubit_ids)?;
-                    other_gate_stages[0].push((core_gate, attrs));
+                    other_gate_stages[0].push((core_gate, marked));
                 }
             }
         }
 
-        // Add PZ first (prep before other gates)
-        if !pz_batches.is_empty() {
+        // Match the parent rebuild's single preparation batch when none is marked.
+        if pz_batches.iter().any(|(_, marked)| *marked) {
             let mut tick = tc.tick();
-            for (gate, attrs) in pz_batches {
+            for (gate, marked) in pz_batches {
                 tick.try_add_gate(gate)
-                    .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?
-                    .metas(attrs);
+                    .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+                if marked {
+                    tick.meta("noiseless", Attribute::Bool(true));
+                }
+            }
+        } else {
+            let qubits: Vec<_> = pz_batches
+                .into_iter()
+                .flat_map(|(gate, _)| gate.qubits)
+                .collect();
+            if !qubits.is_empty() {
+                tc.tick().pz(&qubits);
             }
         }
 
@@ -1766,13 +1775,15 @@ fn build_rust_tick_circuit_from_gates(py_tc: &Bound<'_, PyAny>) -> PyResult<Rebu
         for gates_at_stage in other_gate_stages {
             if !gates_at_stage.is_empty() {
                 let mut tick_handle = tc.tick();
-                for (gate, attrs) in gates_at_stage {
+                for (gate, marked) in gates_at_stage {
                     if let Err(e) = tick_handle.try_add_gate(gate) {
                         return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
                             "Gate conflict while lowering Python tick {tick_idx}: {e}"
                         )));
                     }
-                    tick_handle.metas(attrs);
+                    if marked {
+                        tick_handle.meta("noiseless", Attribute::Bool(true));
+                    }
                 }
             }
         }
@@ -1803,6 +1814,7 @@ fn build_rust_tick_circuit_from_gates(py_tc: &Bound<'_, PyAny>) -> PyResult<Rebu
     Ok(RebuiltTickCircuit {
         circuit: tc,
         noiseless_batch,
+        noiseless_channel_batch,
     })
 }
 
@@ -1810,7 +1822,7 @@ fn build_rust_tick_circuit_from_gates(py_tc: &Bound<'_, PyAny>) -> PyResult<Rebu
 /// measurement batches together, in their original emission order.
 fn append_measurement_batches(
     tc: &mut pecos_quantum::TickCircuit,
-    mut batches: Vec<AttributedGate>,
+    mut batches: Vec<MarkedGate>,
 ) -> PyResult<()> {
     for (gate, _) in &mut batches {
         gate.validate()
@@ -1835,12 +1847,26 @@ fn append_measurement_batches(
             );
         }
     }
-    if !batches.is_empty() {
+    if batches.iter().any(|(_, marked)| *marked) {
+        // Insert whole commands before setting metadata: TickHandle::meta can
+        // merge non-adjacent measurement pieces and change record order.
+        let tick_idx = tc.next_tick_index();
+        tc.tick();
+        let tick = &mut tc.ticks_mut()[tick_idx];
+        let (gates, marks): (Vec<_>, Vec<_>) = batches.into_iter().unzip();
+        let indices = tick
+            .try_add_gates(gates)
+            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
+        for (idx, marked) in indices.into_iter().zip(marks) {
+            if marked {
+                tick.set_gate_attr(idx, "noiseless", Attribute::Bool(true));
+            }
+        }
+    } else if !batches.is_empty() {
         let mut tick = tc.tick();
-        for (gate, attrs) in batches {
+        for (gate, _) in batches {
             tick.try_add_gate(gate)
-                .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?
-                .metas(attrs);
+                .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
         }
     }
     Ok(())
@@ -2930,113 +2956,4 @@ pub fn fault_catalog(
         catalog.with_noise(&noise_params);
     }
     py_fault_catalog_from_rust(py, catalog)
-}
-
-#[cfg(test)]
-mod noiseless_tests {
-    use super::*;
-
-    #[test]
-    fn rebuild_preserves_all_attributes_through_reordering_and_compaction() {
-        Python::initialize();
-        Python::attach(|py| {
-            let module = pyo3::types::PyModule::from_code(
-                py,
-                c"
-class Kind:
-    def __init__(self, name): self.name = name
-    def __repr__(self): return self.name
-class Gate:
-    def __init__(self, name, q):
-        self.gate_type, self.qubits, self.angles = Kind(name), [q], []
-class Tick:
-    def gate_batches(self):
-        return [Gate('MZ', 0), Gate('X', 1), Gate('PZ', 2), Gate('X', 3)]
-    def gate_attrs(self, index):
-        return {'noiseless': index == 1, 'ordinal': index, 'float': float('inf'),
-                'label': 'source', 'ints': [1, 2], 'strings': ['a', 'b'],
-                'json': {'nested': [1, 'x', None]}}
-class Circuit:
-    def num_ticks(self): return 1
-    def get_tick(self, i): return Tick()
-    def annotations(self): return []
-circuit = Circuit()
-",
-                c"noiseless_rebuild.py",
-                c"noiseless_rebuild",
-            )
-            .unwrap();
-            let rebuilt =
-                build_rust_tick_circuit_from_gates(&module.getattr("circuit").unwrap()).unwrap();
-            assert_eq!(rebuilt.noiseless_batch, Some((0, 1)));
-            let batches: Vec<_> = rebuilt.circuit.iter_gate_batches().collect();
-            assert_eq!(
-                batches.len(),
-                4,
-                "different attributes prevent X batch merging"
-            );
-            for batch in batches {
-                let source = batch.qubits[0].index();
-                assert_eq!(
-                    batch.get_attr("ordinal"),
-                    Some(&Attribute::Int(i64::try_from(source).unwrap()))
-                );
-                assert_eq!(
-                    batch.get_attr("noiseless"),
-                    Some(&Attribute::Bool(source == 1))
-                );
-                assert_eq!(
-                    batch.get_attr("float"),
-                    Some(&Attribute::Float(f64::INFINITY))
-                );
-                assert_eq!(
-                    batch.get_attr("label"),
-                    Some(&Attribute::String("source".into()))
-                );
-                assert_eq!(
-                    batch.get_attr("ints"),
-                    Some(&Attribute::IntList(vec![1, 2]))
-                );
-                assert_eq!(
-                    batch.get_attr("strings"),
-                    Some(&Attribute::StringList(vec!["a".into(), "b".into()]))
-                );
-                assert_eq!(
-                    batch.get_attr("json"),
-                    Some(&Attribute::Json(
-                        serde_json::json!({"nested": [1, "x", null]})
-                    ))
-                );
-            }
-            py.run(
-                c"
-def rotation_batches(self):
-    gate = Gate('CRZ', 0)
-    gate.qubits, gate.angles = [0, 1], [1.0]
-    return [gate]
-Tick.gate_batches = rotation_batches
-original_attrs = Tick.gate_attrs
-Tick.gate_attrs = lambda self, index: original_attrs(self, index) | {'noiseless': True}
-",
-                Some(&module.dict()),
-                None,
-            )
-            .unwrap();
-            let source = module.getattr("circuit").unwrap();
-            let expected =
-                batch_attributes(&source.call_method1("get_tick", (0,)).unwrap(), 0).unwrap();
-            let rebuilt = build_rust_tick_circuit_from_gates(&source).unwrap();
-            assert_eq!(rebuilt.noiseless_batch, Some((0, 0)));
-            assert!(rebuilt.circuit.iter_gate_batches().count() > 1);
-            for batch in rebuilt.circuit.iter_gate_batches() {
-                assert_eq!(
-                    batch
-                        .attrs()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect::<BTreeMap<_, _>>(),
-                    expected
-                );
-            }
-        });
-    }
 }

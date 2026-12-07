@@ -16,12 +16,15 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   entry points reject per-batch `noiseless=true`; use `GeneralNoiseModel` type
   or operation exemptions there.
   Experimental `fault_catalog` and `sim_neo` stochastic `meas_sampling` honour
-  the attribute. `sim_neo` engine backends, coherent sampling and EEG analyses
-  reject marked batches because their noise paths use attribute-free gate lists
-  or engine commands. `pecos.qec.analysis.fit_dem_from_simulation` follows its
-  selected sampling backend's rules; `build_adaptive_dem` rejects marked batches
-  because its EEG targets cannot honour them. Python `Tick.gate_attrs(gate_idx)`
-  returns all attributes of a stored gate batch.
+  the attribute. `sim_neo` engine backends with `.noise()`, marked inline
+  channels, coherent sampling and EEG analyses reject marked batches because
+  their noise paths use attribute-free gate lists or engine commands. Ideal
+  engine runs accept marked gates.
+  `pecos.qec.analysis.fit_dem_from_simulation` follows its selected sampling
+  backend's rules; `build_adaptive_dem` rejects marked batches
+  because its EEG targets cannot honour them. The exp circuit rebuild carries
+  only true `noiseless` marks; other batch attributes do not affect its batching
+  or measurement record order.
   `DemBuild::with_idle_after_2q` inserts separate Idle gates that carry no
   attributes and are always noisy, even after a noiseless gate.
   **Breaking:** Rust `DagFaultInfluenceMap::export_csr` now returns `Result`.

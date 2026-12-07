@@ -56,7 +56,12 @@ def test_fault_catalog_omits_only_marked_batch(tick, kind):
     expected = _rows(loc for loc in baseline if not (loc.gate_type == kind and loc.qubits == [0]))
     assert len(expected) == len(baseline) - 1
     circuit.set_gate_meta(tick, 0, "noiseless", True)
-    assert _rows(exp.fault_catalog(circuit, noise)) == expected
+
+    # Marked batches may split from unmarked batches; location numbers can change.
+    def without_batch_index(rows):
+        return [(row[0], *row[2:]) for row in rows]
+
+    assert without_batch_index(_rows(exp.fault_catalog(circuit, noise))) == without_batch_index(expected)
 
 
 @pytest.mark.parametrize(("tick", "rate"), [(0, "p_prep"), (1, "p1"), (2, "p_meas")])
@@ -81,7 +86,7 @@ def test_engine_backends_reject_original_marked_coordinates(backend):
     builder = exp.sim_neo(circuit)
     builder = builder.quantum(backend()) if backend else builder.auto()
     with pytest.raises(ValueError, match=r"noiseless.*tick 5 gate 0.*engine noise models.*meas_sampling.*exemptions"):
-        builder.sampling(exp.monte_carlo(1)).run()
+        builder.noise(exp.depolarizing().p1(0.01)).sampling(exp.monte_carlo(1)).run()
 
 
 @pytest.mark.parametrize("value", [1, "bad", [True]])
@@ -112,38 +117,6 @@ def test_coherent_gate_list_path_rejects_marked_batches(method, angle):
             .sampling(exp.monte_carlo(1))
             .run()
         )
-
-
-def test_native_tick_enumerates_all_batch_attributes():
-    circuit = _circuit()
-    attributes = {
-        "bool": True,
-        "int": 7,
-        "float": float("inf"),
-        "string": "tag",
-        "ints": [1, 2],
-        "strings": ["x", "y"],
-        "json": {"nested": [1, "x", None]},
-    }
-    for key, value in attributes.items():
-        circuit.set_gate_meta(1, 0, key, value)
-    assert circuit.get_tick(1).gate_attrs(0) == attributes | {"source": "x0"}
-
-
-def test_bridge_rejects_attribute_access_without_enumeration():
-    from types import SimpleNamespace
-
-    source = _circuit()
-    circuit = SimpleNamespace(
-        num_ticks=source.num_ticks,
-        get_tick=lambda index: SimpleNamespace(
-            gate_batches=source.get_tick(index).gate_batches,
-            get_gate_attr=source.get_tick(index).get_gate_attr,
-        ),
-        annotations=source.annotations,
-    )
-    with pytest.raises(ValueError, match="provide gate_attrs"):
-        exp.fault_catalog(circuit)
 
 
 EEG_ANALYSES = [
@@ -187,3 +160,214 @@ def test_eeg_unmarked_circuit_still_works():
     assert baseline
     circuit.set_gate_meta(1, 1, "noiseless", False)
     assert exp.exact_correlation_table(circuit, p1=0.01) == baseline
+
+
+class _BareTick:
+    """Copy source commands, exposing no batch attributes (the parent rebuild)."""
+
+    def __init__(self, tick):
+        self.gates = tick.gate_batches()
+
+    def gate_batches(self):
+        return self.gates
+
+
+class _WithoutAttributes:
+    def __init__(self, circuit):
+        self.ticks = [_BareTick(circuit.get_tick(i)) for i in range(circuit.num_ticks())]
+        self.metadata = {k: circuit.get_meta(k) for k in ("detectors", "observables", "num_measurements")}
+        self.source_annotations = circuit.annotations()
+
+    def num_ticks(self):
+        return len(self.ticks)
+
+    def get_tick(self, index):
+        return self.ticks[index]
+
+    def get_meta(self, key):
+        return self.metadata.get(key)
+
+    def annotations(self):
+        return self.source_annotations
+
+
+def _labelled_measurements():
+    circuit = TickCircuit()
+    circuit.tick().pz([0, 1, 2])
+    circuit.tick().x([1])
+    tick = circuit.tick()
+    for qubit, label in enumerate(["a", "b", "a"]):
+        tick.mz([qubit])
+        circuit.set_gate_meta(2, qubit, "label", label)
+    circuit.set_meta("detectors", '[{"id":0,"records":[-3]},{"id":1,"records":[-2]},{"id":2,"records":[-1]}]')
+    circuit.set_meta("observables", "[]")
+    circuit.set_meta("num_measurements", "3")
+    assert [list(g.qubits) for g in circuit.get_tick(2).gate_batches()] == [[0], [1], [2]]
+    return circuit
+
+
+def _sample(circuit, noise, shots=128):
+    result = (
+        exp.sim_neo(circuit).quantum(exp.meas_sampling()).noise(noise).sampling(exp.monte_carlo(shots)).seed(1618).run()
+    )
+    return [list(row) for row in result]
+
+
+@pytest.mark.parametrize("marked", [False, True])
+def test_interleaved_measurements_preserve_records_and_noise(marked):
+    circuit = _labelled_measurements()
+    engine = exp.sim_neo(circuit).quantum(exp.stabilizer()).sampling(exp.monte_carlo(3)).run()
+    expected = [list(row) for row in engine]
+    assert expected == [[0, 1, 0]] * 3
+    noise = exp.depolarizing().p_meas(0.3)
+    baseline = [loc for loc in exp.fault_catalog(circuit, noise) if loc.gate_type == "MZ"]
+    assert [(loc.qubits, [f.measurements for f in loc.faults]) for loc in baseline] == [
+        ([0], [[0]]),
+        ([1], [[1]]),
+        ([2], [[2]]),
+    ]
+    if marked:
+        circuit.set_gate_meta(2, 0, "noiseless", True)
+        circuit.set_gate_meta(2, 2, "noiseless", True)
+    assert _sample(circuit, exp.depolarizing(), 3) == expected
+    locations = [loc for loc in exp.fault_catalog(circuit, noise) if loc.gate_type == "MZ"]
+
+    def rows(locs):
+        return [row[2:] for row in _rows(locs)]
+
+    assert rows(locations) == rows([baseline[1]] if marked else baseline)
+    noisy = _sample(circuit, noise)
+    if marked:
+        assert all(row[0] == row[2] == 0 for row in noisy)
+    else:
+        assert {row[0] for row in noisy} == {0, 1}
+        assert {row[2] for row in noisy} == {0, 1}
+    assert {row[1] for row in noisy} == {0, 1}
+
+
+def _legacy_rotation():
+    import math
+
+    from test_exposure import _boundary_circuit
+
+    circuit = _boundary_circuit([[("PZ", [0, 1])], [("CRZ", [0, 1], [math.tau])], [("MZ", [0, 1])]])
+    circuit.get_meta = {"detectors": "[]", "observables": "[]", "num_measurements": "2"}.get
+    for tick in circuit.ticks:
+        tick.get_gate_attr = lambda _batch, key: False if key == "noiseless" else "ignored"
+    return circuit
+
+
+@pytest.mark.parametrize("kind", ["surface", "measurements", "crz"])
+def test_unmarked_rebuild_matches_attribute_stripped_parent(kind):
+    if kind == "surface":
+        from pecos.qec.surface import SurfacePatch
+        from pecos.qec.surface.decode import _build_surface_tick_circuit_for_native_model
+
+        circuit = _build_surface_tick_circuit_for_native_model(SurfacePatch.create(distance=3), 3, "Z")
+    elif kind == "measurements":
+        circuit = _labelled_measurements()
+        circuit.set_gate_meta(2, 1, "noiseless", False)
+    else:
+        circuit = _legacy_rotation()
+    stripped = _WithoutAttributes(circuit)
+    noise = exp.depolarizing().p1(0.01).p2(0.02).p_meas(0.03).p_prep(0.04)
+    assert exp.neo_fallback_native_gates(circuit) == exp.neo_fallback_native_gates(stripped)
+    assert _rows(exp.fault_catalog(circuit, noise)) == _rows(exp.fault_catalog(stripped, noise))
+    assert _sample(circuit, noise) == _sample(stripped, noise)
+
+
+@pytest.mark.parametrize("same_tick", [False, True])
+@pytest.mark.parametrize("kind", ["gate", "channel"])
+@pytest.mark.parametrize("entry", ["sim_neo", "fault_catalog", "neo_fallback_native_gates"])
+def test_rebuild_validates_attributes_before_lowering(same_tick, kind, entry):
+    from types import SimpleNamespace
+
+    circuit = TickCircuit()
+    tick = circuit.tick()
+    if kind == "gate":
+        tick.px([0])
+    else:
+        tick.x_error(0.1, 0)
+    later = tick if same_tick else circuit.tick()
+    later.x([1]).meta("noiseless", "bad")
+    if kind == "channel":
+        # Native constructors forbid invalid payloads; expose a failing converter
+        # at the Python boundary to verify validation precedes conversion.
+        source = circuit
+
+        def broken_payload():
+            message = "invalid channel payload"
+            raise ValueError(message)
+
+        def get_tick(index):
+            original = source.get_tick(index)
+            gates = original.gate_batches()
+            if index == 0:
+                gate = gates[0]
+                gates[0] = SimpleNamespace(
+                    gate_type=gate.gate_type,
+                    qubits=gate.qubits,
+                    channel_mixed_pauli_terms=broken_payload,
+                )
+            return SimpleNamespace(gate_batches=lambda: gates, get_gate_attr=original.get_gate_attr)
+
+        circuit = SimpleNamespace(num_ticks=source.num_ticks, get_tick=get_tick, annotations=source.annotations)
+    tick_idx, batch = (0, 1) if same_tick else (1, 0)
+    with pytest.raises(ValueError, match=rf"noiseless.*tick {tick_idx} gate {batch}.*boolean"):
+        getattr(exp, entry)(circuit)
+
+
+@pytest.mark.parametrize("backend", [exp.stabilizer, exp.statevec, exp.stab_mps])
+def test_marked_ideal_engine_run_is_allowed(backend):
+    circuit = _circuit()
+    circuit.set_gate_meta(1, 0, "noiseless", True)
+    result = exp.sim_neo(circuit).quantum(backend()).sampling(exp.monte_carlo(2)).run()
+    assert [list(row) for row in result] == [[1, 1], [1, 1]]
+
+
+def test_marked_path_enumeration_keeps_noise_validation():
+    circuit = _circuit()
+    circuit.set_gate_meta(1, 0, "noiseless", True)
+    builder = exp.sim_neo(circuit).quantum(exp.stabilizer()).sampling(exp.path_enumeration(4))
+    assert all(list(row) == [1, 1] for row in builder.run())
+    with pytest.raises(ValueError, match=r"Path enumeration.*remove .noise"):
+        builder.noise(exp.depolarizing()).run()
+
+
+@pytest.mark.parametrize("backend", [exp.stabilizer, exp.statevec])
+@pytest.mark.parametrize("mark_channel", [False, True])
+def test_inline_execution_rejects_only_marked_channels(backend, mark_channel):
+    circuit = TickCircuit()
+    circuit.tick().pz([0]).meta("noiseless", True)
+    circuit.tick().x_error(1.0, 0)
+    circuit.tick().mz([0])
+
+    def builder():
+        return exp.sim_neo(circuit).quantum(backend()).sampling(exp.monte_carlo(2))
+
+    if mark_channel:
+        circuit.set_gate_meta(1, 0, "noiseless", True)
+        with pytest.raises(ValueError, match=r"noiseless.*tick 1 gate 0.*inline-channel.*remove marked channel"):
+            builder().run()
+    else:
+        assert [list(row) for row in builder().run()] == [[1], [1]]
+    with pytest.raises(ValueError, match="do not also pass"):
+        builder().noise(exp.depolarizing()).run()
+
+
+def test_marked_dropped_metadata_is_not_counted():
+    from test_exposure import _boundary_circuit
+
+    circuit = _boundary_circuit([[("PZ", [0])], [("TrackedPauli", [0])], [("MZ", [0])]])
+    circuit.get_tick(1).get_gate_attr = lambda _batch, key: True if key == "noiseless" else None
+    result = exp.sim_neo(circuit).quantum(exp.stabilizer()).noise(exp.depolarizing()).sampling(exp.monte_carlo(2)).run()
+    assert [list(row) for row in result] == [[0], [0]]
+
+
+def test_marked_legacy_rotation_suppresses_all_lowered_sources():
+    circuit = _legacy_rotation()
+    circuit.get_tick(1).get_gate_attr = lambda _batch, key: True if key == "noiseless" else None
+    noise = exp.depolarizing().p1(0.3).p2(0.3)
+    catalog = exp.fault_catalog(circuit, noise)
+    assert all(loc.gate_type in ("PZ", "MZ") for loc in catalog)
+    assert _sample(circuit, noise, 32) == [[0, 0]] * 32

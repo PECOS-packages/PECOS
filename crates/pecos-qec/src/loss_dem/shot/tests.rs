@@ -36,3 +36,16 @@ fn jr_same_action_is_not_before() {
     assert!(!builder.blocks(BranchId { root: 0, branch: 0 }, 1));
     assert!(!builder.blocks(BranchId { root: 1, branch: 0 }, 0));
 }
+
+#[test]
+fn jr_zero_pruned_mass_key_is_relevant() {
+    // Diagnostic products can round to zero while recording a pruned path.
+    let vanished_mass = f64::MIN_POSITIVE * f64::MIN_POSITIVE;
+    assert_eq!(vanished_mass, 0.0);
+    let dropped = BTreeMap::from([(BTreeSet::from([ProbeId(0), ProbeId(1)]), vanished_mass)]);
+    assert!(has_pruned_paths(
+        &dropped,
+        &BTreeSet::from([ProbeId(0), ProbeId(1)])
+    ));
+    assert!(!has_pruned_paths(&dropped, &BTreeSet::from([ProbeId(0)])));
+}

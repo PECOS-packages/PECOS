@@ -1,4 +1,7 @@
+mod coupling;
+mod merging;
 mod range;
+mod refinement;
 mod review;
 
 use super::*;
@@ -17,6 +20,25 @@ fn physical(c: &TickCircuit, noise: &GeneralNoiseModel, cutoff: f64) -> LossCata
         },
     )
     .unwrap()
+}
+
+fn assert_joint_alternatives(shot: &ShotDem, roots: &[usize], weights: &[f64], scale: f64) {
+    assert_eq!(shot.assignments.len(), 1);
+    let mut actual: Vec<_> = shot.assignments[0].iter().collect();
+    actual.sort_by(|a, b| a.weight.total_cmp(&b.weight));
+    let mut expected = weights.to_vec();
+    expected.sort_by(f64::total_cmp);
+    let total: f64 = expected.iter().sum();
+    assert_eq!(actual.len(), expected.len());
+    let branches: Vec<_> = roots
+        .iter()
+        .map(|&root| BranchId { root, branch: 0 })
+        .collect();
+    for (alternative, weight) in actual.into_iter().zip(expected) {
+        assert_eq!(alternative.branches, branches);
+        close(alternative.weight, weight * scale);
+        close(alternative.pi, weight / total);
+    }
 }
 
 // Assert only the requested flag condition, with >=10,000 selected engine
@@ -186,25 +208,66 @@ fn effects(swaps: bool) -> (TickCircuit, GeneralNoiseModel) {
 }
 
 #[test]
-fn jr_r2_coupled_effects() {
-    coupled(false);
+fn jr_r2_effect_merge() {
+    merged_effects(false);
 }
 #[test]
-fn jr_r5_swaps_coupled_effects() {
-    coupled(true);
+fn jr_r5_effect_merge() {
+    merged_effects(true);
 }
-fn coupled(swaps: bool) {
+fn merged_effects(swaps: bool) {
     let (c, noise) = effects(swaps);
     let catalog = physical(&c, &noise, 0.0);
     let builder = ShotDemBuilder::new(&catalog).unwrap();
     let f = flags(&[0, 1]);
-    let error = builder.build(&f, limits()).unwrap_err();
-    assert!(
-        matches!(error, ShotBuildError::Assignment(AssignmentError::CoupledEffects { probes }) if probes == f)
-    );
+    // The public search remains dynamics-factored; the built DEM coarsens it.
+    assert_eq!(builder.assignments(&f, limits()).unwrap().len(), 2);
+    let shot = builder.build(&f, limits()).unwrap();
+    assert_eq!(shot.assignments.len(), 1);
+    let group = &shot.assignments[0];
     let observed = selected_counts(&c, noise.clone(), &f, 1);
-    if !swaps {
-        // Both losses remove the copying gates; the surviving target parity is 0.
+    if swaps {
+        assert_eq!(group.len(), 4);
+        // Root order A0, A1, B0, B1; row-major product keeps each own ID.
+        for (a, roots) in group.iter().zip([[0, 1], [0, 3], [2, 1], [2, 3]]) {
+            assert_eq!(a.branches, roots.map(|root| BranchId { root, branch: 0 }));
+            assert_eq!(a.normal_form.constant, bits(0));
+            assert_eq!(
+                a.normal_form.span.rank(),
+                usize::from(roots == [0, 3] || roots == [2, 1])
+            );
+        }
+        let high = 0.21 / 0.79;
+        let low = 0.09 / 0.91;
+        let p_a = high / (high + low);
+        let p_b = 1.0 - p_a;
+        for (a, pi) in group
+            .iter()
+            .zip([p_a * p_b, p_a * p_a, p_b * p_b, p_b * p_a])
+        {
+            close(a.weight, pi);
+            close(a.pi, pi);
+        }
+        // Mixed early/late pairs randomise D0; same-side pairs fix it to zero.
+        let dem_p = (p_a * p_a + p_b * p_b) / 2.0;
+        assert!((exact(&shot.assignments, 1)[1] - dem_p).abs() < 1e-9);
+        close(emitted(&shot, 1)[1], dem_p);
+        // The engine suppresses late draws following early losses; the catalog
+        // keeps its selected-draw odds. This is the existing BlockedDrawOdds gap.
+        merging::four_sigma(
+            &observed,
+            0.5 * (0.21 * 0.1911 + 0.0711 * 0.09) / (0.2811 * 0.2811),
+        );
+        assert!(
+            shot.approximations
+                .contains(&Approximation::BlockedDrawOdds)
+        );
+    } else {
+        assert_eq!(group.len(), 1);
+        assert_eq!(group[0].normal_form.constant, bits(0));
+        assert_eq!(group[0].normal_form.span.rank(), 0);
+        assert_eq!(exact(&shot.assignments, 1), vec![1.0, 0.0]);
+        assert_eq!(emitted(&shot, 1), vec![1.0, 0.0]);
         assert_eq!(observed, vec![10_000, 0]);
     }
     let mut runner = TickRunner::new(&c, noise, 814_211).unwrap();
@@ -216,8 +279,7 @@ fn coupled(swaps: bool) {
         limits(),
     )
     .unwrap();
-    assert!(report.loss_aware.errored_shots[&ErroredShotReason::CoupledEffects] > 0);
-    assert_eq!(report.loss_aware.errored_shots.len(), 1);
+    assert!(report.loss_aware.errored_shots.is_empty());
 }
 
 #[test]
@@ -334,11 +396,11 @@ fn jr_merge_identical_paths() {
         vec![2, 2]
     );
     assert!(
-        !shot
-            .approximations
+        shot.approximations
             .contains(&Approximation::CrossGroupEffects)
     );
-    close(shot.cross_group_unverified_mass, 0.0);
+    // Reference paths retain masses 12/19 even though each class has mass one.
+    close(shot.cross_group_unverified_mass, 49.0 / 361.0);
 }
 
 #[test]
@@ -632,12 +694,19 @@ fn jr_joint_walk_limits_and_cache_order() {
     // One recovery per solo root means two explored paths. Jointly, the two
     // independent recoveries have four outcomes and exceed the stored cap 2.
     let catalog = LossCatalog::build(&c, &noise, 0.0, 12, 2).unwrap();
+    let error = ShotDemBuilder::new(&catalog)
+        .unwrap()
+        .build(&f, limits())
+        .unwrap_err();
     assert!(matches!(
-        ShotDemBuilder::new(&catalog).unwrap().build(&f, limits()),
-        Err(ShotBuildError::Assignment(
-            AssignmentError::JointWalkBranchLimit { max: 2, .. }
-        ))
+        error,
+        ShotBuildError::Assignment(AssignmentError::JointWalkBranchLimit { max: 2, .. })
     ));
+    assert!(
+        error
+            .to_string()
+            .contains("increase max_branches or min_branch_weight")
+    );
 }
 
 #[test]
@@ -759,18 +828,25 @@ fn jr_single_root_paths_count_before_merge() {
         );
     }
     close(shot.assignments[0][0].weight, 0.1 / 0.8);
-    assert!(matches!(
-        builder.build(
+    let error = builder
+        .build(
             &flags(&[0]),
             ShotLimits {
                 max_assignments: 1,
                 ..limits()
-            }
-        ),
-        Err(ShotBuildError::Assignment(
-            AssignmentError::TooManyAssignments { max: 1, .. }
-        ))
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        ShotBuildError::Assignment(AssignmentError::TooManyAssignments {
+            max: 1, ref group_sizes, ..
+        }) if group_sizes.is_empty()
     ));
+    let message = error.to_string();
+    assert!(message.contains("at least max + 1"));
+    assert!(message.contains("increase ShotLimits::max_assignments"));
+    assert!(!message.contains("effect-merged"));
 }
 
 #[test]

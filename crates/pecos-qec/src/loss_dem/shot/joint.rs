@@ -1,12 +1,16 @@
 //! Cached joint trajectories and the cross-group star replay.
+mod coarsen;
+#[cfg(test)]
+mod tests;
 use super::{
-    AssignmentError, BranchId, BranchNormalForm, LossDemError, ProbeId, ShotAlternative,
-    ShotDemBuilder, ShotLimits, Span, reduce,
+    AssignmentError, BranchId, BranchNormalForm, GroupCovers, LossDemError, ProbeId,
+    ShotAlternative, ShotDemBuilder, ShotLimits, Span, connected_components, overlaps,
+    pruning_hint, reduce,
 };
 use crate::loss_dem::RootKey;
-use crate::loss_dem::trajectory::{Path, RangeLoss, WalkError};
+use crate::loss_dem::trajectory::{Path, RangeLoss};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum PathKey {
@@ -20,14 +24,63 @@ pub(super) struct CachedWalk {
     paths: Vec<(Path, BranchNormalForm)>,
     dropped_mass_by_flags: BTreeMap<BTreeSet<ProbeId>, f64>,
     underflows: Vec<RangeLoss>,
+    lost_actions: OnceLock<Vec<BTreeSet<usize>>>,
 }
 
 pub(super) struct Selection {
     pub groups: Vec<Vec<ShotAlternative>>,
-    paths: Vec<Vec<PathKey>>,
+    paths: Vec<Vec<Vec<PathKey>>>,
+    probes: Vec<BTreeSet<ProbeId>>,
     pub hidden_root_mass: f64,
     pub preempted_mass: f64,
     pub pruned_mass: f64,
+    pub pruning_possible: bool,
+}
+
+#[derive(Default)]
+struct Dynamics {
+    flags: BTreeSet<ProbeId>,
+    roots: BTreeSet<usize>,
+    actions: BTreeSet<usize>,
+    blocked: BTreeSet<usize>,
+}
+
+impl Dynamics {
+    fn coupled(&self, other: &Self) -> bool {
+        overlaps(&self.flags, &other.flags)
+            || overlaps(&self.actions, &other.actions)
+            || overlaps(&self.blocked, &other.roots)
+            || overlaps(&other.blocked, &self.roots)
+    }
+
+    fn retain(
+        &mut self,
+        builder: &ShotDemBuilder<'_>,
+        path: &Path,
+        actions: &BTreeSet<usize>,
+        seeds: &[BranchId],
+        roots: &BTreeSet<usize>,
+    ) {
+        self.actions.extend(actions);
+        // All non-seed insertions occur at indexed actions while lost.
+        // lost_actions excludes the unindexed seed slots, so add just those.
+        self.actions.extend(
+            seeds
+                .iter()
+                .map(|id| builder.catalog.roots[id.root].action_index),
+        );
+        self.blocked
+            .extend(roots.difference(&self.roots).copied().filter(|&root| {
+                let target = &builder.catalog.roots[root];
+                ShotDemBuilder::history_blocks(&path.history, target.action_index, &target.qubits)
+            }));
+    }
+}
+
+struct Pass {
+    selected: Selection,
+    dynamics: Vec<Dynamics>,
+    empty_error: Option<AssignmentError>,
 }
 
 fn replay_error(probes: &BTreeSet<ProbeId>, error: &LossDemError) -> AssignmentError {
@@ -44,6 +97,24 @@ pub(super) fn underflow_error(probes: &BTreeSet<ProbeId>, outcome: &str) -> Assi
             "positive loss weight underflow in group {probes:?}: {outcome}; use a probability model with representable path weights or a wider-range weight representation"
         ),
     }
+}
+
+// Retained weights are positive. Only overflow can invalidate their sum.
+fn weight_total(
+    alternatives: &[ShotAlternative],
+    probes: &BTreeSet<ProbeId>,
+) -> Result<f64, AssignmentError> {
+    let total: f64 = alternatives.iter().map(|a| a.weight).sum();
+    if !total.is_finite() {
+        return Err(AssignmentError::Replay {
+            probes: probes.clone(),
+            message: format!(
+                "assignment weight total {total} is nonfinite; reduce the group complexity \
+                 or correct the catalog branch weights to avoid overflow"
+            ),
+        });
+    }
+    Ok(total)
 }
 
 impl ShotDemBuilder<'_> {
@@ -83,11 +154,10 @@ impl ShotDemBuilder<'_> {
                 inputs.max_branches,
                 inputs.options,
             )
-            .map_err(|error| match error {
-                WalkError::BranchLimit(_) => AssignmentError::JointWalkBranchLimit {
-                    probes: probes.clone(),
-                    max: inputs.max_branches,
-                },
+            // The walk's only fallible operation enforces the explored-path cap.
+            .map_err(|_| AssignmentError::JointWalkBranchLimit {
+                probes: probes.clone(),
+                max: inputs.max_branches,
             })?;
         let paths = paths
             .into_iter()
@@ -104,6 +174,7 @@ impl ShotDemBuilder<'_> {
             paths,
             dropped_mass_by_flags: dropped,
             underflows,
+            lost_actions: OnceLock::new(),
         });
         self.joint_cache
             .borrow_mut()
@@ -116,19 +187,90 @@ impl ShotDemBuilder<'_> {
         flags: &BTreeSet<ProbeId>,
         limits: ShotLimits,
     ) -> Result<Selection, AssignmentError> {
-        let root_sets = self.root_sets(flags, limits)?;
+        let mut components = self.shot_components(flags)?;
+        // Count distinct required walks across every refinement, including cache
+        // hits. select_groups rebuilds diagnostics for each pass; only the final
+        // grouping's diagnostics are returned.
+        let mut walked = BTreeSet::new();
+        let mut covers = BTreeMap::<super::Component, GroupCovers>::new();
+        loop {
+            // Complete this pass's cover searches before any walks, preserving
+            // cover/search errors ahead of replay errors and walk budgets.
+            let root_sets = components
+                .iter()
+                .map(|component| {
+                    if let Some(found) = covers.get(component) {
+                        return Ok(found.clone());
+                    }
+                    let found = self.root_sets(component, flags, limits)?;
+                    covers.insert(component.clone(), found.clone());
+                    Ok(found)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let pass = self.select_groups(root_sets, flags, limits, &mut walked)?;
+            if components.len() == 1 {
+                return pass.empty_error.map_or(Ok(pass.selected), Err);
+            }
+            let mut joined = connected_components(&(0..components.len()).collect(), |a, b| {
+                pass.dynamics[a].coupled(&pass.dynamics[b])
+            });
+            if joined.len() == components.len() {
+                return pass.empty_error.map_or(Ok(pass.selected), Err);
+            }
+            joined.sort_by_key(|members| members.first().copied());
+            // Join each whole connected set, preserving ascending member order.
+            // Reuse the same component/cover search: re-walking can expose more
+            // flags, blocking histories or shared actions in the next pass.
+            components = joined
+                .iter()
+                .map(|members| {
+                    members
+                        .iter()
+                        .flat_map(|&i| &components[i])
+                        .copied()
+                        .collect()
+                })
+                .collect();
+        }
+    }
+
+    fn select_groups(
+        &self,
+        root_sets: Vec<GroupCovers>,
+        flags: &BTreeSet<ProbeId>,
+        limits: ShotLimits,
+        walked: &mut BTreeSet<Vec<RootKey>>,
+    ) -> Result<Pass, AssignmentError> {
+        let mut dynamics: Vec<_> = root_sets
+            .iter()
+            .filter(|_| root_sets.len() > 1)
+            .map(|(probes, covers)| Dynamics {
+                flags: probes.clone(),
+                roots: covers.iter().flatten().map(|id| id.root).collect(),
+                ..Dynamics::default()
+            })
+            .collect();
+        let roots = dynamics
+            .iter()
+            .flat_map(|group| &group.roots)
+            .copied()
+            .collect();
+        let mut empty_error = None;
         let mut result = Selection {
             groups: Vec::new(),
             paths: Vec::new(),
+            probes: Vec::new(),
             hidden_root_mass: 0.0,
             preempted_mass: 0.0,
             pruned_mass: 0.0,
+            pruning_possible: false,
         };
-        let mut walked = BTreeSet::new();
         let mut hidden = BTreeSet::new();
-        for (probes, covers) in root_sets {
+        for (group, (probes, covers)) in root_sets.into_iter().enumerate() {
+            let mut group_dynamics = dynamics.get_mut(group);
             let mut alternatives = Vec::new();
-            let mut underflowed = false;
+            let mut walks = Vec::new();
+            let mut joint_pruned = false;
             let mut paths = Vec::new();
             let mut hidden_checked = BTreeSet::new();
             for cover in covers {
@@ -147,8 +289,29 @@ impl ShotDemBuilder<'_> {
                                 let alternative = self
                                     .alternative(vec![id])
                                     .map_err(|e| replay_error(&probes, &e))?;
+                                if let Some(group_dynamics) = &mut group_dynamics {
+                                    let path = self.catalog.paths.get(&id).ok_or_else(|| {
+                                        AssignmentError::Replay {
+                                            probes: probes.clone(),
+                                            message: format!(
+                                                "catalog branch {id:?} has no replay path"
+                                            ),
+                                        }
+                                    })?;
+                                    self.index_lost_actions(id);
+                                    let actions = self.lost_actions.borrow();
+                                    group_dynamics.retain(
+                                        self,
+                                        path,
+                                        actions.get(&id).expect(
+                                            "the selected catalog path has indexed actions",
+                                        ),
+                                        &[id],
+                                        &roots,
+                                    );
+                                }
                                 alternatives.push(alternative);
-                                paths.push(PathKey::Catalog(id));
+                                paths.push(vec![PathKey::Catalog(id)]);
                             }
                         }
                     } else {
@@ -156,39 +319,52 @@ impl ShotDemBuilder<'_> {
                             self.alternative(Vec::new())
                                 .map_err(|e| replay_error(&probes, &e))?,
                         );
-                        paths.push(PathKey::Empty);
+                        paths.push(vec![PathKey::Empty]);
                     }
                 } else {
-                    let roots: Vec<_> = cover
+                    let seeds: Vec<_> = cover
                         .iter()
                         .map(|id| self.catalog.roots[id.root].key.clone())
                         .collect::<BTreeSet<_>>()
                         .into_iter()
                         .collect();
-                    if walked.insert(roots.clone()) && walked.len() > limits.max_joint_walks {
+                    if walked.insert(seeds.clone()) && walked.len() > limits.max_joint_walks {
                         return Err(AssignmentError::JointWalkLimit {
                             probes,
                             max: limits.max_joint_walks,
                         });
                     }
-                    let walk = self.joint_walk(&roots, &probes)?;
-                    underflowed |= walk.underflows.iter().any(|loss| loss.relevant(&probes));
-                    // This walk already belongs to one dynamics group: flags
-                    // outside its probes cannot explain a retained alternative.
-                    result.pruned_mass += walk
+                    let walk = self.joint_walk(&seeds, &probes)?;
+                    // A pruned path could have connected this group to another
+                    // requested probe. Match refinement's full-shot flag scope.
+                    let mut pruned_mass = 0.0;
+                    for (_, mass) in walk
                         .dropped_mass_by_flags
                         .iter()
-                        .filter(|(key, _)| key.is_subset(&probes))
-                        .fold(0.0, |total, (_, mass)| total + mass);
+                        .filter(|(key, _)| key.is_subset(flags))
+                    {
+                        // Key presence remains evidence if its mass underflows.
+                        joint_pruned = true;
+                        pruned_mass += mass;
+                    }
+                    result.pruned_mass += pruned_mass;
                     let odds: f64 = cover
                         .iter()
                         .map(|&id| 1.0 / self.nonflagging[&self.draw(id)])
                         .product();
                     for (index, (path, form)) in walk.paths.iter().enumerate() {
+                        // An otherwise skipped path can connect this group to
+                        // another requested probe. Observe it before requiring
+                        // exact group flags or enforcing non-preemption.
+                        if path.flags.is_subset(flags)
+                            && let Some(group_dynamics) = &mut group_dynamics
+                        {
+                            group_dynamics.flags.extend(&path.flags);
+                        }
                         if path.flags != probes {
                             continue;
                         }
-                        if roots
+                        if seeds
                             .iter()
                             .any(|root| !path.flag_owners.values().any(|owner| owner == root))
                         {
@@ -202,13 +378,34 @@ impl ShotDemBuilder<'_> {
                             normal_form: form.clone(),
                             removals: path.removals.clone(),
                         });
-                        paths.push(PathKey::Joint(roots.clone(), index));
+                        if let Some(group_dynamics) = &mut group_dynamics {
+                            let actions = walk.lost_actions.get_or_init(|| {
+                                walk.paths
+                                    .iter()
+                                    .map(|(path, _)| {
+                                        self.catalog.replay.program.lost_actions(&path.history)
+                                    })
+                                    .collect()
+                            });
+                            group_dynamics.retain(
+                                self,
+                                path,
+                                actions
+                                    .get(index)
+                                    .expect("cached actions align with cached joint paths"),
+                                &cover,
+                                &roots,
+                            );
+                        }
+                        paths.push(vec![PathKey::Joint(seeds.clone(), index)]);
                     }
+                    walks.push(walk);
                 }
                 if alternatives.len() > limits.max_assignments {
                     return Err(AssignmentError::TooManyAssignments {
                         probes,
                         max: limits.max_assignments,
+                        group_sizes: Vec::new(),
                     });
                 }
                 for alternative in &alternatives[before..] {
@@ -233,26 +430,37 @@ impl ShotDemBuilder<'_> {
                     }
                 }
             }
+            result.pruning_possible |= joint_pruned;
             if alternatives.is_empty() {
-                if underflowed {
-                    return Err(underflow_error(&probes, "no positive alternatives"));
+                let pruning = pruning_hint(joint_pruned || self.catalog_pruned(flags));
+                // Range loss can hide the same cross-group connections as
+                // pruning. Its flags may reach beyond this group's probes.
+                let error = if walks
+                    .iter()
+                    .flat_map(|walk| &walk.underflows)
+                    .any(|loss| loss.can_explain(&self.catalog.replay.program, flags, &probes))
+                {
+                    underflow_error(
+                        &probes,
+                        &format!("no positive alternatives in joint replay{pruning}"),
+                    )
+                } else {
+                    // A catalog tail may have joined this group to another.
+                    // Use the full-shot relevance check even at the joint site.
+                    let outcome = "no positive joint path; no catalog explanation for the \
+                                   missing joint alternatives";
+                    self.no_catalog_assignment(&probes, &probes, flags, outcome, joint_pruned)
+                };
+                // Cross-group flags can require a merge even with no exact
+                // local alternative. Report this only if refinement is stable.
+                empty_error.get_or_insert(error);
+            } else {
+                let total = weight_total(&alternatives, &probes)?;
+                for alternative in &mut alternatives {
+                    alternative.pi = alternative.weight / total;
                 }
-                return Err(AssignmentError::NoAssignment { probes });
             }
-            let total: f64 = alternatives.iter().map(|a| a.weight).sum();
-            // All retained weights are positive and their odds corrections are
-            // >=1, so a nonempty sum cannot be nonpositive. Overflow can remain.
-            if !total.is_finite() {
-                return Err(AssignmentError::Replay {
-                    probes,
-                    message: format!(
-                        "assignment weight total {total} is nonfinite; reduce the group complexity or correct the catalog branch weights to avoid overflow"
-                    ),
-                });
-            }
-            for alternative in &mut alternatives {
-                alternative.pi = alternative.weight / total;
-            }
+            result.probes.push(probes);
             result.groups.push(alternatives);
             result.paths.push(paths);
         }
@@ -263,17 +471,26 @@ impl ShotDemBuilder<'_> {
                     / self.nonflagging[&self.draw(id)]
             })
             .fold(0.0, |total, mass| total + mass);
-        Ok(result)
+        Ok(Pass {
+            selected: result,
+            dynamics,
+            empty_error,
+        })
     }
 
     fn union_form(
         &self,
-        keys: &[PathKey],
+        mut keys: Vec<PathKey>,
         probes: &BTreeSet<ProbeId>,
     ) -> Result<BranchNormalForm, AssignmentError> {
-        if let Some(form) = self.union_cache.borrow().get(keys) {
+        // Different dynamics groups have disjoint insertion actions; sorting
+        // preserves Path::union and shares entries across group coarsening.
+        keys.sort_unstable();
+        if let Some(form) = self.union_cache.borrow().get(&keys) {
             return Ok(form.clone());
         }
+        #[cfg(test)]
+        super::UNION_MISSES.with(|n| n.set(n.get() + 1));
         let cache = self.joint_cache.borrow();
         let empty = Path::empty(1.0);
         let paths = keys
@@ -304,60 +521,65 @@ impl ShotDemBuilder<'_> {
             .context
             .normal_form(&inputs.program, &union, inputs.options)
             .map_err(|e| replay_error(probes, &e))?;
-        self.union_cache
-            .borrow_mut()
-            .insert(keys.to_vec(), form.clone());
+        self.union_cache.borrow_mut().insert(keys, form.clone());
         Ok(form)
     }
 
-    pub(super) fn check_star(
+    // Only this subset's paths participate: omitted groups are physically absent.
+    // Fewer than two groups pass by definition, without replaying anything.
+    fn check_star(
         &self,
-        flags: &BTreeSet<ProbeId>,
         selected: &Selection,
+        subset: &[usize],
         references: &[usize],
-    ) -> Result<(), AssignmentError> {
+    ) -> Result<bool, AssignmentError> {
+        if subset.len() < 2 {
+            return Ok(true);
+        }
+        let probes = subset
+            .iter()
+            .flat_map(|&g| &selected.probes[g])
+            .copied()
+            .collect();
         let check = |choices: &[usize]| {
-            let keys: Vec<_> = selected
-                .paths
+            let keys: Vec<_> = subset
                 .iter()
-                .zip(choices)
-                .map(|(g, &i)| g[i].clone())
+                .flat_map(|&g| selected.paths[g][choices[g]].iter().cloned())
                 .collect();
-            let joint = self.union_form(&keys, flags)?;
+            let joint = self.union_form(keys, &probes)?;
             let mut constant = joint.constant;
             let mut vectors = Vec::new();
-            for (group, &index) in selected.groups.iter().zip(choices) {
-                constant ^= &group[index].normal_form.constant;
-                vectors.extend_from_slice(group[index].normal_form.span.basis());
+            for &g in subset {
+                let form = &selected.groups[g][choices[g]].normal_form;
+                constant ^= &form.constant;
+                vectors.extend_from_slice(form.span.basis());
             }
             let span = Span::new(
                 self.catalog.num_detectors + self.catalog.num_observables,
                 &vectors,
             )
-            .map_err(|e| replay_error(flags, &e))?;
-            if joint.span != span
-                || !reduce(&constant, &span)
-                    .map_err(|e| replay_error(flags, &e))?
-                    .is_empty()
-            {
-                return Err(AssignmentError::CoupledEffects {
-                    probes: flags.clone(),
-                });
-            }
-            Ok(())
+            .map_err(|e| replay_error(&probes, &e))?;
+            Ok(joint.span == span
+                && reduce(&constant, &span)
+                    .map_err(|e| replay_error(&probes, &e))?
+                    .is_empty())
         };
-        check(references)?;
-        for (g, group) in selected.groups.iter().enumerate() {
-            for i in 0..group.len() {
+        if !check(references)? {
+            return Ok(false);
+        }
+        for &g in subset {
+            for i in 0..selected.groups[g].len() {
                 if i == references[g] {
                     continue;
                 }
                 let mut choices = references.to_vec();
                 choices[g] = i;
-                check(&choices)?;
+                if !check(&choices)? {
+                    return Ok(false);
+                }
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 

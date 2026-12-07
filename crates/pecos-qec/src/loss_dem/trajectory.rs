@@ -25,9 +25,14 @@ pub(super) struct WalkResult {
     pub underflows: Vec<RangeLoss>,
 }
 
-// A vanished path's flags are monotone: it can contribute to a group only
-// if these flags are a subset of the group's probes. For catalog search, the
-// lost qubits and resume position also bound which missing probes it could hit.
+// A vanished path's accumulated flags must fit the requested probes. With no
+// flags yet, at least one root has fired and must eventually own a flag in any
+// retained alternative. Its surviving loss must reach a requested probe through
+// the current lost set. A disjoint forward cone therefore rules it out even in
+// a joint walk; pending seeds cannot supply flag ownership to an earlier root.
+// This relies on shot::joint::select_groups rejecting preempted paths whose
+// selected roots do not each own a flag. Revisit this bound if those paths ever
+// become alternatives.
 #[derive(Debug, Clone)]
 pub(super) struct RangeLoss {
     pub flags: BTreeSet<ProbeId>,
@@ -40,11 +45,24 @@ impl RangeLoss {
         self.flags.is_subset(probes)
     }
 
-    // Conservative forward loss cone: retain current loss through recovery and
-    // reload, and allow spread through every future noisy pair with nonzero
-    // spread probability (even an own-event pair). No independent roots are
-    // added. This can include impossible continuations but never excludes a
-    // possible continuation of this lost-to-range path.
+    pub fn can_explain(
+        &self,
+        program: &Program,
+        flags: &BTreeSet<ProbeId>,
+        missing: &BTreeSet<ProbeId>,
+    ) -> bool {
+        self.relevant(flags)
+            && (!self.flags.is_disjoint(missing)
+                || !self.possible_probes(program).is_disjoint(missing))
+    }
+
+    // Overestimate descendants of the current lost set: retain loss through
+    // recovery/reload and allow every future noisy pair with positive spread,
+    // even an own-event pair. This bounds all flags for a single-root catalog
+    // walk. For joint walks it omits seeds that have not fired, so it need not
+    // contain every eventual flag. Only a nonempty intersection is necessary:
+    // a fired root must still own a flag; requiring the whole group here would
+    // incorrectly reject flags supplied by pending seeds.
     pub fn possible_probes(&self, program: &Program) -> BTreeSet<ProbeId> {
         let mut probes = self.flags.clone();
         let mut lost = self.lost.clone();
@@ -65,11 +83,6 @@ impl RangeLoss {
         }
         probes
     }
-}
-
-#[derive(Debug)]
-pub(super) enum WalkError {
-    BranchLimit(LossDemError),
 }
 
 // Keep the original products, including their rounding and zero results. Losing
@@ -245,8 +258,11 @@ impl Path {
         });
     }
 
-    // Uncoupled groups have disjoint action insertions. Replay consumes these
-    // fields, not the individual walks' final lost sets or transition histories.
+    // Shot selection refines flag, seed-blocking and lost-action coupling to a
+    // fixed point over surviving paths. Lost actions plus seed slots cover all
+    // their insertions, so disjoint insertion actions follow. Pruned paths may
+    // still interact across groups: PrunedDynamics bounds that omitted mass.
+    // Replay consumes these fields, not individual final lost sets or histories.
     pub fn union<'a>(paths: impl IntoIterator<Item = &'a Self>) -> Self {
         let mut union = Self::empty(1.0);
         for path in paths {
@@ -255,6 +271,10 @@ impl Path {
             union.dropped.extend(&path.dropped);
             union.removals.extend(&path.removals);
             for (&action, gates) in &path.inserts {
+                debug_assert!(
+                    !union.inserts.contains_key(&action),
+                    "independent paths have disjoint insertion actions; duplicate action {action}"
+                );
                 union.insert(action, gates.iter().cloned());
             }
         }
@@ -704,7 +724,7 @@ impl Program {
         cutoff: f64,
         cap: usize,
         options: ReplayOptions,
-    ) -> Result<WalkResult, WalkError> {
+    ) -> Result<WalkResult, LossDemError> {
         let mut seeds = seeds.to_vec();
         seeds.sort_by_key(|seed| seed.action);
         let seed = seeds
@@ -719,7 +739,7 @@ impl Program {
         let mut underflows = Vec::new();
         while let Some((mut next, mut fired, mut path)) = pending.pop() {
             explored_paths += 1;
-            check_branch_cap(seed, explored_paths, cap).map_err(WalkError::BranchLimit)?;
+            check_branch_cap(seed, explored_paths, cap)?;
             if path.weight < cutoff {
                 *dropped.entry(path.flags).or_default() += path.weight;
                 continue;

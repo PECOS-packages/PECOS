@@ -1,7 +1,7 @@
 //! First-order branch catalog. Later roots are enumerated even if an earlier root
 //! could block their draw. No survival factors, posteriors, or normalization occur here.
 use super::branch_replay::{ReplayContext, ReplayOptions};
-use super::trajectory::{Path, Program, RangeLoss, WalkError, WalkResult};
+use super::trajectory::{Path, Program, RangeLoss, WalkResult};
 use super::{Location, LossDemError, OutputTable, ProbeId, Span, invalid};
 use crate::fault_tolerance::dem_builder::FaultContribution;
 use crate::{DetectorErrorModel, FaultMechanism};
@@ -149,7 +149,7 @@ pub struct BranchId {
     pub branch: usize,
 }
 
-/// Why a branch's independent-mechanism representation is approximated.
+/// Why a branch or shot representation is approximated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Approximation {
     /// Correlated rank exceeds the caller's bound.
@@ -181,6 +181,10 @@ pub enum Approximation {
     /// circuit, including faults at operations the engine skips because an
     /// operand is lost. Set on catalog-built shots with nonempty flags.
     LosslessBackground,
+    /// Catalog grouping and joint refinement examine surviving paths only.
+    /// Pruned paths can interact across the retained groups; their omitted
+    /// absolute prior mass is bounded by `ShotDem::pruned_mass_upper_bound`.
+    PrunedDynamics,
 }
 
 /// Catalog-wide diagnostics. Dropped mass is additionally recorded per root.
@@ -456,9 +460,7 @@ impl LossCatalog {
                 dropped,
                 explored_paths,
                 underflows,
-            } = program
-                .walk(&[seed], min_branch_weight, max_branches, options)
-                .map_err(|WalkError::BranchLimit(error)| error)?;
+            } = program.walk(&[seed], min_branch_weight, max_branches, options)?;
             if !underflows.is_empty() {
                 catalog.report.underflowed_roots.insert(seed.key.clone());
                 catalog.underflows.insert(seed.key.clone(), underflows);

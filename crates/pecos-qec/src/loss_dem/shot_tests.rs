@@ -539,24 +539,19 @@ fn assignments_factor_independence_and_limits() {
     let mut c = TickCircuit::new();
     c.tick().idle(1, &[0, 1]);
     probe(&mut c, &[0, 1]);
+    c.tick().x(&[0, 1]);
     let noise = model(
         QubitLoss::builder()
             .with_default_recovery(false)
             .with_idle_rate(0.2)
+            .add_recovery_channel(LossSite::BeforeSingleQubit, 0.5, 0.0)
             .build()
             .unwrap(),
     );
     let mut catalog = build(&c, &noise);
-    // Multiple trajectories in each independent component; Cartesian product is 4,
-    // but a cap of 2 must succeed. Rebuild the public index after adding leaves.
-    for (i, root) in catalog.roots.iter_mut().enumerate() {
-        root.branches.push(root.branches[0].clone());
-        catalog
-            .by_flags
-            .get_mut(&root.branches[0].flags)
-            .unwrap()
-            .push(BranchId { root: i, branch: 1 });
-    }
+    // Each root has two physical paths of weight .2*.5=.1, hence posterior
+    // .5 each. The independent components have a product of four paths, but
+    // the per-group cap of two must succeed. Keep their real replay paths.
     let builder = ShotDemBuilder::new(&catalog).unwrap();
     assert_eq!(
         builder
@@ -934,7 +929,6 @@ fn oracle3_engine_conditionals() {
 
 #[test]
 fn oracle7_surface_flags_help() {
-    let start = std::time::Instant::now();
     let z_checks: [&[usize]; 4] = [&[0, 1], &[1, 2, 4, 5], &[3, 4, 6, 7], &[7, 8]];
     let x_checks: [&[usize]; 4] = [&[0, 1, 3, 4], &[2, 5], &[3, 6], &[4, 5, 7, 8]];
     let mut c = TickCircuit::new();
@@ -1014,38 +1008,15 @@ fn oracle7_surface_flags_help() {
     .unwrap();
     let aware = &report.loss_aware;
     let blind = &report.loss_blind;
-    let errored: usize = aware.errored_shots.values().sum();
-    let including_errors =
+    let ai =
         pecos_num::stats::jeffreys_interval(aware.logical_errors as u64, n as u64, 0.01).unwrap();
-    let ai = pecos_num::stats::jeffreys_interval(
-        (aware.logical_errors - errored) as u64,
-        (n - errored) as u64,
-        0.01,
-    )
-    .unwrap();
-    eprintln!(
-        "oracle7 including errors: {including_errors:?}; excluded: {ai:?}; errored={errored}"
-    );
     let bi =
         pecos_num::stats::jeffreys_interval(blind.logical_errors as u64, n as u64, 0.01).unwrap();
-    eprintln!(
-        "oracle7 d=3 Z memory: N={n}, seed=923471, loss idle=0.08 at 17 round-1 sites, p1=p2=0.0001, prep=measurement=spread=0, partner_paulis=none, default_recovery=false, reload_on_prep=true (ancillas only re-prepared), cutoff=0, max_branches=10000, rank=12, assignments=1000, search_nodes=1000000; aware={}/{n} {ai:?}, errors={:?}; blind={}/{n} {bi:?}, errors={:?}; runtime={:?}",
-        aware.logical_errors,
-        aware.errored_shots,
-        blind.logical_errors,
-        blind.errored_shots,
-        start.elapsed()
-    );
     assert!(
         ai.hi + 0.02 < bi.lo,
         "flags must help with disjoint 99% Jeffreys intervals and a two-percentage-point margin"
     );
-    assert!(
-        aware
-            .errored_shots
-            .keys()
-            .all(|reason| *reason == ErroredShotReason::CoupledEffects)
-    );
+    assert!(aware.errored_shots.is_empty());
     assert!(blind.errored_shots.is_empty());
 }
 
@@ -1410,8 +1381,16 @@ fn r1_cover_cap_stops_enumeration() {
         .unwrap_err();
     assert!(matches!(
         error,
-        AssignmentError::TooManyAssignments { max: 4, .. }
+        AssignmentError::TooManyAssignments { max: 4, ref group_sizes, .. }
+            if group_sizes.is_empty()
     ));
+    assert!(
+        error
+            .to_string()
+            .contains("increase ShotLimits::max_assignments")
+    );
+    assert!(error.to_string().contains("at least max + 1"));
+    assert!(!error.to_string().contains("effect-merged"));
     assert_eq!(super::shot::COVER_VISITS.with(std::cell::Cell::get), 5);
     assert!(error.to_string().contains("ProbeId(0)"));
 }
@@ -2132,4 +2111,107 @@ fn record_flip_repeated_measurements_with_loss_engine_oracle() {
 #[test]
 fn record_flip_cross_qubit_with_loss_engine_oracle() {
     record_flip_loss_conditionals(true);
+}
+
+#[test]
+#[ignore = "d=5 default-spread performance probe; run explicitly before and after effect merging"]
+fn jr_d5_default_spread_probe() {
+    let start = std::time::Instant::now();
+    let code = crate::SurfaceCode::rotated(5).unwrap();
+    let z: Vec<Vec<_>> = code
+        .z_stabilizers()
+        .iter()
+        .map(|s| s.paulis.iter().map(|p| p.qubit).collect())
+        .collect();
+    let x: Vec<Vec<_>> = code
+        .x_stabilizers()
+        .iter()
+        .map(|s| s.paulis.iter().map(|p| p.qubit).collect())
+        .collect();
+    let mut c = TickCircuit::new();
+    let data_qs: Vec<_> = (0..25).collect();
+    let ancillas: Vec<_> = (25..49).collect();
+    c.tick().pz(&data_qs);
+    let mut rounds: Vec<Vec<pecos_quantum::TickMeasRef>> = Vec::new();
+    for round in 0..3 {
+        c.tick().pz(&ancillas);
+        if round == 1 {
+            c.tick().idle(1, &(0..49).collect::<Vec<_>>());
+        }
+        let mut results = Vec::new();
+        for (check, support) in z.iter().chain(&x).enumerate() {
+            let ancilla = 25 + check;
+            if check >= z.len() {
+                c.tick().h(&[ancilla]);
+            }
+            for &q in support {
+                c.tick().cx(&[if check >= z.len() {
+                    (ancilla, q)
+                } else {
+                    (q, ancilla)
+                }]);
+            }
+            if check >= z.len() {
+                c.tick().h(&[ancilla]);
+            }
+            probe(&mut c, &[ancilla]);
+            results.push(c.tick().mz(&[ancilla])[0]);
+        }
+        for check in 0..24 {
+            if round > 0 {
+                c.detector(&[rounds[round - 1][check], results[check]])
+                    .unwrap();
+            } else if check < z.len() {
+                c.detector(&[results[check]]).unwrap();
+            }
+        }
+        rounds.push(results);
+    }
+    probe(&mut c, &data_qs);
+    let data = c.tick().mz(&data_qs);
+    for (check, support) in z.iter().enumerate() {
+        let mut parity = vec![rounds[2][check]];
+        parity.extend(support.iter().map(|&q| data[q]));
+        c.detector(&parity).unwrap();
+    }
+    c.observable(
+        &code
+            .logical_z()
+            .data_qubits
+            .iter()
+            .map(|&q| data[q])
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let noise = GeneralNoiseModel::builder()
+        .with_p1(0.0001)
+        .with_p2(0.0001)
+        .with_loss(
+            QubitLoss::builder()
+                .with_default_recovery(false)
+                .with_reload_on_prep(true)
+                .with_idle_rate(0.08)
+                .build()
+                .unwrap(),
+        )
+        .build();
+    let catalog = build(&c, &noise);
+    let mut runner = TickRunner::new(&c, noise, 923_471).unwrap();
+    let report = LossDecoder::run(
+        &catalog,
+        &mut runner,
+        &DecoderSpec::BpOsd(pecos_decoders::spec::BpOsdConfig::default()),
+        200,
+        limits(),
+    )
+    .unwrap();
+    eprintln!(
+        "d5 probe: Z memory, rounds=3, shots=200, seed=923471, idle=.08 at 49 round-1 sites, \
+         p1=p2=.0001, spread=default(1), no recovery, reload on prep, cutoff=0, \
+         max_branches=10000, limits={:?}; errors={:?}, examples={:?}, runtime={:?}",
+        limits(),
+        report.loss_aware.errored_shots,
+        report.loss_aware.error_examples,
+        start.elapsed()
+    );
 }

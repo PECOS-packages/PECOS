@@ -1,13 +1,6 @@
 use super::*;
 use crate::loss_dem::trajectory::Path;
 
-fn expect_coupled(catalog: &LossCatalog, f: &BTreeSet<ProbeId>) {
-    assert!(
-        matches!(ShotDemBuilder::new(catalog).unwrap().build(f, limits()),
-        Err(ShotBuildError::Assignment(AssignmentError::CoupledEffects { probes })) if probes == *f)
-    );
-}
-
 #[test]
 fn jr_equal_spans_nonadditive_constant() {
     let mut c = TickCircuit::new();
@@ -43,7 +36,21 @@ fn jr_equal_spans_nonadditive_constant() {
         .unwrap();
     assert_eq!(joint.span.rank(), 0);
     assert_eq!(joint.constant, bits(1));
-    expect_coupled(&catalog, &flags(&[0, 1]));
+    let shot = ShotDemBuilder::new(&catalog)
+        .unwrap()
+        .build(&flags(&[0, 1]), limits())
+        .unwrap();
+    assert_eq!(shot.assignments.len(), 1);
+    assert_eq!(shot.assignments[0].len(), 1);
+    assert_eq!(shot.assignments[0][0].normal_form.constant, bits(1));
+    assert_eq!(shot.assignments[0][0].normal_form.span.rank(), 0);
+    assert_eq!(exact(&shot.assignments, 1), vec![0.0, 1.0]);
+    assert_eq!(emitted(&shot, 1), vec![0.0, 1.0]);
+    assert_eq!(shot.detector_bias, vec![1]);
+    assert_eq!(
+        selected_counts(&c, noise, &flags(&[0, 1]), 1),
+        vec![0, 10_000]
+    );
 }
 
 #[test]
@@ -127,7 +134,29 @@ fn jr_reference_class_member_star_swap() {
         assert_eq!(form.span.rank(), 0);
         assert_eq!(form.constant, bits(expected));
     }
-    expect_coupled(&catalog, &flags(&[0, 1]));
+    let shot = ShotDemBuilder::new(&catalog)
+        .unwrap()
+        .build(&flags(&[0, 1]), limits())
+        .unwrap();
+    assert_eq!(shot.assignments.len(), 1);
+    assert_eq!(shot.assignments[0].len(), 2);
+    for (a, (constant, pi)) in shot.assignments[0]
+        .iter()
+        .zip([(0, 4.0 / 13.0), (1, 9.0 / 13.0)])
+    {
+        assert_eq!(a.normal_form.constant, bits(constant));
+        assert_eq!(a.normal_form.span.rank(), 0);
+        close(a.pi, pi);
+    }
+    // DEM: (1/4)/(1/9+1/4)=9/13. Engine: late .9*.2 versus early .1,
+    // giving .18/.28=9/14 after conditioning on q1's independent loss.
+    close(exact(&shot.assignments, 1)[1], 9.0 / 13.0);
+    close(emitted(&shot, 1)[1], 9.0 / 13.0);
+    assert!(
+        shot.approximations
+            .contains(&Approximation::BlockedDrawOdds)
+    );
+    merging::four_sigma(&selected_counts(&c, noise, &flags(&[0, 1]), 1), 9.0 / 14.0);
 }
 
 #[test]
@@ -520,7 +549,7 @@ fn jr_event_seed_underflow_is_nonfatal() {
 }
 
 #[test]
-fn jr_pruned_joint_mass_uses_group_probes() {
+fn jr_pruned_joint_mass_includes_cross_group_flags() {
     let mut c = TickCircuit::new();
     c.tick().idle(1, &[0, 1]);
     probe(&mut c, &[0, 1]);
@@ -550,9 +579,9 @@ fn jr_pruned_joint_mass_uses_group_probes() {
     // CZ couples roots 0 and 1 without spread. Both q2-spreading leaves of
     // root 1 prune after p2 at .2*.5*.5=.05 each. The retained branches cannot
     // couple the early group {p0,p1} to the later q2 root's group {p2}.
-    // Catalog mass .1 stays an upper bound: those pruned leaves could hide
-    // a connecting edge. The selected early joint walk's corresponding .02
-    // contains p2, outside its group, so contributes nothing to its bound.
+    // Both catalog and joint pruning can hide a connecting edge. Catalog
+    // mass .05+.05=.1 and joint mass (.05+.05)*.2=.02 both fit the full
+    // shot, even though the joint leaves' p2 is outside their original group.
     close(catalog.report.dropped_mass, 0.1);
-    close(shot.pruned_mass_upper_bound, 0.1);
+    close(shot.pruned_mass_upper_bound, 0.12);
 }

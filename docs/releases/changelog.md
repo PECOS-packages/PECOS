@@ -34,20 +34,32 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 - **Fixed:** Loss-conditioned DEMs jointly replay selected losses with coupled
   dynamics, including shared spread draws and overlapping flag covers (#1763).
-  Cross-group detector effects are checked by joint replay; coupled effects
-  currently return a named shot error pending joint mixing across groups.
+  Coupled detector effects are handled by localised group merging and repeated
+  joint replay. Completed paths refine dynamics groups on shared flags, seed
+  blocking and lost/seed actions to a fixed point over surviving paths; discarded
+  refinement walks still count against `ShotLimits::max_joint_walks`. `PrunedDynamics`
+  identifies omitted interactions from pruned paths, bounded by
+  `pruned_mass_upper_bound`. Catalog group order remains unchanged.
+  `ShotDem.assignments` holds the final product groups, capped by
+  `ShotLimits::max_assignments`; `CrossGroupEffects` is reported at path level.
+  `AssignmentError::TooManyAssignments { group_sizes, .. }` identifies effect-merged
+  products; its diagnostics report the member sizes and their product.
   Loss-weight underflow retains representable catalog paths and is reported in
-  `BranchReport::underflowed_roots`. At shot time it is actionable only when a
+  `BranchReport::underflowed_roots`. At shot time it is actionable when a
   relevant catalog or joint path underflowed and its group has no positive
-  alternative. Nonfinite totals report overflow; pruned-mass diagnostics never
-  fail construction.
+  alternative. Nonfinite dynamics-group totals report overflow; pruned-mass
+  diagnostics never fail construction. Effect-merged alternatives multiply their
+  members' posteriors, avoiding underflow or overflow of raw prior-odds products.
 - **Added:** `BranchReport::underflowed_roots` records positive loss weights
   lost to floating-point range, including vanished seeds. Loss DEM diagnostics
-  `HiddenRoots`, `PreemptedLoss`, `CrossGroupEffects`, and `LosslessBackground`,
+  `HiddenRoots`, `PreemptedLoss`, `CrossGroupEffects`, `LosslessBackground`,
+  and `PrunedDynamics`,
   with omitted-mass reports;
-  `CoupledEffects`, `JointWalkLimit`, and `JointWalkBranchLimit` shot errors;
-  and the required `ShotLimits::max_joint_walks` bound. Shot assignments retain
-  pre-merge joint paths; identical affine alternatives are merged for mixing.
+  `JointWalkLimit` and `JointWalkBranchLimit` shot errors;
+  and the required `ShotLimits::max_joint_walks` bound. `NoAssignment` carries
+  `pruning_possible` for remedy text based on compatible recorded pruning.
+  Shot assignments expose dynamics-group paths or effect-merged products. Combining identical affine
+  alternatives remains internal to the mixer input.
 
 - **Breaking:** `NoiseConfig` gains the public `measurement_noise_kind` field;
   downstream complete struct literals must supply it (use `StateFlip` to preserve

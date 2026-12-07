@@ -1229,7 +1229,7 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 - Python: C4-Helix two-block circuits apply a transversal CNOT between syndrome
   rounds, with block-prefixed measurement labels and discovered detectors
-  (`cnot_circuit`, `cnot_definitions`); measured distance is 5 <= d <= 6.
+  (`cnot_circuit`, `cnot_definitions`); measured distance is exactly six.
 
 - Python: C4-Helix logic words render to certified Guppy programs with reusable
   gate gadgets and data relabels. `logic_definitions` supplies typed detectors
@@ -1238,7 +1238,7 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 - Python: C4-Helix logical gate gadgets flag all seven physical CZs and compile
   signed two-qubit Cliffords with minimal S0S1 count. Logic circuits discover
   detectors using pulled-back logical conjugates. Distance tests pin the
-  gate-only weight-six witness, full-noise Z bounds of 5 <= d <= 6, and the
+  gate-only weight-six witness, an exact full-noise Z distance of six, and the
   owner-accepted full-noise X distance of four.
 
 - Python: `pecos.guppy_gen.helix` renders certified C4-Helix memory programs

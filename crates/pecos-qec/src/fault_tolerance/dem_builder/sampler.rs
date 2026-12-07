@@ -1401,6 +1401,9 @@ impl<'a> DemSamplerBuilder<'a> {
     /// On an empty map, record bounds are not checked;
     /// detector independence and other configuration checks still apply.
     pub fn build(mut self) -> Result<DemSampler, DetectorValidationError> {
+        self.influence_map
+            .validate_noise_attributes()
+            .map_err(|message| DetectorValidationError::InvalidConfiguration { message })?;
         self.noise
             .measurement_noise_kind
             .validate_per_gate_kind(self.per_gate.as_ref())?;

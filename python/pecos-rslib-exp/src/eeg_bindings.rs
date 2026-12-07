@@ -1154,6 +1154,32 @@ fn exclude_final_mz(gates: &[Gate]) -> Vec<Gate> {
 
 fn extract_gates(py_tc: &Bound<'_, PyAny>) -> PyResult<Vec<Gate>> {
     let num_ticks: usize = py_tc.call_method0("num_ticks")?.extract()?;
+    // Resolve every source batch before lowering loses attributes and coordinates.
+    let mut noiseless_batch = None;
+    for tick_idx in 0..num_ticks {
+        let tick = py_tc.call_method1("get_tick", (tick_idx,))?;
+        let batches: Vec<Bound<'_, PyAny>> = tick.call_method0("gate_batches")?.extract()?;
+        for (batch, gate) in batches.iter().enumerate() {
+            let attrs = crate::sim_neo_bindings::batch_attributes(&tick, batch)?;
+            let name: String = gate.getattr("gate_type")?.getattr("name")?.extract()?;
+            if pecos_qec::fault_tolerance::noise_attributes::resolve_noiseless(
+                attrs.get("noiseless"),
+                name,
+                pecos_qec::fault_tolerance::propagator::UnsupportedGateLocation::Tick {
+                    tick: tick_idx,
+                    gate_in_tick: batch,
+                },
+            )
+            .map_err(pyo3::exceptions::PyValueError::new_err)?
+            {
+                noiseless_batch.get_or_insert((tick_idx, batch));
+            }
+        }
+    }
+    crate::sim_neo_bindings::reject_noiseless(
+        noiseless_batch,
+        "EEG analyses use attribute-free gate lists and do not support per-batch noiseless; remove the attribute or use a noiseless-aware stochastic builder",
+    )?;
     let mut gates = Vec::new();
 
     for tick_idx in 0..num_ticks {

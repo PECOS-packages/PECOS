@@ -204,6 +204,8 @@ pub struct InfluenceBuilder<'a> {
 
 impl<'a> InfluenceBuilder<'a> {
     /// Create a new influence builder for the given circuit.
+    /// Structural construction reports unsupported gates first; noise attributes
+    /// are validated separately by noise builders and location/CSR exports.
     ///
     /// # Errors
     /// Returns the first unsupported gate with its circuit location.

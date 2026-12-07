@@ -60,7 +60,8 @@ impl OutputTable {
     /// Panics if output-table records disagree with canonical emission order.
     ///
     /// # Errors
-    /// Rejects unsupported gates with their tick and batch coordinates.
+    /// Rejects unsupported gates, marked `noiseless=true` batches, and non-boolean
+    /// `noiseless` attributes with their tick and gate batch coordinates.
     pub fn new(circuit: &TickCircuit) -> Result<Self, LossDemError> {
         validate_circuit(circuit)?;
         let mut table = Self {
@@ -276,7 +277,8 @@ impl TickRunner {
     /// Compile a circuit and seed both noise and ideal stabilizer engines.
     ///
     /// # Errors
-    /// Rejects unsupported gates and invalid detector/observable definitions.
+    /// Rejects unsupported gates and invalid detector/observable definitions,
+    /// marked `noiseless=true` batches, and non-boolean `noiseless` attributes.
     pub fn new(
         circuit: &TickCircuit,
         noise: GeneralNoiseModel,

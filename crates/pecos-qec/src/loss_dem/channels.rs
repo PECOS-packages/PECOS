@@ -57,6 +57,8 @@ pub(super) fn site_arity(gate: GateType) -> Option<usize> {
 
 impl DemBuilder<'_> {
     /// Build ordinary gate noise plus explicit categorical location channels.
+    /// Channels sited at a marked `noiseless=true` gate contribute nothing,
+    /// while their validation and fitting still run.
     /// No influence locations are inserted or renumbered. Nondeterministic
     /// detector parities remain accepted by the ordinary path.
     ///

@@ -2150,6 +2150,8 @@ impl<'a> DagFaultAnalyzer<'a> {
     }
 
     /// Builds the complete fault influence map.
+    /// Structural construction reports unsupported gates first; noise attributes
+    /// are validated separately by noise builders and location/CSR exports.
     ///
     /// This performs backward propagation from all measurements and creates a
     /// lookup table for fault classification using CSR (Compressed Sparse Row)

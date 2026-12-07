@@ -29,8 +29,10 @@ use pecos_neo::noise::{
     TwoQubitChannel,
 };
 use pecos_neo::tool::sim_neo;
+use pecos_quantum::Attribute;
 use pecos_simulators::measurement_sampler::SampleResult;
 use pyo3::prelude::*;
+use std::collections::BTreeMap;
 
 // ============================================================================
 // Columnar raw measurement result (stays in Rust memory)
@@ -779,6 +781,8 @@ pub struct PySimNeoBuilder {
     /// Original Rust TickCircuit for meas_sampling (avoids reconstruction).
     /// Wrapped in Arc for Clone compatibility with pyo3.
     tick_circuit: std::sync::Arc<pecos_quantum::TickCircuit>,
+    /// First marked batch in original Python tick/batch coordinates.
+    noiseless_batch: Option<(usize, usize)>,
     /// Sampling strategy. None until `.sampling()`.
     sampling: Option<PySampling>,
     /// Shot count from the deprecated top-level `.shots()` forwarder.
@@ -916,11 +920,17 @@ impl PySimNeoBuilder {
     /// All backends return `RawMeasurementResult` which supports:
     /// `result[shot]`, `result.get(shot, meas)`, `len(result)`, iteration.
     fn run(&self, py: Python<'_>) -> PyResult<PyRawMeasurementResult> {
+        let backend = self.resolved_backend()?;
+        if backend != "meas_sampling" {
+            reject_noiseless(
+                self.noiseless_batch,
+                "engine noise models do not read per-batch noiseless; use meas_sampling, or noise-model exemptions",
+            )?;
+        }
         if self.tick_circuit.has_channel_operations() {
             return self.run_inline_channel_circuit();
         }
 
-        let backend = self.resolved_backend()?;
         if backend == "meas_sampling" {
             return self.run_meas_sampling();
         }
@@ -1405,6 +1415,11 @@ impl PySimNeoBuilder {
 
         use pecos_qec::fault_tolerance::circuit_definitions::definitions_from_tick_circuit;
 
+        reject_noiseless(
+            self.noiseless_batch,
+            "EEG gate-list sampling does not read per-batch noiseless; use meas_sampling(method='stochastic') with stochastic noise",
+        )?;
+
         // run_dem_simulation reaches EEG generators only with coherent noise;
         // its purely stochastic path retains the full categorical domain.
         if pecos_eeg::dem_simulator::uses_eeg_path(noise_config.idle_rz_angle) {
@@ -1483,7 +1498,8 @@ fn commands_to_gates(
 pub fn py_sim_neo(tick_circuit: &Bound<'_, PyAny>) -> PyResult<PySimNeoBuilder> {
     // Build a Rust TickCircuit from the Python object.
     // This is the canonical circuit representation used by DemSampler.
-    let tc = build_rust_tick_circuit(tick_circuit)?;
+    let rebuilt = build_rust_tick_circuit(tick_circuit)?;
+    let tc = rebuilt.circuit;
     let commands = if tc.has_channel_operations() {
         pecos_neo::command::CommandQueue::new()
     } else {
@@ -1493,6 +1509,7 @@ pub fn py_sim_neo(tick_circuit: &Bound<'_, PyAny>) -> PyResult<PySimNeoBuilder> 
     Ok(PySimNeoBuilder {
         commands,
         tick_circuit: std::sync::Arc::new(tc),
+        noiseless_batch: rebuilt.noiseless_batch,
         sampling: None,
         legacy_shots: None,
         seed: None,
@@ -1508,7 +1525,7 @@ pub fn py_sim_neo(tick_circuit: &Bound<'_, PyAny>) -> PyResult<PySimNeoBuilder> 
 ///
 /// First tries to extract the inner Rust TickCircuit directly (fast path).
 /// Falls back to rebuilding from Python gate iteration (slow path).
-fn build_rust_tick_circuit(py_tc: &Bound<'_, PyAny>) -> PyResult<pecos_quantum::TickCircuit> {
+fn build_rust_tick_circuit(py_tc: &Bound<'_, PyAny>) -> PyResult<RebuiltTickCircuit> {
     // Fast path: try to access the inner TickCircuit directly.
     // The Python TickCircuit wraps `pub inner: TickCircuit` — access via
     // the `_inner_tick_circuit()` method if available, or via serialization.
@@ -1534,7 +1551,7 @@ type LoweredGateRecord = (usize, String, Vec<usize>, Vec<f64>);
 #[pyfunction]
 #[pyo3(name = "neo_fallback_native_gates")]
 pub fn neo_fallback_native_gates(py_tc: &Bound<'_, PyAny>) -> PyResult<Vec<LoweredGateRecord>> {
-    let circuit = build_rust_tick_circuit_from_gates(py_tc)?;
+    let circuit = build_rust_tick_circuit_from_gates(py_tc)?.circuit;
     Ok(circuit
         .iter_gate_batches_with_tick()
         .map(|(tick, batch)| {
@@ -1552,16 +1569,78 @@ pub fn neo_fallback_native_gates(py_tc: &Bound<'_, PyAny>) -> PyResult<Vec<Lower
         .collect())
 }
 
+pub(crate) fn reject_noiseless(batch: Option<(usize, usize)>, fix: &str) -> PyResult<()> {
+    if let Some((tick, batch)) = batch {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "noiseless=true at tick {tick} gate {batch} is unsupported: {fix}"
+        )));
+    }
+    Ok(())
+}
+
+struct RebuiltTickCircuit {
+    circuit: pecos_quantum::TickCircuit,
+    noiseless_batch: Option<(usize, usize)>,
+}
+
+type AttributedGate = (Gate, BTreeMap<String, Attribute>);
+
+// Match the native Tick attribute setter's supported Python value types.
+pub(crate) fn batch_attributes(
+    tick: &Bound<'_, PyAny>,
+    batch: usize,
+) -> PyResult<BTreeMap<String, Attribute>> {
+    use pyo3::types::{PyDict, PyList};
+    if !tick.hasattr("gate_attrs")? {
+        if tick.hasattr("get_gate_attr")? {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "tick exposes get_gate_attr without gate_attrs; provide gate_attrs(batch) so all batch attributes can be preserved",
+            ));
+        }
+        // Minimal duck-typed ticks have no attribute interface.
+        return Ok(BTreeMap::new());
+    }
+    let values = tick.call_method1("gate_attrs", (batch,))?;
+    let values = values.cast::<PyDict>()?;
+    let mut attrs = BTreeMap::new();
+    for (key, value) in values.iter() {
+        let key: String = key.extract()?;
+        let attr = if let Ok(v) = value.extract::<bool>() {
+            Attribute::Bool(v)
+        } else if let Ok(v) = value.extract::<i64>() {
+            Attribute::Int(v)
+        } else if let Ok(v) = value.extract::<f64>() {
+            Attribute::Float(v)
+        } else if let Ok(v) = value.extract::<String>() {
+            Attribute::String(v)
+        } else if value.is_instance_of::<PyList>() && value.extract::<Vec<i64>>().is_ok() {
+            Attribute::IntList(value.extract()?)
+        } else if value.is_instance_of::<PyList>() && value.extract::<Vec<String>>().is_ok() {
+            Attribute::StringList(value.extract()?)
+        } else {
+            let json: String = tick
+                .py()
+                .import("json")?
+                .call_method1("dumps", (&value,))?
+                .extract()?;
+            Attribute::Json(serde_json::from_str(&json).map_err(|error| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "batch attribute {key:?} = {value:?} is not representable: {error}; use a native scalar, list or JSON value"
+                ))
+            })?)
+        };
+        attrs.insert(key, attr);
+    }
+    Ok(attrs)
+}
+
 /// Reconstruct TickCircuit from Python gate iteration, preserving tick structure.
 ///
 /// Within each source tick, emits prep, other gates, then measurements. Source
 /// measurement batches retain their order and stamped ids; unstamped batches
 /// allocate ids from the rebuilt circuit's measurement counter.
-fn build_rust_tick_circuit_from_gates(
-    py_tc: &Bound<'_, PyAny>,
-) -> PyResult<pecos_quantum::TickCircuit> {
-    use pecos_quantum::Attribute;
-
+fn build_rust_tick_circuit_from_gates(py_tc: &Bound<'_, PyAny>) -> PyResult<RebuiltTickCircuit> {
+    let mut noiseless_batch = None;
     let num_ticks: usize = py_tc.call_method0("num_ticks")?.extract()?;
     let mut tc = pecos_quantum::TickCircuit::default();
 
@@ -1572,10 +1651,10 @@ fn build_rust_tick_circuit_from_gates(
 
         // Separate gates by type: MZ, PZ, and other
         let mut mz_batches = Vec::new();
-        let mut pz_qubits: Vec<pecos_core::QubitId> = Vec::new();
-        let mut other_gate_stages: Vec<Vec<pecos_core::Gate>> = vec![Vec::new()];
+        let mut pz_batches = Vec::new();
+        let mut other_gate_stages: Vec<Vec<AttributedGate>> = vec![Vec::new()];
 
-        for gate in &gates {
+        for (batch, gate) in gates.iter().enumerate() {
             let gate_type_obj = gate.getattr("gate_type")?;
             let gate_name: String = format!("{gate_type_obj:?}");
             let gate_name = gate_name
@@ -1583,6 +1662,19 @@ fn build_rust_tick_circuit_from_gates(
                 .next_back()
                 .unwrap_or(&gate_name)
                 .to_string();
+            let attrs = batch_attributes(&py_tick, batch)?;
+            if pecos_qec::fault_tolerance::noise_attributes::resolve_noiseless(
+                attrs.get("noiseless"),
+                &gate_name,
+                pecos_qec::fault_tolerance::propagator::UnsupportedGateLocation::Tick {
+                    tick: tick_idx,
+                    gate_in_tick: batch,
+                },
+            )
+            .map_err(pyo3::exceptions::PyValueError::new_err)?
+            {
+                noiseless_batch.get_or_insert((tick_idx, batch));
+            }
             let py_qubits = gate.getattr("qubits")?;
             let qubits: Vec<usize> = py_qubits.extract()?;
             let qubit_ids: Vec<pecos_core::QubitId> =
@@ -1606,11 +1698,11 @@ fn build_rust_tick_circuit_from_gates(
                             .map(pecos_core::MeasId::from_raw)
                             .collect();
                     }
-                    mz_batches.push(measurement);
+                    mz_batches.push((measurement, attrs));
                 }
 
                 "QAlloc" | "PZ" | "Prep" => {
-                    pz_qubits.extend(qubit_ids);
+                    pz_batches.push((Gate::pz(&qubit_ids), attrs));
                 }
                 "TrackedPauli" | "TrackedPauliMeta" => {}
                 "CRX" | "CRY" | "CRZ" => {
@@ -1649,32 +1741,38 @@ fn build_rust_tick_circuit_from_gates(
                             other_gate_stages.resize_with(lowered.len(), Vec::new);
                         }
                         for (stage, lowered_gate) in lowered.into_iter().enumerate() {
-                            other_gate_stages[stage].push(lowered_gate);
+                            other_gate_stages[stage].push((lowered_gate, attrs.clone()));
                         }
                     }
                 }
                 _ => {
                     let core_gate = build_gate_from_python(gate, &gate_name, &qubit_ids)?;
-                    other_gate_stages[0].push(core_gate);
+                    other_gate_stages[0].push((core_gate, attrs));
                 }
             }
         }
 
         // Add PZ first (prep before other gates)
-        if !pz_qubits.is_empty() {
-            tc.tick().pz(&pz_qubits);
+        if !pz_batches.is_empty() {
+            let mut tick = tc.tick();
+            for (gate, attrs) in pz_batches {
+                tick.try_add_gate(gate)
+                    .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?
+                    .metas(attrs);
+            }
         }
 
         // Add other gates in one tick (error on qubit conflicts)
         for gates_at_stage in other_gate_stages {
             if !gates_at_stage.is_empty() {
                 let mut tick_handle = tc.tick();
-                for gate in gates_at_stage {
+                for (gate, attrs) in gates_at_stage {
                     if let Err(e) = tick_handle.try_add_gate(gate) {
                         return Err(pyo3::exceptions::PyRuntimeError::new_err(format!(
                             "Gate conflict while lowering Python tick {tick_idx}: {e}"
                         )));
                     }
+                    tick_handle.metas(attrs);
                 }
             }
         }
@@ -1702,16 +1800,19 @@ fn build_rust_tick_circuit_from_gates(
     // Compact for performance
     tc.compact_ticks();
 
-    Ok(tc)
+    Ok(RebuiltTickCircuit {
+        circuit: tc,
+        noiseless_batch,
+    })
 }
 
 /// Preserve source stamps and reserve subsequent ids before inserting the
 /// measurement batches together, in their original emission order.
 fn append_measurement_batches(
     tc: &mut pecos_quantum::TickCircuit,
-    mut batches: Vec<Gate>,
+    mut batches: Vec<AttributedGate>,
 ) -> PyResult<()> {
-    for gate in &mut batches {
+    for (gate, _) in &mut batches {
         gate.validate()
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         if let Some(highest) = gate.meas_ids.iter().map(|id| id.index()).max() {
@@ -1736,9 +1837,10 @@ fn append_measurement_batches(
     }
     if !batches.is_empty() {
         let mut tick = tc.tick();
-        for gate in batches {
+        for (gate, attrs) in batches {
             tick.try_add_gate(gate)
-                .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
+                .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?
+                .metas(attrs);
         }
     }
     Ok(())
@@ -2805,7 +2907,8 @@ impl PyFaultCatalog {
 /// ``fault.absolute_probability``, ``fault.channel_probability``.
 ///
 /// When noise is omitted, returns a structural catalog with zero probabilities.
-/// The catalog includes all structurally supported physical fault locations.
+/// Marked ``noiseless=true`` batches are omitted; non-boolean attributes raise
+/// ``ValueError`` naming their source tick and gate batch.
 #[pyfunction]
 #[pyo3(signature = (tick_circuit, noise=None, *, p1=None, p2=None, p_meas=None, p_prep=None))]
 pub fn fault_catalog(
@@ -2819,7 +2922,7 @@ pub fn fault_catalog(
 ) -> PyResult<PyFaultCatalog> {
     use pecos_qec::fault_tolerance::fault_sampler::FaultCatalog;
 
-    let tc = build_rust_tick_circuit(tick_circuit)?;
+    let tc = build_rust_tick_circuit(tick_circuit)?.circuit;
     let mut catalog = FaultCatalog::from_circuit(&tc)
         .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
     if noise.is_some() || p1.is_some() || p2.is_some() || p_meas.is_some() || p_prep.is_some() {
@@ -2827,4 +2930,113 @@ pub fn fault_catalog(
         catalog.with_noise(&noise_params);
     }
     py_fault_catalog_from_rust(py, catalog)
+}
+
+#[cfg(test)]
+mod noiseless_tests {
+    use super::*;
+
+    #[test]
+    fn rebuild_preserves_all_attributes_through_reordering_and_compaction() {
+        Python::initialize();
+        Python::attach(|py| {
+            let module = pyo3::types::PyModule::from_code(
+                py,
+                c"
+class Kind:
+    def __init__(self, name): self.name = name
+    def __repr__(self): return self.name
+class Gate:
+    def __init__(self, name, q):
+        self.gate_type, self.qubits, self.angles = Kind(name), [q], []
+class Tick:
+    def gate_batches(self):
+        return [Gate('MZ', 0), Gate('X', 1), Gate('PZ', 2), Gate('X', 3)]
+    def gate_attrs(self, index):
+        return {'noiseless': index == 1, 'ordinal': index, 'float': float('inf'),
+                'label': 'source', 'ints': [1, 2], 'strings': ['a', 'b'],
+                'json': {'nested': [1, 'x', None]}}
+class Circuit:
+    def num_ticks(self): return 1
+    def get_tick(self, i): return Tick()
+    def annotations(self): return []
+circuit = Circuit()
+",
+                c"noiseless_rebuild.py",
+                c"noiseless_rebuild",
+            )
+            .unwrap();
+            let rebuilt =
+                build_rust_tick_circuit_from_gates(&module.getattr("circuit").unwrap()).unwrap();
+            assert_eq!(rebuilt.noiseless_batch, Some((0, 1)));
+            let batches: Vec<_> = rebuilt.circuit.iter_gate_batches().collect();
+            assert_eq!(
+                batches.len(),
+                4,
+                "different attributes prevent X batch merging"
+            );
+            for batch in batches {
+                let source = batch.qubits[0].index();
+                assert_eq!(
+                    batch.get_attr("ordinal"),
+                    Some(&Attribute::Int(i64::try_from(source).unwrap()))
+                );
+                assert_eq!(
+                    batch.get_attr("noiseless"),
+                    Some(&Attribute::Bool(source == 1))
+                );
+                assert_eq!(
+                    batch.get_attr("float"),
+                    Some(&Attribute::Float(f64::INFINITY))
+                );
+                assert_eq!(
+                    batch.get_attr("label"),
+                    Some(&Attribute::String("source".into()))
+                );
+                assert_eq!(
+                    batch.get_attr("ints"),
+                    Some(&Attribute::IntList(vec![1, 2]))
+                );
+                assert_eq!(
+                    batch.get_attr("strings"),
+                    Some(&Attribute::StringList(vec!["a".into(), "b".into()]))
+                );
+                assert_eq!(
+                    batch.get_attr("json"),
+                    Some(&Attribute::Json(
+                        serde_json::json!({"nested": [1, "x", null]})
+                    ))
+                );
+            }
+            py.run(
+                c"
+def rotation_batches(self):
+    gate = Gate('CRZ', 0)
+    gate.qubits, gate.angles = [0, 1], [1.0]
+    return [gate]
+Tick.gate_batches = rotation_batches
+original_attrs = Tick.gate_attrs
+Tick.gate_attrs = lambda self, index: original_attrs(self, index) | {'noiseless': True}
+",
+                Some(&module.dict()),
+                None,
+            )
+            .unwrap();
+            let source = module.getattr("circuit").unwrap();
+            let expected =
+                batch_attributes(&source.call_method1("get_tick", (0,)).unwrap(), 0).unwrap();
+            let rebuilt = build_rust_tick_circuit_from_gates(&source).unwrap();
+            assert_eq!(rebuilt.noiseless_batch, Some((0, 0)));
+            assert!(rebuilt.circuit.iter_gate_batches().count() > 1);
+            for batch in rebuilt.circuit.iter_gate_batches() {
+                assert_eq!(
+                    batch
+                        .attrs()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect::<BTreeMap<_, _>>(),
+                    expected
+                );
+            }
+        });
+    }
 }

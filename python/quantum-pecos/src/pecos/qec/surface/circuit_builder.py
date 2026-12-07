@@ -3208,11 +3208,19 @@ def _gate_batch_noiseless(tc: TickCircuit, tick_idx: int, gate_idx: int, gate_na
     raise ValueError(msg)
 
 
+def _noiseless_tick_batches(tc: TickCircuit) -> list[tuple[int, int]]:
+    """Resolve all batches before selecting a noise consumer."""
+    return [
+        (tick_idx, gate_idx)
+        for tick_idx in range(tc.num_ticks())
+        for gate_idx, gate in enumerate(tc.get_tick(tick_idx).gate_batches())
+        if _gate_batch_noiseless(tc, tick_idx, gate_idx, gate.gate_type.name)
+    ]
+
+
 def _validate_tick_noise_attributes(tc: TickCircuit) -> None:
     """Validate stored batches before DAG conversion loses tick provenance."""
-    for tick_idx in range(tc.num_ticks()):
-        for gate_idx, gate in enumerate(tc.get_tick(tick_idx).gate_batches()):
-            _gate_batch_noiseless(tc, tick_idx, gate_idx, gate.gate_type.name)
+    _noiseless_tick_batches(tc)
 
 
 def tick_circuit_to_stim(
@@ -3259,6 +3267,8 @@ def tick_circuit_to_stim(
 
     from pecos.qec._stim_channels import channel_to_stim, has_inline_noise
     from pecos.qec.dem_spec import parity_constants
+
+    _validate_tick_noise_attributes(tc)
 
     if has_inline_noise(tc) and any(rate != 0 for rate in (p1, p2, p_meas, p_prep, *(p1_gate_rates or {}).values())):
         msg = "Inline channels cannot be combined with external gate/readout noise during Stim export"

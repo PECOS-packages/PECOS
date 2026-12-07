@@ -166,3 +166,67 @@ def test_fit_empirical_marginals_use_positions_and_ids(monkeypatch):
     monkeypatch.setattr(qec, "fit_dem_to_marginals", capture_marginals)
     fit_dem_from_simulation(tc, depolarizing(), shots=4)
     assert marginals_seen == [[0.0, 0.0, 0.0, 0.0, 0.0, 1.0]]
+
+
+def _noiseless_memory(value):
+    from pecos.quantum import TickCircuit
+
+    circuit = TickCircuit()
+    circuit.tick().pz([0, 1])
+    circuit.tick().x([0]).meta("noiseless", value).x([1])
+    circuit.tick().x([0]).meta("noiseless", value).x([1])
+    circuit.tick().mz([0, 1])
+    circuit.set_meta("detectors", '[{"id":0,"records":[-2]},{"id":1,"records":[-1]}]')
+    circuit.set_meta("observables", '[{"id":0,"records":[-1]}]')
+    circuit.set_meta("num_measurements", "2")
+    return circuit
+
+
+@pytest.mark.parametrize("backend", ["stabilizer", "statevec"])
+def test_fit_rejects_engine_data_for_marked_structure(backend):
+    with pytest.raises(ValueError, match=r"noiseless.*tick 1 gate 0.*engine noise models"):
+        fit_dem_from_simulation(_noiseless_memory(True), depolarizing().p1(0.2), 32, backend=backend)
+
+
+def test_fit_meas_sampling_retains_only_unmarked_data():
+    import stim
+
+    fitted = fit_dem_from_simulation(
+        _noiseless_memory(True),
+        depolarizing().p1(0.2),
+        2048,
+        backend="meas_sampling",
+    )
+    # The marked X on q0 owns no noise; the unmarked q1 still has positive mass.
+    assert "D1" in fitted
+    active = [
+        instruction
+        for instruction in stim.DetectorErrorModel(fitted)
+        if instruction.type == "error" and instruction.args_copy()[0] > 0
+    ]
+    assert active
+    assert all("D0" not in [str(target) for target in instruction.targets_copy()] for instruction in active)
+
+
+@pytest.mark.parametrize("entry", ["fit", "adaptive"])
+@pytest.mark.parametrize("idle_rz", [0.0, 0.1])
+def test_analysis_validates_tick_attributes_before_dag(entry, idle_rz):
+    from pecos.qec.analysis import build_adaptive_dem
+
+    circuit = _noiseless_memory("bad")
+    # A structural constructor would report this unsupported gate first.
+    circuit.tick().t([0])
+    if entry == "fit":
+        with pytest.raises(ValueError, match=r"noiseless.*tick 1 gate 0.*boolean"):
+            fit_dem_from_simulation(circuit, depolarizing(), 1, backend="meas_sampling")
+    else:
+        with pytest.raises(ValueError, match=r"noiseless.*tick 1 gate 0.*boolean"):
+            build_adaptive_dem(circuit, {"idle_rz": idle_rz})
+
+
+@pytest.mark.parametrize("idle_rz", [0.0, 0.1])
+def test_adaptive_rejects_noiseless_blind_eeg_targets(idle_rz):
+    from pecos.qec.analysis import build_adaptive_dem
+
+    with pytest.raises(ValueError, match=r"noiseless.*tick 1 gate 0.*EEG"):
+        build_adaptive_dem(_noiseless_memory(True), {"p1": 0.2, "idle_rz": idle_rz})

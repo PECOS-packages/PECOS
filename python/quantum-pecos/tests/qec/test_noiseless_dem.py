@@ -339,3 +339,29 @@ def test_noiseless_inline_stim_still_validates_payload(monkeypatch: pytest.Monke
     with pytest.raises(ValueError, match="probabilities must be finite") as marked:
         tick_circuit_to_stim(circuit)
     assert str(marked.value) == str(unmarked.value)
+
+
+@pytest.mark.parametrize("same_tick", [False, True])
+@pytest.mark.parametrize("unsupported", ["gate", "channel"])
+def test_stim_validates_all_attributes_before_dispatch(same_tick, unsupported, monkeypatch):
+    from pecos.qec.surface.circuit_builder import tick_circuit_to_stim
+
+    circuit = TickCircuit()
+    first = circuit.tick()
+    if unsupported == "gate":
+        first.t([0])
+    else:
+        from pecos.qec import _stim_channels
+
+        first.x_error(0.1, 0)
+
+        def fail_conversion(_gate):
+            msg = "unsupported inline payload"
+            raise ValueError(msg)
+
+        monkeypatch.setattr(_stim_channels, "channel_to_stim", fail_conversion)
+    later = first if same_tick else circuit.tick()
+    later.x([1]).meta("noiseless", "bad")
+    tick, batch = (0, 1) if same_tick else (1, 0)
+    with pytest.raises(ValueError, match=rf"noiseless.*tick {tick} gate {batch}.*boolean"):
+        tick_circuit_to_stim(circuit)

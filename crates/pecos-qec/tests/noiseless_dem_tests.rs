@@ -1887,3 +1887,27 @@ fn noiseless_batched_instances_use_their_own_locations() {
         }
     }
 }
+
+#[test]
+fn noiseless_sampler_builder_reports_invalid_configuration() {
+    use pecos_qec::fault_tolerance::dem_builder::DetectorValidationError;
+    let mut tc = circuit();
+    mark_tick(&mut tc, 1, &Attribute::String("bad".into()));
+    let dag = DagCircuit::try_from(&tc).unwrap();
+    let influence = map(&dag);
+    for raw in [false, true] {
+        let builder = DemSamplerBuilder::new(&influence);
+        let result = if raw {
+            builder.raw_measurements()
+        } else {
+            builder
+        }
+        .build();
+        match result {
+            Err(DetectorValidationError::InvalidConfiguration { message }) => {
+                assert!(message.contains("noiseless"), "{message}");
+            }
+            other => panic!("expected InvalidConfiguration, got {other:?}"),
+        }
+    }
+}

@@ -184,7 +184,8 @@ pub(crate) enum PauliType {
 ///
 /// Each entry describes one possible fault mechanism: its probability and
 /// which measurements it would flip if it occurs. The table is used for
-/// independent per-shot Bernoulli sampling.
+/// independent per-shot Bernoulli sampling. Batches marked `noiseless=true`
+/// contribute no fault mechanisms.
 ///
 /// Gate ordering follows the `TickCircuit` tick-by-tick structure, which must
 /// match the measurement numbering used by detector/DEM-output record indices.
@@ -224,7 +225,8 @@ pub(crate) enum PauliType {
 ///
 /// # Errors
 ///
-/// Returns [`FaultCatalogError`] for unsupported gates or invalid circuit definitions.
+/// Returns [`FaultCatalogError`] for unsupported gates, invalid circuit definitions,
+/// or non-boolean `noiseless` attributes (with tick and gate batch coordinates).
 pub fn build_fault_table(
     tc: &TickCircuit,
     noise: &StochasticNoiseParams,
@@ -1108,13 +1110,15 @@ impl Iterator for OwnedFaultConfigIter {
 ///
 /// Returns per-location, per-alternative fault data including Pauli labels,
 /// affected detectors, observables, tracked Paulis, and probability fields.
+/// Batches marked `noiseless=true` are omitted.
 ///
 /// Reads detector/observable metadata and annotations through the shared
 /// definition reader. Tracked-Pauli annotations use their separate propagation path.
 ///
 /// # Errors
 ///
-/// Returns [`FaultCatalogError`] for unsupported gates or invalid circuit definitions.
+/// Returns [`FaultCatalogError`] for unsupported gates, invalid circuit definitions,
+/// or non-boolean `noiseless` attributes (with tick and gate batch coordinates).
 pub fn build_fault_catalog(
     tc: &TickCircuit,
     noise: &StochasticNoiseParams,

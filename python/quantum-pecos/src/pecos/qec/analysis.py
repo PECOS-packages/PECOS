@@ -60,7 +60,7 @@ def logical_x_from_data(d: int, data: Sequence[int]) -> int:
         Logical X value (0 or 1) computed as XOR of left column.
     """
     if len(data) != d * d:
-        msg = f"Expected {d*d} data qubits, got {len(data)}"
+        msg = f"Expected {d * d} data qubits, got {len(data)}"
         raise ValueError(msg)
 
     result = 0
@@ -83,7 +83,7 @@ def logical_z_from_data(d: int, data: Sequence[int]) -> int:
         Logical Z value (0 or 1) computed as XOR of top row.
     """
     if len(data) != d * d:
-        msg = f"Expected {d*d} data qubits, got {len(data)}"
+        msg = f"Expected {d * d} data qubits, got {len(data)}"
         raise ValueError(msg)
 
     result = 0
@@ -705,7 +705,8 @@ def fit_dem_from_simulation(
     Raises:
         ValueError: If the circuit's detectors, observables or num_measurements
             metadata is absent or blank, if ``max_correlation_order`` is below 1,
-            or if ``backend`` is unknown.
+            or if ``backend`` is unknown. Engine backends reject marked
+            ``noiseless`` batches; stochastic ``meas_sampling`` honours them.
     """
     _require_pecos_rslib_exp("fit_dem_from_simulation")
     if max_correlation_order < 1:
@@ -726,6 +727,9 @@ def fit_dem_from_simulation(
         statevec,
     )
 
+    from pecos.qec.surface.circuit_builder import _validate_tick_noise_attributes
+
+    _validate_tick_noise_attributes(tick_circuit)
     _require_dem_metadata(tick_circuit, "fit_dem_from_simulation")
 
     # Step 1: Get mechanism structure from circuit
@@ -820,9 +824,21 @@ def build_adaptive_dem(
 
     Raises:
         ValueError: If ``idle_rz`` is below ``1e-10`` and the circuit's detectors,
-            observables or num_measurements metadata is absent or blank.
+            observables or num_measurements metadata is absent or blank, or if a
+            batch is marked ``noiseless`` (the EEG targets cannot honour it).
     """
     _require_pecos_rslib_exp("build_adaptive_dem")
+    from pecos.qec.surface.circuit_builder import _noiseless_tick_batches
+
+    marked = _noiseless_tick_batches(tick_circuit)
+    if marked:
+        tick, gate = marked[0]
+        msg = (
+            f"noiseless=true at tick {tick} gate {gate} is not supported by build_adaptive_dem: "
+            "EEG correlation and characterization paths do not read per-batch noiseless; "
+            "use fit_dem_from_simulation with backend='meas_sampling' for stochastic noise"
+        )
+        raise ValueError(msg)
     idle_rz = noise_params.get("idle_rz", 0.0)
 
     if idle_rz == 0.0 or idle_rz < 1e-10:

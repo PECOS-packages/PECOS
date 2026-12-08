@@ -9,9 +9,10 @@ The net symplectic action must preserve the prepared logical span, so readout
 is deterministic. Discovery conjugates are pulled back through the inverse
 logical action to the boundary just after preparation, using dense products.
 For two S0S1 gates, full-noise X distance is the owner-accepted floor of four
-(2026-10-29): round faults feeding a gate spread through its CZs. Gate faults
-alone give a weight-six upper bound (a stim witness); full-noise Z distance
-is exactly six.
+(2026-10-29): round faults feeding a gate spread through its CZs. PECOS
+connected-cluster search gives exact distance six for one S0S1 with gate
+faults only, exact distance four for the full-noise X floor, and exact
+distance six for full-noise Z.
 """
 
 from __future__ import annotations

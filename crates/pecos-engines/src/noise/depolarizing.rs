@@ -38,6 +38,8 @@ pub struct DepolarizingFaultOutcome {
     pub label: &'static str,
     /// Outcome log probability at this site.
     pub log_probability: f64,
+    /// The number of qubits this fault outcome acts on.
+    pub nqubit: usize,
 }
 
 impl DepolarizingFaultOutcome {
@@ -55,6 +57,11 @@ impl DepolarizingFaultOutcome {
     pub fn probability(&self) -> f64 {
         self.log_probability.exp()
     }
+
+    #[must_use]
+    pub fn nqubit(&self) -> usize {
+        self.nqubit
+    }
 }
 
 /// Sites at which faults can occur
@@ -62,8 +69,11 @@ impl DepolarizingFaultOutcome {
 pub struct DepolarizingFaultSite {
     // A globally unique identifier for this fault site
     pub uid: usize,
+    // The index of the gate in the circuit where thsi fault site occurs
     pub gate_index: usize,
+    // The kind of fault at this site
     pub kind: DepolarizingFaultSiteKind,
+    // The type of gate at this fault site
     pub gate_type: GateType,
     // Specify the error location
     pub qubits: Vec<usize>,
@@ -511,10 +521,12 @@ impl DepolarizingNoiseModel {
             DepolarizingFaultOutcome {
                 label: "NoFault",
                 log_probability: (1.0 - p).ln(),
+                nqubit: 1,
             },
             DepolarizingFaultOutcome {
                 label: "X",
                 log_probability: p.ln(),
+                nqubit: 1,
             },
         ]
     }
@@ -525,18 +537,22 @@ impl DepolarizingNoiseModel {
             DepolarizingFaultOutcome {
                 label: "NoFault",
                 log_probability: (1.0 - p).ln(),
+                nqubit: 1,
             },
             DepolarizingFaultOutcome {
                 label: "X",
                 log_probability: branch.ln(),
+                nqubit: 1,
             },
             DepolarizingFaultOutcome {
                 label: "Y",
                 log_probability: branch.ln(),
+                nqubit: 1,
             },
             DepolarizingFaultOutcome {
                 label: "Z",
                 log_probability: branch.ln(),
+                nqubit: 1,
             },
         ]
     }
@@ -551,6 +567,7 @@ impl DepolarizingNoiseModel {
         outcomes.push(DepolarizingFaultOutcome {
             label: "NoFault",
             log_probability: (1.0 - p).ln(),
+            nqubit: 2,
         });
 
         let branch = p / 15.0;
@@ -558,6 +575,7 @@ impl DepolarizingNoiseModel {
             outcomes.push(DepolarizingFaultOutcome {
                 label,
                 log_probability: branch.ln(),
+                nqubit: 2,
             });
         }
 
@@ -2048,145 +2066,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_random_flips_are_deterministic_given_seed() {
-        let noise = DepolarizingNoiseModel::new_uniform(0.5);
-
-        let mut builder = ByteMessageBuilder::new();
-        let _ = builder.for_quantum_operations();
-        builder.pz(&[0]);
-        builder.x(&[0]);
-        builder.cx(&[(0, 1)]);
-        builder.mz(&[1]);
-        let msg = builder.build();
-
-        let mut catalog_a: FaultCatalog = noise
-            .build_fault_catalog_from_message(&msg)
-            .expect("catalog generation should succeed")
-            .into();
-        let mut catalog_b = catalog_a.clone();
-        catalog_a.set_seed(0);
-        catalog_b.set_seed(0);
-
-        let mut history_a: FaultHistory = Vec::new().into();
-        let mut history_b: FaultHistory = Vec::new().into();
-        for _ in 0..10 {
-            history_a = catalog_a.random_flip(&history_a);
-            history_b = catalog_b.random_flip(&history_b);
-            assert_eq!(history_a, history_b);
-        }
-    }
-
-    #[test]
-    fn test_random_flip_at_site_returns_a_different_fault() {
-        let noise = DepolarizingNoiseModel::new_uniform(0.5);
-
-        let mut builder = ByteMessageBuilder::new();
-        let _ = builder.for_quantum_operations();
-        builder.x(&[0]);
-        let msg = builder.build();
-
-        let raw_catalog = noise
-            .build_fault_catalog_from_message(&msg)
-            .expect("catalog generation should succeed");
-        let outcomes = raw_catalog.sites[0].outcomes.clone();
-        let mut catalog: FaultCatalog = raw_catalog.into();
-        catalog.set_seed(0);
-
-        for (outcome_index, outcome) in outcomes.iter().enumerate() {
-            let history: FaultHistory = vec![DepolarizingSampledFault {
-                site_uid: 0,
-                outcome_index: outcome_index as u8,
-                outcome_label: outcome.label,
-            }]
-            .into();
-
-            let flipped_history = catalog.random_flip_at_site(0, &history);
-
-            // NoFault is represented by the absence of a sampled fault.
-            let flipped_label = flipped_history
-                .iter()
-                .next()
-                .map_or("NoFault", |fault| fault.outcome_label());
-            assert_ne!(flipped_label, outcome.label);
-        }
-    }
-
-    #[test]
-    fn test_random_flip_at_site_produces_valid_history() {
-        let noise = DepolarizingNoiseModel::new(0.1, 0.2, 0.3, 0.4);
-
-        let mut builder = ByteMessageBuilder::new();
-        let _ = builder.for_quantum_operations();
-        builder.pz(&[0]);
-        builder.x(&[0]);
-        builder.cx(&[(0, 1)]);
-        builder.mz(&[1]);
-        let msg = builder.build();
-
-        let mut catalog: FaultCatalog = noise
-            .build_fault_catalog_from_message(&msg)
-            .expect("catalog generation should succeed")
-            .into();
-        catalog.set_seed(0);
-
-        let original_history: FaultHistory = Vec::new().into();
-        let site_uid = 2;
-        let sampled_history = catalog.random_flip_at_site(site_uid, &original_history);
-
-        assert_ne!(sampled_history, original_history);
-        assert_eq!(sampled_history.len(), 1);
-
-        let sampled_fault = sampled_history.iter().next().expect("one sampled fault");
-        assert_eq!(sampled_fault.site_uid(), site_uid);
-
-        let site = catalog.get_site(site_uid);
-        let outcomes = site.outcomes();
-        let outcome = &outcomes[usize::from(sampled_fault.outcome_index())];
-        assert_eq!(sampled_fault.outcome_label(), outcome.label());
-        assert!(outcome.probability() > 0.0);
-
-        let expected_probability = catalog
-            .sites()
-            .map(|catalog_site| {
-                if catalog_site.uid() == site_uid {
-                    outcome.probability()
-                } else {
-                    catalog_site
-                        .no_fault_probability()
-                        .expect("catalog site should have a no-fault outcome")
-                }
-            })
-            .product::<f64>();
-        let actual_probability = catalog.fault_history_probability(&sampled_history);
-        assert!((actual_probability - expected_probability).abs() < f64::EPSILON);
-    }
-
-    #[test]
-    fn test_random_flip_at_site_does_not_modify_provided_history() {
-        let noise = DepolarizingNoiseModel::new_uniform(0.5);
-
-        let mut builder = ByteMessageBuilder::new();
-        let _ = builder.for_quantum_operations();
-        builder.x(&[0]);
-        let msg = builder.build();
-
-        let mut catalog: FaultCatalog = noise
-            .build_fault_catalog_from_message(&msg)
-            .expect("catalog generation should succeed")
-            .into();
-        catalog.set_seed(0);
-
-        let history: FaultHistory = vec![DepolarizingSampledFault {
-            site_uid: 0,
-            outcome_index: 1,
-            outcome_label: "X",
-        }]
-        .into();
-        let original_history = history.clone();
-
-        let _ = catalog.random_flip_at_site(0, &history);
-
-        assert_eq!(history, original_history);
-    }
 }

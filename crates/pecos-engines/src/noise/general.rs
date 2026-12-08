@@ -624,6 +624,7 @@ impl GeneralNoiseModel {
     /// Returns an error if noise application fails or the message cannot be processed.
     pub fn apply_noise_on_start(&mut self, input: &ByteMessage) -> Result<ByteMessage, String> {
         let mut builder = NoiseUtils::create_quantum_builder();
+        let first_site_uid = self.next_fault_site_uid;
         let mut err = None;
         
         // Prepare a mapping from site uids to the fault outcomes for replaying faults
@@ -724,6 +725,7 @@ impl GeneralNoiseModel {
                                     log_probability_if_not_leaked: probability_zero.ln(), // Measured zero probability
                                     log_probability_if_not_leaked_measured_one: Some(probability_one.ln()), 
                                     log_probability_if_one_leaked: None,
+                                    nqubit: 1,
                                 });
                             }
                             let catalog = self.catalog.get_or_insert_with(GeneralFaultCatalog::default);
@@ -824,6 +826,7 @@ impl GeneralNoiseModel {
                                     // Preparation clears leakage before applying preparation faults.
                                     log_probability_if_leaked: probability.ln(),
                                     log_probability_if_not_leaked: probability.ln(),
+                                    nqubit: 1,
                                 });
                             }
                             let catalog = self.catalog.get_or_insert_with(GeneralFaultCatalog::default);
@@ -895,6 +898,7 @@ impl GeneralNoiseModel {
                                     log_probability_if_leaked: probability.ln(),
                                     log_probability_if_not_leaked: probability.ln(),
                                     log_probability_if_one_leaked: None,
+                                    nqubit: 1,
                                 });
                             }
                             let catalog = self.catalog.get_or_insert_with(GeneralFaultCatalog::default);
@@ -1016,6 +1020,7 @@ impl GeneralNoiseModel {
                                     log_probability_if_one_leaked: None,
                                     log_probability_if_leaked: possible.probability(self, true).ln(),
                                     log_probability_if_not_leaked: possible.probability(self, false).ln(),
+                                    nqubit: 1,
                                 });
                             }
                             let catalog = self.catalog.get_or_insert_with(GeneralFaultCatalog::default);
@@ -1067,7 +1072,7 @@ impl GeneralNoiseModel {
                     };
 
                     // Also figure out the post-gate idle outcomes (if supplied)
-                    let forced_idle = if self.idle_after_2q > f64::EPSILON {
+                    let forced_idle = if self.idle_after_2q > 0.0 {
                         Self::forced_idle_outcomes(
                             &gate, self.next_fault_site_uid + gate.qubits.len() / 2,
                             &replay_outcomes_by_site,
@@ -1111,6 +1116,7 @@ impl GeneralNoiseModel {
                                         possible.probability(self, p2, [true, false]).ln(),
                                         possible.probability(self, p2, [false, true]).ln(),
                                     ]),
+                                    nqubit: 2,
                                 });
                             }
                             let catalog = self.catalog.get_or_insert_with(GeneralFaultCatalog::default);
@@ -1138,6 +1144,28 @@ impl GeneralNoiseModel {
 
         if let Some(e) = err {
             return Err(e);
+        }
+
+        if let Some(catalog) = self.catalog.as_mut().filter(|_| self.catalog_faults_enabled) {
+            let events = Arc::make_mut(&mut catalog.leakage_events);
+            // Start phase: readout is deferred; crosstalk only selects a victim.
+            for site in catalog.sites.iter().filter(|site| site.uid >= first_site_uid) {
+                if site.kind != GeneralFaultSiteKind::Meas {
+                    events.push(LeakageEvent::Observe(site.uid));
+                    if site.kind != GeneralFaultSiteKind::Crosstalk {
+                        events.push(LeakageEvent::Apply(site.uid));
+                    }
+                }
+            }
+            // Continuation follows measurement order, which preserves site order.
+            // Include unselected crosstalk sites: their Apply event is a no-op.
+            for site in catalog.sites.iter().filter(|site| site.uid >= first_site_uid) {
+                match site.kind {
+                    GeneralFaultSiteKind::Crosstalk => events.push(LeakageEvent::Apply(site.uid)),
+                    GeneralFaultSiteKind::Meas => events.push(LeakageEvent::Observe(site.uid)),
+                    _ => {},
+                }
+            }
         }
 
         Ok(builder.build())
@@ -1226,10 +1254,10 @@ impl GeneralNoiseModel {
                     // Ordered as NoFault, X, Y, Z, Leak, LeakX/Y/Z/NoFault.
                     let mut probabilities = [0.0_f64; 9];
                     probabilities[0] = 1.0;
-                    if duration.abs() > f64::EPSILON {
+                    if duration.abs() > 0.0 {
                         let mut channel_probabilities = [0.0; 4];
 
-                        if family == 0 && self.p_idle_linear_rate > f64::EPSILON {
+                        if family == 0 && self.p_idle_linear_rate > 0.0 {
                             // Update linear idle fault probabilities
                             let probability = self.p_idle_linear_rate * duration;
                             for (axis, key) in axes.iter().enumerate() {
@@ -1238,7 +1266,7 @@ impl GeneralNoiseModel {
                                 channel_probabilities[axis] = probability * weight;
                             }
                             probabilities[0] = 1.0 - probability;
-                        } else if family == 1 && self.p_idle_sin_squared_rate > f64::EPSILON {
+                        } else if family == 1 && self.p_idle_sin_squared_rate > 0.0 {
                             // Update sin-squared idle fault probabilities
                             let axis = offset / gate.qubits.len();
                             let multiplier = self.p_idle_sin_squared_model
@@ -1246,7 +1274,7 @@ impl GeneralNoiseModel {
                             let probability = Self::sin_squared_probability(
                                 self.p_idle_sin_squared_rate, multiplier, duration,
                             );
-                            if probability > f64::EPSILON {
+                            if probability > 0.0 {
                                 channel_probabilities[axis] = probability;
                                 probabilities[0] = 1.0 - probability;
                             }
@@ -1268,6 +1296,7 @@ impl GeneralNoiseModel {
                             // Idle noise is skipped when the qubit is already leaked.
                             log_probability_if_leaked: if index == 0 { 0.0 } else { f64::NEG_INFINITY },
                             log_probability_if_not_leaked: probability.ln(),
+                            nqubit: 1,
                         });
                     }
                     let catalog = self.catalog.get_or_insert_with(GeneralFaultCatalog::default);
@@ -1335,7 +1364,7 @@ impl GeneralNoiseModel {
                 GateType::MeasCrosstalkGlobalPayload | GateType::MeasCrosstalkLocalPayload => {
                     // We already selected qubits for crosstalk, here we apply the fault after unintended measurement
                     let (site_uid, forced) = self.crosstalk_fault_sites.get(&idx).copied()
-                        .expect("Crosstalk site must be queued before its measurement result");
+                        .expect("Crosstalk site must be queued befowre its measurement result");
                     let mut sampled = if let Some(forced) = forced {
                         assert!(forced.probability(self, 1.0, outcome) > 0.0,
                             "Forced crosstalk transition has zero probability for this measurement");
@@ -1499,7 +1528,7 @@ impl GeneralNoiseModel {
             assert_eq!(forced.len(), qubits.len(), "Expected one linear idle outcome per qubit");
         }
 
-        if rate <= f64::EPSILON || duration.abs() <= f64::EPSILON {
+        if rate <= 0.0 || duration.abs() <= 0.0 {
 
             // Throw an error if any of the forced outcomes were not NoFault
             if let Some(forced) = &forced_outcomes {
@@ -1596,7 +1625,7 @@ impl GeneralNoiseModel {
         // Keep all axis/qubit slots, including sites where no fault occurs.
         let mut applied_outcomes = vec![IdleFaultOutcome::NoFault; 4 * qubits.len()];
         // Check if the rate or duration are long enough to apply an error
-        if self.p_idle_sin_squared_rate <= f64::EPSILON || duration.abs() <= f64::EPSILON {
+        if self.p_idle_sin_squared_rate <= 0.0 || duration.abs() <= 0.0 {
 
             // Throw an error if any of the forced outcomes were not NoFault
             if let Some(forced) = &forced_outcomes {
@@ -1615,7 +1644,7 @@ impl GeneralNoiseModel {
             let multiplier = self.p_idle_sin_squared_model.get(axis).copied().unwrap_or(0.0);
             let probability =
                 Self::sin_squared_probability(self.p_idle_sin_squared_rate, multiplier, duration);
-            if probability <= f64::EPSILON {
+            if probability <= 0.0 {
                 skip = true;
             }
             if skip {
@@ -2000,6 +2029,7 @@ impl GeneralNoiseModel {
                         log_probability_if_not_leaked: possible.probability(self, probability, 0).ln(),
                         log_probability_if_not_leaked_measured_one: Some(possible.probability(self, probability, 1).ln()),
                         log_probability_if_one_leaked: None,
+                        nqubit: 1,
                     });
                 }
                 let catalog = self.catalog.get_or_insert_with(GeneralFaultCatalog::default);
@@ -2210,9 +2240,9 @@ impl GeneralNoiseModel {
             assert_eq!(forced.len(), gate.qubits.len() / 2, "Expected one outcome per pair");
             for (outcome, pair) in forced.iter().zip(gate.qubits.as_chunks::<2>().0) {
                 // A disabled two-qubit channel only accepts NoFault.
-                if p <= f64::EPSILON {
+                if p <= 0.0 {
                     assert_eq!(*outcome, TwoQubitFaultOutcome::NoFault,
-                        "Cannot force a two-qubit fault below the probability threshold");
+                        "Cannot force a two-qubit fault when its probability is zero");
                 }
                 let leaked = [self.is_leaked(usize::from(pair[0])), self.is_leaked(usize::from(pair[1]))];
                 assert!(outcome.probability(self, p, leaked) > 0.0,
@@ -2220,7 +2250,7 @@ impl GeneralNoiseModel {
             }
         }
         // Validate disabled post-gate idle before applying any gates or faults.
-        if self.idle_after_2q <= f64::EPSILON {
+        if self.idle_after_2q <= 0.0 {
             if let Some(forced) = &forced_idle_outcomes {
                 for idle_type in forced {
                     for outcome in idle_type {
@@ -2361,7 +2391,7 @@ impl GeneralNoiseModel {
         builder.add_gate_commands(&noise);
 
         // Return the resolved idle outcomes so the caller can record their sites.
-        let idle_outcomes = if self.idle_after_2q > f64::EPSILON {
+        let idle_outcomes = if self.idle_after_2q > 0.0 {
             let gate_qubits = gate.qubits.iter().map(|q| usize::from(*q)).collect::<Vec<_>>();
             Some(self.apply_idle_faults_for_duration(
                 self.p_idle_linear_rate,
@@ -2665,7 +2695,6 @@ pub enum GeneralFaultSiteKind {
     Crosstalk,
     SingleQubit,
     TwoQubit,
-
 }
 
 /// This class stores one possible outcome and its log_probability
@@ -2683,6 +2712,8 @@ pub struct GeneralFaultOutcome {
     /// Two-qubit sites only: [only first leaked, only second leaked].
     /// For these sites, `log_probability_if_leaked` means both qubits leaked.
     pub log_probability_if_one_leaked: Option<[f64; 2]>,
+    // Number of qubits involved in this fault outcome
+    pub nqubit: usize,
 }
 
 impl GeneralFaultOutcome {
@@ -2690,25 +2721,10 @@ impl GeneralFaultOutcome {
     pub fn label(&self) -> &'static str {
         self.label
     }
-
+    /// Returns the number of qubits in this fault outcome
     #[must_use]
-    pub fn log_probability_if_leaked(&self) -> f64 {
-        self.log_probability_if_leaked
-    }
-
-    #[must_use]
-    pub fn log_probability_if_not_leaked(&self) -> f64 {
-        self.log_probability_if_not_leaked
-    }
-
-    #[must_use]
-    pub fn probability_if_leaked(&self) -> f64 {
-        self.log_probability_if_leaked.exp()
-    }
-
-    #[must_use]
-    pub fn probability_if_not_leaked(&self) -> f64 {
-        self.log_probability_if_not_leaked.exp()
+    pub fn nqubit(&self) -> usize {
+        self.nqubit
     }
 }
 
@@ -2723,6 +2739,13 @@ pub enum IdleFaultOutcome {
 }
 
 impl IdleFaultOutcome {
+
+    /// Returns the number of qubits in this fault outcome
+    #[must_use]
+    pub fn nqubit(&self) -> usize {
+        1
+    }
+
     fn from_index(index: usize) -> Option<Self> {
         match index {
             0 => Some(Self::NoFault),
@@ -2786,6 +2809,13 @@ pub enum SingleQubitFaultOutcome {
 }
 
 impl SingleQubitFaultOutcome {
+
+    /// Returns the number of qubits in this fault outcome
+    #[must_use]
+    pub fn nqubit(&self) -> usize {
+        1
+    }
+
     fn from_index(index: usize) -> Option<Self> {
         match index {
             0 => Some(Self::NoFault),
@@ -2903,6 +2933,12 @@ impl TwoQubitFaultOutcome {
     // Fixed slots retain stable IDs even when a channel has zero probability.
     // NoFault + 5x5 Pauli keys + 9x9 resolved emission effects + 5x5 seepage choices.
     const COUNT: usize = 132;
+
+    /// Returns the number of qubits in this fault outcome
+    #[must_use]
+    pub fn nqubit(&self) -> usize {
+        2
+    }
 
     fn effects_from_key(key: &str) -> [IdleFaultOutcome; 2] {
         let mut effects = [IdleFaultOutcome::NoFault; 2];
@@ -3086,6 +3122,13 @@ pub enum PrepFaultOutcome {
 }
 
 impl PrepFaultOutcome {
+
+    /// Returns the number of qubits in this fault outcome
+    #[must_use]
+    pub fn nqubit(&self) -> usize {
+        1
+    }
+
     /// Decode the stable preparation catalog index, including identity replacement.
     fn from_index(index: usize) -> Option<Self> {
         match index {
@@ -3135,6 +3178,13 @@ pub enum PrepCrosstalkFaultOutcome {
 }
 
 impl PrepCrosstalkFaultOutcome {
+
+    /// Returns the number of qubits in this fault outcome
+    #[must_use]
+    pub fn nqubit(&self) -> usize {
+        1
+    }
+
     fn from_index(index: usize) -> Option<Self> {
         match index {
             0 => Some(Self::NoFault),
@@ -3176,6 +3226,13 @@ pub enum CrosstalkFaultOutcome {
 }
 
 impl CrosstalkFaultOutcome {
+
+    /// Returns the number of qubits in this fault outcome
+    #[must_use]
+    pub fn nqubit(&self) -> usize {
+        1
+    }
+
     const COUNT: usize = 8;
 
     fn from_index(index: usize) -> Option<Self> {
@@ -3247,6 +3304,13 @@ pub enum MeasurementFaultOutcome {
 }
 
 impl MeasurementFaultOutcome {
+
+    /// Returns the number of qubits in this fault outcome
+    #[must_use]
+    pub fn nqubit(&self) -> usize {
+        1
+    }
+
     fn from_index(index: usize) -> Option<Self> {
         match index {
             0 => Some(Self::NoFault),
@@ -3343,6 +3407,14 @@ impl GeneralSampledFault {
 /// Per-shot sampled-fault history for general noise model runs.
 pub type GeneralFaultHistory = Vec<GeneralSampledFault>;
 
+/// Execution order for observing and updating a catalog's leakage state.
+/// Crosstalk updates are deferred until measurement continuation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LeakageEvent {
+    Observe(usize),
+    Apply(usize),
+}
+
 // A fault catalog
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeneralFaultCatalog {
@@ -3351,6 +3423,8 @@ pub struct GeneralFaultCatalog {
     pub sites: Arc<Vec<GeneralFaultSite>>,
     // Each clone keeps its own RNG so sampling streams remain independent.
     pub(crate) rng: Option<PecosRng>,
+    // Tracking of leakage events
+    pub(crate) leakage_events: Arc<Vec<LeakageEvent>>,
 }
 
 impl Default for GeneralFaultCatalog {
@@ -3358,6 +3432,7 @@ impl Default for GeneralFaultCatalog {
         Self {
             sites: Arc::new(Vec::new()),
             rng: None,
+            leakage_events: Arc::new(Vec::new()),
         }
     }
 }
@@ -5907,5 +5982,374 @@ mod tests {
             (p2_emission_dist["YY"] - 0.75).abs() < EPSILON,
             "Expected YY value to be close to 0.75"
         );
+    }
+
+    mod fault_contract {
+        //! Small behavioral checks for general-noise catalogs, recording, and replay.
+        use pecos_core::QubitId;
+        use crate::noise::NoiseModel;
+        use crate::noise::general::*;
+        use crate::{
+            ByteMessage, ControlEngine, Engine, EngineStage, Gate, GateType, QuantumEngine,
+            StabilizerEngine,
+        };
+        use std::collections::BTreeMap;
+
+        fn model(p: f64, leakage: f64, seed: u64) -> GeneralNoiseModel {
+            let idle = BTreeMap::from([("X".into(), 0.2), ("Z".into(), 0.5), ("L".into(), 0.3)]);
+            GeneralNoiseModel::builder()
+                .with_p_prep(p)
+                .with_prep_leak_ratio(0.4)
+                .with_p1(p)
+                .with_p1_emission_ratio(0.3)
+                .with_p1_seepage_prob(0.4)
+                .with_p2(p)
+                .with_p2_emission_ratio(0.4)
+                .with_p2_seepage_prob(0.3)
+                .with_p_meas_0(p)
+                .with_p_meas_1(p / 2.0)
+                .with_p_prep_crosstalk(p)
+                .with_p_meas_crosstalk(p)
+                .with_p_idle_linear(p, &idle)
+                .with_p_idle_sin_squared(p, &idle)
+                .with_idle_after_2q(0.5)
+                .with_leakage_scale(leakage)
+                .with_seed(seed)
+                .build()
+        }
+
+        fn circuit() -> Vec<ByteMessage> {
+            // Separate requests exercise site numbering across engine callbacks.
+            vec![
+                ByteMessage::quantum_operations_builder()
+                    .pz(&[0, 1])
+                    .build(),
+                ByteMessage::quantum_operations_builder()
+                    .pz(&[2])
+                    .h(&[0])
+                    .cx(&[(0, 1)])
+                    .add_gate_command(&Gate::idle(0.5, vec![QubitId(0), QubitId(2)]))
+                    .build(),
+                ByteMessage::quantum_operations_builder()
+                    .add_gate_command(&Gate::new(
+                        GateType::MeasCrosstalkLocalPayload,
+                        vec![],
+                        vec![],
+                        vec![QubitId(0), QubitId(1)],
+                    ))
+                    .build(),
+                ByteMessage::quantum_operations_builder()
+                    .mz(&[0, 1, 2])
+                    .build(),
+            ]
+        }
+
+        // Return both injected operations and final bits, so hidden differences cannot
+        // pass merely because two different faults happen to yield the same readout.
+        fn run(noise: &mut GeneralNoiseModel, messages: &[ByteMessage]) -> (Vec<Vec<Gate>>, Vec<u32>) {
+            let mut quantum = StabilizerEngine::new(3);
+            QuantumEngine::set_seed(&mut quantum, 123);
+            let mut operations = Vec::new();
+            let mut results = Vec::new();
+            for message in messages {
+                let mut stage = noise.start(message.clone()).unwrap();
+                loop {
+                    match stage {
+                        EngineStage::NeedsProcessing(input) => {
+                            operations.push(input.quantum_ops().unwrap());
+                            stage = noise
+                                .continue_processing(quantum.process(input).unwrap())
+                                .unwrap();
+                        }
+                        EngineStage::Complete(output) => {
+                            results.extend(output.outcomes().unwrap());
+                            break;
+                        }
+                    }
+                }
+            }
+            noise.validate_replay_completion().unwrap();
+            (operations, results)
+        }
+
+        #[test]
+        fn every_conditional_catalog_distribution_sums_to_one() {
+            for p in [0.0, 1e-12, 0.3, 1.0] {
+                for leakage in [0.0, 0.4, 1.0] {
+                    let mut noise = model(p, leakage, 42);
+                    noise.set_catalog_faults_enabled(true);
+                    run(&mut noise, &circuit());
+                    for site in &*noise.fault_catalog().unwrap().sites {
+                        // Enumerate every outcome for each possible incoming classical state:
+                        // not leaked, leaked, measured one, and either single leaked partner.
+                        for column in 0..5 {
+                            let mut sum = 0.0;
+                            let mut present = false;
+                            for outcome in site.outcomes.iter() {
+                                let log_probability = match column {
+                                    0 => Some(outcome.log_probability_if_not_leaked),
+                                    1 => Some(outcome.log_probability_if_leaked),
+                                    2 => outcome.log_probability_if_not_leaked_measured_one,
+                                    3 => outcome.log_probability_if_one_leaked.map(|p| p[0]),
+                                    _ => outcome.log_probability_if_one_leaked.map(|p| p[1]),
+                                };
+                                if let Some(log_probability) = log_probability {
+                                    let probability = log_probability.exp();
+                                    assert!((0.0..=1.0).contains(&probability));
+                                    sum += probability;
+                                    present = true;
+                                }
+                            }
+                            if present {
+                                assert!(
+                                    (sum - 1.0).abs() < 1e-12,
+                                    "{:?}, column {column}: {sum}",
+                                    site.kind
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn enumerate_preparation_and_readout_histories() {
+            let preparations = [
+                PrepFaultOutcome::NoFault,
+                PrepFaultOutcome::X,
+                PrepFaultOutcome::Leak(LeakageFaultOutcome::Leak),
+                PrepFaultOutcome::Leak(LeakageFaultOutcome::X),
+                PrepFaultOutcome::Leak(LeakageFaultOutcome::Y),
+                PrepFaultOutcome::Leak(LeakageFaultOutcome::Z),
+                PrepFaultOutcome::Leak(LeakageFaultOutcome::NoFault),
+            ];
+            let messages = vec![
+                ByteMessage::quantum_operations_builder()
+                    .pz(&[0])
+                    .mz(&[0])
+                    .build(),
+            ];
+            for leakage in [0.0, 0.4, 1.0] {
+                let base = GeneralNoiseModel::builder()
+                    .with_p_prep(0.2)
+                    .with_prep_leak_ratio(0.4)
+                    .with_leakage_scale(leakage)
+                    .with_p_meas_0(0.1)
+                    .with_p_meas_1(0.3)
+                    .build();
+                let mut catalog_model = base.clone();
+                catalog_model.set_catalog_faults_enabled(true);
+                run(&mut catalog_model, &messages);
+                let catalog = catalog_model.fault_catalog().unwrap();
+                assert_eq!(catalog.sites.len(), 2);
+                let mut total = 0.0;
+                let mut probability_one = 0.0;
+                for prep in preparations {
+                    let prep_probability = catalog.sites[0].outcomes[usize::from(prep.outcome_index())]
+                        .log_probability_if_not_leaked
+                        .exp();
+                    // These are the exact computational bits after each preparation branch.
+                    let before_readout = matches!(
+                        prep,
+                        PrepFaultOutcome::X
+                            | PrepFaultOutcome::Leak(
+                                LeakageFaultOutcome::Leak | LeakageFaultOutcome::X | LeakageFaultOutcome::Y
+                            )
+                    );
+                    for flip in [false, true] {
+                        let measurement = if flip {
+                            MeasurementFaultOutcome::Flip
+                        } else {
+                            MeasurementFaultOutcome::NoFault
+                        };
+                        let entry = &catalog.sites[1].outcomes[usize::from(measurement.outcome_index())];
+                        let readout_probability = if before_readout {
+                            entry
+                                .log_probability_if_not_leaked_measured_one
+                                .unwrap()
+                                .exp()
+                        } else {
+                            entry.log_probability_if_not_leaked.exp()
+                        };
+                        let probability = prep_probability * readout_probability;
+                        total += probability;
+                        if before_readout != flip {
+                            probability_one += probability;
+                        }
+                        // Zero-mass histories are enumerated, but cannot be forced physically.
+                        if probability == 0.0 {
+                            continue;
+                        }
+                        let mut history = Vec::new();
+                        if prep != PrepFaultOutcome::NoFault {
+                            history.push(GeneralSampledFault {
+                                site_uid: 0,
+                                outcome: GeneralSampledOutcome::Prep(prep),
+                            });
+                        }
+                        if flip {
+                            history.push(GeneralSampledFault {
+                                site_uid: 1,
+                                outcome: GeneralSampledOutcome::Meas(measurement),
+                            });
+                        }
+                        let mut replay = base.clone();
+                        replay.set_sampled_fault_history_enabled(true);
+                        replay
+                            .set_replay_fault_history(Some(history.clone()))
+                            .unwrap();
+                        assert_eq!(
+                            run(&mut replay, &messages).1,
+                            vec![u32::from(before_readout != flip)]
+                        );
+                        assert_eq!(replay.sampled_fault_history().unwrap(), &history);
+                    }
+                }
+                assert!((total - 1.0).abs() < 1e-12);
+                // Independent analytic marginal: X prep, leakage, or X/Y replacement produces one.
+                let prepared_one = 0.2 * (0.6 + 0.4 * (leakage + (1.0 - leakage) / 2.0));
+                let expected_one = prepared_one * 0.7 + (1.0 - prepared_one) * 0.1;
+                assert!((probability_one - expected_one).abs() < 1e-12);
+            }
+        }
+
+        #[test]
+        fn zero_and_tiny_probabilities_preserve_sites_and_outcomes() {
+            let mut reference = None;
+            for p in [0.0, 1e-20, 0.2] {
+                let mut noise = model(p, 0.4, 42);
+                noise.set_catalog_faults_enabled(true);
+                noise.set_sampled_fault_history_enabled(true);
+                run(&mut noise, &circuit());
+                let mut structure = Vec::new();
+                // 3 prep + 2 prep spectators + 1 SQ + 1 TQ + 20 idle + 2 crosstalk + 3 readout.
+                assert_eq!(noise.fault_catalog().unwrap().sites.len(), 32);
+                for site in &*noise.fault_catalog().unwrap().sites {
+                    let mut labels = Vec::new();
+                    for outcome in site.outcomes.iter() {
+                        labels.push(outcome.label);
+                    }
+                    structure.push((
+                        site.uid,
+                        site.gate_index,
+                        site.kind,
+                        site.qubits.clone(),
+                        labels,
+                    ));
+                    if site.kind == GeneralFaultSiteKind::IdleLinear {
+                        let actual = site.outcomes[1].log_probability_if_not_leaked.exp();
+                        let expected = p * 0.5 * 0.2;
+                        if p == 0.0 {
+                            assert_eq!(actual, 0.0);
+                        } else {
+                            assert!(
+                                (actual / expected - 1.0).abs() < 1e-12,
+                                "lost small linear probability"
+                            );
+                        }
+                    }
+                    if site.kind == GeneralFaultSiteKind::IdleSin("X") && p > 0.0 {
+                        let expected = (p * 0.2 * 0.5).sin().powi(2);
+                        let actual = site.outcomes[1].log_probability_if_not_leaked.exp();
+                        assert!(
+                            (actual / expected - 1.0).abs() < 1e-12,
+                            "lost small sine probability"
+                        );
+                    }
+                }
+                if let Some(expected) = &reference {
+                    assert_eq!(&structure, expected);
+                } else {
+                    reference = Some(structure);
+                }
+                if p == 0.0 {
+                    assert!(noise.sampled_fault_history().unwrap().is_empty());
+                }
+            }
+        }
+
+        #[test]
+        fn recorded_samples_replay_with_a_different_noise_seed() {
+            for leakage in [0.0, 0.4, 1.0] {
+                for seed in 0..32 {
+                    let mut sampled = model(0.4, leakage, seed);
+                    sampled.set_sampled_fault_history_enabled(true);
+                    let expected = run(&mut sampled, &circuit());
+                    let history = sampled.sampled_fault_history().unwrap().clone();
+                    let mut replay = model(0.4, leakage, seed + 1000);
+                    replay.set_sampled_fault_history_enabled(true);
+                    replay
+                        .set_replay_fault_history(Some(history.clone()))
+                        .unwrap();
+                    assert_eq!(
+                        run(&mut replay, &circuit()),
+                        expected,
+                        "seed={seed}, leakage={leakage}"
+                    );
+                    assert_eq!(replay.sampled_fault_history().unwrap(), &history);
+                }
+            }
+        }
+
+        #[test]
+        fn cataloging_and_recording_do_not_change_seeded_execution() {
+            for leakage in [0.0, 0.4, 1.0] {
+                for seed in 0..32 {
+                    let expected = run(&mut model(0.4, leakage, seed), &circuit());
+                    for cataloging in [false, true] {
+                        for recording in [false, true] {
+                            let mut noise = model(0.4, leakage, seed);
+                            noise.set_catalog_faults_enabled(cataloging);
+                            noise.set_sampled_fault_history_enabled(recording);
+                            assert_eq!(
+                                run(&mut noise, &circuit()),
+                                expected,
+                                "seed={seed}, leakage={leakage}, catalog={cataloging}, history={recording}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn tiny_positive_faults_can_be_forced_and_recorded() {
+            let mut noise = GeneralNoiseModel::builder()
+                .with_p2(1e-20)
+                .with_p_idle_linear(1e-20, &BTreeMap::from([("X".into(), 1.0)]))
+                .with_p_idle_sin_squared(1e-20, &BTreeMap::from([("Z".into(), 1.0)]))
+                .build();
+            // The pair fault is followed by one linear site and four sine-axis sites.
+            let history = vec![
+                GeneralSampledFault {
+                    site_uid: 0,
+                    outcome: GeneralSampledOutcome::TwoQubit(TwoQubitFaultOutcome::Pauli([
+                        IdleFaultOutcome::X,
+                        IdleFaultOutcome::NoFault,
+                    ])),
+                },
+                GeneralSampledFault {
+                    site_uid: 1,
+                    outcome: GeneralSampledOutcome::IdleLinear(IdleFaultOutcome::X),
+                },
+                GeneralSampledFault {
+                    site_uid: 4,
+                    outcome: GeneralSampledOutcome::IdleSin(IdleFaultOutcome::Z),
+                },
+            ];
+            noise.set_sampled_fault_history_enabled(true);
+            noise
+                .set_replay_fault_history(Some(history.clone()))
+                .unwrap();
+            let message = ByteMessage::quantum_operations_builder()
+                .cx(&[(0, 1)])
+                .add_gate_command(&Gate::idle(0.5, vec![QubitId(0)]))
+                .mz(&[0])
+                .build();
+            let (_, bits) = run(&mut noise, &[message]);
+            assert_eq!(bits, vec![0]); // Two forced X errors cancel; Z preserves the bit.
+            assert_eq!(noise.sampled_fault_history().unwrap(), &history);
+        }
     }
 }

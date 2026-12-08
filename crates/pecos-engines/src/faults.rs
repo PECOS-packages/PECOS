@@ -12,10 +12,21 @@
 
 use crate::GateType;
 use crate::noise::depolarizing::{
-    DepolarizingFaultCatalog, DepolarizingFaultOutcome, DepolarizingFaultSite,
+    DepolarizingFaultCatalog,
+    DepolarizingFaultOutcome,
+    DepolarizingFaultSite,
     DepolarizingSampledFault
 };
-use std::collections::HashSet;
+use crate::noise::general::{
+    GeneralFaultCatalog,
+    GeneralFaultOutcome,
+    GeneralFaultSite,
+    LeakageEvent,
+    GeneralSampledFault, GeneralSampledOutcome, GeneralFaultSiteKind,
+    PrepFaultOutcome, IdleFaultOutcome, SingleQubitFaultOutcome,
+    TwoQubitFaultOutcome, LeakageFaultOutcome, CrosstalkFaultOutcome,
+};
+use std::collections::{HashMap, HashSet};
 
 /// FaultOutcome
 ///
@@ -33,6 +44,7 @@ use std::collections::HashSet;
 #[derive(Debug, Clone, PartialEq)]
 pub enum FaultOutcome {
     Depolarizing(DepolarizingFaultOutcome),
+    General(GeneralFaultOutcome),
 }
 
 impl FaultOutcome {
@@ -40,23 +52,136 @@ impl FaultOutcome {
     pub fn label(&self) -> &'static str {
         match self {
             Self::Depolarizing(outcome) => outcome.label,
+            Self::General(outcome) => outcome.label,
         }
     }
 
-    // We store the log of the probability for numerical
-    // precision reasons
     #[must_use]
-    pub fn log_probability(&self) -> f64 {
+    pub fn log_probability_if_leaked(&self) -> f64 {
+        match self {
+            Self::General(outcome) => outcome.log_probability_if_leaked,
+            _ => panic!("Unsupported fault outcome type for log_probablity_if_leaked"),
+        }
+    }
+
+    #[must_use]
+    pub fn log_probability_if_not_leaked(&self) -> f64 {
         match self {
             Self::Depolarizing(outcome) => outcome.log_probability,
+            Self::General(outcome) => outcome.log_probability_if_not_leaked,
         }
     }
 
-    // Compute the probability from the log of the probability
     #[must_use]
-    pub fn probability(&self) -> f64 {
-        self.log_probability().exp()
+    pub fn log_probability_if_not_leaked_measured_one(&self) -> f64 {
+        match self {
+            Self::Depolarizing(outcome) => outcome.log_probability,
+            Self::General(outcome) => outcome.log_probability_if_not_leaked_measured_one
+                .expect("This outcome has no measured-one probability"),
+        }
     }
+
+    #[must_use]
+    pub fn log_probability_if_not_leaked_measured_zero(&self) -> f64 {
+        self.log_probability_if_not_leaked()
+    }
+
+    // Leak index specifies which qubit is leaked for single-leaked-qubit probability calculations
+    #[must_use]
+    pub fn log_probability_if_one_leaked(&self, leaked_index: usize) -> f64 {
+        assert!(self.nqubit() == 2 && leaked_index < 2);
+        match self {
+            Self::General(outcome) => outcome.log_probability_if_one_leaked
+                .expect("This outcome has no single-leaked-qubit probabilities")[leaked_index],
+            _ => panic!("Unsupported fault outcome type for log_probablity_if_leaked"),
+        }
+    }
+
+    #[must_use]
+    pub fn probability_if_leaked(&self) -> f64 {
+        self.log_probability_if_leaked().exp()
+    }
+
+    #[must_use]
+    pub fn probability_if_not_leaked(&self) -> f64 {
+        self.log_probability_if_not_leaked().exp()
+    }
+
+    #[must_use]
+    pub fn probability_if_not_leaked_measured_one(&self) -> f64 {
+        self.log_probability_if_not_leaked_measured_one().exp()
+    }
+
+    #[must_use]
+    pub fn probability_if_not_leaked_measured_zero(&self) -> f64 {
+        self.log_probability_if_not_leaked_measured_zero().exp()
+    }
+
+    // Leaked index specifies which qubit is leaked for single-leaked-qubit probability calculations
+    #[must_use]
+    pub fn probability_if_one_leaked(&self, leaked_index: usize) -> f64 {
+        self.log_probability_if_one_leaked(leaked_index).exp()
+    }
+
+    /// Computes the log probability of the fault outcome given the leakage and measurement context.
+    /// `leaked` is a slice indicating which qubits are leaked.
+    /// `measurement` is an optional pre-noise measurement result for the qubits.
+    pub fn log_probability(&self, leaked: &[bool], measurement: Option<bool>) -> f64 {
+        assert_eq!(leaked.len(), self.nqubit(), "Expected leakage state in site qubit order");
+        assert!((1..=2).contains(&leaked.len()), "Expected one or two qubits per outcome");
+
+        // If depolarizing, then leakage and measurement context do not affect the probability
+        if let Self::Depolarizing(outcome) = self {
+            return outcome.log_probability;
+        }
+
+        // Count the number of leaked qubits
+        let nleak = leaked.iter().filter(|&&value| value).count();
+
+        // All qubits are leaked (1Q for a 1Q gate)
+        if nleak == leaked.len() {
+            return self.log_probability_if_leaked();
+        }
+
+        // One qubit is leaked on a multi-qubit gate
+        if nleak == 1 {
+            let index = leaked.iter().position(|&value| value).unwrap();
+            return self.log_probability_if_one_leaked(index);
+        }
+
+        // Only measurement-dependent channels interpret the supplied bit. Entries
+        // at ordinary gate sites may contain arbitrary placeholder bits.
+        let Self::General(outcome) = self else { unreachable!() };
+        let zero = outcome.log_probability_if_not_leaked;
+        match outcome.log_probability_if_not_leaked_measured_one {
+            // If no ability to distinguish outcomes, then zero and one have same effect
+            None => zero,
+            // If there is an ability to distinguish outcomes, then use the measurement context
+            Some(one) => match measurement {
+                Some(true) => one,
+                Some(false) => zero,
+                None => {
+                    // Throw an error if a measurement isnt provided but is needed if the channel
+                    // is dependent on measurement outcome
+                    assert_eq!(zero, one,
+                        "Asymmetric measurement probabilities require a pre-noise measurement bit");
+                    zero
+                }
+            }
+        }
+    }
+
+    pub fn probability(&self, leaked: &[bool], measurement: Option<bool>) -> f64 {
+        self.log_probability(leaked, measurement).exp()
+    }
+
+    pub fn nqubit(&self) -> usize {
+        match self {
+            Self::Depolarizing(outcome) => outcome.nqubit,
+            Self::General(outcome) => outcome.nqubit,
+        }
+    }
+
 }
 
 /// FaultSite
@@ -77,6 +202,7 @@ impl FaultOutcome {
 #[derive(Debug, Clone, PartialEq)]
 pub enum FaultSite {
     Depolarizing(DepolarizingFaultSite),
+    General(GeneralFaultSite),
 }
 
 impl FaultSite {
@@ -84,6 +210,7 @@ impl FaultSite {
     pub fn uid(&self) -> usize {
         match self {
             Self::Depolarizing(site) => site.uid,
+            Self::General(site) => site.uid,
         }
     }
 
@@ -91,6 +218,7 @@ impl FaultSite {
     pub fn gate_index(&self) -> usize {
         match self {
             Self::Depolarizing(site) => site.gate_index,
+            Self::General(site) => site.gate_index,
         }
     }
 
@@ -98,6 +226,7 @@ impl FaultSite {
     pub fn gate_type(&self) -> GateType {
         match self {
             Self::Depolarizing(site) => site.gate_type,
+            Self::General(site) => site.gate_type,
         }
     }
 
@@ -105,6 +234,7 @@ impl FaultSite {
     pub fn qubits(&self) -> &[usize] {
         match self {
             Self::Depolarizing(site) => &site.qubits,
+            Self::General(site) => &site.qubits,
         }
     }
 
@@ -112,37 +242,19 @@ impl FaultSite {
     pub fn outcomes(&self) -> Vec<FaultOutcome> {
         match self {
             Self::Depolarizing(site) => site.outcomes.iter().cloned().map(Into::into).collect(),
+            Self::General(site) => site.outcomes.iter().cloned().map(Into::into).collect(),
         }
     }
 
     // Returns the log of the probability of a given outcome, as specified
     // by its human-readable string
-    #[must_use]
-    pub fn outcome_label_log_probability(&self, label: &str) -> Option<f64> {
-        self.outcomes()
-            .into_iter()
-            .find(|outcome| outcome.label() == label)
-            .map(|outcome| outcome.log_probability())
+    pub fn outcome_label_log_probability(
+        &self, label: &str, leaked: &[bool], measurement: Option<bool>,
+    ) -> Option<f64> {
+        self.outcomes().into_iter().find(|outcome| outcome.label() == label)
+            .map(|outcome| outcome.log_probability(leaked, measurement))
     }
 
-    // Returns the probability of a given outcome, as specified
-    // by its human-readable string
-    #[must_use]
-    pub fn outcome_label_probability(&self, label: &str) -> Option<f64> {
-        self.outcome_label_log_probability(label).map(f64::exp)
-    }
-
-    // Returns the log of the probability of no fault occurring
-    #[must_use]
-    pub fn no_fault_log_probability(&self) -> Option<f64> {
-        self.outcome_label_log_probability("NoFault")
-    }
-
-    // Returns the probability of no fault occurring
-    #[must_use]
-    pub fn no_fault_probability(&self) -> Option<f64> {
-        self.no_fault_log_probability().map(f64::exp)
-    }
 }
 
 /// SampledFault
@@ -157,20 +269,37 @@ impl FaultSite {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SampledFault {
     Depolarizing(DepolarizingSampledFault),
+    General(GeneralSampledFault),
 }
 
 impl SampledFault {
+    /// Returns the UID of the site where the fault occurred.
     #[must_use]
     pub fn site_uid(&self) -> usize {
         match self {
             Self::Depolarizing(fault) => fault.site_uid,
+            Self::General(fault) => fault.site_uid,
         }
     }
 
+    /// Returns the sampled outcome's index in [`FaultSite::outcomes`].
+    ///
+    /// Unlike `site_uid`, this distinguishes outcomes at the same site
+    /// (e.g. `X`, `Y`, or `Z`). `outcome_label` names the same outcome.
     #[must_use]
     pub fn outcome_index(&self) -> u8 {
         match self {
             Self::Depolarizing(fault) => fault.outcome_index,
+            Self::General(fault) => match fault.outcome {
+                GeneralSampledOutcome::Prep(outcome) => outcome.outcome_index(),
+                GeneralSampledOutcome::Meas(outcome) => outcome.outcome_index(),
+                GeneralSampledOutcome::Crosstalk(outcome) => outcome.outcome_index(),
+                GeneralSampledOutcome::PrepCrosstalk(outcome) => outcome.outcome_index(),
+                GeneralSampledOutcome::IdleLinear(outcome) => outcome.outcome_index(),
+                GeneralSampledOutcome::IdleSin(outcome) => outcome.outcome_index(),
+                GeneralSampledOutcome::SingleQubit(outcome) => outcome.outcome_index(),
+                GeneralSampledOutcome::TwoQubit(outcome) => outcome.outcome_index(),
+            },
         }
     }
 
@@ -178,6 +307,16 @@ impl SampledFault {
     pub fn outcome_label(&self) -> &'static str {
         match self {
             Self::Depolarizing(fault) => fault.outcome_label,
+            Self::General(fault) => match fault.outcome {
+                GeneralSampledOutcome::Prep(outcome) => outcome.label(),
+                GeneralSampledOutcome::Meas(outcome) => outcome.label(),
+                GeneralSampledOutcome::Crosstalk(outcome) => outcome.label(),
+                GeneralSampledOutcome::PrepCrosstalk(outcome) => outcome.label(),
+                GeneralSampledOutcome::IdleLinear(outcome) => outcome.label(),
+                GeneralSampledOutcome::IdleSin(outcome) => outcome.label(),
+                GeneralSampledOutcome::SingleQubit(outcome) => outcome.label(),
+                GeneralSampledOutcome::TwoQubit(outcome) => outcome.label(),
+            },
         }
     }
 }
@@ -198,6 +337,7 @@ impl SampledFault {
 #[derive(Debug, Clone, PartialEq)]
 pub enum FaultCatalog {
     Depolarizing(DepolarizingFaultCatalog),
+    General(GeneralFaultCatalog),
 }
 
 impl FaultCatalog {
@@ -205,6 +345,7 @@ impl FaultCatalog {
     pub fn len(&self) -> usize {
         match self {
             Self::Depolarizing(catalog) => catalog.sites.len(),
+            Self::General(catalog) => catalog.sites.len(),
         }
     }
 
@@ -220,6 +361,10 @@ impl FaultCatalog {
                 let site = &catalog.sites[site_index];
                 FaultSite::Depolarizing(site.clone())
             }
+            Self::General(catalog) => {
+                let site = &catalog.sites[site_index];
+                FaultSite::General(site.clone())
+            }
         }
     }
 
@@ -230,9 +375,7 @@ impl FaultCatalog {
 
     /// Iterate without exposing the concrete catalog.
     pub fn sites(&self) -> impl Iterator<Item = FaultSite> + '_ {
-        match self {
-            Self::Depolarizing(catalog) => catalog.sites.iter().cloned().map(Into::into),
-        }
+        (0..self.len()).map(|index| self.site_at(index))
     }
 
     #[must_use]
@@ -281,32 +424,148 @@ impl FaultCatalog {
         })
     }
 
-
     fn fault_history_from_digits(&self, digits: &[usize]) -> FaultHistory {
         match self {
             Self::Depolarizing(catalog) => catalog.fault_history_from_digits(digits).into(),
+            Self::General(catalog) => catalog.fault_history_from_digits(digits).into(),
         }
+    }
+
+    /// Determines the fault sites where qubits have leaked
+    fn leakage_from_history(&self, history: &FaultHistory) -> HashMap<usize, Vec<bool>> {
+        self.check_valid_fault_history(history);
+
+        // Depolarizing faults never change leakage state.
+        let events = match self {
+            Self::Depolarizing(_) => return HashMap::new(),
+            Self::General(catalog) => catalog.leakage_events.as_ref().clone(),
+        };
+
+        let mut leaked_qubits = HashSet::new();
+        let mut states = HashMap::new();
+
+        // Create a dictionary mappying site uids to the corresponding faults
+        let mut faults = HashMap::new();
+        for fault in history.iter() {
+            faults.insert(fault.site_uid(), fault);
+        }
+
+        // We loop over the leakage events instead of the sites.
+        for event in events {
+            match event {
+                // If an observation event, then we just check if there was a leak
+                LeakageEvent::Observe(uid) => {
+                    let site = self.get_site(uid);
+                    // Record the incoming leakage state for this site.
+                    // If the site is a preparation site, remove the qubit from the set of leaked qubits
+                    if matches!(&site, FaultSite::General(site) if site.kind == GeneralFaultSiteKind::Prep) {
+                        leaked_qubits.remove(&site.qubits()[0]);
+                    }
+
+                    // Make a vector of the involved qubits that are currently leaked
+                    let mut leaked = Vec::new();
+                    for qubit in site.qubits() {
+                        leaked.push(leaked_qubits.contains(qubit));
+                    }
+
+                    // Mark them as leaked for this site uid
+                    states.insert(site.uid(), leaked);
+                }
+                // If an apply event, then it changes the leak status
+                LeakageEvent::Apply(uid) => {
+                    let site = self.get_site(uid);
+                    // Update leakage state using the fault at this site, if any.
+                    if let Some(fault) = faults.get(&uid) {
+                        if let SampledFault::General(fault) = fault {
+                            let qubits = site.qubits();
+                            match fault.outcome {
+                                // Preparation and idle faults that cause leakage
+                                GeneralSampledOutcome::Prep(PrepFaultOutcome::Leak(LeakageFaultOutcome::Leak))
+                                | GeneralSampledOutcome::IdleLinear(IdleFaultOutcome::Leak(LeakageFaultOutcome::Leak))
+                                | GeneralSampledOutcome::IdleSin(IdleFaultOutcome::Leak(LeakageFaultOutcome::Leak))
+                                | GeneralSampledOutcome::SingleQubit(SingleQubitFaultOutcome::EmissionLeak(LeakageFaultOutcome::Leak)) => {
+                                    leaked_qubits.insert(qubits[0]);
+                                }
+                                // Single-qubit faults that cause seepage (meaning mark as not leaked)
+                                GeneralSampledOutcome::SingleQubit(
+                                    SingleQubitFaultOutcome::SeepI | SingleQubitFaultOutcome::SeepX
+                                    | SingleQubitFaultOutcome::SeepY | SingleQubitFaultOutcome::SeepZ,
+                                ) => { leaked_qubits.remove(&qubits[0]); }
+                                // Two-qubit faults that cause leakage
+                                GeneralSampledOutcome::TwoQubit(TwoQubitFaultOutcome::Emission(effects)) => {
+                                    for (index, effect) in effects.into_iter().enumerate() {
+                                        if effect == IdleFaultOutcome::Leak(LeakageFaultOutcome::Leak) {
+                                            leaked_qubits.insert(qubits[index]);
+                                        }
+                                    }
+                                }
+                                // Two-qubit faults that cause seepage (meaning mark as not leaked)
+                                GeneralSampledOutcome::TwoQubit(TwoQubitFaultOutcome::Seep(effects)) => {
+                                    for (index, effect) in effects.into_iter().enumerate() {
+                                        if effect.is_some() { leaked_qubits.remove(&qubits[index]); }
+                                    }
+                                }
+                                // Crosstalk faults that cause leakage
+                                GeneralSampledOutcome::Crosstalk(CrosstalkFaultOutcome::Leak(LeakageFaultOutcome::Leak)) => {
+                                    leaked_qubits.insert(qubits[0]);
+                                }
+                                _ => {},
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        states
     }
 
     #[must_use]
     pub fn fault_history_log_probability(&self, history: &FaultHistory) -> f64 {
+        self.fault_history_log_probability_with_measurements(history, None)
+    }
+
+    /// Evaluate a history conditional on pre-noise measurement results.
+    /// Bits are indexed by catalog site position; non-measurement bits are ignored.
+    /// Asymmetric non-leaked measurement sites require a supplied bit. This does
+    /// not include the quantum probability of obtaining those measurement results.
+    pub fn fault_history_log_probability_with_measurements(
+        &self, history: &FaultHistory,
+        measurements: Option<&[bool]>,
+    ) -> f64 {
+
         self.check_valid_fault_history(history);
+        if let Some(bits) = measurements {
+            assert_eq!(bits.len(), self.len(), "Expected measurement bits indexed by catalog site position");
+        }
+
+        // Determine where qubits have leaked
+        let leakage = self.leakage_from_history(history);
+
+        // Accumulate the log-probability of the fault history
         let mut log_probability = 0.0;
         let mut faults = history.iter().peekable();
-        for site in self.sites() {
-            let label = faults
-                .peek()
-                .filter(|fault| fault.site_uid() == site.uid())
-                .map_or("NoFault", SampledFault::outcome_label);
-            if label != "NoFault" {
-                faults.next();
-            }
-            log_probability += site.outcome_label_log_probability(label).unwrap_or_else(|| {
-                panic!(
-                    "Outcome label {label} not found for fault site {}",
-                    site.uid()
-                )
-            });
+        for (index, site) in self.sites().enumerate() {
+            // Determine the fault label
+            let label = if faults.peek().is_some_and(|fault| fault.site_uid() == site.uid()) {
+                faults.next().unwrap().outcome_label()
+            } else {
+                "NoFault"
+            };
+            // Compute the log-probability of this fault outcome
+            // Depolarizing sites need no stored state; general sites must have one.
+            let leaked: &[bool] = match &site {
+                FaultSite::Depolarizing(_) => &[false; 2][..site.qubits().len()],
+                FaultSite::General(_) => &leakage[&site.uid()],
+            };
+            let site_log_probability = site.outcome_label_log_probability(
+                label, leaked, measurements.map(|bits| bits[index]),
+            ).expect("Outcome must belong to its site");
+
+            // Exit early if zero probability event is encountered
+            if site_log_probability == f64::NEG_INFINITY { return site_log_probability; }
+
+            // Otherwise, accumulate the probability
+            log_probability += site_log_probability;
         }
         log_probability
     }
@@ -316,58 +575,28 @@ impl FaultCatalog {
         self.fault_history_log_probability(history).exp()
     }
 
-    // Computes the log of the ratio of probabilities between two fault histories
-    #[must_use]
-    pub fn fault_histories_log_probability_ratio(&self, a: &FaultHistory, b: &FaultHistory) -> f64 {
-        // Check that they are both valid histories
-        self.check_valid_fault_history(a);
-        self.check_valid_fault_history(b);
-
-        let mut ratio: f64 = 0.0;
-        let mut a_faults = a.iter().peekable();
-        let mut b_faults = b.iter().peekable();
-
-        // Iterate through sites, only updating if there is a fault site
-        for site in self.sites() {
-            // Check if the next faults are both at this site
-            let a_label = a_faults
-                .peek()
-                .filter(|fault| fault.site_uid() == site.uid())
-                .map_or("NoFault", SampledFault::outcome_label);
-
-            let b_label = b_faults
-                .peek()
-                .filter(|fault| fault.site_uid() == site.uid())
-                .map_or("NoFault", SampledFault::outcome_label);
-
-            // Move both to the next fault
-            if a_label != "NoFault" {
-                a_faults.next();
-            }
-            if b_label != "NoFault" {
-                b_faults.next();
-            }
-
-            // Update the ratio if the labels are different
-            if a_label != b_label {
-                ratio += site.outcome_label_log_probability(a_label).unwrap_or_else(|| {
-                    panic!(
-                        "Outcome label {a_label} not found for fault site {}",
-                        site.uid()
-                    )
-                });
-                ratio -= site.outcome_label_log_probability(b_label).unwrap_or_else(|| {
-                    panic!(
-                        "Outcome label {b_label} not found for fault site {}",
-                        site.uid()
-                    )
-                });
-            }
-        }
-        ratio
+    pub fn fault_history_probability_with_measurements(&self, history: &FaultHistory, measurements: Option<&[bool]>) -> f64 {
+        self.fault_history_log_probability_with_measurements(history, measurements).exp()
     }
 
-    // Computes the ratio of probabilities between two fault histories
+    #[must_use]
+    pub fn fault_histories_log_probability_ratio(&self, a: &FaultHistory, b: &FaultHistory) -> f64 {
+        self.fault_histories_log_probability_ratio_with_measurements(a, b, None, None)
+    }
+
+    // Computes the log-probability ratio by evaluating each complete history,
+    // including its leakage and measurement context.
+    pub fn fault_histories_log_probability_ratio_with_measurements(
+        &self, a: &FaultHistory, b: &FaultHistory,
+        a_measurements: Option<&[bool]>, b_measurements: Option<&[bool]>,
+    ) -> f64 {
+        let a_probability = self.fault_history_log_probability_with_measurements(a, a_measurements);
+        let b_probability = self.fault_history_log_probability_with_measurements(b, b_measurements);
+        assert!(!(a_probability == f64::NEG_INFINITY && b_probability == f64::NEG_INFINITY),
+            "Probability ratio is undefined when both histories have zero probability");
+        a_probability - b_probability
+    }
+
     #[must_use]
     pub fn fault_histories_probability_ratio(&self, a: &FaultHistory, b: &FaultHistory) -> f64 {
         self.fault_histories_log_probability_ratio(a, b).exp()
@@ -399,9 +628,28 @@ impl FaultCatalog {
             matches!(
                 (self, history),
                 (Self::Depolarizing(_), FaultHistory::Depolarizing(_))
+                | (Self::General(_), FaultHistory::General(_))
             ),
             "Fault history and catalog were produced by different noise models"
         );
+        for fault in history.iter() {
+            let site = self.get_site(fault.site_uid());
+            let outcomes = site.outcomes();
+            let outcome = outcomes.get(usize::from(fault.outcome_index())).expect("Invalid outcome index");
+            assert_eq!(outcome.label(), fault.outcome_label(), "Outcome does not match site");
+            if let (FaultSite::General(site), SampledFault::General(fault)) = (&site, &fault) {
+                assert!(matches!((site.kind, fault.outcome),
+                    (GeneralFaultSiteKind::Prep, GeneralSampledOutcome::Prep(_))
+                    | (GeneralFaultSiteKind::PrepCrosstalk, GeneralSampledOutcome::PrepCrosstalk(_))
+                    | (GeneralFaultSiteKind::Meas, GeneralSampledOutcome::Meas(_))
+                    | (GeneralFaultSiteKind::Crosstalk, GeneralSampledOutcome::Crosstalk(_))
+                    | (GeneralFaultSiteKind::IdleLinear, GeneralSampledOutcome::IdleLinear(_))
+                    | (GeneralFaultSiteKind::IdleSin(_), GeneralSampledOutcome::IdleSin(_))
+                    | (GeneralFaultSiteKind::SingleQubit, GeneralSampledOutcome::SingleQubit(_))
+                    | (GeneralFaultSiteKind::TwoQubit, GeneralSampledOutcome::TwoQubit(_))),
+                    "Outcome kind does not match site");
+            }
+        }
         let catalog_uids = self.sites().map(|site| site.uid()).collect::<HashSet<_>>();
         let history_uids = history
             .iter()
@@ -435,6 +683,7 @@ impl FaultCatalog {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FaultHistory {
     Depolarizing(Vec<DepolarizingSampledFault>),
+    General(Vec<GeneralSampledFault>),
 }
 
 impl FaultHistory {
@@ -466,6 +715,17 @@ impl FaultHistory {
                 }
                 Self::Depolarizing(proposed)
             }
+            (Self::General(history), FaultSite::General(site)) => {
+                let mut proposed = history.clone();
+                proposed.retain(|fault| fault.site_uid != site_uid);
+                if outcome_label != "NoFault" {
+                    let catalog = GeneralFaultCatalog { sites: std::sync::Arc::new(vec![site.clone()]), ..Default::default() };
+                    proposed.extend(catalog.fault_history_from_digits(&[usize::from(outcome_index)]));
+                    proposed.sort_by_key(|fault| fault.site_uid);
+                }
+                Self::General(proposed)
+            }
+            _ => panic!("Fault history and site were produced by different noise models"),
         }
     }
 
@@ -473,6 +733,7 @@ impl FaultHistory {
     pub fn len(&self) -> usize {
         match self {
             Self::Depolarizing(history) => history.len(),
+            Self::General(history) => history.len(),
         }
     }
 
@@ -483,15 +744,14 @@ impl FaultHistory {
 
     /// Iterate without exposing the concrete history vector.
     pub fn iter(&self) -> impl Iterator<Item = SampledFault> + '_ {
-        match self {
-            Self::Depolarizing(history) => history.iter().cloned().map(Into::into),
-        }
+        (0..self.len()).map(|index| self.get(index).unwrap())
     }
 
     /// Access the concrete representation only at the noise-model boundary.
     pub fn as_depolarizing(&self) -> &[DepolarizingSampledFault] {
         match self {
             Self::Depolarizing(history) => history,
+            Self::General(_) => panic!("Expected a depolarizing history"),
         }
     }
 
@@ -499,6 +759,7 @@ impl FaultHistory {
     pub fn get(&self, index: usize) -> Option<SampledFault> {
         match self {
             Self::Depolarizing(history) => history.get(index).cloned().map(Into::into),
+            Self::General(history) => history.get(index).cloned().map(Into::into),
         }
     }
 
@@ -512,39 +773,45 @@ impl FaultHistory {
                 }
                 weight
             },
+            Self::General(history) => history.iter().map(GeneralSampledFault::weight).sum(),
         }
     }
 
     /// removes an error from a FaultHistory, preserving ordering by UID.
     pub fn remove_error(&mut self, site_uid: usize) -> Option<SampledFault> {
-        let Self::Depolarizing(faults) = self;
-
-        // find the error to remove with binary search
-        let index = faults
-            .binary_search_by_key(&site_uid, |fault| fault.site_uid)
-            .ok()?;
-
-        Some(faults.remove(index).into())
-    }
-
-    /// Adds an error into a FaultHistory, maintaining the site UID ordering
-    /// Raises an error if the site targeted by the error is already occupied
-    pub fn add_error(&mut self, error: SampledFault) -> Result<(), &'static str> {
-        let Self::Depolarizing(faults) = self;
-        let SampledFault::Depolarizing(fault) = error;
-
-        if fault.outcome_label == "NoFault" {
-            return Err("NoFault should be represented by an absent entry");
-        }
-
-        match faults.binary_search_by_key(&fault.site_uid, |entry| entry.site_uid) {
-            Ok(_) => Err("Site already contains a fault"),
-            Err(index) => {
-                faults.insert(index, fault);
-                Ok(())
+        match self {
+            Self::Depolarizing(faults) => {
+                let index = faults.binary_search_by_key(&site_uid, |fault| fault.site_uid).ok()?;
+                Some(faults.remove(index).into())
+            }
+            Self::General(faults) => {
+                let index = faults.binary_search_by_key(&site_uid, |fault| fault.site_uid).ok()?;
+                Some(faults.remove(index).into())
             }
         }
     }
+
+    pub fn add_error(&mut self, error: SampledFault) -> Result<(), &'static str> {
+        if error.outcome_label() == "NoFault" {
+            return Err("NoFault should be represented by an absent entry");
+        }
+        match (self, error) {
+            (Self::Depolarizing(faults), SampledFault::Depolarizing(fault)) => {
+                match faults.binary_search_by_key(&fault.site_uid, |entry| entry.site_uid) {
+                    Ok(_) => Err("Site already contains a fault"),
+                    Err(index) => { faults.insert(index, fault); Ok(()) }
+                }
+            }
+            (Self::General(faults), SampledFault::General(fault)) => {
+                match faults.binary_search_by_key(&fault.site_uid, |entry| entry.site_uid) {
+                    Ok(_) => Err("Site already contains a fault"),
+                    Err(index) => { faults.insert(index, fault); Ok(()) }
+                }
+            }
+            _ => Err("Fault history and fault were produced by different noise models"),
+        }
+    }
+
 }
 
 // Promotion of depolarizing instances of fault classes
@@ -581,3 +848,195 @@ impl From<Vec<DepolarizingSampledFault>> for FaultHistory {
 }
 
 // TODO: Add some tests for all of this.
+
+impl From<GeneralFaultSite> for FaultSite {
+    fn from(value: GeneralFaultSite) -> Self {
+        Self::General(value)
+    }
+}
+
+impl From<GeneralFaultOutcome> for FaultOutcome {
+    fn from(value: GeneralFaultOutcome) -> Self {
+        Self::General(value)
+    }
+}
+
+impl From<GeneralSampledFault> for SampledFault {
+    fn from(value: GeneralSampledFault) -> Self {
+        Self::General(value)
+    }
+}
+
+impl From<GeneralFaultCatalog> for FaultCatalog {
+    fn from(value: GeneralFaultCatalog) -> Self {
+        Self::General(value)
+    }
+}
+
+impl From<Vec<GeneralSampledFault>> for FaultHistory {
+    fn from(mut value: Vec<GeneralSampledFault>) -> Self {
+        value.sort_by_key(|fault| fault.site_uid);
+        Self::General(value)
+    }
+}
+
+
+#[cfg(test)]
+mod probability_tests {
+    use super::*;
+    use crate::{ByteMessage, DepolarizingNoiseModel};
+    use crate::noise::general::GeneralNoiseModel;
+
+    fn outcome(nqubit: usize, measured_one: Option<f64>) -> FaultOutcome {
+        GeneralFaultOutcome {
+            label: "NoFault",
+            nqubit,
+            log_probability_if_not_leaked: 0.8_f64.ln(),
+            log_probability_if_leaked: 0.6_f64.ln(),
+            log_probability_if_not_leaked_measured_one: measured_one.map(f64::ln),
+            log_probability_if_one_leaked: if nqubit == 2 {
+                Some([0.4_f64.ln(), 0.3_f64.ln()])
+            } else { None },
+        }.into()
+    }
+
+    fn assert_close(actual: f64, expected: f64) {
+        assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
+    }
+
+    #[test]
+    fn outcome_dispatches_leakage_and_measurement_context() {
+        let pair = outcome(2, None);
+        for (leaked, expected) in [
+            ([false, false], 0.8), ([true, false], 0.4),
+            ([false, true], 0.3), ([true, true], 0.6),
+        ] {
+            // A placeholder measurement bit must not affect a gate outcome.
+            assert_close(pair.probability(&leaked, Some(true)), expected);
+            assert_close(pair.log_probability(&leaked, None), expected.ln());
+        }
+        let measurement = outcome(1, Some(0.7));
+        assert_close(measurement.probability(&[false], Some(false)), 0.8);
+        assert_close(measurement.probability(&[false], Some(true)), 0.7);
+        assert_close(measurement.probability(&[true], None), 0.6);
+        assert_close(outcome(1, Some(0.8)).probability(&[false], None), 0.8);
+    }
+
+    #[test]
+    #[should_panic(expected = "Asymmetric measurement probabilities require")]
+    fn asymmetric_readout_rejects_missing_measurement_context() {
+        outcome(1, Some(0.7)).probability(&[false], None);
+    }
+
+    fn prep_readout_catalog() -> FaultCatalog {
+        let mut noise = GeneralNoiseModel::builder()
+            .with_p_prep(0.2).with_prep_leak_ratio(0.4).with_leakage_scale(1.0)
+            .with_p_meas_0(0.1).with_p_meas_1(0.3).build();
+        noise.set_catalog_faults_enabled(true);
+        let input = ByteMessage::quantum_operations_builder().pz(&[0]).mz(&[0]).build();
+        noise.apply_noise_on_start(&input).unwrap();
+        noise.fault_catalog().unwrap().clone().into()
+    }
+
+    #[test]
+    fn history_accumulates_sites_and_uses_readout_context() {
+        let catalog = prep_readout_catalog();
+        let empty = FaultHistory::General(Vec::new());
+        let zero_bits = [true, false]; // Preparation ignores its placeholder bit.
+        let one_bits = [true, true];
+        let zero = catalog.fault_history_probability_with_measurements(&empty, Some(&zero_bits));
+        let one = catalog.fault_history_probability_with_measurements(&empty, Some(&one_bits));
+        assert_close(zero, 0.8 * 0.9);
+        assert_close(one, 0.8 * 0.7);
+        assert_close(catalog.fault_histories_log_probability_ratio_with_measurements(
+            &empty, &empty, Some(&zero_bits), Some(&one_bits)), (0.9_f64 / 0.7).ln());
+
+        // A preceding leakage event selects the leaked readout row even when
+        // the supplied raw simulator bit is zero.
+        let leaked = FaultHistory::General(vec![GeneralSampledFault {
+            site_uid: 0,
+            outcome: GeneralSampledOutcome::Prep(PrepFaultOutcome::Leak(LeakageFaultOutcome::Leak)),
+        }]);
+        assert_close(catalog.fault_history_probability_with_measurements(&leaked, Some(&zero_bits)),
+            0.2 * 0.4 * 0.7);
+        assert_close(catalog.fault_history_probability(&leaked), 0.2 * 0.4 * 0.7);
+    }
+
+    #[test]
+    #[should_panic(expected = "Asymmetric measurement probabilities require")]
+    fn history_rejects_missing_readout_context() {
+        let _ = prep_readout_catalog().fault_history_probability(&FaultHistory::General(Vec::new()));
+    }
+
+    #[test]
+    fn depolarizing_enumeration_is_normalized_including_zero_probability_events() {
+        let input = ByteMessage::quantum_operations_builder().pz(&[0]).h(&[0]).mz(&[0]).build();
+        for p in [0.0, 0.2, 1.0] {
+            let catalog: FaultCatalog = DepolarizingNoiseModel::new_uniform(p)
+                .build_fault_catalog_from_message(&input).unwrap().into();
+            let mut count = 0;
+            let mut total = 0.0;
+            for history in catalog.enumerate_fault_histories() {
+                let probability = catalog.fault_history_probability(&history);
+                assert!(probability.is_finite());
+                total += probability;
+                count += 1;
+            }
+            assert_eq!(count, 16);
+            assert_close(total, 1.0);
+        }
+    }
+
+    #[test]
+    fn crosstalk_leakage_is_deferred_and_preparation_clears_it() {
+        use crate::{Gate, GateType};
+        use crate::noise::NoiseModel;
+        use pecos_core::QubitId;
+        use std::collections::BTreeMap;
+
+        let transitions = BTreeMap::from([("0->L".into(), 1.0), ("1->L".into(), 1.0)]);
+        let mut noise = GeneralNoiseModel::builder()
+            .with_p1(0.2).with_p1_emission_ratio(0.0)
+            .with_p_meas_crosstalk_local(0.3)
+            .with_p_meas_crosstalk_model(&transitions)
+            .with_leakage_scale(1.0).build();
+        noise.set_catalog_faults_enabled(true);
+        noise.set_sampled_fault_history_enabled(true);
+        let history = vec![GeneralSampledFault {
+            site_uid: 1,
+            outcome: GeneralSampledOutcome::Crosstalk(
+                CrosstalkFaultOutcome::Leak(LeakageFaultOutcome::Leak)),
+        }];
+        noise.set_replay_fault_history(Some(history.clone())).unwrap();
+
+        // Sites: prep=0, crosstalk=1, same-message gate=2. The gate is
+        // processed before the crosstalk measurement result causes leakage.
+        let first = ByteMessage::quantum_operations_builder().pz(&[0])
+            .add_gate_command(&Gate::new(GateType::MeasCrosstalkLocalPayload,
+                vec![], vec![], vec![QubitId(0)]))
+            .h(&[0]).build();
+        noise.apply_noise_on_start(&first).unwrap();
+        noise.apply_noise_on_continue_processing(
+            ByteMessage::outcomes_builder().add_outcomes(&[0]).build()).unwrap();
+
+        // Site 3 sees leakage; preparation at site 4 clears it before site 5.
+        let next = ByteMessage::quantum_operations_builder().h(&[0]).pz(&[0]).h(&[0]).build();
+        noise.apply_noise_on_start(&next).unwrap();
+        noise.validate_replay_completion().unwrap();
+        assert_eq!(noise.sampled_fault_history().unwrap(), &history);
+        let catalog: FaultCatalog = noise.fault_catalog().unwrap().clone().into();
+        let history: FaultHistory = history.into();
+        assert_eq!(catalog.len(), 6);
+        let states = catalog.leakage_from_history(&history);
+        assert_eq!(states[&1], vec![false]);
+        assert_eq!(states[&2], vec![false]);
+        assert_eq!(states[&3], vec![true]);
+        assert_eq!(states[&4], vec![false]);
+        assert_eq!(states[&5], vec![false]);
+
+        // P(leak)=0.3; the gates before leakage and after reset each have
+        // P(NoFault)=0.8. The skipped gate while leaked has P(NoFault)=1.
+        assert_close(catalog.fault_history_probability(&history), 0.3 * 0.8 * 1.0 * 0.8);
+    }
+
+}

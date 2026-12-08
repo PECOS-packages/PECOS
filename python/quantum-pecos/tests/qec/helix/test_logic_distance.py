@@ -49,8 +49,8 @@ def _cluster(circuit, distance, label):
     assert values == [distance, distance], str(distances)
 
 
-def test_logic_gate_fault_upper_bound():
-    """A weight-six witness is an upper bound with noise on the S0S1 gate only."""
+def test_logic_gate_fault_exact_six():
+    """With noise on the S0S1 gate only (other ticks noiseless), PECOS proves distance six."""
     prefix = memory_gadgets("X", 1)[0][1] + [step for _, steps in syndrome_round_gadgets("a") for step in steps]
     through_gate = [*prefix, CircuitStep(OpType.TICK), *logical_gate_steps("S0S1")]
     b0 = lower_steps(prefix, HelixAllocation.NUM_SLOTS).tick_circuit.num_ticks()
@@ -75,16 +75,19 @@ def test_logic_gate_fault_upper_bound():
     observables = [[records[(f"data:{q}", 0)] for q in sorted(x_support)]]
     found = discover_detectors(circuit, observables, memory_conjugates("X")[:1])
     set_discovered_metadata(circuit, found)
-    noisy = stim.Circuit(tick_circuit_to_stim(circuit, **UNIFORM_NOISE))
-    gate_noise = stim.Circuit()
-    tick = 0
-    for instruction in noisy:
-        if instruction.name == "TICK":
-            tick += 1
-        if instruction.name in {"X_ERROR", "DEPOLARIZE1", "DEPOLARIZE2"} and not b0 <= tick < b1:
-            continue
-        gate_noise.append(instruction)
-    _witness(gate_noise, 6, "gate only")
+    baseline = DetectorErrorModel.from_circuit(circuit, **UNIFORM_NOISE)
+    for tick in range(circuit.num_ticks()):
+        if not b0 <= tick < b1:
+            for batch_index in range(len(circuit.get_tick(tick))):
+                circuit.set_gate_meta(tick, batch_index, "noiseless", True)
+    dem = DetectorErrorModel.from_circuit(circuit, **UNIFORM_NOISE)
+    assert len(dem.contribution_effect_summaries()) < len(baseline.contribution_effect_summaries())
+    start = perf_counter()
+    distances = dem.per_observable_fault_distances(6)
+    values = [None if result is None else result.distance for result in distances]
+    print(f"gate only: cluster max_weight=6: {values}, {perf_counter() - start:.3f}s", flush=True)
+    assert values == [6], str(distances)
+    _witness(stim.Circuit(tick_circuit_to_stim(circuit, **UNIFORM_NOISE)), 6, "gate only")
 
 
 @pytest.mark.slow
@@ -112,7 +115,7 @@ def test_logic_full_noise_x_floor():
     round's Z checks no reference and X readout gives no final Z values, so X
     errors next to a boundary go undetected and S0S1 turns them into Z errors.
     It stays four with both gates noiseless; six holds with gate faults only
-    (test_logic_gate_fault_upper_bound). Both a drop to three and a rise fail
+    (test_logic_gate_fault_exact_six). Both a drop to three and a rise fail
     this test.
     """
     circuit = logic_circuit("X", ("S0S1", "S0S1"))

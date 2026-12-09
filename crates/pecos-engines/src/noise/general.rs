@@ -434,6 +434,29 @@ impl ControlEngine for GeneralNoiseModel {
 }
 
 impl NoiseModel for GeneralNoiseModel {
+    fn set_sampled_fault_history_enabled(&mut self, enabled: bool) -> Result<(), PecosError> {
+        self.set_sampled_fault_history_enabled(enabled);
+        Ok(())
+    }
+
+    fn sampled_fault_history(&self) -> Result<crate::FaultHistory, PecosError> {
+        Ok(crate::FaultHistory::General(self.sampled_fault_history.clone().unwrap_or_default()))
+    }
+
+    fn set_replay_fault_history(&mut self, history: Option<crate::FaultHistory>) -> Result<(), PecosError> {
+        let history = match history {
+            Some(crate::FaultHistory::General(history)) => Some(history),
+            None => None,
+            Some(_) => return Err(PecosError::Input("Expected a general fault history".into())),
+        };
+        self.set_replay_fault_history(history)
+    }
+
+    fn clear_replay_fault_history(&mut self) -> Result<(), PecosError> {
+        self.clear_replay_fault_history();
+        Ok(())
+    }
+
     fn validate_replay_completion(&self) -> Result<(), PecosError> {
         // IDs are contiguous across messages. Check only after the entire shot finishes.
         if let Some(history) = &self.replay_fault_history {
@@ -1423,7 +1446,7 @@ impl GeneralNoiseModel {
                         // Pull out the measurement fault site and its forced outcome (if any)
                         let (site_uid, forced) = self.measurement_fault_sites.get(&idx).copied()
                             .expect("Readout site must be queued before processing its result");
-                        
+
                         // Figure out the probability of a bit-flip happening
                         let probability = if val == 2 { 0.0 } else if val == 1 { self.p_meas_1 } else { self.p_meas_0 };
 

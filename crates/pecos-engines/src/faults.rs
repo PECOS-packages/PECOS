@@ -519,6 +519,25 @@ impl FaultCatalog {
         states
     }
 
+    /// Leakage state used to evaluate this site's outcome, in site qubit order.
+    #[must_use]
+    pub fn leakage_at_site(
+        &self,
+        history: &FaultHistory,
+        site_uid: usize,
+    ) -> Vec<bool> {
+        let site = self.get_site(site_uid);
+
+        let mut leakage = self.leakage_from_history(history);
+
+        match self {
+            Self::Depolarizing(_) => vec![false; site.qubits().len()],
+            Self::General(_) => leakage
+                .remove(&site_uid) // Pull out the leakage state for this site
+                .expect("Fault site must have a recorded leakage state"),
+        }
+    }
+
     #[must_use]
     pub fn fault_history_log_probability(&self, history: &FaultHistory) -> f64 {
         self.fault_history_log_probability_with_measurements(history, None)
@@ -670,6 +689,51 @@ impl FaultCatalog {
             && self.sites().zip(other.sites()).all(|(left, right)| {
                 left.uid() == right.uid() && left.gate_type() == right.gate_type()
             })
+    }
+
+    /// Whether each selected outcome is possible for at least one measurement bit.
+    /// This is a conservative preflight check; actual bits must still be evaluated.
+    pub fn has_possible_support(&self, history: &FaultHistory) -> bool {
+        self.check_valid_fault_history(history);
+        let leakage = self.leakage_from_history(history);
+        let mut faults = history.iter().peekable();
+        for site in self.sites() {
+            let label = if faults.peek().is_some_and(|fault| fault.site_uid() == site.uid()) {
+                faults.next().unwrap().outcome_label()
+            } else {
+                "NoFault"
+            };
+            let leaked = match &site {
+                FaultSite::Depolarizing(_) => &[false; 2][..site.qubits().len()],
+                FaultSite::General(_) => leakage[&site.uid()].as_slice(),
+            };
+            let zero = site.outcome_label_log_probability(label, leaked, Some(false)).unwrap();
+            let one = site.outcome_label_log_probability(label, leaked, Some(true)).unwrap();
+            if zero == f64::NEG_INFINITY && one == f64::NEG_INFINITY {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether any channel's probability depends on a pre-noise measurement bit.
+    #[must_use]
+    pub fn requires_measurements(&self) -> bool {
+        for site in self.sites() {
+            for outcome in site.outcomes() {
+                if let FaultOutcome::General(outcome) = outcome {
+                    if let Some(measured_one) =
+                        outcome.log_probability_if_not_leaked_measured_one
+                    {
+                        // Only return true if the measured_one and measured_zero probabilities differ
+                        if measured_one != outcome.log_probability_if_not_leaked {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
     }
 }
 

@@ -457,6 +457,13 @@ impl NoiseModel for GeneralNoiseModel {
         Ok(())
     }
 
+    fn build_fault_catalog_from_message(
+        &self,
+        input: &ByteMessage,
+    ) -> Result<crate::FaultCatalog, PecosError> {
+        self.build_fault_catalog_from_message(input).map(Into::into)
+    }
+
     fn validate_replay_completion(&self) -> Result<(), PecosError> {
         // IDs are contiguous across messages. Check only after the entire shot finishes.
         if let Some(history) = &self.replay_fault_history {
@@ -500,6 +507,40 @@ impl RngManageable for GeneralNoiseModel {
 impl ProbabilityValidator for GeneralNoiseModel {}
 
 impl GeneralNoiseModel {
+
+    /// Builds the fault catalog for a circuit message
+    /// This is done by running an isolated shot 
+    /// Build a catalog for a complete circuit message without modifying this model.
+    /// Discovery starts from a fresh shot and forces no faults so leakage or
+    /// emission cannot change the circuit while its sites are being collected.
+    pub fn build_fault_catalog_from_message(
+        &self,
+        input: &ByteMessage,
+    ) -> Result<GeneralFaultCatalog, PecosError> {
+        // Validate before entering the noise-processing path, which expects operations.
+        input.quantum_ops()?;
+
+        // Clone the model to build the catalog without affecting the original model.
+        let mut catalog_model = self.clone();
+
+        // Set up the catalog for fault collection
+        catalog_model.set_catalog_faults_enabled(true);
+        catalog_model.set_sampled_fault_history_enabled(false);
+        catalog_model.reset_noise_model();
+        catalog_model.results_builder.reset();
+
+        // Specify an empty replay fault history
+        catalog_model.set_replay_fault_history(Some(Vec::new()))?;
+
+        // Apply noise to start the shot, which will trigger cataloging of preparation sites.
+        catalog_model.apply_noise_on_start(input).map_err(PecosError::Input)?;
+
+        // Retrieve the catalog after the shot has finished
+        catalog_model.catalog.take().ok_or_else(|| {
+            PecosError::Processing("General model did not produce a catalog".into())
+        })
+    }
+
     /// Configure replay before a shot. An empty history forces no preparation faults.
     pub fn set_replay_fault_history(
         &mut self,
@@ -6093,6 +6134,37 @@ mod tests {
             }
             noise.validate_replay_completion().unwrap();
             (operations, results)
+        }
+
+        #[test]
+        fn standalone_catalog_matches_replay_and_preserves_model_state() {
+            // Include all stochastic channel families covered by the shared circuit.
+            let mut builder = ByteMessage::quantum_operations_builder();
+            for message in circuit() {
+                for gate in message.quantum_ops().unwrap() {
+                    builder.add_gate_command(&gate);
+                }
+            }
+            let message = builder.build();
+            let mut noise = model(0.3, 0.4, 42);
+            noise.set_catalog_faults_enabled(true);
+            noise.set_sampled_fault_history_enabled(true);
+            run(&mut noise, std::slice::from_ref(&message));
+            let mut unchanged = noise.clone();
+
+            let catalog = NoiseModel::build_fault_catalog_from_message(&noise, &message).unwrap();
+            let mut reference = model(0.3, 0.4, 42);
+            reference.set_catalog_faults_enabled(true);
+            reference.set_replay_fault_history(Some(Vec::new())).unwrap();
+            run(&mut reference, std::slice::from_ref(&message));
+            assert_eq!(catalog, reference.fault_catalog().unwrap().clone().into());
+            assert_eq!(noise.fault_catalog(), unchanged.fault_catalog());
+            assert_eq!(noise.sampled_fault_history(), unchanged.sampled_fault_history());
+            assert_eq!(noise.replay_fault_history, unchanged.replay_fault_history);
+            assert_eq!(noise.next_fault_site_uid, unchanged.next_fault_site_uid);
+            // Continuing both copies also checks RNG and pending per-shot state.
+            assert_eq!(run(&mut noise, std::slice::from_ref(&message)),
+                       run(&mut unchanged, std::slice::from_ref(&message)));
         }
 
         #[test]

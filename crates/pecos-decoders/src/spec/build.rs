@@ -1,8 +1,8 @@
 use super::config::{
     BeamSearchConfig, BeliefMatchingConfig, BeliefMatchingMode, BpLsdConfig, BpOsdConfig,
-    EnsembleConfig, FusionBlossomConfig, KMwpmConfig, MinSumBpConfig, MwpfConfig, PecosUfPreset,
-    PerturbedConfig, PerturbedFusionBlossomConfig, PyMatchingConfig, RelayBpConfig,
-    TesseractConfig, WindowedConfig,
+    EnsembleConfig, FusionBlossomConfig, GuidedFrontierConfig, KMwpmConfig, MinSumBpConfig,
+    MwpfConfig, PecosUfPreset, PerturbedConfig, PerturbedFusionBlossomConfig, PyMatchingConfig,
+    RelayBpConfig, TesseractConfig, WindowedConfig,
 };
 use super::{DecodeModel, DecoderSpec};
 use pecos_decoder_core::{DecoderError, ObservableDecoder};
@@ -178,6 +178,7 @@ fn build_single(spec: &DecoderSpec, dem: &str) -> Result<Box<dyn ObservableDecod
         DecoderSpec::BpLsd(config) => build_bp_lsd(dem, config),
         DecoderSpec::BeliefFind => build_belief_find(dem),
         DecoderSpec::UnionFind => build_union_find(dem),
+        DecoderSpec::GuidedFrontier(config) => build_guided_frontier(dem, config),
         DecoderSpec::RelayBp(config) => build_relay_bp(dem, config),
         DecoderSpec::MinSumBp(config) => build_min_sum_bp(dem, config),
         DecoderSpec::PecosUf(preset) => build_pecos_uf(dem, *preset),
@@ -203,6 +204,7 @@ fn family_name(spec: &DecoderSpec) -> &'static str {
         DecoderSpec::BpLsd(_) => "bp_lsd",
         DecoderSpec::BeliefFind => "belief_find",
         DecoderSpec::UnionFind => "union_find",
+        DecoderSpec::GuidedFrontier(_) => "guided-frontier-rust",
         DecoderSpec::RelayBp(_) => "relay_bp",
         DecoderSpec::MinSumBp(_) => "min_sum_bp",
         DecoderSpec::PecosUf(_) => "pecos_uf",
@@ -216,6 +218,7 @@ fn family_name(spec: &DecoderSpec) -> &'static str {
 }
 
 #[cfg(not(all(
+    feature = "guided-frontier",
     feature = "pymatching",
     feature = "tesseract",
     feature = "fusion-blossom",
@@ -899,6 +902,45 @@ fn relay_priors(matrix: &pecos_decoder_core::DemCheckMatrix, error_rate: Option<
     )
 }
 
+#[cfg(feature = "guided-frontier")]
+impl GuidedFrontierConfig {
+    /// Compile a decoder from the complete sparse error mechanisms and detector IDs.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the model or requested helper detector IDs are invalid.
+    pub fn build_from_sparse_dem(
+        &self,
+        dem: &pecos_decoder_core::dem::SparseDem,
+    ) -> Result<pecos_guided_frontier::GuidedFrontierDecoder, DecoderError> {
+        use super::config::GuidedFrontierSectors;
+        let helpers = match &self.sectors {
+            GuidedFrontierSectors::Auto => None,
+            GuidedFrontierSectors::AllTarget => Some(&[][..]),
+            GuidedFrontierSectors::HelperIds(ids) => Some(ids.as_slice()),
+        };
+        let sectors = pecos_guided_frontier::resolve_sectors(dem, helpers)?;
+        pecos_guided_frontier::GuidedFrontierDecoder::from_sparse_dem(dem, &sectors)
+    }
+}
+
+#[cfg(feature = "guided-frontier")]
+fn build_guided_frontier(
+    dem: &str,
+    config: &GuidedFrontierConfig,
+) -> Result<Box<dyn ObservableDecoder>, DecoderError> {
+    let model = pecos_decoder_core::dem::SparseDem::from_dem_str(dem)?;
+    Ok(Box::new(config.build_from_sparse_dem(&model)?))
+}
+
+#[cfg(not(feature = "guided-frontier"))]
+fn build_guided_frontier(
+    _dem: &str,
+    _config: &GuidedFrontierConfig,
+) -> Result<Box<dyn ObservableDecoder>, DecoderError> {
+    unavailable("guided-frontier-rust", "guided-frontier")
+}
+
 #[cfg(feature = "relay-bp")]
 fn build_relay_bp(
     dem: &str,
@@ -1465,6 +1507,21 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "guided-frontier")]
+    #[test]
+    fn guided_frontier_factory_preserves_helper_conditioning_and_wide_observables() {
+        let spec = DecoderSpec::parse("guided-frontier-rust").unwrap();
+        assert_wide_correct(&spec);
+        let model = DecodeModel::SingleDem("error(0.05) D0\nerror(0.01) D0 ^ D1 L99\n".to_owned());
+        let spec = DecoderSpec::GuidedFrontier(GuidedFrontierConfig {
+            sectors: super::super::config::GuidedFrontierSectors::HelperIds(vec![1]),
+        });
+        let mut decoder = spec.build(&model).unwrap();
+        assert_eq!(decoder.num_detectors(), Some(2));
+        assert!(decoder.decode_obs(&[1, 0]).unwrap().is_zero());
+        assert!(decoder.decode_obs(&[1, 1]).unwrap().get(99));
+    }
+
     #[cfg(feature = "pymatching")]
     #[test]
     fn pymatching_and_wide_composites_preserve_64_and_65_observables() {
@@ -1662,6 +1719,7 @@ mod tests {
     }
 
     #[cfg(not(any(
+        feature = "guided-frontier",
         feature = "pymatching",
         feature = "tesseract",
         feature = "fusion-blossom",
@@ -1685,6 +1743,10 @@ mod tests {
                 "fusion-blossom",
             ),
             (DecoderSpec::BpOsd(BpOsdConfig::default()), "ldpc"),
+            (
+                DecoderSpec::GuidedFrontier(GuidedFrontierConfig::default()),
+                "guided-frontier",
+            ),
             (DecoderSpec::RelayBp(RelayBpConfig::default()), "relay-bp"),
             (DecoderSpec::PecosUf(PecosUfPreset::Fast), "uf"),
         ];

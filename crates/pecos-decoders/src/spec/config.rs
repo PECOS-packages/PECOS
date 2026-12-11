@@ -130,6 +130,24 @@ impl Default for BpLsdConfig {
     }
 }
 
+/// Assignment of detector IDs to the target and complementary sectors.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum GuidedFrontierSectors {
+    /// Infer the split from full DEM mechanisms, using a single sector when ambiguous.
+    #[default]
+    Auto,
+    /// Use every detector as a target check.
+    AllTarget,
+    /// Use exactly these complementary detector IDs. All other IDs are target checks.
+    HelperIds(Vec<usize>),
+}
+
+/// Guided Frontier construction options. Search budgets follow the published defaults.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct GuidedFrontierConfig {
+    pub sectors: GuidedFrontierSectors,
+}
+
 /// Relay BP stopping rule.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RelayStoppingCriterion {

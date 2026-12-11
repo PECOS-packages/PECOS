@@ -10,6 +10,7 @@
 //! - `pymatching` - `PyMatching` MWPM decoder (C++ FFI)
 //! - `tesseract` - Tesseract search-based decoder (C++ FFI)
 //! - `chromobius` - Chromobius color code decoder (C++ FFI)
+//! - `guided-frontier` - BP-guided frontier decoder for CSS detector error models (pure Rust)
 //! - `relay-bp` - Relay BP decoder for qLDPC codes (pure Rust)
 //! - `uf` - Syndrome-graph Union-Find decoder (pure Rust)
 //! - `all` - Enable all decoders
@@ -88,6 +89,9 @@ pub use pecos_pymatching::{
     PyMatchingBuilder, PyMatchingConfig, PyMatchingDecoder, PyMatchingEdge, PyMatchingError,
     PyMatchingNode,
 };
+
+#[cfg(feature = "guided-frontier")]
+pub use pecos_guided_frontier::GuidedFrontierDecoder;
 
 // Re-export Tesseract decoder when feature is enabled
 #[cfg(feature = "tesseract")]

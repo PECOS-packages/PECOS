@@ -1,10 +1,10 @@
 use super::DecoderSpec;
 use super::config::{
     BeamSearchConfig, BeliefMatchingConfig, BeliefMatchingMode, BpLsdConfig, BpOsdConfig,
-    EnsembleConfig, FusionBlossomConfig, FusionBlossomSolverType, KMwpmConfig, MinSumBpConfig,
-    MwpfConfig, MwpfSolverType, PecosUfPreset, PerturbedConfig, PerturbedFusionBlossomConfig,
-    PyMatchingConfig, RelayBpConfig, TesseractConfig, TesseractPreset, WindowedConfig,
-    WindowedMode,
+    EnsembleConfig, FusionBlossomConfig, FusionBlossomSolverType, GuidedFrontierConfig,
+    KMwpmConfig, MinSumBpConfig, MwpfConfig, MwpfSolverType, PecosUfPreset, PerturbedConfig,
+    PerturbedFusionBlossomConfig, PyMatchingConfig, RelayBpConfig, TesseractConfig,
+    TesseractPreset, WindowedConfig, WindowedMode,
 };
 use pecos_decoder_core::DecoderError;
 use std::fmt::Display;
@@ -32,6 +32,7 @@ pub(super) fn parse(type_string: &str) -> Result<DecoderSpec, DecoderError> {
         "bp_lsd" => Ok(DecoderSpec::BpLsd(BpLsdConfig::default())),
         "belief_find" => Ok(DecoderSpec::BeliefFind),
         "union_find" => Ok(DecoderSpec::UnionFind),
+        "guided-frontier-rust" => Ok(DecoderSpec::GuidedFrontier(GuidedFrontierConfig::default())),
         "relay_bp" => Ok(DecoderSpec::RelayBp(RelayBpConfig::default())),
         "min_sum_bp" => Ok(DecoderSpec::MinSumBp(MinSumBpConfig::default())),
         "pecos_uf" | "pecos_uf:fast" => Ok(DecoderSpec::PecosUf(PecosUfPreset::Fast)),
@@ -451,6 +452,7 @@ mod tests {
             "bp_lsd",
             "belief_find",
             "union_find",
+            "guided-frontier-rust",
             "relay_bp",
             "min_sum_bp",
             "pecos_uf",

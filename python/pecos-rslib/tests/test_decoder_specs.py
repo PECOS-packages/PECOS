@@ -16,6 +16,7 @@ from pecos_rslib.decoders import (
     bp_osd,
     ensemble,
     fusion_blossom,
+    guided_frontier_rust,
     k_mwpm,
     min_sum_bp,
     mwpf,
@@ -239,6 +240,7 @@ def test_nested_specs_require_decoder_spec_values() -> None:
         ("bp_lsd", bp_lsd()),
         ("belief_find", belief_find()),
         ("union_find", union_find()),
+        ("guided-frontier-rust", guided_frontier_rust()),
         ("relay_bp", relay_bp()),
         ("min_sum_bp", min_sum_bp()),
         ("pecos_uf", pecos_uf()),
@@ -347,6 +349,16 @@ def test_hybrid_repr_does_not_inline_the_embedded_dem() -> None:
     spec = DecoderSpec.parse(f"belief_matching_hybrid:{dem}")
     assert "error(0.1)" not in repr(spec)
     assert "bytes>" in repr(spec)
+
+
+def test_guided_frontier_sectors() -> None:
+    auto = guided_frontier_rust()
+    all_target = guided_frontier_rust(helper_detectors=[])
+    explicit = guided_frontier_rust(helper_detectors=[0, 2])
+    assert auto.family == "guided-frontier-rust"
+    assert auto != all_target
+    assert explicit != all_target
+    assert repr(explicit) == "guided_frontier_rust(helper_detectors=[0, 2])"
 
 
 def test_seed_accepts_the_full_u64_range() -> None:

@@ -4182,6 +4182,7 @@ dependencies = [
  "pecos-chromobius",
  "pecos-decoder-core",
  "pecos-fusion-blossom",
+ "pecos-guided-frontier",
  "pecos-ldpc-decoders",
  "pecos-mwpf",
  "pecos-pymatching",
@@ -4315,6 +4316,13 @@ dependencies = [
  "rand_core 0.10.1",
  "serde_json",
  "wgpu",
+]
+
+[[package]]
+name = "pecos-guided-frontier"
+version = "0.2.0-dev.0"
+dependencies = [
+ "pecos-decoder-core",
 ]
 
 [[package]]

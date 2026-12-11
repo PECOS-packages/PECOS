@@ -4,10 +4,10 @@ use pecos_decoder_core::graphlike_projection::IrreduciblePolicy;
 use pecos_decoders::spec::{
     AStarConfig, BeamSearchConfig, BeliefMatchingConfig, BeliefMatchingMode, BpLsdConfig,
     BpOsdConfig, BpSchedule, EnsembleConfig, FusionBlossomConfig, FusionBlossomSolverType,
-    KMwpmConfig, MinSumBpConfig, MwpfConfig, MwpfSolverType, PecosUfConfig, PecosUfPreset,
-    PerturbedConfig, PerturbedFusionBlossomConfig, PyMatchingConfig, RelayBpConfig,
-    RelayStoppingCriterion, TesseractConfig, TesseractPreset, TesseractTrellisConfig,
-    TesseractTrellisRankingMode, WindowedConfig,
+    GuidedFrontierConfig, GuidedFrontierSectors, KMwpmConfig, MinSumBpConfig, MwpfConfig,
+    MwpfSolverType, PecosUfConfig, PecosUfPreset, PerturbedConfig, PerturbedFusionBlossomConfig,
+    PyMatchingConfig, RelayBpConfig, RelayStoppingCriterion, TesseractConfig, TesseractPreset,
+    TesseractTrellisConfig, TesseractTrellisRankingMode, WindowedConfig,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -409,6 +409,21 @@ fn tesseract_trellis(
     ))
 }
 
+/// Configure Guided Frontier. Omit `helper_detectors` to infer the sectors or
+/// pass an empty list to use every detector as a target check.
+#[pyfunction]
+#[pyo3(signature = (*, helper_detectors=None))]
+fn guided_frontier_rust(helper_detectors: Option<Vec<usize>>) -> PyDecoderSpec {
+    let sectors = match helper_detectors {
+        None => GuidedFrontierSectors::Auto,
+        Some(ids) if ids.is_empty() => GuidedFrontierSectors::AllTarget,
+        Some(ids) => GuidedFrontierSectors::HelperIds(ids),
+    };
+    PyDecoderSpec::new(pecos_decoders::DecoderSpec::GuidedFrontier(
+        GuidedFrontierConfig { sectors },
+    ))
+}
+
 #[pyfunction]
 #[pyo3(signature = (*, error_rate=None, max_iter=100, bp_schedule="parallel", ms_scaling_factor=None, osd_order=0, random_schedule_seed=None))]
 fn bp_osd(
@@ -791,6 +806,7 @@ fn spec_family_name(spec: &pecos_decoders::DecoderSpec) -> &'static str {
         pecos_decoders::DecoderSpec::BpLsd(_) => "bp_lsd",
         pecos_decoders::DecoderSpec::BeliefFind => "belief_find",
         pecos_decoders::DecoderSpec::UnionFind => "union_find",
+        pecos_decoders::DecoderSpec::GuidedFrontier(_) => "guided-frontier-rust",
         pecos_decoders::DecoderSpec::RelayBp(_) => "relay_bp",
         pecos_decoders::DecoderSpec::MinSumBp(_) => "min_sum_bp",
         pecos_decoders::DecoderSpec::PecosUf(_) => "pecos_uf",
@@ -918,6 +934,15 @@ fn spec_repr(spec: &pecos_decoders::DecoderSpec) -> String {
         pecos_decoders::DecoderSpec::BpLsd(config) => bp_lsd_repr(config),
         pecos_decoders::DecoderSpec::BeliefFind => finish_repr("belief_find", Vec::new()),
         pecos_decoders::DecoderSpec::UnionFind => finish_repr("union_find", Vec::new()),
+        pecos_decoders::DecoderSpec::GuidedFrontier(config) => match &config.sectors {
+            GuidedFrontierSectors::Auto => "guided_frontier_rust()".to_owned(),
+            GuidedFrontierSectors::AllTarget => {
+                "guided_frontier_rust(helper_detectors=[])".to_owned()
+            }
+            GuidedFrontierSectors::HelperIds(ids) => {
+                format!("guided_frontier_rust(helper_detectors={ids:?})")
+            }
+        },
         pecos_decoders::DecoderSpec::RelayBp(config) => relay_bp_repr(config),
         pecos_decoders::DecoderSpec::MinSumBp(config) => {
             let default = MinSumBpConfig::default();
@@ -1195,6 +1220,7 @@ pub fn register_decoder_specs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(bp_osd, module)?)?;
     module.add_function(wrap_pyfunction!(bp_lsd, module)?)?;
     module.add_function(wrap_pyfunction!(fusion_blossom, module)?)?;
+    module.add_function(wrap_pyfunction!(guided_frontier_rust, module)?)?;
     module.add_function(wrap_pyfunction!(relay_bp, module)?)?;
     module.add_function(wrap_pyfunction!(min_sum_bp, module)?)?;
     module.add_function(wrap_pyfunction!(pecos_uf, module)?)?;

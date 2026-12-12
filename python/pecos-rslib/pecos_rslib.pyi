@@ -2832,6 +2832,8 @@ class decoders:
     @staticmethod
     def fusion_blossom(*, correlated: bool = ..., solver: str = ...) -> decoders.DecoderSpec: ...
     @staticmethod
+    def guided_frontier_rust(*, helper_detectors: list[int] | None = ...) -> decoders.DecoderSpec: ...
+    @staticmethod
     def relay_bp(
         *,
         error_rate: float | None = ...,

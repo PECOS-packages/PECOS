@@ -229,6 +229,7 @@ pecos-qis-ffi = { version = "0.2.0-dev.0", path = "crates/pecos-qis-ffi" }
 pecos-qis-ffi-types = { version = "0.2.0-dev.0", path = "crates/pecos-qis-ffi-types" }
 pecos-quantum = { version = "0.2.0-dev.0", path = "crates/pecos-quantum" }
 pecos-random = { version = "0.2.0-dev.0", path = "crates/pecos-random" }
+pecos-guided-frontier = { version = "0.2.0-dev.0", path = "crates/pecos-guided-frontier" }
 pecos-relay-bp = { version = "0.2.0-dev.0", path = "crates/pecos-relay-bp" }
 pecos-results = { version = "0.2.0-dev.0", path = "crates/pecos-results" }
 pecos-rslib = { version = "0.2.0-dev.0", path = "python/pecos-rslib" }

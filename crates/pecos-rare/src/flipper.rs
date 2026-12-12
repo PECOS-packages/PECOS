@@ -450,6 +450,7 @@ pub struct WeightedSubregionFaultFlipper {
     pub fault_catalog: FaultCatalog,
     pub region_probability: f64,
     site_flipper: WeightedSingleFaultFlipper,
+    max_fault_probability: f64,
 }
 
 impl WeightedSubregionFaultFlipper {
@@ -457,11 +458,28 @@ impl WeightedSubregionFaultFlipper {
     pub fn new(fault_catalog: FaultCatalog, region_probability: f64) -> Self {
         let site_flipper = WeightedSingleFaultFlipper::new(fault_catalog.clone());
         Self {
+            max_fault_probability: Self::max_fault_probability(&fault_catalog),
             rng: None,
             fault_catalog,
             region_probability,
             site_flipper,
         }
+    }
+
+    fn max_fault_probability(catalog: &FaultCatalog) -> f64 {
+        let FaultCatalog::Depolarizing(catalog) = catalog;
+        catalog.sites.iter().map(|site| {
+            let mut total = 0.0;
+            let mut fault_mass = 0.0;
+            for outcome in site.outcomes.iter() {
+                let weight = outcome.probability();
+                total += weight;
+                if outcome.label() != "NoFault" {
+                    fault_mass += weight;
+                }
+            }
+            fault_mass / total
+        }).fold(0.0, f64::max)
     }
 
     pub fn set_seed(&mut self, seed: u64) {

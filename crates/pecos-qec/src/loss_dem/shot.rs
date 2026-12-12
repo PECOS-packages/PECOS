@@ -1,18 +1,21 @@
-//! Flag assignments and pure, component-wise posterior mixing.
+//! Joint loss assignments and group-wise posterior mixing.
 //!
 //! For each engine draw d, `f_d` is the absolute prior mass of its nonempty-flag
-//! branches. Assignment weights multiply `w_b / (1 - f_d)`, accounting for the
-//! other draws not flagging; the shared product of `(1 - f_d)` cancels. A draw
-//! with `f_d >= 1` has no finite odds representation and is explicitly rejected.
-//! Physically blocked roots are excluded before weights or covers contribute.
-//! These odds use catalog draw marginals; they do not recompute the no-flag
-//! likelihood when different assignments block different sets of later draws.
-//! `BlockedDrawOdds` conservatively marks catalog-built shots with an ambiguous
-//! region.
-//! A region has multiple assignments exactly when one of its factored groups
-//! has multiple alternatives; this test avoids enumerating joint assignments
-//! or comparing their blocked-draw sets. It can mark shots with identical
-//! blocked-draw likelihoods as well. Single-assignment shots are not marked.
+//! branches. Joint trajectory weights are multiplied by `1 / (1 - f_d)` per
+//! selected draw; the shared product of other draws' `(1 - f_d)` cancels.
+//! A draw with `f_d >= 1` has no finite odds representation and is rejected.
+//! These catalog odds omit assignment-dependent blocked-draw survival;
+//! `BlockedDrawOdds` marks any group with multiple pre-merge alternatives.
+//! Dynamics groups share flags or draws, block seeds, or encounter the same
+//! indexed action while lost. Refinement applies these predicates to surviving
+//! joint paths before reference/swap replay. `PrunedDynamics` bounds omitted
+//! interactions through `pruned_mass_upper_bound`. A failing
+//! star is localised by one greedy subset pass; its groups are merged by path
+//! products, then checked again. Only the mixer merges identical affine forms.
+mod joint;
+#[cfg(test)]
+mod tests;
+
 use super::branches::{effect, emit_normal_form};
 use super::{
     Approximation, BranchId, BranchNormalForm, FalseAlarmTag, LossCatalog, LossDemError, ProbeId,
@@ -20,20 +23,27 @@ use super::{
 };
 use crate::DetectorErrorModel;
 use crate::fault_tolerance::dem_builder::{DemOutput, DetectorDef, FaultContribution};
+use joint::{CachedWalk, PathKey};
 use pecos_core::BitSet;
 use pecos_decoder_core::obs_mask::ObsMask;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-/// Required bounds for shot construction. Independent components are bounded separately.
+/// Required shot bounds. Search and assignment caps apply separately per group.
 #[derive(Debug, Clone, Copy)]
 pub struct ShotLimits {
-    /// Maximum valid covers per region, alternatives per connected component,
-    /// and alternatives in each region's flattened cover remainder.
+    /// Maximum root sets, joint-path alternatives, and effect-merged products
+    /// per group, before the mixer combines identical affine forms.
     pub max_assignments: usize,
-    /// Maximum visited cover and candidate-search nodes combined, per region.
-    /// Counts recursive entries, including memo hits; excludes index/region setup.
+    /// Maximum recursive search entries per group, including representative selection.
+    /// Excludes index and group construction.
     pub max_search_nodes: usize,
+    /// Maximum distinct multi-root walks required by a shot, including cache hits.
+    /// Walks from discarded refinement groupings count too. Single-root catalog
+    /// paths do not count. Exceeding this bound produces
+    /// `AssignmentError::JointWalkLimit`.
+    pub max_joint_walks: usize,
     /// Maximum rank enumerated by E2's correlated emitter.
     pub max_correlated_rank: usize,
 }
@@ -41,15 +51,26 @@ pub struct ShotLimits {
 /// One exclusive alternative within an independent group.
 #[derive(Debug, Clone)]
 pub struct ShotAlternative {
-    /// Branches chosen from distinct engine draws (empty for constructed forms).
+    /// Catalog branch IDs identifying this alternative. A single-root alternative
+    /// carries its own path's `BranchId`, so different branches of the same root
+    /// remain distinguishable in both `ShotDem::assignments` and
+    /// `ShotDemBuilder::assignments`. Multi-root joint paths have no catalog ID
+    /// of their own and retain the catalog branches of their generating cover.
+    /// Effect-merged alternatives concatenate their members' own IDs in member
+    /// order. Empty for constructed forms. Mixer-only representatives stay internal.
     pub branches: Vec<BranchId>,
-    /// Product of branch odds `w_b / (1 - f_d)`, before posterior normalisation.
+    /// Joint path weight times `1 / (1 - f_d)` per selected draw, before
+    /// posterior normalisation for a dynamics-group alternative. An effect-merged
+    /// alternative instead carries the product of its members' posteriors, equal
+    /// to its own `pi`. Mixer-only classes sum these within-group weights.
     pub weight: f64,
-    /// Posterior probability within this group.
+    /// Posterior probability within this group. An effect-merged product can
+    /// round to zero when its true value is below the smallest subnormal;
+    /// it behaves as its negligible true value would in the mixture.
     pub pi: f64,
-    /// Reduced constant and sum of branch spans.
+    /// Reduced constant and span of the jointly replayed path.
     pub normal_form: BranchNormalForm,
-    /// Union of the chosen branches' false-alarm removals.
+    /// False-alarm removals of this joint path (identical within a merged class).
     pub removals: BTreeSet<FalseAlarmTag>,
 }
 
@@ -73,29 +94,83 @@ pub struct ShotDem {
     pub detector_bias: Vec<u8>,
     /// XOR into the decoder's observable prediction.
     pub observable_bias: ObsMask,
-    /// Independent groups of assignments, with posterior probabilities. The
-    /// joint assignment posterior is their product; it is never materialised.
+    /// Final independent groups with posterior probabilities, before identical
+    /// affine forms are combined for mixing. Effect-coupled dynamics groups are
+    /// materialised as Cartesian products, so these groups may be coarser than
+    /// `ShotDemBuilder::assignments()`' dynamics grouping.
     pub assignments: Vec<Vec<ShotAlternative>>,
     /// Representation approximations, including those inherited from E2.
     pub approximations: BTreeSet<Approximation>,
     /// UPPER bound on absolute pruned prior mass, not posterior mass.
     /// Pruned keys are lower bounds on final flag sets.
     pub pruned_mass_upper_bound: f64,
+    /// Sum of odds `w_b / (1 - f_d)` over distinct hidden branches, counted once
+    /// per shot. A first-order upper bound on omitted relative mass; usually
+    /// nonzero on ambiguous shots. See `Approximation::HiddenRoots`.
+    pub hidden_root_mass: f64,
+    /// Joint weights times selected-draw odds corrections for positive paths
+    /// discarded because a selected root owns no flag; excludes blocked seeds.
+    pub preempted_mass: f64,
+    /// Probability of two or more groups departing from their representative
+    /// paths, whose simultaneous effects the star check has not verified. Zero
+    /// unless `Approximation::CrossGroupEffects` is set.
+    pub cross_group_unverified_mass: f64,
 }
 
 /// Assignment failures are cacheable and retain the offending probe set.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum AssignmentError {
-    /// Cover and candidate traversal exceeded the region's work budget.
+    /// Distinct multi-root walks exceeded the per-shot budget, cache hits included.
     #[error(
-        "search node limit for probes {probes:?}: visited {visited} nodes, max_search_nodes = {max}; increase max_search_nodes or simplify the catalog's ambiguous regions"
+        "joint walk limit for probes {probes:?}: max_joint_walks = {max}; \
+         increase ShotLimits::max_joint_walks"
+    )]
+    JointWalkLimit {
+        /// Group being constructed.
+        probes: BTreeSet<ProbeId>,
+        /// Caller-supplied per-shot cap.
+        max: usize,
+    },
+    /// A multi-root walk exceeded the catalog's explored-path bound.
+    #[error(
+        "joint walk branch limit for probes {probes:?}: max_branches = {max}; \
+         increase max_branches or min_branch_weight"
+    )]
+    JointWalkBranchLimit {
+        /// Group being constructed.
+        probes: BTreeSet<ProbeId>,
+        /// Catalog's per-walk cap.
+        max: usize,
+    },
+    /// Symbolic replay or weight normalization failed. Catalog underflow is
+    /// reported when coverage, a cover, or a joint alternative is missing and
+    /// relevant catalog range loss was recorded. At a stable refinement pass,
+    /// an empty group reports underflow if any joint walk in that pass lost a
+    /// shot-compatible path whose cone meets a shot probe, including walks of
+    /// non-empty groups. This is conservative: pruning may be the actual cause of
+    /// the empty group. Nonfinite dynamics-group totals report overflow; diagnostic
+    /// mass is nonfatal.
+    #[error("joint replay for probes {probes:?}: {message}")]
+    Replay {
+        /// Full requested flags for missing catalog coverage; the affected group's
+        /// probes for cover, walk, or normalization errors; or the union of the
+        /// participating groups' probes for cross-group replay. For a deferred
+        /// empty-group error, these are the first empty group's probes, not
+        /// necessarily the probes of the walk that recorded underflow.
+        probes: BTreeSet<ProbeId>,
+        /// Underlying replay diagnostic.
+        message: String,
+    },
+    /// Cover and representative traversal exceeded the group's work budget.
+    #[error(
+        "search node limit for probes {probes:?}: visited {visited} nodes, max_search_nodes = {max}; increase max_search_nodes or simplify the catalog's ambiguous groups"
     )]
     SearchNodeLimit {
-        /// Region's probe set.
+        /// Group's probe set.
         probes: BTreeSet<ProbeId>,
         /// Count including the first node beyond the bound.
         visited: u128,
-        /// Caller-supplied per-region bound.
+        /// Caller-supplied per-group bound.
         max: usize,
     },
     /// A flag does not name a catalog probe.
@@ -107,19 +182,59 @@ pub enum AssignmentError {
         probe_count: usize,
     },
     /// No positive-weight assignment explains this flag set.
-    #[error("no assignment for probes {probes:?}")]
+    #[error("no assignment for probes {probes:?}{}", pruning_hint(*.pruning_possible))]
     NoAssignment {
-        /// Requested flags.
+        /// Full requested flags when catalog coverage is missing; otherwise
+        /// the probes of the group with no compatible cover or joint alternative.
         probes: BTreeSet<ProbeId>,
+        /// Recorded pruning has flags compatible with the full shot.
+        pruning_possible: bool,
     },
-    /// A component or the flattened remainder exceeds the caller's bound.
-    #[error("at least max + 1 assignments (max = {max}) for probes {probes:?}")]
+    /// Root sets, joint paths, or effect-merged products exceed the group's
+    /// assignment bound.
+    #[error("{}", assignment_limit_message(.probes, *.max, .group_sizes))]
     TooManyAssignments {
         /// Requested flags.
         probes: BTreeSet<ProbeId>,
         /// Caller-supplied cap.
         max: usize,
+        /// Member path counts for an effect-merged product; empty for search caps.
+        group_sizes: Vec<usize>,
     },
+}
+
+fn has_pruned_paths(dropped: &BTreeMap<BTreeSet<ProbeId>, f64>, flags: &BTreeSet<ProbeId>) -> bool {
+    // Catalog pruning records positive mass; relevance depends only on the flag key.
+    dropped.keys().any(|key| key.is_subset(flags))
+}
+
+fn pruning_hint(pruning_possible: bool) -> &'static str {
+    if pruning_possible {
+        "; min_branch_weight pruning may remove survivors; lower min_branch_weight"
+    } else {
+        ""
+    }
+}
+
+fn assignment_limit_message(probes: &BTreeSet<ProbeId>, max: usize, sizes: &[usize]) -> String {
+    if sizes.is_empty() {
+        return format!(
+            "at least max + 1 assignments (max = {max}) for probes {probes:?}; \
+             increase ShotLimits::max_assignments"
+        );
+    }
+    let product = sizes
+        .iter()
+        .try_fold(1usize, |product, &size| product.checked_mul(size))
+        .map_or_else(
+            || format!("more than {}", usize::MAX),
+            |product| product.to_string(),
+        );
+    format!(
+        "effect-merged product for probes {probes:?}: member group sizes {sizes:?}, \
+         product size {product}; exceeds ShotLimits::max_assignments = {max}; \
+         increase ShotLimits::max_assignments or reduce the group ambiguity"
+    )
 }
 
 /// Failures produced by shot construction, without decoder-layer variants.
@@ -356,43 +471,91 @@ pub(super) fn normalise(dem: &DetectorErrorModel, bias: &BitSet) -> Result<ShotD
         assignments: Vec::new(),
         approximations: BTreeSet::new(),
         pruned_mass_upper_bound: 0.0,
+        hidden_root_mass: 0.0,
+        preempted_mass: 0.0,
+        cross_group_unverified_mass: 0.0,
     })
 }
 
-/// Per-catalog index, borrowed immutably so the index cannot become stale.
-/// Build once and reuse for all flag patterns in a run. Flags are partitioned
-/// into regions by overlapping parts, shared positive-weight candidate draws,
-/// and physical incompatibilities. Covers stream through a capped visitor in
-/// each region; independent region products are never materialised. Search
-/// is bounded by the required per-region node budget. Structurally infeasible
-/// remaining probe sets are memoised; candidate-dependent failures are not.
-/// Draw masses are validated once at construction. Lazy pair caches are reused
-/// across covers and shots and can grow quadratically in parts and branches.
+/// Per-catalog index, borrowed immutably so its caches cannot become stale.
+/// Build once and reuse for all flag patterns in a run. Connected dynamics
+/// groups search distinct (root, flag-set) items for irredundant covers, under
+/// per-group search and alternative caps. Effect-coupled groups are materialised
+/// as bounded products; other groups remain factored. Pair compatibility, joint
+/// walks and union normal forms are cached across shots; walk budgets count
+/// required walks even on cache hits.
+/// Surviving joint paths refine these groups on flags, seed blocking and lost
+/// actions, including seed slots, to a fixed point before effect checks.
+/// `Approximation::PrunedDynamics` bounds omitted pruned interactions through
+/// `ShotDem::pruned_mass_upper_bound`.
 #[derive(Debug)]
 pub struct ShotDemBuilder<'a> {
     catalog: &'a LossCatalog,
-    parts: Vec<&'a BTreeSet<ProbeId>>,
+    parts: Vec<Item<'a>>,
     by_probe: Vec<Vec<usize>>,
     nonflagging: BTreeMap<Draw, f64>,
     compatible_cache: RefCell<BTreeMap<(BranchId, BranchId), bool>>,
     coupled_cache: RefCell<BTreeMap<(usize, usize), bool>>,
+    lost_actions: RefCell<BTreeMap<BranchId, BTreeSet<usize>>>,
+    joint_cache: RefCell<BTreeMap<Vec<super::RootKey>, Arc<CachedWalk>>>,
+    union_cache: RefCell<BTreeMap<Vec<PathKey>, BranchNormalForm>>,
 }
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static UNION_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static MERGE_ROUNDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static HIDDEN_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static PAIR_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static DRAW_MASS_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(super) static SEARCH_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static COVER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[derive(Debug)]
+struct Item<'a> {
+    flags: &'a BTreeSet<ProbeId>,
+    branches: Vec<BranchId>,
+}
+
 type Component = BTreeSet<usize>;
+type GroupCovers = (BTreeSet<ProbeId>, Vec<Vec<BranchId>>);
 type Draw = (
     super::RootKind,
     Option<usize>,
     super::Location,
     super::RootPhase,
 );
+
+// Both catalog and joint-path grouping use the same overlap and connectivity
+// primitives. Catalog grouping preserves the traversal order used on dev;
+// refinement explicitly orders merged sets by their lowest member position.
+fn overlaps<T: Ord>(left: &BTreeSet<T>, right: &BTreeSet<T>) -> bool {
+    !left.is_disjoint(right)
+}
+
+fn connected_components(
+    parts: &Component,
+    connected: impl Fn(usize, usize) -> bool,
+) -> Vec<Component> {
+    let mut result: Vec<Component> = Vec::new();
+    for &part in parts {
+        let mut component = BTreeSet::from([part]);
+        let mut index = 0;
+        while index < result.len() {
+            if component
+                .iter()
+                .any(|&a| result[index].iter().any(|&b| connected(a, b)))
+            {
+                component.extend(result.remove(index));
+                index = 0;
+            } else {
+                index += 1;
+            }
+        }
+        result.push(component);
+    }
+    result
+}
 
 struct Search<'a> {
     probes: &'a BTreeSet<ProbeId>,
@@ -403,8 +566,6 @@ struct Search<'a> {
 
 impl Search<'_> {
     fn visit(&mut self) -> Result<(), AssignmentError> {
-        #[cfg(test)]
-        SEARCH_VISITS.with(|count| count.set(count.get() + 1));
         if self.visited >= self.max_nodes {
             return Err(AssignmentError::SearchNodeLimit {
                 probes: self.probes.clone(),
@@ -423,14 +584,28 @@ impl<'a> ShotDemBuilder<'a> {
     /// # Errors
     /// Rejects nonfinite, negative, or at-least-one flagging mass by draw.
     pub fn new(catalog: &'a LossCatalog) -> Result<Self, LossDemError> {
-        let parts: Vec<_> = catalog
-            .by_flags
-            .keys()
-            .filter(|key| !key.is_empty())
+        let mut items = BTreeMap::<_, Vec<_>>::new();
+        for (flags, ids) in &catalog.by_flags {
+            if flags.is_empty() {
+                continue;
+            }
+            for &id in ids {
+                let branch = &catalog.roots[id.root].branches[id.branch];
+                if branch.weight > 0.0 {
+                    items.entry((flags, id.root)).or_default().push(id);
+                }
+            }
+        }
+        let parts: Vec<_> = items
+            .into_iter()
+            .map(|((flags, _), mut branches)| {
+                branches.sort_unstable();
+                Item { flags, branches }
+            })
             .collect();
         let mut by_probe = vec![Vec::new(); catalog.outputs.probes.len()];
         for (index, part) in parts.iter().enumerate() {
-            for probe in *part {
+            for probe in part.flags {
                 if let Some(keys) = by_probe.get_mut(probe.0) {
                     keys.push(index);
                 }
@@ -443,6 +618,9 @@ impl<'a> ShotDemBuilder<'a> {
             nonflagging: Self::nonflagging_mass(catalog)?,
             compatible_cache: RefCell::new(BTreeMap::new()),
             coupled_cache: RefCell::new(BTreeMap::new()),
+            lost_actions: RefCell::new(BTreeMap::new()),
+            joint_cache: RefCell::new(BTreeMap::new()),
+            union_cache: RefCell::new(BTreeMap::new()),
         })
     }
 
@@ -490,13 +668,18 @@ impl<'a> ShotDemBuilder<'a> {
     fn blocks(&self, branch: BranchId, root: usize) -> bool {
         let target = &self.catalog.roots[root];
         let history = &self.catalog.roots[branch.root].branches[branch.branch].lost_over_time;
-        let before = history.partition_point(|moment| moment.action_index < target.action_index);
-        before.checked_sub(1).is_some_and(|index| {
-            target
-                .qubits
-                .iter()
-                .any(|q| history[index].lost.contains(q))
-        })
+        Self::history_blocks(history, target.action_index, &target.qubits)
+    }
+
+    fn history_blocks(
+        history: &[super::branches::LossMoment],
+        action: usize,
+        qubits: &[usize],
+    ) -> bool {
+        let before = history.partition_point(|moment| moment.action_index < action);
+        before
+            .checked_sub(1)
+            .is_some_and(|index| qubits.iter().any(|q| history[index].lost.contains(q)))
     }
 
     fn compatible(&self, left: BranchId, right: BranchId) -> bool {
@@ -512,10 +695,34 @@ impl<'a> ShotDemBuilder<'a> {
     }
 
     fn candidates(&self, part: usize) -> impl Iterator<Item = BranchId> + '_ {
-        self.catalog.by_flags[self.parts[part]]
-            .iter()
-            .copied()
-            .filter(|id| self.catalog.roots[id.root].branches[id.branch].weight > 0.0)
+        self.parts[part].branches.iter().copied()
+    }
+
+    // Reused by catalog grouping and joint refinement; never scan a catalog
+    // history again merely because its path is selected in another shot.
+    fn index_lost_actions(&self, id: BranchId) {
+        self.lost_actions.borrow_mut().entry(id).or_insert_with(|| {
+            let branch = &self.catalog.roots[id.root].branches[id.branch];
+            self.catalog
+                .replay
+                .program
+                .lost_actions(&branch.lost_over_time)
+        });
+    }
+
+    fn dynamics_coupled(&self, left: BranchId, right: BranchId) -> bool {
+        for id in [left, right] {
+            self.index_lost_actions(id);
+        }
+        let actions = self.lost_actions.borrow();
+        overlaps(
+            actions
+                .get(&left)
+                .expect("both compared branches have indexed lost actions"),
+            actions
+                .get(&right)
+                .expect("both compared branches have indexed lost actions"),
+        )
     }
 
     fn coupled(&self, left: usize, right: usize) -> bool {
@@ -526,250 +733,279 @@ impl<'a> ShotDemBuilder<'a> {
         #[cfg(test)]
         PAIR_EVALUATIONS.with(|c| c.set(c.get() + 1));
         let value = self.candidates(left).any(|a| {
-            self.candidates(right)
-                .any(|b| self.draw(a) == self.draw(b) || !self.compatible(a, b))
+            self.candidates(right).any(|b| {
+                self.draw(a) == self.draw(b)
+                    || !self.compatible(a, b)
+                    || self.dynamics_coupled(a, b)
+            })
         });
         self.coupled_cache.borrow_mut().insert(key, value);
         value
     }
 
     // Physical exclusion, like shared draws, is a dependency: it must not be
-    // factored across independent groups or regions. Zero-weight candidates
+    // factored across independent groups. Zero-weight candidates
     // never create either kind of dependency.
-    fn components(&self, parts: &Component, overlap: bool) -> Vec<Component> {
-        let mut result: Vec<Component> = Vec::new();
-        for &part in parts {
-            let mut component = BTreeSet::from([part]);
-            let mut index = 0;
-            while index < result.len() {
-                let connected = component.iter().any(|&a| {
-                    result[index].iter().any(|&b| {
-                        (overlap && !self.parts[a].is_disjoint(self.parts[b])) || self.coupled(a, b)
-                    })
-                });
-                if connected {
-                    component.extend(result.remove(index));
-                    index = 0;
-                } else {
-                    index += 1;
-                }
-            }
-            result.push(component);
-        }
-        result
+    fn components(&self, parts: &Component) -> Vec<Component> {
+        connected_components(parts, |a, b| {
+            overlaps(self.parts[a].flags, self.parts[b].flags) || self.coupled(a, b)
+        })
     }
 
+    // Search distinct (root, flag-set) items. Overlap is allowed; a complete
+    // cover must give every item a private probe. Compatibility of item pairs
+    // is necessary; enumerate finds the first jointly compatible representatives.
     fn covers(
         &self,
         remaining: &BTreeSet<ProbeId>,
+        allowed: &Component,
         chosen: &mut Component,
-        infeasible: &mut BTreeSet<BTreeSet<ProbeId>>,
+        out: &mut BTreeMap<Vec<usize>, Vec<BranchId>>,
         search: &mut Search<'_>,
-        visit: &mut impl FnMut(&Component, &mut Search<'_>) -> Result<(), AssignmentError>,
-    ) -> Result<bool, AssignmentError> {
+    ) -> Result<(), AssignmentError> {
         search.visit()?;
-        if infeasible.contains(remaining) {
-            return Ok(false);
-        }
         let Some(probe) = remaining.first() else {
             #[cfg(test)]
             COVER_VISITS.with(|count| count.set(count.get() + 1));
-            visit(chosen, search)?;
-            return Ok(true);
-        };
-        let mut covered = false;
-        for &part in &self.by_probe[probe.0] {
-            if self.parts[part].is_subset(remaining) && self.candidates(part).next().is_some() {
-                chosen.insert(part);
-                covered |= self.covers(
-                    &remaining.difference(self.parts[part]).copied().collect(),
-                    chosen,
-                    infeasible,
-                    search,
-                    visit,
-                )?;
-                chosen.remove(&part);
+            if !chosen.iter().all(|&part| {
+                self.parts[part].flags.iter().any(|probe| {
+                    chosen
+                        .iter()
+                        .all(|&other| part == other || !self.parts[other].flags.contains(probe))
+                })
+            }) {
+                return Ok(());
             }
+            let roots: Vec<_> = chosen
+                .iter()
+                .map(|&part| self.parts[part].branches[0].root)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if out.contains_key(&roots) {
+                return Ok(());
+            }
+            if let Some(representatives) = self.enumerate(
+                &chosen.iter().copied().collect::<Vec<_>>(),
+                &mut Vec::new(),
+                search,
+            )? {
+                out.insert(roots, representatives);
+                if out.len() > search.max_assignments {
+                    return Err(AssignmentError::TooManyAssignments {
+                        probes: search.probes.clone(),
+                        max: search.max_assignments,
+                        group_sizes: Vec::new(),
+                    });
+                }
+            }
+            return Ok(());
+        };
+        for &part in &self.by_probe[probe.0] {
+            if !allowed.contains(&part) || chosen.contains(&part) {
+                continue;
+            }
+            if chosen.iter().any(|&other| {
+                !self.candidates(part).any(|a| {
+                    self.candidates(other)
+                        .any(|b| self.draw(a) != self.draw(b) && self.compatible(a, b))
+                })
+            }) {
+                continue;
+            }
+            chosen.insert(part);
+            self.covers(
+                &remaining
+                    .difference(self.parts[part].flags)
+                    .copied()
+                    .collect(),
+                allowed,
+                chosen,
+                out,
+                search,
+            )?;
+            chosen.remove(&part);
         }
-        // Only structural infeasibility is independent of the chosen prefix.
-        // A complete cover rejected by candidate compatibility still returns true.
-        if !covered {
-            infeasible.insert(remaining.clone());
-        }
-        Ok(covered)
+        Ok(())
     }
 
     fn enumerate(
         &self,
-        parts: &Component,
+        parts: &[usize],
         chosen: &mut Vec<BranchId>,
-        used: &mut BTreeSet<Draw>,
-        out: &mut Vec<Vec<BranchId>>,
         search: &mut Search<'_>,
-    ) -> Result<bool, AssignmentError> {
+    ) -> Result<Option<Vec<BranchId>>, AssignmentError> {
         search.visit()?;
-        // Each part contains disjoint probes. Choose the lowest unexplained one.
-        let Some(&part) = parts.iter().min_by_key(|&&p| self.parts[p].first()) else {
-            out.push(chosen.clone());
-            return Ok(out.len() <= search.max_assignments);
+        let Some((&part, remaining)) = parts.split_first() else {
+            return Ok(Some(chosen.clone()));
         };
-        let remaining = parts.difference(&BTreeSet::from([part])).copied().collect();
-        for &id in &self.catalog.by_flags[self.parts[part]] {
-            if self.catalog.roots[id.root].branches[id.branch].weight <= 0.0 {
-                continue;
-            }
-            let draw = self.draw(id);
-            if chosen.iter().any(|&other| !self.compatible(id, other)) {
-                continue;
-            }
-            if used.insert(draw) {
+        for id in self.candidates(part) {
+            if chosen
+                .iter()
+                .all(|&other| self.draw(id) != self.draw(other) && self.compatible(id, other))
+            {
                 chosen.push(id);
-                if !self.enumerate(&remaining, chosen, used, out, search)? {
-                    return Ok(false);
+                if let Some(result) = self.enumerate(remaining, chosen, search)? {
+                    return Ok(Some(result));
                 }
                 chosen.pop();
-                used.remove(&draw);
             }
         }
-        Ok(true)
+        Ok(None)
     }
 
-    /// Enumerate valid distinct-draw assignments, factored into independent groups.
-    /// The empty flag set has exactly one empty assignment.
+    /// Enumerate (root set, joint path) alternatives in dynamics groups, before
+    /// effect merging. `ShotDem::assignments` instead holds the final grouping.
+    /// Single-root entries retain each path's own catalog branch ID, even when
+    /// their forms merge at the mixer input. The empty flag set has exactly one
+    /// empty assignment.
     ///
     /// # Errors
-    /// Invalid probes, no assignment, or exceeded assignment/search-node bounds.
+    /// Invalid probes, no assignment, or exceeded search, assignment or walk caps;
+    /// also retains symbolic replay failures and actionable loss-weight underflow
+    /// (no retained explanation for a group) as `AssignmentError::Replay`.
+    /// Catalog relevance is conservative: accumulated flags must fit the shot,
+    /// and a missing probe must already be flagged or reachable from the vanished
+    /// path's lost qubits through future noisy pairs with positive spread. This
+    /// bound ignores recovery, reload, and own-event blocking. Once covers exist,
+    /// joint and catalog range loss can hide connectors: their accumulated flags
+    /// must fit the shot and their cone need only meet any shot probe. Pending
+    /// seeds need not lie in that cone. At a refinement fixed point, any such
+    /// joint underflow in any walk of the pass makes an empty group's error
+    /// `Replay`, regardless of group order. Its pruning hint also uses every
+    /// group's compatible pruning evidence from that final pass.
     pub fn assignments(
         &self,
         flags: &BTreeSet<ProbeId>,
-        max_assignments: usize,
-        max_search_nodes: usize,
+        limits: ShotLimits,
     ) -> Result<Vec<Vec<Vec<BranchId>>>, AssignmentError> {
+        Ok(self
+            .selected(flags, limits)?
+            .groups
+            .into_iter()
+            .map(|group| group.into_iter().map(|a| a.branches).collect())
+            .collect())
+    }
+
+    fn catalog_pruned(&self, flags: &BTreeSet<ProbeId>) -> bool {
+        has_pruned_paths(&self.catalog.report.dropped_mass_by_flags, flags)
+    }
+
+    // Catalog pruning/range loss can remove the candidates before grouping.
+    // `missing` needs catalog coverage or a compatible cover; it is the full
+    // shot when a connector could rescue an empty joint group. See
+    // RangeLoss::possible_probes for the conservative forward-cone bound.
+    fn no_catalog_assignment(
+        &self,
+        probes: &BTreeSet<ProbeId>,
+        missing: &BTreeSet<ProbeId>,
+        flags: &BTreeSet<ProbeId>,
+        outcome: &str,
+        joint_pruned: bool,
+    ) -> AssignmentError {
+        let pruning_possible = joint_pruned || self.catalog_pruned(flags);
+        if self.catalog.underflows.values().any(|losses| {
+            losses
+                .iter()
+                .any(|loss| loss.can_explain(&self.catalog.replay.program, flags, missing))
+        }) {
+            return joint::underflow_error(
+                probes,
+                &format!(
+                    "{outcome}; a relevant catalog path underflowed{}",
+                    pruning_hint(pruning_possible)
+                ),
+            );
+        }
+        AssignmentError::NoAssignment {
+            probes: probes.clone(),
+            pruning_possible,
+        }
+    }
+
+    fn shot_components(
+        &self,
+        flags: &BTreeSet<ProbeId>,
+    ) -> Result<Vec<Component>, AssignmentError> {
         if flags.iter().any(|p| p.0 >= self.by_probe.len()) {
             return Err(AssignmentError::InvalidProbe {
                 probes: flags.clone(),
                 probe_count: self.by_probe.len(),
             });
         }
-        if flags.is_empty() {
-            return self.region_assignments(flags, max_assignments, max_search_nodes);
-        }
         let parts: Component = flags
             .iter()
             .flat_map(|p| &self.by_probe[p.0])
             .copied()
-            .filter(|&part| {
-                self.parts[part].is_subset(flags) && self.candidates(part).next().is_some()
-            })
+            .filter(|&part| self.parts[part].flags.is_subset(flags))
             .collect();
-        let covered: BTreeSet<_> = parts.iter().flat_map(|&p| self.parts[p]).copied().collect();
+        let covered: BTreeSet<_> = parts
+            .iter()
+            .flat_map(|&p| self.parts[p].flags)
+            .copied()
+            .collect();
         if covered != *flags {
-            return Err(AssignmentError::NoAssignment {
-                probes: flags.clone(),
-            });
+            // Grouping has not run. A connector that never reaches an uncovered
+            // probe cannot supply the missing catalog coverage needed to start.
+            return Err(self.no_catalog_assignment(
+                flags,
+                &flags.difference(&covered).copied().collect(),
+                flags,
+                "no catalog explanation for a requested probe",
+                false,
+            ));
         }
-        let mut groups = Vec::new();
-        for region in self.components(&parts, true) {
-            let probes = region
-                .iter()
-                .flat_map(|&p| self.parts[p])
-                .copied()
-                .collect();
-            groups.extend(self.region_assignments(&probes, max_assignments, max_search_nodes)?);
-        }
-        Ok(groups)
+        let components = if flags.is_empty() {
+            vec![Component::new()]
+        } else {
+            self.components(&parts)
+        };
+        Ok(components)
     }
 
-    fn region_assignments(
+    // Reuse the same cover search after joint dynamics join components.
+    fn root_sets(
         &self,
+        component: &Component,
         flags: &BTreeSet<ProbeId>,
-        max_assignments: usize,
-        max_search_nodes: usize,
-    ) -> Result<Vec<Vec<Vec<BranchId>>>, AssignmentError> {
-        let too_many = || AssignmentError::TooManyAssignments {
-            probes: flags.clone(),
-            max: max_assignments,
-        };
-        let mut cache = BTreeMap::new();
-        let mut valid = Vec::new();
-        let mut visit = |cover: &Component, search: &mut Search<'_>| {
-            let components = self.components(cover, false);
-            let mut possible = true;
-            for component in &components {
-                if !cache.contains_key(component) {
-                    let mut assignments = Vec::new();
-                    self.enumerate(
-                        component,
-                        &mut Vec::new(),
-                        &mut BTreeSet::new(),
-                        &mut assignments,
-                        search,
-                    )?;
-                    cache.insert(component.clone(), assignments);
-                }
-                possible &= !cache[component].is_empty();
-            }
-            if possible {
-                if components.iter().any(|c| cache[c].len() > max_assignments) {
-                    return Err(too_many());
-                }
-                valid.push(components);
-                if valid.len() > max_assignments {
-                    return Err(too_many());
-                }
-            }
-            Ok(())
-        };
+        limits: ShotLimits,
+    ) -> Result<GroupCovers, AssignmentError> {
+        let probes = component
+            .iter()
+            .flat_map(|&p| self.parts[p].flags)
+            .copied()
+            .collect();
+        let mut out = BTreeMap::new();
         let mut search = Search {
-            probes: flags,
+            probes: &probes,
             visited: 0,
-            max_nodes: max_search_nodes,
-            max_assignments,
+            max_nodes: limits.max_search_nodes,
+            max_assignments: limits.max_assignments,
         };
         self.covers(
-            flags,
-            &mut BTreeSet::new(),
-            &mut BTreeSet::new(),
+            &probes,
+            component,
+            &mut Component::new(),
+            &mut out,
             &mut search,
-            &mut visit,
         )?;
-        let Some(first) = valid.first() else {
-            return Err(AssignmentError::NoAssignment {
-                probes: flags.clone(),
-            });
-        };
-        let common: Vec<_> = first
-            .iter()
-            .filter(|c| valid.iter().all(|cover| cover.contains(c)))
-            .cloned()
-            .collect();
-        let mut groups: Vec<_> = common.iter().map(|c| cache[c].clone()).collect();
-        let mut flattened = Vec::new();
-        for cover in &valid {
-            let mut remainder = vec![Vec::new()];
-            for component in cover.iter().filter(|c| !common.contains(c)) {
-                let mut next = Vec::new();
-                for prefix in &remainder {
-                    for alternative in &cache[component] {
-                        let mut assignment = prefix.clone();
-                        assignment.extend(alternative);
-                        next.push(assignment);
-                        if next.len() > max_assignments {
-                            return Err(too_many());
-                        }
-                    }
-                }
-                remainder = next;
-            }
-            flattened.extend(remainder);
-            if flattened.len() > max_assignments {
-                return Err(too_many());
-            }
+        if out.is_empty() {
+            // An outside-only branch cannot repair coverage or globally
+            // compatible representatives (enumerate enforces shared draws and
+            // seed blocking). A compatible cover always has an irredundant
+            // subcover with a private probe per member. Thus adding another
+            // component cannot repair any of these failures: restricting its
+            // cover back here would already give a valid subcover. A vanished
+            // branch must reach this component to replace one of its members.
+            return Err(self.no_catalog_assignment(
+                &probes,
+                &probes,
+                flags,
+                "no catalog explanation for a requested probe",
+                false,
+            ));
         }
-        if valid.len() > 1 || common.is_empty() {
-            groups.push(flattened);
-        }
-        Ok(groups)
+        Ok((probes, out.into_values().collect()))
     }
 
     fn alternative(&self, branches: Vec<BranchId>) -> Result<ShotAlternative, LossDemError> {
@@ -803,33 +1039,20 @@ impl<'a> ShotDemBuilder<'a> {
     /// Construct a normalised DEM for one flag pattern.
     ///
     /// # Errors
-    /// Returns assignment errors or invalid affine/background inputs.
+    /// Returns assignment errors or invalid affine/background inputs. A group
+    /// with no positive explanation after relevant path underflow returns
+    /// `AssignmentError::Replay`; vanished catalog or joint paths do not prevent
+    /// construction when surviving weights normalize. A nonfinite dynamics-group
+    /// weight total also returns `Replay`.
     pub fn build(
         &self,
         flags: &BTreeSet<ProbeId>,
         limits: ShotLimits,
     ) -> Result<ShotDem, ShotBuildError> {
-        let assignments =
-            self.assignments(flags, limits.max_assignments, limits.max_search_nodes)?;
-        let blocked_draw_odds = assignments.iter().any(|group| group.len() > 1);
-        let mut groups = Vec::new();
-        for group in assignments {
-            let mut alternatives = group
-                .into_iter()
-                .map(|ids| self.alternative(ids))
-                .collect::<Result<Vec<_>, _>>()?;
-            let total: f64 = alternatives.iter().map(|a| a.weight).sum();
-            if !total.is_finite() || total <= 0.0 {
-                return Err(invalid(format!(
-                    "assignment weight total {total} for probes {flags:?} is nonpositive or nonfinite; reduce the region complexity or correct the catalog branch weights to avoid underflow/overflow"
-                ))
-                .into());
-            }
-            for alternative in &mut alternatives {
-                alternative.pi = alternative.weight / total;
-            }
-            groups.push(alternatives);
-        }
+        let mut selected = self.selected(flags, limits)?;
+        let (merged, representatives) = self.coarsen(&mut selected, limits)?;
+        let groups = &selected.groups;
+        let blocked_draw_odds = groups.iter().any(|group| group.len() > 1);
         let removals = groups
             .iter()
             .flatten()
@@ -837,24 +1060,77 @@ impl<'a> ShotDemBuilder<'a> {
             .copied()
             .collect();
         let background = self.catalog.shot_background(&removals)?;
-        let mut result = mix_shot_dem(&groups, &background, limits.max_correlated_rank)?;
+        let mut result = mix_shot_dem(&merged, &background, limits.max_correlated_rank)?;
+        result.assignments = selected.groups;
         result
             .approximations
             .extend(self.catalog.report.approximated.values().flatten().copied());
+        if !flags.is_empty() {
+            result
+                .approximations
+                .insert(Approximation::LosslessBackground);
+        }
+        result.hidden_root_mass = selected.hidden_root_mass;
+        result.preempted_mass = selected.preempted_mass;
+        if result.hidden_root_mass > 0.0 {
+            result.approximations.insert(Approximation::HiddenRoots);
+        }
+        if result.preempted_mass > 0.0 {
+            result.approximations.insert(Approximation::PreemptedLoss);
+        }
+        if result
+            .assignments
+            .iter()
+            .filter(|group| group.len() > 1)
+            .count()
+            >= 2
+        {
+            result
+                .approximations
+                .insert(Approximation::CrossGroupEffects);
+            let pis: Vec<_> = result
+                .assignments
+                .iter()
+                .zip(&representatives)
+                .map(|(g, &r)| g[r].pi)
+                .collect();
+            let all: f64 = pis.iter().product();
+            let single: f64 = pis
+                .iter()
+                .enumerate()
+                .map(|(i, &pi)| {
+                    (1.0 - pi)
+                        * pis
+                            .iter()
+                            .enumerate()
+                            .filter(|(j, _)| *j != i)
+                            .map(|(_, p)| p)
+                            .product::<f64>()
+                })
+                .sum();
+            result.cross_group_unverified_mass = (1.0 - all - single).max(0.0);
+        }
         if blocked_draw_odds {
             result.approximations.insert(Approximation::BlockedDrawOdds);
         }
         result
             .approximations
             .insert(Approximation::UnflaggedBackground);
-        result.pruned_mass_upper_bound = self
-            .catalog
-            .report
-            .dropped_mass_by_flags
-            .iter()
-            .filter(|(key, _)| key.is_subset(flags))
-            .map(|(_, mass)| mass)
-            .sum();
+        // Both catalog and joint pruning can hide edges that would join groups.
+        // Bound both against the full shot's flags, including omitted paths
+        // that reached beyond their original group's probes.
+        if selected.pruning_possible || self.catalog_pruned(flags) {
+            result.approximations.insert(Approximation::PrunedDynamics);
+        }
+        result.pruned_mass_upper_bound = selected.pruned_mass
+            + self
+                .catalog
+                .report
+                .dropped_mass_by_flags
+                .iter()
+                .filter(|(key, _)| key.is_subset(flags))
+                .map(|(_, mass)| mass)
+                .sum::<f64>();
         Ok(result)
     }
 }

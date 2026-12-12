@@ -1,3 +1,5 @@
+mod joint;
+
 use super::*;
 use crate::fault_tolerance::dem_builder::{DemOutput, DetectorDef, FaultContribution};
 use crate::{DetectorErrorModel, FaultMechanism};
@@ -394,6 +396,7 @@ fn model(loss: QubitLoss) -> GeneralNoiseModel {
 fn limits() -> ShotLimits {
     ShotLimits {
         max_assignments: 1000,
+        max_joint_walks: 10_000,
         max_search_nodes: 1_000_000,
         max_correlated_rank: 12,
     }
@@ -455,15 +458,38 @@ fn oracle2_assignments() {
     let catalog = build(&c, &noise);
     let builder = ShotDemBuilder::new(&catalog).unwrap();
     assert!(matches!(
-        builder.assignments(&flags(&[0, 1]), 100, 1_000_000),
+        builder.assignments(
+            &flags(&[0, 1]),
+            ShotLimits {
+                max_assignments: 100,
+                max_search_nodes: 1_000_000,
+                ..limits()
+            }
+        ),
         Err(AssignmentError::NoAssignment { .. })
     ));
     assert!(matches!(
-        builder.assignments(&flags(&[2]), 100, 1_000_000),
+        builder.assignments(
+            &flags(&[2]),
+            ShotLimits {
+                max_assignments: 100,
+                max_search_nodes: 1_000_000,
+                ..limits()
+            }
+        ),
         Err(AssignmentError::InvalidProbe { .. })
     ));
     assert_eq!(
-        builder.assignments(&BTreeSet::new(), 1, 1_000_000).unwrap(),
+        builder
+            .assignments(
+                &BTreeSet::new(),
+                ShotLimits {
+                    max_assignments: 1,
+                    max_search_nodes: 1_000_000,
+                    ..limits()
+                }
+            )
+            .unwrap(),
         vec![vec![vec![]]]
     );
     // A spread is a single indivisible part.
@@ -482,11 +508,28 @@ fn oracle2_assignments() {
     let catalog = build(&c, &noise);
     let builder = ShotDemBuilder::new(&catalog).unwrap();
     assert_eq!(
-        builder.assignments(&flags(&[0, 1]), 1, 1_000_000).unwrap()[0][0].len(),
+        builder
+            .assignments(
+                &flags(&[0, 1]),
+                ShotLimits {
+                    max_assignments: 1,
+                    max_search_nodes: 1_000_000,
+                    ..limits()
+                }
+            )
+            .unwrap()[0][0]
+            .len(),
         1
     );
     assert!(matches!(
-        builder.assignments(&flags(&[0]), 10, 1_000_000),
+        builder.assignments(
+            &flags(&[0]),
+            ShotLimits {
+                max_assignments: 10,
+                max_search_nodes: 1_000_000,
+                ..limits()
+            }
+        ),
         Err(AssignmentError::NoAssignment { .. })
     ));
 }
@@ -496,28 +539,30 @@ fn assignments_factor_independence_and_limits() {
     let mut c = TickCircuit::new();
     c.tick().idle(1, &[0, 1]);
     probe(&mut c, &[0, 1]);
+    c.tick().x(&[0, 1]);
     let noise = model(
         QubitLoss::builder()
             .with_default_recovery(false)
             .with_idle_rate(0.2)
+            .add_recovery_channel(LossSite::BeforeSingleQubit, 0.5, 0.0)
             .build()
             .unwrap(),
     );
     let mut catalog = build(&c, &noise);
-    // Multiple trajectories in each independent component; Cartesian product is 4,
-    // but a cap of 2 must succeed. Rebuild the public index after adding leaves.
-    for (i, root) in catalog.roots.iter_mut().enumerate() {
-        root.branches.push(root.branches[0].clone());
-        catalog
-            .by_flags
-            .get_mut(&root.branches[0].flags)
-            .unwrap()
-            .push(BranchId { root: i, branch: 1 });
-    }
+    // Each root has two physical paths of weight .2*.5=.1, hence posterior
+    // .5 each. The independent components have a product of four paths, but
+    // the per-group cap of two must succeed. Keep their real replay paths.
     let builder = ShotDemBuilder::new(&catalog).unwrap();
     assert_eq!(
         builder
-            .assignments(&flags(&[0, 1]), 2, 1_000_000)
+            .assignments(
+                &flags(&[0, 1]),
+                ShotLimits {
+                    max_assignments: 2,
+                    max_search_nodes: 1_000_000,
+                    ..limits()
+                }
+            )
             .unwrap()
             .iter()
             .map(Vec::len)
@@ -525,7 +570,14 @@ fn assignments_factor_independence_and_limits() {
         vec![2, 2]
     );
     let error = builder
-        .assignments(&flags(&[0, 1]), 1, 1_000_000)
+        .assignments(
+            &flags(&[0, 1]),
+            ShotLimits {
+                max_assignments: 1,
+                max_search_nodes: 1_000_000,
+                ..limits()
+            },
+        )
         .unwrap_err()
         .to_string();
     assert!(
@@ -877,7 +929,6 @@ fn oracle3_engine_conditionals() {
 
 #[test]
 fn oracle7_surface_flags_help() {
-    let start = std::time::Instant::now();
     let z_checks: [&[usize]; 4] = [&[0, 1], &[1, 2, 4, 5], &[3, 4, 6, 7], &[7, 8]];
     let x_checks: [&[usize]; 4] = [&[0, 1, 3, 4], &[2, 5], &[3, 6], &[4, 5, 7, 8]];
     let mut c = TickCircuit::new();
@@ -949,6 +1000,7 @@ fn oracle7_surface_flags_help() {
         n,
         ShotLimits {
             max_assignments: 1000,
+            max_joint_walks: 10_000,
             max_search_nodes: 1_000_000,
             max_correlated_rank: 12,
         },
@@ -960,106 +1012,12 @@ fn oracle7_surface_flags_help() {
         pecos_num::stats::jeffreys_interval(aware.logical_errors as u64, n as u64, 0.01).unwrap();
     let bi =
         pecos_num::stats::jeffreys_interval(blind.logical_errors as u64, n as u64, 0.01).unwrap();
-    eprintln!(
-        "oracle7 d=3 Z memory: N={n}, seed=923471, loss idle=0.08 at 17 round-1 sites, p1=p2=0.0001, prep=measurement=spread=0, partner_paulis=none, default_recovery=false, reload_on_prep=true (ancillas only re-prepared), cutoff=0, max_branches=10000, rank=12, assignments=1000, search_nodes=1000000; aware={}/{n} {ai:?}, errors={:?}; blind={}/{n} {bi:?}, errors={:?}; runtime={:?}",
-        aware.logical_errors,
-        aware.errored_shots,
-        blind.logical_errors,
-        blind.errored_shots,
-        start.elapsed()
-    );
     assert!(
         ai.hi + 0.02 < bi.lo,
         "flags must help with disjoint 99% Jeffreys intervals and a two-percentage-point margin"
     );
     assert!(aware.errored_shots.is_empty());
     assert!(blind.errored_shots.is_empty());
-}
-
-#[test]
-fn cover_common_components_and_same_root_exclusion() {
-    let mut c = TickCircuit::new();
-    c.tick().idle(1, &[0, 1, 2]);
-    probe(&mut c, &[0, 1, 2]);
-    let noise = model(
-        QubitLoss::builder()
-            .with_default_recovery(false)
-            .with_idle_rate(0.2)
-            .build()
-            .unwrap(),
-    );
-    let mut catalog = build(&c, &noise);
-    let template = catalog.roots[0].clone();
-    catalog.roots.clear();
-    catalog.by_flags.clear();
-    for (index, (probes, weight)) in [
-        (vec![0, 1], 0.4),
-        (vec![0], 0.3),
-        (vec![1], 0.2),
-        (vec![2], 0.6),
-        (vec![2], 0.4),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut root = template.clone();
-        root.key.location.operand = index;
-        root.branches[0].flags = flags(&probes);
-        root.branches[0].weight = weight;
-        catalog
-            .by_flags
-            .entry(flags(&probes))
-            .or_default()
-            .push(BranchId {
-                root: index,
-                branch: 0,
-            });
-        catalog.roots.push(root);
-    }
-    let shot = ShotDemBuilder::new(&catalog)
-        .unwrap()
-        .build(
-            &flags(&[0, 1, 2]),
-            ShotLimits {
-                max_assignments: 2,
-                max_search_nodes: 1_000_000,
-                max_correlated_rank: 12,
-            },
-        )
-        .unwrap();
-    assert_eq!(shot.assignments.len(), 2);
-    close(
-        shot.assignments[0][0].pi,
-        (0.3 / 0.7 * 0.2 / 0.8) / (0.4 / 0.6 + 0.3 / 0.7 * 0.2 / 0.8),
-    );
-    close(
-        shot.assignments[0][1].pi,
-        (0.4 / 0.6) / (0.4 / 0.6 + 0.3 / 0.7 * 0.2 / 0.8),
-    );
-    close(
-        shot.assignments[1][0].pi,
-        (0.6 / 0.4) / (0.6 / 0.4 + 0.4 / 0.6),
-    );
-    close(
-        shot.assignments[1][1].pi,
-        (0.4 / 0.6) / (0.6 / 0.4 + 0.4 / 0.6),
-    );
-    // Two disjoint trajectories belonging to the very same root draw.
-    let mut root = template;
-    root.branches[0].flags = flags(&[0]);
-    root.branches.push(root.branches[0].clone());
-    root.branches[1].flags = flags(&[1]);
-    catalog.roots = vec![root];
-    catalog.by_flags = BTreeMap::from([
-        (flags(&[0]), vec![BranchId { root: 0, branch: 0 }]),
-        (flags(&[1]), vec![BranchId { root: 0, branch: 1 }]),
-    ]);
-    assert!(matches!(
-        ShotDemBuilder::new(&catalog)
-            .unwrap()
-            .assignments(&flags(&[0, 1]), 100, 1_000_000),
-        Err(AssignmentError::NoAssignment { .. })
-    ));
 }
 
 #[test]
@@ -1117,6 +1075,7 @@ fn decoder_build_and_assignment_limit_errors_count() {
         3,
         ShotLimits {
             max_assignments: 0,
+            max_joint_walks: 10_000,
             max_search_nodes: 1_000_000,
             max_correlated_rank: 12,
         },
@@ -1329,7 +1288,7 @@ fn r1_blocks_root_while_operand_lost() {
     close(assignment.weight, 0.2 * 0.3 / 0.8);
 }
 
-fn ambiguous_regions(n: usize) -> LossCatalog {
+fn ambiguous_groups(n: usize) -> LossCatalog {
     let mut c = TickCircuit::new();
     let qs = (0..n).collect::<Vec<_>>();
     c.tick().idle(1, &qs);
@@ -1352,8 +1311,8 @@ fn ambiguous_regions(n: usize) -> LossCatalog {
 }
 
 #[test]
-fn r1_twelve_independent_ambiguous_regions() {
-    let catalog = ambiguous_regions(12);
+fn r1_twelve_independent_ambiguous_groups() {
+    let catalog = ambiguous_groups(12);
     super::shot::COVER_VISITS.with(|c| c.set(0));
     let shot = ShotDemBuilder::new(&catalog)
         .unwrap()
@@ -1361,6 +1320,7 @@ fn r1_twelve_independent_ambiguous_regions() {
             &flags(&(0..24).collect::<Vec<_>>()),
             ShotLimits {
                 max_assignments: 4,
+                max_joint_walks: 10_000,
                 max_search_nodes: 1_000_000,
                 max_correlated_rank: 12,
             },
@@ -1392,43 +1352,47 @@ fn r1_twelve_independent_ambiguous_regions() {
 
 #[test]
 fn r1_cover_cap_stops_enumeration() {
-    // All 2^9-1 nonempty parts produce Bell(9)=21147 covers in one region.
-    // Each part has one distinct draw and all covers are feasible.
-    let mut catalog = ambiguous_regions(9);
-    let template = catalog.roots[0].clone();
-    catalog.roots.clear();
-    catalog.by_flags.clear();
-    for subset in 1usize..1 << 9 {
-        let mut root = template.clone();
-        root.key.location.tick = subset;
-        root.qubits = vec![subset];
-        root.branches[0].lost_over_time.clear();
-        root.branches[0].flags = flags(
-            &(0..9)
-                .filter(|i| subset & (1 << i) != 0)
-                .collect::<Vec<_>>(),
-        );
-        root.branches[0].weight = 0.001;
-        let id = BranchId {
-            root: catalog.roots.len(),
-            branch: 0,
-        };
-        catalog
-            .by_flags
-            .insert(root.branches[0].flags.clone(), vec![id]);
-        catalog.roots.push(root);
+    // One hundred physical idle draws before the same probe give singleton root
+    // covers. Each has odds .1/.9; multiple roots on this qubit block each other.
+    // A cap of four stops at the fifth complete cover, before joint replay.
+    let mut c = TickCircuit::new();
+    for _ in 0..100 {
+        c.tick().idle(1, &[0]);
     }
+    probe(&mut c, &[0]);
+    let noise = model(
+        QubitLoss::builder()
+            .with_default_recovery(false)
+            .with_idle_rate(0.1)
+            .build()
+            .unwrap(),
+    );
+    let catalog = build(&c, &noise);
     super::shot::COVER_VISITS.with(|c| c.set(0));
     let error = ShotDemBuilder::new(&catalog)
         .unwrap()
-        .assignments(&flags(&(0..9).collect::<Vec<_>>()), 4, 1_000_000)
+        .assignments(
+            &flags(&[0]),
+            ShotLimits {
+                max_assignments: 4,
+                ..limits()
+            },
+        )
         .unwrap_err();
     assert!(matches!(
         error,
-        AssignmentError::TooManyAssignments { max: 4, .. }
+        AssignmentError::TooManyAssignments { max: 4, ref group_sizes, .. }
+            if group_sizes.is_empty()
     ));
+    assert!(
+        error
+            .to_string()
+            .contains("increase ShotLimits::max_assignments")
+    );
+    assert!(error.to_string().contains("at least max + 1"));
+    assert!(!error.to_string().contains("effect-merged"));
     assert_eq!(super::shot::COVER_VISITS.with(std::cell::Cell::get), 5);
-    assert!(error.to_string().contains("ProbeId(8)"));
+    assert!(error.to_string().contains("ProbeId(0)"));
 }
 
 #[test]
@@ -1604,7 +1568,7 @@ fn r1_errors_and_large_posterior_groups() {
     assert_eq!(error, "Invalid input dimensions: expected 2, got 1");
     let error = decoder.decode_obs(&[0, 3]).unwrap_err().to_string();
     assert!(error.contains("(1, 3)"), "{error}");
-    let catalog = ambiguous_regions(1);
+    let catalog = ambiguous_groups(1);
     let mut c = TickCircuit::new();
     c.tick().mz(&[3]);
     let mut runner = TickRunner::new(&c, GeneralNoiseModel::default(), 7).unwrap();
@@ -1620,7 +1584,7 @@ fn r1_errors_and_large_posterior_groups() {
     for field in ["slots", "probes", "records", "record_locations"] {
         assert!(error.contains(field), "{error}");
     }
-    let mut catalog = ambiguous_regions(1);
+    let mut catalog = ambiguous_groups(1);
     for branch in &mut catalog.roots[0].branches {
         branch.weight = 0.5;
     }
@@ -1637,40 +1601,27 @@ fn r1_errors_and_large_posterior_groups() {
     let mut c = TickCircuit::new();
     c.tick().idle(1, &[0, 1]);
     probe(&mut c, &[0, 1]);
+    c.tick().cx(&[(0, 1)]);
     let noise = model(
         QubitLoss::builder()
             .with_default_recovery(false)
-            .with_idle_rate(0.2)
+            .with_idle_rate(1e-200)
+            .with_lost_partner_loss_probability(0.0)
             .build()
             .unwrap(),
     );
-    let mut tiny = build(&c, &noise);
-    for root in &mut tiny.roots {
-        root.branches[0].weight = 1e-200;
-    }
-    let mut alternative = tiny.roots[0].branches[0].clone();
-    alternative.flags = flags(&[1]);
-    tiny.roots[0].branches.push(alternative);
-    tiny.by_flags
-        .get_mut(&flags(&[1]))
-        .unwrap()
-        .push(BranchId { root: 0, branch: 1 });
-    let error = ShotDemBuilder::new(&tiny)
-        .unwrap()
-        .build(&flags(&[0, 1]), limits())
-        .unwrap_err()
-        .to_string();
+    let tiny = build(&c, &noise);
+    // Physical joint prior 1e-400 is below f64's smallest subnormal. This
+    // possible assignment must be diagnosed as underflow, not NoAssignment.
     assert!(
-        error.contains("weight total 0")
-            && error.contains("ProbeId(0)")
-            && error.contains("ProbeId(1)")
-            && error.contains("correct the catalog branch weights"),
-        "{error}"
+        matches!(ShotDemBuilder::new(&tiny).unwrap().build(&flags(&[0, 1]), limits()),
+        Err(ShotBuildError::Assignment(AssignmentError::Replay { probes, message }))
+        if probes == flags(&[0, 1]) && message.contains("underflow") && message.contains("no positive alternatives"))
     );
 }
 
 #[test]
-fn r1_zero_weight_candidates_do_not_join_regions() {
+fn r1_zero_weight_candidates_do_not_join_groups() {
     let mut c = TickCircuit::new();
     c.tick().idle(1, &[0, 1]);
     probe(&mut c, &[0, 1]);
@@ -1693,7 +1644,14 @@ fn r1_zero_weight_candidates_do_not_join_regions() {
         .push(BranchId { root: 0, branch: 1 });
     let groups = ShotDemBuilder::new(&catalog)
         .unwrap()
-        .assignments(&flags(&[0, 1]), 1, 1_000_000)
+        .assignments(
+            &flags(&[0, 1]),
+            ShotLimits {
+                max_assignments: 1,
+                max_search_nodes: 1_000_000,
+                ..limits()
+            },
+        )
         .unwrap();
     assert_eq!(groups.len(), 2);
     assert_eq!(groups[0][0].len(), 1);
@@ -1761,9 +1719,9 @@ fn followup_blocked_draw_odds_marker() {
             .approximations
             .contains(&Approximation::BlockedDrawOdds)
     );
-    // Separate singleton regions must not look ambiguous merely because there
-    // are multiple groups. Conversely, ambiguous independent regions are marked.
-    let independent = ambiguous_regions(2);
+    // Separate singleton groups must not look ambiguous merely because there
+    // are multiple groups. Conversely, ambiguous independent groups are marked.
+    let independent = ambiguous_groups(2);
     let ambiguous = ShotDemBuilder::new(&independent)
         .unwrap()
         .build(&flags(&[0, 1, 2, 3]), limits())
@@ -1813,7 +1771,7 @@ fn r3_il_catalog() -> LossCatalog {
 }
 
 #[test]
-fn r3_present_operand_blocks_region() {
+fn r3_present_operand_blocks_group() {
     let catalog = r3_il_catalog();
     let event = catalog.roots.iter().find(|r| r.key.label == "IL").unwrap();
     assert_eq!(event.qubits, vec![0, 1]);
@@ -1821,27 +1779,16 @@ fn r3_present_operand_blocks_region() {
     assert!(catalog.by_flags.contains_key(&flags(&[1])));
     assert!(!catalog.by_flags.contains_key(&flags(&[0, 1])));
     assert!(matches!(
-        ShotDemBuilder::new(&catalog)
-            .unwrap()
-            .assignments(&flags(&[0, 1]), 100, 100),
+        ShotDemBuilder::new(&catalog).unwrap().assignments(
+            &flags(&[0, 1]),
+            ShotLimits {
+                max_assignments: 100,
+                max_search_nodes: 100,
+                ..limits()
+            }
+        ),
         Err(AssignmentError::NoAssignment { .. })
     ));
-}
-
-#[test]
-fn r3_same_action_is_not_before() {
-    let mut catalog = r3_il_catalog();
-    let a = catalog.by_flags[&flags(&[0])][0];
-    let b = catalog.by_flags[&flags(&[1])][0];
-    // Pin the boundary with a loss transition exactly at the target root.
-    catalog.roots[b.root].action_index =
-        catalog.roots[a.root].branches[a.branch].lost_over_time[0].action_index;
-    let groups = ShotDemBuilder::new(&catalog)
-        .unwrap()
-        .assignments(&flags(&[0, 1]), 100, 100)
-        .unwrap();
-    assert_eq!(groups.len(), 2);
-    assert!(groups.iter().all(|g| g.len() == 1));
 }
 
 #[test]
@@ -1898,51 +1845,6 @@ fn r3_spread_partner_blocks_later_root() {
 }
 
 #[test]
-fn r3_odd_pair_cover_memo() {
-    let start = std::time::Instant::now();
-    let n = 23;
-    let mut catalog = ambiguous_regions(n);
-    let template = catalog.roots[0].clone();
-    catalog.roots.clear();
-    catalog.by_flags.clear();
-    for a in 0..n {
-        for b in a + 1..n {
-            let mut root = template.clone();
-            let index = catalog.roots.len();
-            root.key.location.tick = index;
-            root.qubits = vec![index];
-            root.branches.truncate(1);
-            root.branches[0].lost_over_time.clear();
-            root.branches[0].flags = flags(&[a, b]);
-            root.branches[0].weight = 0.001;
-            catalog.by_flags.insert(
-                flags(&[a, b]),
-                vec![BranchId {
-                    root: index,
-                    branch: 0,
-                }],
-            );
-            catalog.roots.push(root);
-        }
-    }
-    super::shot::SEARCH_VISITS.with(|c| c.set(0));
-    let error = ShotDemBuilder::new(&catalog)
-        .unwrap()
-        .assignments(&flags(&(0..n).collect::<Vec<_>>()), 4, 450_000)
-        .unwrap_err();
-    assert!(
-        matches!(error, AssignmentError::NoAssignment { .. }),
-        "{error}"
-    );
-    let nodes = super::shot::SEARCH_VISITS.with(std::cell::Cell::get);
-    assert_eq!(nodes, 442_033);
-    eprintln!(
-        "round3 odd pairs: n={n}, nodes={nodes}, runtime={:?}; unmemoised leaves=81749606400",
-        start.elapsed()
-    );
-}
-
-#[test]
 fn r3_search_node_limit_and_accounting() {
     let mut c = TickCircuit::new();
     c.tick().idle(1, &[0]);
@@ -1958,7 +1860,16 @@ fn r3_search_node_limit_and_accounting() {
     let builder = ShotDemBuilder::new(&catalog).unwrap();
     // Two cover nodes and two candidate nodes. Check both traversal budgets.
     for (max, visited) in [(1, 2), (3, 4)] {
-        let error = builder.assignments(&flags(&[0]), 10, max).unwrap_err();
+        let error = builder
+            .assignments(
+                &flags(&[0]),
+                ShotLimits {
+                    max_assignments: 10,
+                    max_search_nodes: max,
+                    ..limits()
+                },
+            )
+            .unwrap_err();
         assert_eq!(
             error,
             AssignmentError::SearchNodeLimit {
@@ -1974,12 +1885,30 @@ fn r3_search_node_limit_and_accounting() {
                 && message.contains("increase max_search_nodes")
         );
     }
-    assert!(builder.assignments(&flags(&[0]), 10, 4).is_ok());
-    let independent = ambiguous_regions(2);
+    assert!(
+        builder
+            .assignments(
+                &flags(&[0]),
+                ShotLimits {
+                    max_assignments: 10,
+                    max_search_nodes: 4,
+                    ..limits()
+                }
+            )
+            .is_ok()
+    );
+    let independent = ambiguous_groups(2);
     assert_eq!(
         ShotDemBuilder::new(&independent)
             .unwrap()
-            .assignments(&flags(&[0, 1]), 10, 4)
+            .assignments(
+                &flags(&[0, 1]),
+                ShotLimits {
+                    max_assignments: 10,
+                    max_search_nodes: 4,
+                    ..limits()
+                }
+            )
             .unwrap()
             .len(),
         2
@@ -2027,7 +1956,7 @@ fn r3_empty_effect_and_unflagged_background() {
     )
     .unwrap();
     assert_eq!(decoder.decode_obs(&[1]).unwrap(), shot.observable_bias);
-    let catalog = ambiguous_regions(1);
+    let catalog = ambiguous_groups(1);
     let builder = ShotDemBuilder::new(&catalog).unwrap();
     for f in [BTreeSet::new(), flags(&[0, 1])] {
         assert!(
@@ -2182,4 +2111,107 @@ fn record_flip_repeated_measurements_with_loss_engine_oracle() {
 #[test]
 fn record_flip_cross_qubit_with_loss_engine_oracle() {
     record_flip_loss_conditionals(true);
+}
+
+#[test]
+#[ignore = "d=5 default-spread performance probe; run explicitly before and after effect merging"]
+fn jr_d5_default_spread_probe() {
+    let start = std::time::Instant::now();
+    let code = crate::SurfaceCode::rotated(5).unwrap();
+    let z: Vec<Vec<_>> = code
+        .z_stabilizers()
+        .iter()
+        .map(|s| s.paulis.iter().map(|p| p.qubit).collect())
+        .collect();
+    let x: Vec<Vec<_>> = code
+        .x_stabilizers()
+        .iter()
+        .map(|s| s.paulis.iter().map(|p| p.qubit).collect())
+        .collect();
+    let mut c = TickCircuit::new();
+    let data_qs: Vec<_> = (0..25).collect();
+    let ancillas: Vec<_> = (25..49).collect();
+    c.tick().pz(&data_qs);
+    let mut rounds: Vec<Vec<pecos_quantum::TickMeasRef>> = Vec::new();
+    for round in 0..3 {
+        c.tick().pz(&ancillas);
+        if round == 1 {
+            c.tick().idle(1, &(0..49).collect::<Vec<_>>());
+        }
+        let mut results = Vec::new();
+        for (check, support) in z.iter().chain(&x).enumerate() {
+            let ancilla = 25 + check;
+            if check >= z.len() {
+                c.tick().h(&[ancilla]);
+            }
+            for &q in support {
+                c.tick().cx(&[if check >= z.len() {
+                    (ancilla, q)
+                } else {
+                    (q, ancilla)
+                }]);
+            }
+            if check >= z.len() {
+                c.tick().h(&[ancilla]);
+            }
+            probe(&mut c, &[ancilla]);
+            results.push(c.tick().mz(&[ancilla])[0]);
+        }
+        for check in 0..24 {
+            if round > 0 {
+                c.detector(&[rounds[round - 1][check], results[check]])
+                    .unwrap();
+            } else if check < z.len() {
+                c.detector(&[results[check]]).unwrap();
+            }
+        }
+        rounds.push(results);
+    }
+    probe(&mut c, &data_qs);
+    let data = c.tick().mz(&data_qs);
+    for (check, support) in z.iter().enumerate() {
+        let mut parity = vec![rounds[2][check]];
+        parity.extend(support.iter().map(|&q| data[q]));
+        c.detector(&parity).unwrap();
+    }
+    c.observable(
+        &code
+            .logical_z()
+            .data_qubits
+            .iter()
+            .map(|&q| data[q])
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let noise = GeneralNoiseModel::builder()
+        .with_p1(0.0001)
+        .with_p2(0.0001)
+        .with_loss(
+            QubitLoss::builder()
+                .with_default_recovery(false)
+                .with_reload_on_prep(true)
+                .with_idle_rate(0.08)
+                .build()
+                .unwrap(),
+        )
+        .build();
+    let catalog = build(&c, &noise);
+    let mut runner = TickRunner::new(&c, noise, 923_471).unwrap();
+    let report = LossDecoder::run(
+        &catalog,
+        &mut runner,
+        &DecoderSpec::BpOsd(pecos_decoders::spec::BpOsdConfig::default()),
+        200,
+        limits(),
+    )
+    .unwrap();
+    eprintln!(
+        "d5 probe: Z memory, rounds=3, shots=200, seed=923471, idle=.08 at 49 round-1 sites, \
+         p1=p2=.0001, spread=default(1), no recovery, reload on prep, cutoff=0, \
+         max_branches=10000, limits={:?}; errors={:?}, examples={:?}, runtime={:?}",
+        limits(),
+        report.loss_aware.errored_shots,
+        report.loss_aware.error_examples,
+        start.elapsed()
+    );
 }

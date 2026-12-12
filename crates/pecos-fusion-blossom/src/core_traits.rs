@@ -57,6 +57,7 @@ impl pecos_decoder_core::erasure::ObservableErasureDecoder for FusionBlossomDeco
         syndrome: &[u8],
         erasure_edges: &[usize],
     ) -> Result<u64, pecos_decoder_core::DecoderError> {
+        self.validate_syndrome_length(syndrome.len())?;
         if erasure_edges.is_empty() {
             return self
                 .decode_to_obs_mask(syndrome)
@@ -93,6 +94,7 @@ impl pecos_decoder_core::correlated_decoder::MatchingDecoder for FusionBlossomDe
         &mut self,
         syndrome: &[u8],
     ) -> Result<(u64, Vec<usize>), pecos_decoder_core::DecoderError> {
+        self.validate_syndrome_length(syndrome.len())?;
         // Extract defects
         let defects: Vec<usize> = syndrome
             .iter()
@@ -115,11 +117,16 @@ impl pecos_decoder_core::correlated_decoder::MatchingDecoder for FusionBlossomDe
         Ok((mask, edge_indices))
     }
 
+    /// # Errors
+    ///
+    /// Returns an error for invalid syndrome dimensions or override edge indices,
+    /// or if the solver configuration is invalid.
     fn decode_with_weights(
         &mut self,
         syndrome: &[u8],
         weights: &[f64],
     ) -> Result<(u64, Vec<usize>), pecos_decoder_core::DecoderError> {
+        self.validate_syndrome_length(syndrome.len())?;
         let defects: Vec<usize> = syndrome
             .iter()
             .enumerate()
@@ -130,19 +137,14 @@ impl pecos_decoder_core::correlated_decoder::MatchingDecoder for FusionBlossomDe
             return Ok((0, Vec::new()));
         }
 
-        // Convert f64 weights to Fusion Blossom's integer dynamic weights.
-        // FB uses integer weights with 1000x scaling, must be even.
-        // Only include edges whose weight differs from the original to avoid
-        // disrupting the solver with redundant overrides.
+        // Deliberately preserve the existing wrapper clamp, even rounding and cutoff.
         #[allow(clippy::cast_possible_truncation)]
         let dynamic_weights: Vec<(usize, i32)> = weights
             .iter()
             .enumerate()
             .filter_map(|(i, &w)| {
-                // Clamp to positive (FB doesn't handle negative weights)
                 let clamped = w.max(0.01);
                 let int_w = ((clamped * 1000.0) as i32 / 2) * 2;
-                // Only include if it's a real weight (not a huge default)
                 if int_w > 0 && int_w < 40_000 {
                     Some((i, int_w))
                 } else {
@@ -249,15 +251,32 @@ impl CheckMatrixDecoder for FusionBlossomDecoder {
             .map_err(pecos_decoder_core::DecoderError::from)
     }
 
+    /// # Errors
+    ///
+    /// Returns a matrix error for mismatched index arrays, indices outside the
+    /// shape, or a dense shape that cannot be allocated, plus dense-constructor errors.
     fn from_sparse_matrix_with_config(
         rows: Vec<usize>,
         cols: Vec<usize>,
         shape: (usize, usize),
         config: Self::CheckMatrixConfig,
     ) -> Result<Self, pecos_decoder_core::DecoderError> {
-        // Convert sparse to dense for FusionBlossom
-        let mut dense = ndarray::Array2::zeros(shape);
-        for (&r, &c) in rows.iter().zip(cols.iter()) {
+        let matrix = pecos_decoder_core::SparseCheckMatrix::new(rows, cols, shape)?;
+        let matrix_error = || {
+            pecos_decoder_core::DecoderError::MatrixError(format!(
+                "matrix shape {}x{} cannot be allocated; pass a smaller shape",
+                shape.0, shape.1
+            ))
+        };
+        let count = shape.0.checked_mul(shape.1).ok_or_else(matrix_error)?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(count)
+            .map_err(|_| matrix_error())?;
+        values.resize(count, 0);
+        let mut dense =
+            ndarray::Array2::from_shape_vec(shape, values).map_err(|_| matrix_error())?;
+        for (&r, &c) in matrix.rows.iter().zip(&matrix.cols) {
             dense[[r, c]] = 1;
         }
 
@@ -272,6 +291,7 @@ impl ErasureDecoder for FusionBlossomDecoder {
         syndrome: &ArrayView1<u8>,
         erasures: &[usize],
     ) -> Result<Self::Result, Self::Error> {
+        self.validate_syndrome_length(syndrome.len())?;
         // Convert syndrome to defects (non-zero indices)
         let defects: Vec<usize> = syndrome
             .iter()
@@ -289,6 +309,12 @@ impl ErasureDecoder for FusionBlossomDecoder {
 
 /// Implement `DynamicWeightDecoder` trait for `FusionBlossomDecoder`
 impl DynamicWeightDecoder for FusionBlossomDecoder {
+    /// # Errors
+    ///
+    /// Returns a configuration error for negative, non-finite or overflowing
+    /// floating weights (scaled above `Weight::MAX / (num_nodes + 1)` or
+    /// outside i32); valid weights round down to even library integer milliunits.
+    /// Also returns a configuration error when edge and weight counts differ.
     fn update_edge_weights(
         &mut self,
         edges: &[(usize, usize)],
@@ -307,12 +333,19 @@ impl DynamicWeightDecoder for FusionBlossomDecoder {
         // Convert edge pairs to edge indices and weights
         // This is a simplified implementation - real implementation would need
         // to map (node1, node2) pairs to edge indices
+        let bound = self.max_safe_weight();
         let _dynamic_weights: Vec<(usize, i32)> = edges
             .iter()
             .zip(weights)
             .enumerate()
-            .map(|(i, ((_n1, _n2), &w))| (i, (w * 1000.0) as i32)) // Convert to integer weights
-            .collect();
+            .map(|(i, ((_n1, _n2), &w))| {
+                self.dynamic_weight(w, bound)
+                    .map(|w| (i, w))
+                    .map_err(|message| {
+                        FusionBlossomError::Configuration(format!("weight index {i}: {message}"))
+                    })
+            })
+            .collect::<Result<_, _>>()?;
 
         // Store for next decode operation
         // Note: This is a simplified implementation
@@ -331,11 +364,19 @@ impl DynamicWeightDecoder for FusionBlossomDecoder {
 
 /// Implement `AdvancedDecoder` trait for `FusionBlossomDecoder`
 impl AdvancedDecoder for FusionBlossomDecoder {
+    /// # Errors
+    ///
+    /// Returns a configuration error for negative, non-finite or overflowing
+    /// floating weights (scaled above `Weight::MAX / (num_nodes + 1)` or
+    /// outside i32); valid weights round down to even library integer milliunits.
+    /// Decode also rejects invalid syndrome dimensions/indices and simultaneous
+    /// nonempty erasures and dynamic weights, and requires a partition config for Parallel.
     fn decode_advanced(
         &mut self,
         syndrome: &ArrayView1<u8>,
         options: CoreDecodingOptions,
     ) -> Result<AdvancedDecodingResult<Self::Result>, Self::Error> {
+        self.validate_syndrome_length(syndrome.len())?;
         // Convert syndrome to defects
         let defects: Vec<usize> = syndrome
             .iter()
@@ -353,10 +394,19 @@ impl AdvancedDecoder for FusionBlossomDecoder {
 
         // Apply dynamic weights if provided
         if let Some(edge_weights) = options.edge_weights {
+            let bound = self.max_safe_weight();
             let dynamic_weights: Vec<(usize, i32)> = edge_weights
                 .into_iter()
-                .map(|(edge_idx, _node1, weight)| (edge_idx, (weight * 1000.0) as i32))
-                .collect();
+                .map(|(edge_idx, _node1, weight)| {
+                    self.dynamic_weight(weight, bound)
+                        .map(|w| (edge_idx, w))
+                        .map_err(|message| {
+                            FusionBlossomError::Configuration(format!(
+                                "edge index {edge_idx}: {message}"
+                            ))
+                        })
+                })
+                .collect::<Result<_, _>>()?;
             syndrome_data.dynamic_weights = Some(dynamic_weights);
         }
 

@@ -119,10 +119,10 @@ fn test_check_matrix_with_error_probabilities() {
 
     // Check error probabilities are set correctly
     let edge_data_01 = decoder.get_edge_data(0, 1).unwrap();
-    assert!((edge_data_01.error_probability - 0.1).abs() < 1e-6);
+    assert_eq!(edge_data_01.error_probability, Some(0.1));
 
     let edge_data_12 = decoder.get_edge_data(1, 2).unwrap();
-    assert!((edge_data_12.error_probability - 0.2).abs() < 1e-6);
+    assert_eq!(edge_data_12.error_probability, Some(0.2));
 }
 
 // ============================================================================
@@ -173,34 +173,12 @@ fn test_timelike_weights_and_measurement_errors() {
     };
     let decoder = PyMatchingDecoder::from_check_matrix_with_config(&matrix, config).unwrap();
 
-    // Check timelike edges have correct weights and error probabilities
-    let edge_02 = decoder.get_edge_data(0, 2).unwrap(); // Check 0 between rounds 0 and 1
-    // Only check weight if it's not NaN
-    if !edge_02.weight.is_nan() {
-        assert!(
-            (edge_02.weight - 0.5).abs() < f64::EPSILON,
-            "Edge weight should be 0.5 but was {}",
-            edge_02.weight
-        );
-    }
-    // Only check error probability if it's not NaN
-    if !edge_02.error_probability.is_nan() {
-        assert!((edge_02.error_probability - 0.01).abs() < 1e-6);
-    }
-
-    let edge_13 = decoder.get_edge_data(1, 3).unwrap(); // Check 1 between rounds 0 and 1
-    // Only check weight if it's not NaN
-    if !edge_13.weight.is_nan() {
-        assert!(
-            (edge_13.weight - 1.5).abs() < f64::EPSILON,
-            "Edge weight should be 1.5 but was {}",
-            edge_13.weight
-        );
-    }
-    // Only check error probability if it's not NaN
-    if !edge_13.error_probability.is_nan() {
-        assert!((edge_13.error_probability - 0.02).abs() < 1e-6);
-    }
+    let edge_02 = decoder.get_edge_data(0, 2).unwrap();
+    assert!((edge_02.weight - 0.5).abs() < f64::EPSILON);
+    assert_eq!(edge_02.error_probability, Some(0.01));
+    let edge_13 = decoder.get_edge_data(1, 3).unwrap();
+    assert!((edge_13.weight - 1.5).abs() < f64::EPSILON);
+    assert_eq!(edge_13.error_probability, Some(0.02));
 }
 
 #[test]
@@ -217,11 +195,13 @@ fn test_boundary_setting_with_repetitions() {
     };
     let decoder = PyMatchingDecoder::from_check_matrix_with_config(&matrix, config).unwrap();
 
-    // Boundary should be set to last round of detectors
+    // One shared extra boundary node leaves every round as detectors
     let boundary = decoder.get_boundary();
-    let expected_boundary: HashSet<usize> = [4, 5].iter().copied().collect(); // Last round nodes
+    let expected_boundary: HashSet<usize> = [6].iter().copied().collect(); // After all six detectors
     let actual_boundary: HashSet<usize> = boundary.into_iter().collect();
     assert_eq!(actual_boundary, expected_boundary);
+    assert_eq!(decoder.num_detectors(), 6);
+    assert_eq!(decoder.num_nodes(), 7);
 }
 
 // ============================================================================
@@ -535,33 +515,34 @@ fn test_virtual_boundary_option() {
     let mut decoder_no_virtual =
         PyMatchingDecoder::from_check_matrix_with_config(&matrix2, config).unwrap();
 
-    // Both should have boundary edge for node 0
+    // Virtual edges and ordinary edges to a boundary node have distinct accessors
     assert!(decoder_virtual.has_boundary_edge(0));
-    assert!(decoder_no_virtual.has_boundary_edge(0));
+    assert!(!decoder_no_virtual.has_boundary_edge(0));
+    assert!(decoder_no_virtual.has_edge(0, 3));
+    assert_eq!(decoder_no_virtual.get_boundary(), vec![3]);
+    assert_eq!(decoder_no_virtual.num_detectors(), 3);
 
-    // Test decoding - each decoder might have different detector counts
+    // Both modes keep every matrix row as a detector.
     let num_detectors_virtual = decoder_virtual.num_detectors();
     let mut detection_events_virtual = vec![0u8; num_detectors_virtual];
-    if num_detectors_virtual > 0 {
-        detection_events_virtual[0] = 1; // Detection at node 0
-    }
+    detection_events_virtual[0] = 1;
 
     let num_detectors_no_virtual = decoder_no_virtual.num_detectors();
     let mut detection_events_no_virtual = vec![0u8; num_detectors_no_virtual];
-    if num_detectors_no_virtual > 0 {
-        detection_events_no_virtual[0] = 1; // Detection at node 0
-    }
+    detection_events_no_virtual[0] = 1;
 
     let result_virtual = decoder_virtual.decode(&detection_events_virtual).unwrap();
     let result_no_virtual = decoder_no_virtual
         .decode(&detection_events_no_virtual)
         .unwrap();
 
-    // Both should decode and produce reasonable results
-    assert_eq!(result_virtual.observable.len(), 2);
-    assert_eq!(result_no_virtual.observable.len(), 2);
-    assert!(result_virtual.weight >= 0.0);
-    assert!(result_no_virtual.weight >= 0.0);
+    // Only column 0 touches detector 0, with default weight 1 and observable 0.
+    // Column 1 joins detectors 1 and 2 and cannot help this syndrome.
+    assert_eq!(result_virtual.observable, [1, 0]);
+    assert_eq!(result_no_virtual.observable, [1, 0]);
+    assert!((result_virtual.weight - 1.0).abs() < 1e-10);
+    assert_eq!(result_no_virtual.observable, result_virtual.observable);
+    assert!((result_no_virtual.weight - result_virtual.weight).abs() < 1e-10);
 }
 
 // ============================================================================

@@ -8,7 +8,9 @@ use pecos_pymatching::{BatchConfig, PyMatchingDecoder};
 // Helper function to add boundary edges to handle odd parity syndromes
 fn add_boundary_edges(decoder: &mut PyMatchingDecoder, num_nodes: usize) {
     for i in 0..num_nodes {
-        let _ = decoder.add_boundary_edge(i, &[], Some(10.0), None, None);
+        decoder
+            .add_boundary_edge(i, &[], Some(10.0), Some(0.01), None)
+            .unwrap();
     }
 }
 

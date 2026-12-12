@@ -192,27 +192,10 @@ pub fn pymatching_to_petgraph(
         if let Some(node2) = edge.node2
             && node2 < num_nodes
         {
-            // Calculate weight from error probability if weight is NaN
-            let weight = if edge.weight.is_nan()
-                && edge.error_probability > 0.0
-                && edge.error_probability < 1.0
-            {
-                // Weight = -log((1-p)/p) where p is error probability
-                -((1.0 - edge.error_probability) / edge.error_probability).ln()
-            } else {
-                edge.weight
-            };
-
             let edge_data = PyMatchingEdge {
-                observables: edge.observables.clone(),
-                weight,
-                error_probability: if edge.error_probability.is_finite()
-                    && edge.error_probability > 0.0
-                {
-                    Some(edge.error_probability)
-                } else {
-                    None
-                },
+                observables: edge.observables,
+                weight: edge.weight,
+                error_probability: edge.error_probability,
             };
 
             if let (Some(&idx1), Some(&idx2)) = (node_map.get(&edge.node1), node_map.get(&node2)) {

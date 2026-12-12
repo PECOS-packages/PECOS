@@ -46,8 +46,8 @@ fn test_basic_petgraph_conversion() {
         .unwrap();
     let edge_weight = edge_01.weight();
     assert_eq!(edge_weight.observables, vec![0]);
-    // When error probability is provided, weight is calculated as -ln((1-p)/p)
-    let expected_weight = -((1.0 - 0.1) / 0.1_f64).ln();
+    // An explicit weight is preserved alongside its probability.
+    let expected_weight = 1.0;
     assert!((edge_weight.weight - expected_weight).abs() < 1e-10);
     assert_eq!(edge_weight.error_probability, Some(0.1));
 }

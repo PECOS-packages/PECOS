@@ -94,7 +94,14 @@ def test_renamed_methods_preserve_captured_results() -> None:
     pymatching = PyMatchingDecoder.from_dem(_ENCODING_DEM)
     pymatching_result = pymatching.decode_syndrome([1, 0])
     assert list(pymatching_result.observable_flips) == [False]
-    assert pymatching_result.weight == pytest.approx(4.394449154672439)
+    # #1628 corrects the previously doubled weight to one boundary edge's cost.
+    assert pymatching_result.weight == pytest.approx(math.log(9))
+    explicit = PyMatchingDecoder(2, num_observables=1)
+    explicit.add_boundary_edge(0, [], weight=math.log(9))
+    explicit.add_boundary_edge(1, [0], weight=math.log(9))
+    explicit_result = explicit.decode_syndrome([1, 0])
+    assert explicit_result.observable_flips == pymatching_result.observable_flips
+    assert explicit_result.weight == pytest.approx(pymatching_result.weight)
 
     fusion_blossom = FusionBlossomDecoder.from_dem(_ENCODING_DEM)
     fusion_blossom_result = fusion_blossom.decode_syndrome([1, 0])

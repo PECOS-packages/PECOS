@@ -466,24 +466,55 @@ impl fmt::Display for PyMatchingDecoder {
 impl PyMatchingDecoder {
     fn validate_error_probability(error_probability: f64) -> Result<()> {
         if !(0.0..1.0).contains(&error_probability) || error_probability == 0.0 {
-            return Err(PyMatchingError::Configuration(
-                "error_probability must be finite and strictly between 0 and 1".to_string(),
-            ));
+            return Err(PyMatchingError::Configuration(format!(
+                "error_probability {error_probability} must be finite and strictly between 0 and 1; pass a probability in (0, 1)"
+            )));
         }
         Ok(())
     }
 
-    /// Normalize edge parameters to their default values
+    /// Validate supplied values even when a check-matrix column creates no edge.
+    fn validate_edge_params(weight: Option<f64>, error_probability: Option<f64>) -> Result<()> {
+        if let Some(weight) = weight
+            && !weight.is_finite()
+        {
+            return Err(PyMatchingError::Configuration(format!(
+                "weight {weight} is not finite; pass a finite weight"
+            )));
+        }
+        if let Some(p) = error_probability
+            && !(0.0..=1.0).contains(&p)
+        {
+            return Err(PyMatchingError::Configuration(format!(
+                "error_probability {p} is invalid; pass a probability in [0, 1] or omit it"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Derive exactly the same log likelihood as upstream and the bridge setter.
+    fn derived_weight(p: f64) -> Result<f64> {
+        let weight = ((1.0 - p) / p).ln();
+        if !weight.is_finite() {
+            return Err(PyMatchingError::Configuration(format!(
+                "a weight cannot be derived from error_probability {p}; pass a finite weight explicitly"
+            )));
+        }
+        Ok(weight)
+    }
+
+    /// Resolve every edge's matching weight and sampling probability in Rust.
     fn normalize_edge_params(
         weight: Option<f64>,
         error_probability: Option<f64>,
-        merge_strategy: Option<MergeStrategy>,
-    ) -> (f64, f64, MergeStrategy) {
-        (
-            weight.unwrap_or(1.0),
-            error_probability.unwrap_or(f64::NAN),
-            merge_strategy.unwrap_or(MergeStrategy::SmallestWeight),
-        )
+    ) -> Result<(f64, f64)> {
+        Self::validate_edge_params(weight, error_probability)?;
+        let weight = match (weight, error_probability) {
+            (Some(weight), _) => weight,
+            (None, Some(p)) => Self::derived_weight(p)?,
+            (None, None) => 1.0,
+        };
+        Ok((weight, error_probability.unwrap_or(-1.0)))
     }
 
     /// Create a new builder for constructing a decoder
@@ -499,10 +530,12 @@ impl PyMatchingDecoder {
         error_probabilities: Option<&[f64]>,
         repetitions: usize,
         num_rows: usize,
+        boundary_node: Option<usize>,
     ) -> Result<()> {
         for (col_idx, rows) in col_entries.iter().enumerate() {
-            let weight = weights.map_or(1.0, |w| w[col_idx]);
+            let weight = weights.map(|w| w[col_idx]);
             let error_prob = error_probabilities.map(|p| p[col_idx]);
+            Self::validate_edge_params(weight, error_prob)?;
 
             match rows.len() {
                 0 => {
@@ -513,13 +546,24 @@ impl PyMatchingDecoder {
                     let node = rows[0];
                     for rep in 0..repetitions {
                         let actual_node = node + rep * num_rows;
-                        self.add_boundary_edge(
-                            actual_node,
-                            &[col_idx],
-                            Some(weight),
-                            error_prob,
-                            Some(MergeStrategy::SmallestWeight),
-                        )?;
+                        if let Some(boundary_node) = boundary_node {
+                            self.add_edge(
+                                actual_node,
+                                boundary_node,
+                                &[col_idx],
+                                weight,
+                                error_prob,
+                                Some(MergeStrategy::SmallestWeight),
+                            )?;
+                        } else {
+                            self.add_boundary_edge(
+                                actual_node,
+                                &[col_idx],
+                                weight,
+                                error_prob,
+                                Some(MergeStrategy::SmallestWeight),
+                            )?;
+                        }
                     }
                 }
                 2 => {
@@ -535,7 +579,7 @@ impl PyMatchingDecoder {
                             actual_node1,
                             actual_node2,
                             &[col_idx],
-                            Some(weight),
+                            weight,
                             error_prob,
                             Some(MergeStrategy::SmallestWeight),
                         )?;
@@ -598,14 +642,14 @@ impl PyMatchingDecoder {
                 let node1 = row + rep * num_rows;
                 let node2 = row + (rep + 1) * num_rows;
 
-                let weight = timelike_weights.map_or(1.0, |w| w[row]);
+                let weight = timelike_weights.map(|w| w[row]);
                 let error_prob = measurement_error_probabilities.map(|p| p[row]);
 
                 self.add_edge(
                     node1,
                     node2,
                     &[], // No observables for timelike edges
-                    Some(weight),
+                    weight,
                     error_prob,
                     Some(MergeStrategy::SmallestWeight),
                 )?;
@@ -674,7 +718,7 @@ impl PyMatchingDecoder {
     /// Create a decoder from a DEM and override every graph edge's error probability.
     ///
     /// The graph structure is preserved. Each matching weight is recomputed
-    /// from the supplied probability, matching the builder's probability semantics.
+    /// as `ln((1-p)/p)`, as for builder edges with no explicit weight.
     ///
     /// # Errors
     ///
@@ -693,10 +737,12 @@ impl PyMatchingDecoder {
     ///
     /// # Errors
     ///
-    /// Returns an error if `error_probability` is outside `(0, 1)` or an edge
-    /// cannot be updated.
+    /// Returns [`PyMatchingError::Configuration`] if `error_probability` is outside
+    /// `(0, 1)` or its derived weight is non-finite; pass an explicit finite edge
+    /// weight when a probability is too small to derive one.
     pub fn set_all_error_probabilities(&mut self, error_probability: f64) -> Result<()> {
         Self::validate_error_probability(error_probability)?;
+        Self::derived_weight(error_probability)?;
         ffi::pymatching_set_all_error_probabilities(self.graph.pin_mut(), error_probability);
         Ok(())
     }
@@ -766,14 +812,15 @@ impl PyMatchingDecoder {
     /// * `repetitions` - Number of syndrome extraction rounds (for timelike edges)
     /// * `timelike_weights` - Optional weights for timelike edges (between rounds)
     /// * `measurement_error_probabilities` - Optional error probabilities for timelike edges
-    /// * `use_virtual_boundary` - If true, use virtual boundary node for single-detector errors
+    /// * `use_virtual_boundary` - If false, single-detector errors connect to one shared
+    ///   extra boundary node; otherwise they use virtual boundary edges.
     ///
     /// Internal method for creating decoder from check matrix with configuration struct
     ///
     /// This works directly with `CheckMatrix` data without conversion to triplets.
     fn from_check_matrix_with_config_internal(
         matrix: &CheckMatrix,
-        config: &CheckMatrixConfig,
+        config: CheckMatrixConfig,
     ) -> Result<Self> {
         if config.repetitions == 0 {
             return Err(PyMatchingError::Configuration(
@@ -789,8 +836,22 @@ impl PyMatchingDecoder {
                 matrix.rows, config.repetitions
             ))
         })?;
+        let boundary_node = if config.use_virtual_boundary {
+            None
+        } else {
+            total_nodes.checked_add(1).ok_or_else(|| {
+                PyMatchingError::Configuration(format!(
+                    "{} rows times {} repetitions plus one boundary node overflows usize; pass fewer repetitions",
+                    matrix.rows, config.repetitions
+                ))
+            })?;
+            Some(total_nodes)
+        };
+        // Size arithmetic precedes even the matrix validation's column allocation.
+        matrix.validate()?;
+        let weights = config.weights.or_else(|| matrix.weights.clone());
         for (name, values) in [
-            ("weights", &config.weights),
+            ("weights", &weights),
             ("error_probabilities", &config.error_probabilities),
         ] {
             if let Some(values) = values
@@ -813,13 +874,6 @@ impl PyMatchingDecoder {
 
         let mut decoder = Self::new(decoder_config)?;
 
-        // Set boundary if not using virtual boundary
-        if !config.use_virtual_boundary {
-            let boundary_nodes: Vec<usize> =
-                (matrix.rows * (config.repetitions - 1)..total_nodes).collect();
-            decoder.set_boundary(&boundary_nodes)?;
-        }
-
         // Group matrix entries by column
         let mut col_entries: Vec<Vec<usize>> = Vec::new();
         col_entries
@@ -833,11 +887,18 @@ impl PyMatchingDecoder {
         // Add spacelike edges
         decoder.add_spacelike_edges_from_check_matrix(
             &col_entries,
-            config.weights.as_deref(),
+            weights.as_deref(),
             config.error_probabilities.as_deref(),
             config.repetitions,
             matrix.rows,
+            boundary_node,
         )?;
+
+        if let Some(boundary_node) = boundary_node
+            && decoder.num_nodes() > total_nodes
+        {
+            decoder.set_boundary(&[boundary_node])?;
+        }
 
         // Add timelike edges
         decoder.add_timelike_edges(
@@ -858,7 +919,10 @@ impl PyMatchingDecoder {
     /// - `matrix`: `CheckMatrix` containing the matrix structure and optional weights
     ///
     /// # Errors
-    /// Returns an error if the matrix validation fails or decoder creation fails.
+    /// Returns an error if the matrix validation or decoder creation fails.
+    /// Returns [`PyMatchingError::Configuration`] for non-finite weights. Configured
+    /// construction also rejects invalid probabilities, non-finite derived weights,
+    /// and shared-boundary count overflow; see [`Self::from_check_matrix_with_config`].
     ///
     /// # Example
     /// ```rust
@@ -871,14 +935,7 @@ impl PyMatchingDecoder {
     /// assert!(decoder.num_nodes() >= 2);
     /// ```
     pub fn from_check_matrix(matrix: &CheckMatrix) -> Result<Self> {
-        matrix.validate()?;
-
-        let config = CheckMatrixConfig {
-            weights: matrix.weights.clone(),
-            ..Default::default()
-        };
-
-        Self::from_check_matrix_with_config_internal(matrix, &config)
+        Self::from_check_matrix_with_config_internal(matrix, CheckMatrixConfig::default())
     }
 
     /// Create decoder from a `CheckMatrix` with additional configuration
@@ -893,7 +950,11 @@ impl PyMatchingDecoder {
     /// Returns an error if matrix validation fails, configuration is invalid, or decoder creation fails.
     /// Returns [`PyMatchingError::Configuration`] if `repetitions` is 0, if rows
     /// times `repetitions` overflows `usize`, or if `weights` or
-    /// `error_probabilities` does not have one entry per column.
+    /// `error_probabilities` does not have one entry per column, or the shared
+    /// boundary's additional node count overflows. Also rejects non-finite weights,
+    /// probabilities outside `[0, 1]`, and probabilities whose weight cannot be
+    /// derived on used columns without explicit weights. Timelike inputs follow
+    /// the same rules when repetitions exceed one.
     ///
     /// # Example
     /// ```rust
@@ -911,16 +972,9 @@ impl PyMatchingDecoder {
     /// ```
     pub fn from_check_matrix_with_config(
         matrix: &CheckMatrix,
-        mut config: CheckMatrixConfig,
+        config: CheckMatrixConfig,
     ) -> Result<Self> {
-        matrix.validate()?;
-
-        // Use weights from matrix if not provided in config
-        if config.weights.is_none() && matrix.weights.is_some() {
-            config.weights.clone_from(&matrix.weights);
-        }
-
-        Self::from_check_matrix_with_config_internal(matrix, &config)
+        Self::from_check_matrix_with_config_internal(matrix, config)
     }
 
     /// Reject `usize::MAX` as an edge's node.
@@ -977,6 +1031,11 @@ impl PyMatchingDecoder {
     /// Add an edge between two nodes with configuration
     ///
     /// `PyMatching` grows the graph to hold both nodes and every observable.
+    /// An explicit finite weight is preserved. Otherwise the weight is
+    /// `ln((1-p)/p)` for a supplied probability in `(0, 1)`, or 1.0 without a
+    /// probability. A probability too small to derive a finite weight needs an
+    /// explicit weight. Probabilities must be in `[0, 1]`; endpoints need a weight.
+    /// Invalid weights and probabilities return [`PyMatchingError::Configuration`].
     ///
     /// # Errors
     /// Returns [`PyMatchingError::InvalidGraph`], before the edge is added, if a
@@ -995,14 +1054,15 @@ impl PyMatchingDecoder {
         Self::check_edge_node(node1)?;
         Self::check_edge_node(node2)?;
         let observable_count = Self::observable_count_for(observables)?;
-        let error_prob = config.error_probability.unwrap_or(f64::NAN);
+        let (weight, error_prob) =
+            Self::normalize_edge_params(config.weight, config.error_probability)?;
 
         let result = ffi::add_edge(
             self.graph.pin_mut(),
             node1,
             node2,
             observables,
-            config.weight,
+            weight,
             error_prob,
             config.merge_strategy.into(),
         );
@@ -1028,7 +1088,7 @@ impl PyMatchingDecoder {
         merge_strategy: Option<MergeStrategy>,
     ) -> Result<()> {
         let config = EdgeConfig {
-            weight: weight.unwrap_or(1.0),
+            weight,
             error_probability,
             merge_strategy: merge_strategy.unwrap_or(MergeStrategy::SmallestWeight),
         };
@@ -1039,6 +1099,7 @@ impl PyMatchingDecoder {
     /// Add a boundary edge from a node
     ///
     /// `PyMatching` grows the graph to hold the node and every observable.
+    /// Weight and probability rules are those of [`Self::add_edge_with_config`].
     ///
     /// # Errors
     /// Returns [`PyMatchingError::InvalidGraph`], before the edge is added, if
@@ -1057,8 +1118,8 @@ impl PyMatchingDecoder {
     ) -> Result<()> {
         Self::check_edge_node(node)?;
         let observable_count = Self::observable_count_for(observables)?;
-        let (weight, error_probability, merge_strategy) =
-            Self::normalize_edge_params(weight, error_probability, merge_strategy);
+        let (weight, error_probability) = Self::normalize_edge_params(weight, error_probability)?;
+        let merge_strategy = merge_strategy.unwrap_or(MergeStrategy::SmallestWeight);
 
         let result = ffi::add_boundary_edge(
             self.graph.pin_mut(),
@@ -1662,16 +1723,28 @@ impl PyMatchingDecoder {
     /// The syndrome has one entry per node, [`Self::num_nodes`] entries, as
     /// upstream `PyMatching`'s `add_noise` returns; a boundary node's entry is
     /// always 0. With no boundary that is [`Self::num_detectors`] entries.
-    /// [`Self::decode`] accepts a syndrome of that length. Unless every edge has
-    /// an error probability, every sample is all zeros.
+    /// [`Self::decode`] accepts a syndrome of that length. Every edge must have
+    /// a probability in `[0, 1]`, including edges touching boundary nodes.
     ///
     /// # Errors
     ///
     /// Returns [`PyMatchingError::InvalidGraph`] if one sample's output, sized by
-    /// the graph's observable or node count, cannot be allocated,
+    /// the graph's observable or node count, cannot be allocated, or an edge
+    /// lacks a probability (checked before allocating outputs),
     /// [`PyMatchingError::Configuration`] if only `num_samples` makes the output
     /// too large, or [`PyMatchingError::Ffi`] if sampling fails.
     pub fn add_noise(&self, num_samples: usize, rng_seed: u64) -> Result<NoiseResult> {
+        let missing = ffi::first_edge_without_error_probability(&self.graph);
+        if missing.found {
+            let edge = if missing.node2 == BOUNDARY_NODE_MARKER {
+                format!("boundary edge at node {}", missing.node1)
+            } else {
+                format!("edge ({}, {})", missing.node1, missing.node2)
+            };
+            return Err(PyMatchingError::InvalidGraph(format!(
+                "{edge} lacks an error probability in [0, 1]; give every edge a probability or call set_all_error_probabilities"
+            )));
+        }
         let num_observables = self.num_observables();
         let num_nodes = self.num_nodes();
         let mut errors = zeroed_rows(num_observables, num_samples, "observable", "num_samples")?;
@@ -1712,7 +1785,7 @@ impl PyMatchingDecoder {
     /// Check if all edges have error probabilities
     #[must_use]
     pub fn all_edges_have_error_probabilities(&self) -> bool {
-        ffi::all_edges_have_error_probabilities(&self.graph)
+        !ffi::first_edge_without_error_probability(&self.graph).found
     }
 
     /// Validate detector indices
@@ -1924,7 +1997,8 @@ impl From<MergeStrategy> for ffi::MergeStrategy {
 /// Configuration for adding an edge
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EdgeConfig {
-    pub weight: f64,
+    /// Finite matching weight; `None` derives it from the probability, or uses 1.0.
+    pub weight: Option<f64>,
     pub error_probability: Option<f64>,
     pub merge_strategy: MergeStrategy,
 }
@@ -1932,7 +2006,7 @@ pub struct EdgeConfig {
 impl Default for EdgeConfig {
     fn default() -> Self {
         Self {
-            weight: 1.0,
+            weight: None,
             error_probability: None,
             merge_strategy: MergeStrategy::SmallestWeight,
         }
@@ -1946,7 +2020,8 @@ pub struct EdgeData {
     pub node2: Option<usize>, // None for boundary edges
     pub observables: Vec<usize>,
     pub weight: f64,
-    pub error_probability: f64,
+    /// Stored probability in `[0, 1]`, or `None` when unavailable.
+    pub error_probability: Option<f64>,
 }
 
 impl fmt::Display for EdgeData {
@@ -1954,12 +2029,12 @@ impl fmt::Display for EdgeData {
         match self.node2 {
             Some(n2) => write!(
                 f,
-                "Edge({} <-> {}, w={:.3}, p={:.3}, obs={:?})",
+                "Edge({} <-> {}, w={:.3}, p={:?}, obs={:?})",
                 self.node1, n2, self.weight, self.error_probability, self.observables
             ),
             None => write!(
                 f,
-                "BoundaryEdge({} <-> boundary, w={:.3}, p={:.3}, obs={:?})",
+                "BoundaryEdge({} <-> boundary, w={:.3}, p={:?}, obs={:?})",
                 self.node1, self.weight, self.error_probability, self.observables
             ),
         }
@@ -1977,7 +2052,9 @@ impl From<ffi::EdgeData> for EdgeData {
             },
             observables: data.observables.into_iter().collect(),
             weight: data.weight,
-            error_probability: data.error_probability,
+            error_probability: (0.0..=1.0)
+                .contains(&data.error_probability)
+                .then_some(data.error_probability),
         }
     }
 }
@@ -2018,13 +2095,17 @@ pub struct BatchConfig {
 pub struct CheckMatrixConfig {
     /// Number of repetitions (for temporal codes)
     pub repetitions: usize,
-    /// Error probabilities for each column
+    /// Probabilities in `[0, 1]` for each column; without weights derive `ln((1-p)/p)`
     pub error_probabilities: Option<Vec<f64>>,
-    /// Timelike weights for repetition rounds
+    /// Timelike weights for repetition rounds. Unread when `repetitions == 1`.
     pub timelike_weights: Option<Vec<f64>>,
-    /// Measurement error probabilities for each detector
+    /// Measurement probabilities for each detector; derive absent timelike weights.
+    /// Ignored when `repetitions == 1`.
     pub measurement_error_probabilities: Option<Vec<f64>>,
-    /// Whether to use virtual boundary nodes
+    /// Use virtual boundary edges for single-detector columns. If false, connect
+    /// them to one shared extra node at `rows * repetitions`, marked as boundary
+    /// only when such an edge exists. All original nodes remain detectors;
+    /// `has_boundary_edge` is false for these ordinary edges.
     pub use_virtual_boundary: bool,
     /// Internal field for weights (used by legacy APIs)
     #[doc(hidden)]
@@ -2427,7 +2508,7 @@ mod config_tests {
         let expected_weight = ((1.0_f64 - 0.35) / 0.35).ln();
         for after in &overridden {
             assert!((after.weight - expected_weight).abs() < f64::EPSILON);
-            assert!((after.error_probability - 0.35).abs() < f64::EPSILON);
+            assert!((after.error_probability.unwrap() - 0.35).abs() < f64::EPSILON);
         }
 
         let error = PyMatchingDecoder::from_dem_with_error_probability(dem, f64::NAN)

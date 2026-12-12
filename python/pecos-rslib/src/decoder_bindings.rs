@@ -433,7 +433,9 @@ impl PyPyMatchingDecoder {
     /// * `check_matrix` - The parity check matrix
     /// * `repetitions` - Number of syndrome measurement rounds (for 3D matching)
     /// * `timelike_weights` - Weights for timelike edges between rounds
-    /// * `use_virtual_boundary` - Whether to use virtual boundary nodes
+    /// * `use_virtual_boundary` - If false, single-detector columns connect to one
+    ///   shared extra boundary node. Every row in every round remains a detector;
+    ///   no extra node is created without a single-detector column.
     #[staticmethod]
     #[pyo3(signature = (check_matrix, repetitions=1, timelike_weights=None, use_virtual_boundary=true))]
     fn from_check_matrix_with_repetitions(
@@ -505,8 +507,9 @@ impl PyPyMatchingDecoder {
     /// * `node1` - First detector node index
     /// * `node2` - Second detector node index
     /// * `observables` - List of observable indices this edge affects when flipped
-    /// * `weight` - Edge weight (default: computed from `error_probability`)
-    /// * `error_probability` - Error probability for this edge
+    /// * `weight` - Finite matching weight; when omitted, derive `ln((1-p)/p)`
+    ///   from `error_probability`, or use 1.0 when both are omitted
+    /// * `error_probability` - Probability in [0, 1]; endpoints require an explicit weight
     #[pyo3(signature = (node1, node2, observables, weight=None, error_probability=None))]
     fn add_edge(
         &mut self,
@@ -530,8 +533,9 @@ impl PyPyMatchingDecoder {
     ///
     /// * `node` - Detector node index
     /// * `observables` - Observable indices affected by this edge
-    /// * `weight` - Edge weight
-    /// * `error_probability` - Error probability
+    /// * `weight` - Finite matching weight; when omitted, derive `ln((1-p)/p)`
+    ///   from `error_probability`, or use 1.0 when both are omitted
+    /// * `error_probability` - Probability in [0, 1]; endpoints require an explicit weight
     #[pyo3(signature = (node, observables, weight=None, error_probability=None))]
     fn add_boundary_edge(
         &mut self,
@@ -837,21 +841,6 @@ impl PyFusionBlossomDecoder {
             .map_err(decoder_runtime_error_to_py)
     }
 
-    /// Create decoder from a check matrix.
-    ///
-    /// # Arguments
-    ///
-    /// * `check_matrix` - Dense 2D matrix (list of lists) or `CheckMatrix`
-    /// * `weights` - Optional weights for each column
-    /// * `num_observables` - Number of observables (default: num columns)
-    /// * `max_tree_size` - Maximum alternating-tree size before collapse (default: unlimited)
-    ///
-    /// # Example
-    ///
-    /// ```python
-    /// H = [[1, 1, 0], [0, 1, 1]]
-    /// decoder = FusionBlossomDecoder.from_check_matrix(H)
-    /// ```
     /// Create a decoder from a Detector Error Model.
     ///
     /// # Arguments
@@ -881,6 +870,21 @@ impl PyFusionBlossomDecoder {
             .map_err(decoder_runtime_error_to_py)
     }
 
+    /// Create decoder from a check matrix.
+    ///
+    /// # Arguments
+    ///
+    /// * `check_matrix` - Dense 2D matrix (list of lists)
+    /// * `weights` - Optional weights for each column
+    /// * `num_observables` - Number of observables (default: num columns)
+    /// * `max_tree_size` - Maximum alternating-tree size before collapse (default: unlimited)
+    ///
+    /// # Example
+    ///
+    /// ```python
+    /// H = [[1, 1, 0], [0, 1, 1]]
+    /// decoder = FusionBlossomDecoder.from_check_matrix(H)
+    /// ```
     #[staticmethod]
     #[pyo3(signature = (check_matrix, weights=None, num_observables=None, *, max_tree_size=None))]
     fn from_check_matrix(
@@ -891,6 +895,15 @@ impl PyFusionBlossomDecoder {
     ) -> PyResult<Self> {
         let rows = check_matrix.len();
         let cols = if rows > 0 { check_matrix[0].len() } else { 0 };
+
+        for (index, row) in check_matrix.iter().enumerate() {
+            if row.len() != cols {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "row {index} has {} columns, expected {cols}; pass a rectangular check matrix",
+                    row.len()
+                )));
+            }
+        }
 
         let mut arr = Array2::<u8>::zeros((rows, cols));
         for (i, row) in check_matrix.iter().enumerate() {

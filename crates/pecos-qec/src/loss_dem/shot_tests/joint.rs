@@ -1,4 +1,5 @@
 mod coupling;
+mod diagnostics;
 mod merging;
 mod range;
 mod refinement;

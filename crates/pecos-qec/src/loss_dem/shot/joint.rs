@@ -80,7 +80,44 @@ impl Dynamics {
 struct Pass {
     selected: Selection,
     dynamics: Vec<Dynamics>,
-    empty_error: Option<AssignmentError>,
+    empty_probes: Option<BTreeSet<ProbeId>>,
+    walks: Vec<Arc<CachedWalk>>,
+}
+
+impl Pass {
+    fn finish(
+        self,
+        builder: &ShotDemBuilder<'_>,
+        flags: &BTreeSet<ProbeId>,
+    ) -> Result<Selection, AssignmentError> {
+        let Some(probes) = self.empty_probes else {
+            return Ok(self.selected);
+        };
+        // Only a stable pass reports the error, after every group's walks have
+        // contributed their shot-compatible pruning and underflow evidence.
+        let joint_pruned = self.selected.pruning_possible;
+        if self
+            .walks
+            .iter()
+            .flat_map(|walk| &walk.underflows)
+            .any(|loss| loss.can_explain(&builder.catalog.replay.program, flags, flags))
+        {
+            let pruning = pruning_hint(joint_pruned || builder.catalog_pruned(flags));
+            Err(underflow_error(
+                &probes,
+                &format!(
+                    "group {probes:?} has no positive alternatives in joint replay; \
+                     a shot-compatible joint path in this refinement pass underflowed{pruning}"
+                ),
+            ))
+        } else {
+            // Covers exist here. A vanished catalog connector can require a
+            // larger joint walk even without reaching this empty group's probes.
+            let outcome = "no positive joint path; no catalog explanation for the \
+                           missing joint alternatives";
+            Err(builder.no_catalog_assignment(&probes, flags, flags, outcome, joint_pruned))
+        }
+    }
 }
 
 fn replay_error(probes: &BTreeSet<ProbeId>, error: &LossDemError) -> AssignmentError {
@@ -94,7 +131,8 @@ pub(super) fn underflow_error(probes: &BTreeSet<ProbeId>, outcome: &str) -> Assi
     AssignmentError::Replay {
         probes: probes.clone(),
         message: format!(
-            "positive loss weight underflow in group {probes:?}: {outcome}; use a probability model with representable path weights or a wider-range weight representation"
+            "positive loss weight underflow: {outcome}; use a probability model with \
+             representable path weights or a wider-range weight representation"
         ),
     }
 }
@@ -209,13 +247,13 @@ impl ShotDemBuilder<'_> {
                 .collect::<Result<Vec<_>, _>>()?;
             let pass = self.select_groups(root_sets, flags, limits, &mut walked)?;
             if components.len() == 1 {
-                return pass.empty_error.map_or(Ok(pass.selected), Err);
+                return pass.finish(self, flags);
             }
             let mut joined = connected_components(&(0..components.len()).collect(), |a, b| {
                 pass.dynamics[a].coupled(&pass.dynamics[b])
             });
             if joined.len() == components.len() {
-                return pass.empty_error.map_or(Ok(pass.selected), Err);
+                return pass.finish(self, flags);
             }
             joined.sort_by_key(|members| members.first().copied());
             // Join each whole connected set, preserving ascending member order.
@@ -255,7 +293,8 @@ impl ShotDemBuilder<'_> {
             .flat_map(|group| &group.roots)
             .copied()
             .collect();
-        let mut empty_error = None;
+        let mut empty_probes = None;
+        let mut walks = Vec::new();
         let mut result = Selection {
             groups: Vec::new(),
             paths: Vec::new(),
@@ -269,7 +308,6 @@ impl ShotDemBuilder<'_> {
         for (group, (probes, covers)) in root_sets.into_iter().enumerate() {
             let mut group_dynamics = dynamics.get_mut(group);
             let mut alternatives = Vec::new();
-            let mut walks = Vec::new();
             let mut joint_pruned = false;
             let mut paths = Vec::new();
             let mut hidden_checked = BTreeSet::new();
@@ -343,7 +381,8 @@ impl ShotDemBuilder<'_> {
                         .iter()
                         .filter(|(key, _)| key.is_subset(flags))
                     {
-                        // Key presence remains evidence if its mass underflows.
+                        // Only later-prior multiplication can turn a recorded
+                        // positive pruned mass into zero; the key still counts.
                         joint_pruned = true;
                         pruned_mass += mass;
                     }
@@ -432,28 +471,10 @@ impl ShotDemBuilder<'_> {
             }
             result.pruning_possible |= joint_pruned;
             if alternatives.is_empty() {
-                let pruning = pruning_hint(joint_pruned || self.catalog_pruned(flags));
-                // Range loss can hide the same cross-group connections as
-                // pruning. Its flags may reach beyond this group's probes.
-                let error = if walks
-                    .iter()
-                    .flat_map(|walk| &walk.underflows)
-                    .any(|loss| loss.can_explain(&self.catalog.replay.program, flags, &probes))
-                {
-                    underflow_error(
-                        &probes,
-                        &format!("no positive alternatives in joint replay{pruning}"),
-                    )
-                } else {
-                    // A catalog tail may have joined this group to another.
-                    // Use the full-shot relevance check even at the joint site.
-                    let outcome = "no positive joint path; no catalog explanation for the \
-                                   missing joint alternatives";
-                    self.no_catalog_assignment(&probes, &probes, flags, outcome, joint_pruned)
-                };
                 // Cross-group flags can require a merge even with no exact
-                // local alternative. Report this only if refinement is stable.
-                empty_error.get_or_insert(error);
+                // local alternative. At the fixed point, all walks' evidence
+                // determines the error kind and hint, regardless of group order.
+                empty_probes.get_or_insert_with(|| probes.clone());
             } else {
                 let total = weight_total(&alternatives, &probes)?;
                 for alternative in &mut alternatives {
@@ -474,7 +495,8 @@ impl ShotDemBuilder<'_> {
         Ok(Pass {
             selected: result,
             dynamics,
-            empty_error,
+            empty_probes,
+            walks,
         })
     }
 

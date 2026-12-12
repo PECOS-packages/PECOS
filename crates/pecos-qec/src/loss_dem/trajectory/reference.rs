@@ -1,4 +1,4 @@
-// Original single-seed walk, retained as a bit-for-bit test oracle.
+// Single-seed oracle: original arithmetic, with positive-only pruning diagnostics.
 use super::*;
 
 impl Program {
@@ -150,11 +150,13 @@ impl Program {
                                     // Resume every outcome after this gate, using the same
                                     // absolute-weight cutoff and explored-path cap as spread/FN.
                                     for child in path.partner_pauli_reference(index, q, model) {
-                                        if child.weight < cutoff {
-                                            *dropped.entry(child.flags).or_default() +=
-                                                child.weight;
-                                        } else if child.weight > 0.0 {
-                                            pending.push((next, child));
+                                        if child.weight > 0.0 {
+                                            if child.weight < cutoff {
+                                                *dropped.entry(child.flags).or_default() +=
+                                                    child.weight;
+                                            } else {
+                                                pending.push((next, child));
+                                            }
                                         }
                                     }
                                     path.weight = 0.0;

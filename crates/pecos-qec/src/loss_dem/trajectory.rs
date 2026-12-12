@@ -25,14 +25,16 @@ pub(super) struct WalkResult {
     pub underflows: Vec<RangeLoss>,
 }
 
-// A vanished path's accumulated flags must fit the requested probes. With no
-// flags yet, at least one root has fired and must eventually own a flag in any
-// retained alternative. Its surviving loss must reach a requested probe through
-// the current lost set. A disjoint forward cone therefore rules it out even in
-// a joint walk; pending seeds cannot supply flag ownership to an earlier root.
-// This relies on shot::joint::select_groups rejecting preempted paths whose
-// selected roots do not each own a flag. Revisit this bound if those paths ever
-// become alternatives.
+// A vanished path can supply missing catalog coverage or hide a dynamics
+// connector. Its accumulated flags must fit the shot. Cover search requires
+// its cone to reach a missing probe; joint refinement only requires any shot
+// probe, because connectors are observed before the flag-ownership filter.
+// Joint cones omit pending seeds, so they need not contain all eventual flags.
+// A fired root with an empty cone cannot add subsequent shot flags. If still
+// lost, it can block a pending seed, which only removes flags. Evidence for each
+// pending seed is in its solo catalog walk, not a joint walk of the pending set.
+// Revisit this exclusion if an empty-cone root can add flags through dynamics
+// outside the indexed recovery/reload and pair actions.
 #[derive(Debug, Clone)]
 pub(super) struct RangeLoss {
     pub flags: BTreeSet<ProbeId>,
@@ -60,9 +62,11 @@ impl RangeLoss {
     // recovery/reload and allow every future noisy pair with positive spread,
     // even an own-event pair. This bounds all flags for a single-root catalog
     // walk. For joint walks it omits seeds that have not fired, so it need not
-    // contain every eventual flag. Only a nonempty intersection is necessary:
-    // a fired root must still own a flag; requiring the whole group here would
-    // incorrectly reject flags supplied by pending seeds.
+    // contain every eventual flag. A connector may touch any shot probe even
+    // if it is preempted or misses its original group's probes. Requiring the
+    // whole group would also reject flags supplied by pending seeds.
+    // An empty cone excludes a fired prefix that cannot add flags, not the
+    // pending seeds' solo catalog evidence; the revisit condition is above.
     pub fn possible_probes(&self, program: &Program) -> BTreeSet<ProbeId> {
         let mut probes = self.flags.clone();
         let mut lost = self.lost.clone();
@@ -876,11 +880,13 @@ impl Program {
                                     for child in
                                         path.partner_pauli(index, q, model, &mut underflows)
                                     {
-                                        if child.weight < cutoff {
-                                            *dropped.entry(child.flags).or_default() +=
-                                                child.weight;
-                                        } else if child.weight > 0.0 {
-                                            pending.push((next, fired, child));
+                                        if child.weight > 0.0 {
+                                            if child.weight < cutoff {
+                                                *dropped.entry(child.flags).or_default() +=
+                                                    child.weight;
+                                            } else {
+                                                pending.push((next, fired, child));
+                                            }
                                         }
                                     }
                                     path.weight = 0.0;

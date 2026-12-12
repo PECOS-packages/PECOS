@@ -595,7 +595,9 @@ fn jr_joint_recovered_underflow_has_empty_cone() {
         .unwrap();
     // At X0, recovery has weight 1e-308*2^-52, which rounds to zero.
     // No flag has fired, q0 recovered, and the q1 seed has not fired yet:
-    // the current cone is empty. Future q1 loss cannot give root 0 a flag.
+    // the current cone is empty. The pending q1 seed has its own solo catalog
+    // evidence. An empty-cone root that remained lost could block a pending
+    // seed, but that only removes flags; it cannot add a shot flag.
     // The FN path survives at about 1e-308. At CX12, its two q1 recovery
     // children weigh about 5e-309, both below cutoff. Solo roots survive at
     // about 1e-308 and .1*.5=.05; the noiseless CZ puts them in one group.

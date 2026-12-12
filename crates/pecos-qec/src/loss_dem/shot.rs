@@ -142,13 +142,21 @@ pub enum AssignmentError {
         /// Catalog's per-walk cap.
         max: usize,
     },
-    /// Symbolic replay or weight normalization failed. Underflow is reported
-    /// when a relevant catalog or joint path lost positive weight and its
-    /// group has no positive alternative. Nonfinite dynamics-group totals report overflow;
-    /// diagnostic mass is nonfatal.
+    /// Symbolic replay or weight normalization failed. Catalog underflow is
+    /// reported when coverage, a cover, or a joint alternative is missing and
+    /// relevant catalog range loss was recorded. At a stable refinement pass,
+    /// an empty group reports underflow if any joint walk in that pass lost a
+    /// shot-compatible path whose cone meets a shot probe, including walks of
+    /// non-empty groups. This is conservative: pruning may be the actual cause of
+    /// the empty group. Nonfinite dynamics-group totals report overflow; diagnostic
+    /// mass is nonfatal.
     #[error("joint replay for probes {probes:?}: {message}")]
     Replay {
-        /// Requested probes.
+        /// Full requested flags for missing catalog coverage; the affected group's
+        /// probes for cover, walk, or normalization errors; or the union of the
+        /// participating groups' probes for cross-group replay. For a deferred
+        /// empty-group error, these are the first empty group's probes, not
+        /// necessarily the probes of the walk that recorded underflow.
         probes: BTreeSet<ProbeId>,
         /// Underlying replay diagnostic.
         message: String,
@@ -176,9 +184,10 @@ pub enum AssignmentError {
     /// No positive-weight assignment explains this flag set.
     #[error("no assignment for probes {probes:?}{}", pruning_hint(*.pruning_possible))]
     NoAssignment {
-        /// Requested flags.
+        /// Full requested flags when catalog coverage is missing; otherwise
+        /// the probes of the group with no compatible cover or joint alternative.
         probes: BTreeSet<ProbeId>,
-        /// Recorded pruning has flags compatible with this request.
+        /// Recorded pruning has flags compatible with the full shot.
         pruning_possible: bool,
     },
     /// Root sets, joint paths, or effect-merged products exceed the group's
@@ -195,7 +204,7 @@ pub enum AssignmentError {
 }
 
 fn has_pruned_paths(dropped: &BTreeMap<BTreeSet<ProbeId>, f64>, flags: &BTreeSet<ProbeId>) -> bool {
-    // Presence matters even when diagnostic products rounded their mass to zero.
+    // Catalog pruning records positive mass; relevance depends only on the flag key.
     dropped.keys().any(|key| key.is_subset(flags))
 }
 
@@ -854,15 +863,17 @@ impl<'a> ShotDemBuilder<'a> {
     /// # Errors
     /// Invalid probes, no assignment, or exceeded search, assignment or walk caps;
     /// also retains symbolic replay failures and actionable loss-weight underflow
-    /// (no representable explanation for a group) as `AssignmentError::Replay`.
+    /// (no retained explanation for a group) as `AssignmentError::Replay`.
     /// Catalog relevance is conservative: accumulated flags must fit the shot,
     /// and a missing probe must already be flagged or reachable from the vanished
     /// path's lost qubits through future noisy pairs with positive spread. This
-    /// bound ignores recovery, reload, and own-event blocking. Joint range loss
-    /// must fit the full shot and its current loss cone must meet the group;
-    /// pending seeds need not lie in that cone. When a group has no positive
-    /// joint path, catalog relevance is also checked against the full shot:
-    /// a vanished catalog branch could have connected separate components.
+    /// bound ignores recovery, reload, and own-event blocking. Once covers exist,
+    /// joint and catalog range loss can hide connectors: their accumulated flags
+    /// must fit the shot and their cone need only meet any shot probe. Pending
+    /// seeds need not lie in that cone. At a refinement fixed point, any such
+    /// joint underflow in any walk of the pass makes an empty group's error
+    /// `Replay`, regardless of group order. Its pruning hint also uses every
+    /// group's compatible pruning evidence from that final pass.
     pub fn assignments(
         &self,
         flags: &BTreeSet<ProbeId>,
@@ -881,9 +892,9 @@ impl<'a> ShotDemBuilder<'a> {
     }
 
     // Catalog pruning/range loss can remove the candidates before grouping.
-    // A lost-to-range path is a conservative candidate for a missing probe iff
-    // its accumulated flags fit the requested shot and its forward loss cone
-    // reaches that probe. See RangeLoss::possible_probes for the overestimate.
+    // `missing` needs catalog coverage or a compatible cover; it is the full
+    // shot when a connector could rescue an empty joint group. See
+    // RangeLoss::possible_probes for the conservative forward-cone bound.
     fn no_catalog_assignment(
         &self,
         probes: &BTreeSet<ProbeId>,
@@ -900,7 +911,10 @@ impl<'a> ShotDemBuilder<'a> {
         }) {
             return joint::underflow_error(
                 probes,
-                &format!("{outcome}{}", pruning_hint(pruning_possible)),
+                &format!(
+                    "{outcome}; a relevant catalog path underflowed{}",
+                    pruning_hint(pruning_possible)
+                ),
             );
         }
         AssignmentError::NoAssignment {
@@ -931,6 +945,8 @@ impl<'a> ShotDemBuilder<'a> {
             .copied()
             .collect();
         if covered != *flags {
+            // Grouping has not run. A connector that never reaches an uncovered
+            // probe cannot supply the missing catalog coverage needed to start.
             return Err(self.no_catalog_assignment(
                 flags,
                 &flags.difference(&covered).copied().collect(),
@@ -974,9 +990,13 @@ impl<'a> ShotDemBuilder<'a> {
             &mut search,
         )?;
         if out.is_empty() {
-            // A vanished branch may have joined this component to another.
-            // Its accumulated flags must fit the full shot, as for pruned
-            // catalog mass, rather than only the surviving component.
+            // An outside-only branch cannot repair coverage or globally
+            // compatible representatives (enumerate enforces shared draws and
+            // seed blocking). A compatible cover always has an irredundant
+            // subcover with a private probe per member. Thus adding another
+            // component cannot repair any of these failures: restricting its
+            // cover back here would already give a valid subcover. A vanished
+            // branch must reach this component to replace one of its members.
             return Err(self.no_catalog_assignment(
                 &probes,
                 &probes,

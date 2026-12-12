@@ -46,10 +46,14 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   products; its diagnostics report the member sizes and their product.
   Loss-weight underflow retains representable catalog paths and is reported in
   `BranchReport::underflowed_roots`. At shot time it is actionable when a
-  relevant catalog or joint path underflowed and its group has no positive
-  alternative. Nonfinite dynamics-group totals report overflow; pruned-mass
-  diagnostics never fail construction. Effect-merged alternatives multiply their
-  members' posteriors, avoiding underflow or overflow of raw prior-odds products.
+  relevant catalog path underflowed and no explanation remains. Once covers
+  exist, an empty group reports joint underflow if any walk in the final
+  refinement pass recorded a vanished path whose accumulated flags fit the shot
+  and whose cone meets any shot probe, independently of group order. Catalog
+  connector relevance also includes probes outside the empty group. Nonfinite
+  dynamics-group totals report overflow; pruned-mass diagnostics never fail
+  construction. Effect-merged alternatives multiply their members' posteriors,
+  avoiding underflow or overflow of raw prior-odds products.
 - **Added:** `BranchReport::underflowed_roots` records positive loss weights
   lost to floating-point range, including vanished seeds. Loss DEM diagnostics
   `HiddenRoots`, `PreemptedLoss`, `CrossGroupEffects`, `LosslessBackground`,
@@ -58,6 +62,10 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   `JointWalkLimit` and `JointWalkBranchLimit` shot errors;
   and the required `ShotLimits::max_joint_walks` bound. `NoAssignment` carries
   `pruning_possible` for remedy text based on compatible recorded pruning.
+  Deferred empty-group errors use all groups' pruning from the final refinement
+  pass, including cross-group keys inside the shot flags. Zero-mass pruned keys
+  arise only when a positive pruned mass underflows on multiplication by later
+  seed priors; a path that vanishes before pruning is solely range loss.
   Shot assignments expose dynamics-group paths or effect-merged products. Combining identical affine
   alternatives remains internal to the mixer input.
 

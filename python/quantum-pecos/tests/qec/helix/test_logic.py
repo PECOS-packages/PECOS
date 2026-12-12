@@ -270,13 +270,12 @@ def test_logic_determinism_and_completeness(basis, tokens):
     # A miss makes a random parity look deterministic, allowing a false pass or false failure.
     num_shots = definitions["num_measurements"] + 65
     pecos_shots = [simulate_tick_circuit(circuit, seed)[0] for seed in range(17, 17 + num_shots)]
-    # PECOS replay is the oracle; the Stim export's samples must give the same parity space.
-    stim_shots = (
-        stim.Circuit(tick_circuit_to_stim(circuit)).compile_sampler(seed=17).sample(num_shots).astype(int).tolist()
-    )
-    emitted = [
-        sum(1 << r for r in entry["measurements"]) for entry in [*definitions["detectors"], *definitions["observables"]]
-    ]
+    # PECOS replay is the oracle; the Stim export must give the same records, parity space and values.
+    stim_circuit = stim.Circuit(tick_circuit_to_stim(circuit))
+    assert stim_circuit.num_measurements == definitions["num_measurements"]
+    stim_shots = stim_circuit.compile_sampler(seed=17).sample(num_shots).astype(int).tolist()
+    entries = [*definitions["detectors"], *definitions["observables"]]
+    emitted = [sum(1 << r for r in entry["measurements"]) for entry in entries]
     n = len(helix_result_refs(circuit))
 
     def pauli(mask):
@@ -285,6 +284,8 @@ def test_logic_determinism_and_completeness(basis, tokens):
     group = PauliStabilizerGroup([pauli(mask) for mask in emitted])
     for shots in (pecos_shots, stim_shots):
         space = deterministic_parity_basis(shots)
+        for entry in entries:
+            assert all(sum(shot[r] for r in entry["measurements"]) % 2 == entry.get("reference", 0) for shot in shots)
         assert group.rank() == len(emitted) == len(space)
         assert all(group.contains(pauli(mask)) for mask in space)
     for logical, (boundary, dense) in enumerate(logic_conjugates(basis, tokens)):

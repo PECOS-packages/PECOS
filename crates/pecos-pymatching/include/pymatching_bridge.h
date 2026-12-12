@@ -10,6 +10,7 @@
 // Forward declarations for Rust types
 enum class MergeStrategy : uint8_t;
 struct EdgeData;
+struct MissingProbabilityEdge;
 struct MatchedPair;
 struct ExtendedMatchingResult;
 
@@ -93,7 +94,7 @@ public:
 
     // Weight information
     double get_edge_weight_normalising_constant(size_t num_distinct_weights) const;
-    bool all_edges_have_error_probabilities() const;
+    MissingProbabilityEdge first_edge_without_error_probability() const;
 
     // Validation
     void validate_detector_indices(const rust::Slice<const uint8_t> detection_events) const;
@@ -190,7 +191,7 @@ double get_edge_weight_normalising_constant(
     const PyMatchingGraph& graph,
     size_t num_distinct_weights);
 
-bool all_edges_have_error_probabilities(const PyMatchingGraph& graph);
+MissingProbabilityEdge first_edge_without_error_probability(const PyMatchingGraph& graph);
 
 void validate_detector_indices(
     const PyMatchingGraph& graph,

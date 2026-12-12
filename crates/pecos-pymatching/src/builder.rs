@@ -3,7 +3,7 @@
 use super::decoder::{
     CheckMatrix, CheckMatrixConfig, DEFAULT_OBSERVABLES, PyMatchingConfig, PyMatchingDecoder,
 };
-use super::errors::Result;
+use super::errors::{PyMatchingError, Result};
 use std::collections::HashSet;
 
 /// Builder for constructing `PyMatching` decoders with a fluent API
@@ -15,20 +15,21 @@ pub struct PyMatchingBuilder {
     edges: Vec<EdgeSpec>,
     boundary_edges: Vec<BoundaryEdgeSpec>,
     boundary_nodes: HashSet<usize>,
+    configuration_error: Option<String>,
 }
 
 struct EdgeSpec {
     node1: usize,
     node2: usize,
     observables: Vec<usize>,
-    weight: f64,
+    weight: Option<f64>,
     error_probability: Option<f64>,
 }
 
 struct BoundaryEdgeSpec {
     node: usize,
     observables: Vec<usize>,
-    weight: f64,
+    weight: Option<f64>,
     error_probability: Option<f64>,
 }
 
@@ -41,6 +42,7 @@ impl Default for PyMatchingBuilder {
             edges: Vec::new(),
             boundary_edges: Vec::new(),
             boundary_nodes: HashSet::new(),
+            configuration_error: None,
         }
     }
 }
@@ -86,12 +88,14 @@ impl PyMatchingBuilder {
     }
 
     /// Add an edge to the graph
+    ///
+    /// Weight and probability follow [`PyMatchingDecoder::add_edge_with_config`].
     pub fn add_edge(
         mut self,
         node1: usize,
         node2: usize,
         observables: impl Into<Vec<usize>>,
-        weight: f64,
+        weight: Option<f64>,
         error_probability: Option<f64>,
     ) -> Self {
         self.edges.push(EdgeSpec {
@@ -105,10 +109,12 @@ impl PyMatchingBuilder {
     }
 
     /// Add a chain of edges connecting consecutive nodes
+    ///
+    /// Weight and probability follow [`PyMatchingDecoder::add_edge_with_config`].
     pub fn add_edge_chain(
         mut self,
         nodes: impl IntoIterator<Item = usize>,
-        weight: f64,
+        weight: Option<f64>,
         error_probability: Option<f64>,
     ) -> Self {
         let nodes: Vec<_> = nodes.into_iter().collect();
@@ -125,11 +131,13 @@ impl PyMatchingBuilder {
     }
 
     /// Add a boundary edge
+    ///
+    /// Weight and probability follow [`PyMatchingDecoder::add_edge_with_config`].
     pub fn add_boundary_edge(
         mut self,
         node: usize,
         observables: impl Into<Vec<usize>>,
-        weight: f64,
+        weight: Option<f64>,
         error_probability: Option<f64>,
     ) -> Self {
         self.boundary_edges.push(BoundaryEdgeSpec {
@@ -147,8 +155,16 @@ impl PyMatchingBuilder {
         self
     }
 
-    /// Create a repetition code with the specified size
+    /// Create a repetition code with the specified size and likelihood weights
+    /// derived from `error_probability`. Size 1 creates one node without edges
+    /// or decoded observables; size 0 is rejected by [`Self::build`].
     pub fn repetition_code(mut self, size: usize, error_probability: f64) -> Self {
+        if size == 0 {
+            self.configuration_error.get_or_insert_with(|| {
+                format!("repetition code size {size} is invalid; pass at least 1")
+            });
+            return self;
+        }
         self.num_nodes = Some(size);
         self.num_observables = size - 1;
 
@@ -158,7 +174,7 @@ impl PyMatchingBuilder {
                 node1: i,
                 node2: i + 1,
                 observables: vec![i],
-                weight: 1.0,
+                weight: None,
                 error_probability: Some(error_probability),
             });
         }
@@ -166,9 +182,21 @@ impl PyMatchingBuilder {
         self
     }
 
-    /// Create a simple square lattice
+    /// Create a simple square lattice with likelihood weights derived from
+    /// `error_probability`.
     pub fn square_lattice(mut self, width: usize, height: usize, error_probability: f64) -> Self {
-        let num_nodes = width * height;
+        if width == 0 || height == 0 {
+            self.configuration_error.get_or_insert_with(|| format!(
+                "square lattice width {width} and height {height} are invalid; pass at least 1 for each dimension"
+            ));
+            return self;
+        }
+        let Some(num_nodes) = width.checked_mul(height) else {
+            self.configuration_error.get_or_insert_with(|| format!(
+                "square lattice width {width} times height {height} overflows; pass smaller dimensions"
+            ));
+            return self;
+        };
         self.num_nodes = Some(num_nodes);
 
         let mut obs_idx = 0;
@@ -182,7 +210,7 @@ impl PyMatchingBuilder {
                     node1,
                     node2,
                     observables: vec![obs_idx],
-                    weight: 1.0,
+                    weight: None,
                     error_probability: Some(error_probability),
                 });
                 obs_idx += 1;
@@ -198,7 +226,7 @@ impl PyMatchingBuilder {
                     node1,
                     node2,
                     observables: vec![obs_idx],
-                    weight: 1.0,
+                    weight: None,
                     error_probability: Some(error_probability),
                 });
                 obs_idx += 1;
@@ -249,11 +277,16 @@ impl PyMatchingBuilder {
     /// # Errors
     ///
     /// Returns a [`PyMatchingError`](crate::PyMatchingError) if:
+    /// - A preset size is invalid (repetition size 0, zero lattice dimension,
+    ///   or overflowing lattice node count): [`PyMatchingError::Configuration`]
     /// - The decoder creation fails
     /// - Adding an edge fails (e.g., invalid node indices)
     /// - Adding a boundary edge fails
     /// - Setting the boundary nodes fails
     pub fn build(self) -> Result<PyMatchingDecoder> {
+        if let Some(message) = self.configuration_error {
+            return Err(PyMatchingError::Configuration(message));
+        }
         let config = PyMatchingConfig {
             num_nodes: self.num_nodes,
             num_observables: self.num_observables,
@@ -268,7 +301,7 @@ impl PyMatchingBuilder {
                 edge.node1,
                 edge.node2,
                 &edge.observables,
-                Some(edge.weight),
+                edge.weight,
                 edge.error_probability,
                 None,
             )?;
@@ -279,7 +312,7 @@ impl PyMatchingBuilder {
             decoder.add_boundary_edge(
                 edge.node,
                 &edge.observables,
-                Some(edge.weight),
+                edge.weight,
                 edge.error_probability,
                 None,
             )?;
@@ -317,7 +350,7 @@ mod tests {
         let decoder = PyMatchingDecoder::builder()
             .nodes(6)
             .observables(5)
-            .add_edge_chain(0..6, 1.0, Some(0.1))
+            .add_edge_chain(0..6, Some(1.0), Some(0.1))
             .add_boundary_nodes([0, 5])
             .build()
             .unwrap();
@@ -350,9 +383,9 @@ mod tests {
         let decoder = PyMatchingDecoder::builder()
             .nodes(4)
             .observables(10)
-            .add_edge(0, 1, vec![0, 1], 1.0, Some(0.1))
-            .add_edge(1, 2, vec![2], 2.0, Some(0.2))
-            .add_boundary_edge(3, vec![3], 1.5, Some(0.15))
+            .add_edge(0, 1, vec![0, 1], Some(1.0), Some(0.1))
+            .add_edge(1, 2, vec![2], Some(2.0), Some(0.2))
+            .add_boundary_edge(3, vec![3], Some(1.5), Some(0.15))
             .add_boundary_nodes([0, 3])
             .build()
             .unwrap();

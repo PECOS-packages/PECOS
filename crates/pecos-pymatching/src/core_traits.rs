@@ -528,14 +528,14 @@ mod tests {
         assert_invalid_graph(
             &crate::PyMatchingDecoder::builder()
                 .nodes(4)
-                .add_edge(0, BOUNDARY_NODE_MARKER, vec![0], 1.0, None)
+                .add_edge(0, BOUNDARY_NODE_MARKER, vec![0], Some(1.0), None)
                 .build(),
             marker,
         );
         assert_invalid_graph(
             &crate::PyMatchingDecoder::builder()
                 .nodes(4)
-                .add_boundary_edge(BOUNDARY_NODE_MARKER, vec![0], 1.0, None)
+                .add_boundary_edge(BOUNDARY_NODE_MARKER, vec![0], Some(1.0), None)
                 .build(),
             marker,
         );
@@ -584,7 +584,7 @@ mod tests {
     fn unallocatable_observables_graph() -> crate::PyMatchingDecoder {
         let mut decoder = decoder_with_nodes(2);
         decoder
-            .add_edge(0, 1, &[1 << 63], Some(1.0), None, None)
+            .add_edge(0, 1, &[1 << 63], Some(1.0), Some(0.1), None)
             .expect("upstream accepts a large observable index");
         decoder
     }

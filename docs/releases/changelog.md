@@ -6,6 +6,41 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- **Breaking:** PyMatching now derives absent matching weights as `ln((1-p)/p)`
+  when a probability is supplied (unlike upstream's default 1.0), preserves explicit
+  weights, and halves reported decode `weight` to its true value (#1628).
+  Explicit probabilities outside [0, 1] and non-finite weights are rejected;
+  probabilities 0 and 1 require an explicit weight and are stored and sampled.
+  Rust `EdgeConfig.weight` and builder edge-weight arguments are now `Option<f64>`;
+  `EdgeData.error_probability`, returned by Rust-only `get_edge_data` and related
+  accessors, is also `Option<f64>`. Rust-only `add_noise` rejects graphs missing
+  any edge probability instead of returning silent zero samples (#1777).
+  Petgraph exports stored matching weights without reconstruction; probabilities
+  0 and 1 round-trip as `Some`. Derived weights use upstream's exact formula;
+  probabilities too small to derive a finite weight require an explicit weight.
+  `use_virtual_boundary=false` adds one shared boundary node only when needed,
+  keeping every row in every round as a detector; node counts change, and the
+  Rust-only boundary accessors report the new boundary set and return false
+  from `has_boundary_edge` for ordinary edges to that node (#1775).
+
+- **Fixed:** PyMatching no longer decodes with NaN weights or drops detectors
+  with `use_virtual_boundary=false` (#1628, #1775), and noise sampling recovers
+  after replacing missing probabilities (#1777). Fusion Blossom rejects
+  overflowing node counts, unallocatable observable outputs, invalid standard-code
+  parameters, generated observable indices above 63, invalid defect/edge indices,
+  simultaneous erasures and dynamic weights, negative/odd integer dynamic weights,
+  non-finite edge weights, self-loops, and Parallel solving without a partition
+  config as errors instead of panicking or aborting (#1776). Floating dynamic
+  weights on the advanced and update paths must be finite and non-negative,
+  round down to even integer milliunits, and fit i32; static and raw dynamic
+  weights must stay within the library's vertex-dependent overflow bound. Edges
+  added after a decode are now used by later decodes instead of being ignored,
+  and out-of-shape sparse matrix indices are errors instead of panics (#1776).
+  PyMatching builder presets return `Configuration` errors for repetition size
+  0, zero lattice dimensions and overflowing lattice node counts instead of
+  panicking (#1776).
+  Huge standard-code and solve-time library allocations remain outside this fix.
+
 - Per-gate boolean `noiseless` attributes now suppress owned noise sources in
   DEMs, samplers, MEMs, lookup decoders, fault catalogs, CSR export and Stim
   export. Ideal gates, record offsets and configuration validation are unchanged.

@@ -24,15 +24,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     // Add edges to create a simple matching graph
-    decoder.add_edge(0, 1, &[0], Some(1.0), None, None)?;
-    decoder.add_edge(1, 2, &[1], Some(1.0), None, None)?;
-    decoder.add_edge(2, 3, &[0], Some(1.0), None, None)?;
-    decoder.add_edge(3, 4, &[1], Some(1.0), None, None)?;
-    decoder.add_edge(4, 5, &[0], Some(1.0), None, None)?;
+    decoder.add_edge(0, 1, &[0], Some(1.0), Some(0.1), None)?;
+    decoder.add_edge(1, 2, &[1], Some(1.0), Some(0.1), None)?;
+    decoder.add_edge(2, 3, &[0], Some(1.0), Some(0.1), None)?;
+    decoder.add_edge(3, 4, &[1], Some(1.0), Some(0.1), None)?;
+    decoder.add_edge(4, 5, &[0], Some(1.0), Some(0.1), None)?;
 
     // Add boundary edges
-    decoder.add_boundary_edge(0, &[], Some(1.0), None, None)?;
-    decoder.add_boundary_edge(5, &[], Some(1.0), None, None)?;
+    decoder.add_boundary_edge(0, &[], Some(1.0), Some(0.1), None)?;
+    decoder.add_boundary_edge(5, &[], Some(1.0), Some(0.1), None)?;
 
     println!("Added {} edges", decoder.num_edges());
 

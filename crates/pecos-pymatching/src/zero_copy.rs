@@ -156,7 +156,7 @@ mod tests {
             ..Default::default()
         };
 
-        let mut decoder = PyMatchingDecoder::new(config).unwrap();
+        let mut decoder = PyMatchingDecoder::new(config.clone()).unwrap();
         decoder
             .add_edge(0, 1, &[0], Some(1.0), Some(0.1), None)
             .unwrap();
@@ -179,8 +179,21 @@ mod tests {
             .unwrap();
         assert!(weight >= 0.0);
 
-        // Check that buffer was modified
-        assert!(observable_buffer[0] != 0 || weight == 0.0);
+        // The unit-weight boundary edge carries no observables.
+        assert!((weight - 1.0).abs() < 1e-10);
+        assert_eq!(observable_buffer, vec![0; decoder.num_observables()]);
+        let mut explicit = PyMatchingDecoder::new(config).unwrap();
+        for i in 0..3 {
+            explicit
+                .add_edge(i, i + 1, &[i], Some(1.0), None, None)
+                .unwrap();
+        }
+        explicit
+            .add_boundary_edge(0, &[], Some(1.0), None, None)
+            .unwrap();
+        let reference = explicit.decode(&syndrome).unwrap();
+        assert_eq!(reference.observable, observable_buffer[..3]);
+        assert!((reference.weight - weight).abs() < 1e-10);
     }
 
     #[test]

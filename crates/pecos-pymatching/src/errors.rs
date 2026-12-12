@@ -31,9 +31,11 @@ pub enum PyMatchingError {
     /// the graph: parsing or building from DEM text (including its edge weights),
     /// creating a graph, adding edges, setting the boundary, or building the
     /// matcher. Any C++ exception there counts, including `std::bad_alloc` and
-    /// `std::length_error`, since the graph's size comes from caller values. A
-    /// decode-phase failure, such as an odd-parity syndrome with no perfect
-    /// matching, stays [`PyMatchingError::Ffi`]. Holds the upstream text.
+    /// `std::length_error`, since the graph's size comes from caller values.
+    /// `add_noise` also reports an edge without a noise probability here, before
+    /// allocating its outputs. A decode-phase failure, such as an odd-parity
+    /// syndrome with no perfect matching, stays [`PyMatchingError::Ffi`]. Holds
+    /// the error text.
     #[error("{0}")]
     InvalidGraph(String),
 

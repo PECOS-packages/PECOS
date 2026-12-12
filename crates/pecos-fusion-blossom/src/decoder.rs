@@ -72,7 +72,9 @@ pub struct SyndromeData {
     pub defects: Vec<usize>,
     /// Erasure edges (known errors)
     pub erasures: Option<Vec<usize>>,
-    /// Dynamic weight adjustments: (`edge_index`, `new_weight`)
+    /// Dynamic weight adjustments: (`edge_index`, `new_weight`).
+    /// Library weights must be non-negative, even and at most
+    /// `Weight::MAX / (num_nodes + 1)`; do not combine with nonempty erasures.
     pub dynamic_weights: Option<Vec<(usize, i32)>>,
 }
 
@@ -225,13 +227,152 @@ pub struct FusionBlossomDecoder {
     initializer: Option<SolverInitializer>,
     /// Partition config for parallel solver (None for serial)
     partition_config: Option<PartitionConfig>,
-    /// Reusable buffer for padded syndrome (avoids per-shot allocation)
-    _syndrome_buf: Vec<u8>,
     /// Reusable buffer for defect vertices
     defect_buf: Vec<VertexIndex>,
 }
 
 impl FusionBlossomDecoder {
+    fn validate_num_nodes(num_nodes: usize) -> Result<()> {
+        num_nodes.checked_add(1).ok_or_else(|| {
+            FusionBlossomError::Configuration(format!(
+                "num_nodes {num_nodes} plus one boundary node overflows usize; pass fewer nodes"
+            ))
+        })?;
+        Ok(())
+    }
+
+    fn observable_output(&self) -> Result<Vec<u8>> {
+        let num_observables = self.config.num_observables;
+        let mut observable = Vec::new();
+        observable.try_reserve_exact(num_observables).map_err(|_| {
+            FusionBlossomError::Configuration(format!(
+                "cannot allocate num_observables {num_observables} output bytes; pass fewer observables"
+            ))
+        })?;
+        observable.resize(num_observables, 0);
+        Ok(observable)
+    }
+
+    pub(crate) fn validate_syndrome_length(&self, length: usize) -> Result<()> {
+        if length != self.num_nodes {
+            return Err(FusionBlossomError::InvalidDimensions {
+                expected: self.num_nodes,
+                actual: length,
+            });
+        }
+        Ok(())
+    }
+
+    fn validate_syndrome_data(&mut self, data: &SyndromeData) -> Result<()> {
+        self.defect_buf.clear();
+        for &index in &data.defects {
+            if index >= self.num_nodes {
+                return Err(FusionBlossomError::InvalidSyndrome(format!(
+                    "defect index {index} is out of range for num_nodes {}; pass indices below num_nodes",
+                    self.num_nodes
+                )));
+            }
+            self.defect_buf.push(index as VertexIndex);
+        }
+        // Reuse the fast decode buffer; sorting in place needs no allocation.
+        self.defect_buf.sort_unstable();
+        if let Some([index, _]) = self.defect_buf.windows(2).find(|pair| pair[0] == pair[1]) {
+            return Err(FusionBlossomError::InvalidSyndrome(format!(
+                "duplicate defect index {} for num_nodes {}; pass each defect once",
+                index, self.num_nodes
+            )));
+        }
+        if data
+            .erasures
+            .as_ref()
+            .is_some_and(|edges| !edges.is_empty())
+            && data
+                .dynamic_weights
+                .as_ref()
+                .is_some_and(|weights| !weights.is_empty())
+        {
+            return Err(FusionBlossomError::InvalidSyndrome(
+                "erasures and dynamic_weights cannot both be nonempty; pass one of them"
+                    .to_string(),
+            ));
+        }
+        let bound = self.max_safe_weight();
+        for &(index, weight) in data.dynamic_weights.iter().flatten() {
+            if weight < 0 || weight % 2 != 0 {
+                return Err(FusionBlossomError::InvalidSyndrome(format!(
+                    "dynamic weight {weight} at edge index {index} is invalid; weights must be even and non-negative"
+                )));
+            }
+            if weight as Weight > bound {
+                return Err(FusionBlossomError::InvalidSyndrome(format!(
+                    "dynamic weight {weight} at edge index {index} exceeds max safe weight {bound}; pass a smaller weight"
+                )));
+            }
+        }
+        for (kind, index) in data
+            .erasures
+            .iter()
+            .flatten()
+            .map(|&i| ("erasure", i))
+            .chain(
+                data.dynamic_weights
+                    .iter()
+                    .flatten()
+                    .map(|&(i, _)| ("dynamic weight", i)),
+            )
+        {
+            if index >= self.weighted_edges.len() {
+                return Err(FusionBlossomError::InvalidSyndrome(format!(
+                    "{kind} edge index {index} is out of range for num_edges {}; pass indices below num_edges",
+                    self.weighted_edges.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn max_safe_weight(&self) -> Weight {
+        // Constructors check num_nodes + 1. Reserve a boundary vertex even
+        // before one is added, so later boundary edges cannot invalidate weights.
+        Weight::try_from((Weight::MAX as usize) / (self.num_nodes + 1))
+            .expect("dividing Weight::MAX by a positive vertex count fits Weight")
+    }
+
+    /// Convert every floating edge weight into safe, even library milliunits.
+    fn checked_weight(&self, weight: f64, bound: Weight) -> std::result::Result<Weight, String> {
+        if !weight.is_finite() || weight < 0.0 {
+            return Err(format!(
+                "weight {weight} is invalid; pass a finite non-negative weight"
+            ));
+        }
+        let scaled = weight * 1000.0;
+        // The integer comparison also catches a bound rounded upward by its
+        // f64 conversion. u128 holds every non-negative library Weight exactly.
+        if scaled > bound as f64 || scaled as u128 > bound as u128 {
+            return Err(format!(
+                "weight {weight} scales to {scaled}, above max safe weight {bound} for {} vertices; pass a smaller weight",
+                self.num_nodes + 1
+            ));
+        }
+        Ok(((scaled as Weight) / 2) * 2)
+    }
+
+    fn static_weight(&self, weight: Option<f64>) -> Result<Weight> {
+        self.checked_weight(weight.unwrap_or(1.0), self.max_safe_weight())
+            .map_err(FusionBlossomError::InvalidGraph)
+    }
+
+    pub(crate) fn dynamic_weight(
+        &self,
+        weight: f64,
+        bound: Weight,
+    ) -> std::result::Result<i32, String> {
+        let converted = self.checked_weight(weight, bound)?;
+        i32::try_from(converted).map_err(|_| {
+            format!("dynamic weight {weight} scales to {converted}, above i32::MAX {}; pass a smaller weight", i32::MAX)
+        })
+    }
+
     /// Create a builder for configuring a new Fusion Blossom decoder
     ///
     /// This is the recommended way to construct a decoder:
@@ -257,11 +398,14 @@ impl FusionBlossomDecoder {
     ///
     /// # Errors
     ///
-    /// Returns [`FusionBlossomError::Configuration`] if `num_nodes` is not specified in the config.
+    /// Returns [`FusionBlossomError::Configuration`] if `num_nodes` is absent or
+    /// `num_nodes + 1` overflows.
     pub fn new(config: FusionBlossomConfig) -> Result<Self> {
         let num_nodes = config.num_nodes.ok_or_else(|| {
             FusionBlossomError::Configuration("num_nodes must be specified".to_string())
         })?;
+
+        Self::validate_num_nodes(num_nodes)?;
 
         Ok(Self {
             config,
@@ -274,7 +418,6 @@ impl FusionBlossomDecoder {
             virtual_vertices: Vec::new(),
             solver: None,
             initializer: None,
-            _syndrome_buf: vec![0u8; num_nodes + 1], // +1 for possible boundary node
             defect_buf: Vec::new(),
         })
     }
@@ -674,9 +817,71 @@ impl FusionBlossomDecoder {
     ///
     /// # Errors
     ///
-    /// This function currently does not return errors, but returns `Result` for API
-    /// consistency and future extensibility.
+    /// Returns [`FusionBlossomError::Configuration`] for invalid code distance,
+    /// probability, maximum half-weight, observable count or node count.
     pub fn from_standard_code(code: StandardCode, config: FusionBlossomConfig) -> Result<Self> {
+        let (d, p, max_half_weight) = match code {
+            StandardCode::CodeCapacityPlanar {
+                d,
+                p,
+                max_half_weight,
+            }
+            | StandardCode::PhenomenologicalPlanar {
+                d,
+                p,
+                max_half_weight,
+                ..
+            }
+            | StandardCode::CircuitLevelPlanar {
+                d,
+                p,
+                max_half_weight,
+            }
+            | StandardCode::CodeCapacityRotated {
+                d,
+                p,
+                max_half_weight,
+            }
+            | StandardCode::PhenomenologicalRotated {
+                d,
+                p,
+                max_half_weight,
+                ..
+            } => (d, p, max_half_weight),
+        };
+        if let Some(num_nodes) = config.num_nodes {
+            Self::validate_num_nodes(num_nodes)?;
+        }
+        if d < 3 || d.is_multiple_of(2) {
+            return Err(FusionBlossomError::Configuration(format!(
+                "distance d {d} is invalid; pass an odd distance at least 3"
+            )));
+        }
+        // Circuit-level diagonal edges have probability p/3, so they retain
+        // positive weights at p=0.5. Other standard codes have no positive
+        // maximum weight at that endpoint, which the library rejects.
+        let circuit_level = matches!(code, StandardCode::CircuitLevelPlanar { .. });
+        if !(0.0..=0.5).contains(&p) || (!circuit_level && p >= 0.5) {
+            let range = if circuit_level {
+                "[0, 0.5]"
+            } else {
+                "[0, 0.5)"
+            };
+            return Err(FusionBlossomError::Configuration(format!(
+                "error probability p {p} is invalid for standard-code weights; pass a probability in {range}"
+            )));
+        }
+        if max_half_weight < 0 || (max_half_weight as Weight).checked_mul(2).is_none() {
+            return Err(FusionBlossomError::Configuration(format!(
+                "max_half_weight {max_half_weight} is invalid; pass a non-negative half-weight whose double fits the library weight type"
+            )));
+        }
+        if config.num_observables == 0 {
+            return Err(FusionBlossomError::Configuration(
+                "num_observables 0 cannot label standard-code edges; pass at least one observable"
+                    .to_string(),
+            ));
+        }
         let example_code: Box<dyn ExampleCode> = match code {
             StandardCode::CodeCapacityPlanar {
                 d,
@@ -742,13 +947,21 @@ impl FusionBlossomDecoder {
 
         let initializer = example_code.get_initializer();
         let num_nodes = initializer.vertex_num;
+        Self::validate_num_nodes(num_nodes)?;
 
         // Extract edge observables from the code
         let mut edge_observables = HashMap::new();
         // Note: Fusion Blossom's example codes don't directly expose observables,
         // so we'll use a simple mapping based on edge index
         for (i, _) in initializer.weighted_edges.iter().enumerate() {
-            edge_observables.insert(i as EdgeIndex, vec![i % config.num_observables]);
+            let observable = i % config.num_observables;
+            if observable >= 64 {
+                return Err(FusionBlossomError::Configuration(format!(
+                    "num_observables {} generates observable index {observable}, outside the u64 mask; pass at most 64 observables",
+                    config.num_observables
+                )));
+            }
+            edge_observables.insert(i as EdgeIndex, vec![observable]);
         }
 
         let mut decoder = Self {
@@ -765,7 +978,6 @@ impl FusionBlossomDecoder {
             solver: None,
             initializer: Some(initializer),
             partition_config: None,
-            _syndrome_buf: vec![0u8; num_nodes + 1],
             defect_buf: Vec::new(),
         };
 
@@ -796,8 +1008,8 @@ impl FusionBlossomDecoder {
     /// # Errors
     ///
     /// Returns [`FusionBlossomError::InvalidGraph`] if:
-    /// - Either node index is out of bounds
-    /// - The weight is negative
+    /// - Either node index is out of bounds, or both endpoints are the same
+    /// - The weight is negative, non-finite or scales above `Weight::MAX / (num_nodes + 1)`
     /// - Any observable index is `>= 64`
     pub fn add_edge(
         &mut self,
@@ -812,19 +1024,14 @@ impl FusionBlossomDecoder {
                 node1, node2, self.num_nodes
             )));
         }
+        if node1 == node2 {
+            return Err(FusionBlossomError::InvalidGraph(format!(
+                "self-loop edge ({node1}, {node2}) is invalid; pass two distinct nodes"
+            )));
+        }
         Self::check_observable_indices(observables)?;
 
-        let weight_int = if let Some(w) = weight {
-            if w < 0.0 {
-                return Err(FusionBlossomError::InvalidGraph(
-                    "Edge weights must be non-negative".to_string(),
-                ));
-            }
-            // Fusion Blossom requires even weights
-            ((w * 1000.0) as Weight / 2) * 2
-        } else {
-            1000 // Default weight of 1.0
-        };
+        let weight_int = self.static_weight(weight)?;
 
         let edge_idx = self.weighted_edges.len() as EdgeIndex;
         self.weighted_edges
@@ -834,6 +1041,8 @@ impl FusionBlossomDecoder {
             self.edge_observables.insert(edge_idx, observables.to_vec());
         }
 
+        self.clear_solver_cache();
+        self.edge_obs_masks.clear();
         Ok(())
     }
 
@@ -843,13 +1052,8 @@ impl FusionBlossomDecoder {
     ///
     /// Returns [`FusionBlossomError::InvalidGraph`] if:
     /// - The node index is out of bounds
-    /// - The weight is negative
-    ///
-    /// # Panics
-    ///
-    /// This function will not panic. The internal `unwrap()` is safe because
-    /// `boundary_node` is always set before use (either already `Some` or set
-    /// in the same code path).
+    /// - The weight is negative, non-finite or scales above `Weight::MAX / (num_nodes + 1)`
+    /// - Any observable index is `>= 64`
     pub fn add_boundary_edge(
         &mut self,
         node: usize,
@@ -864,25 +1068,13 @@ impl FusionBlossomDecoder {
         }
         Self::check_observable_indices(observables)?;
 
-        // Create a virtual boundary node if not already created
-        if self.boundary_node.is_none() {
-            self.boundary_node = Some(self.num_nodes as VertexIndex);
+        let weight_int = self.static_weight(weight)?;
+
+        // Create a virtual boundary node if not already created.
+        let boundary_node = *self.boundary_node.get_or_insert_with(|| {
             self.virtual_vertices.push(self.num_nodes as VertexIndex);
-        }
-
-        let boundary_node = self.boundary_node.expect("boundary_node is set above");
-
-        let weight_int = if let Some(w) = weight {
-            if w < 0.0 {
-                return Err(FusionBlossomError::InvalidGraph(
-                    "Edge weights must be non-negative".to_string(),
-                ));
-            }
-            // Fusion Blossom requires even weights
-            ((w * 1000.0) as Weight / 2) * 2
-        } else {
-            1000
-        };
+            self.num_nodes as VertexIndex
+        });
 
         let edge_idx = self.weighted_edges.len() as EdgeIndex;
         self.weighted_edges
@@ -892,6 +1084,8 @@ impl FusionBlossomDecoder {
             self.edge_observables.insert(edge_idx, observables.to_vec());
         }
 
+        self.clear_solver_cache();
+        self.edge_obs_masks.clear();
         Ok(())
     }
 
@@ -910,6 +1104,14 @@ impl FusionBlossomDecoder {
     ) -> Result<Self> {
         let num_rows = check_matrix.nrows();
         let num_cols = check_matrix.ncols();
+        if let Some(weights) = weights
+            && weights.len() != num_cols
+        {
+            return Err(FusionBlossomError::Configuration(format!(
+                "weights length {} does not match {num_cols} columns; pass one weight per column",
+                weights.len()
+            )));
+        }
 
         let mut decoder = Self::new(FusionBlossomConfig {
             num_nodes: Some(num_rows),
@@ -975,7 +1177,9 @@ impl FusionBlossomDecoder {
         if let Some(ref initializer) = self.initializer {
             initializer.clone()
         } else {
-            let vertex_num = if self.boundary_node.is_some() {
+            // add_boundary_edge appends one boundary vertex after the nodes;
+            // standard codes already count their virtual vertices in num_nodes.
+            let vertex_num = if self.boundary_node == Some(self.num_nodes as VertexIndex) {
                 (self.num_nodes + 1) as VertexIndex
             } else {
                 self.num_nodes as VertexIndex
@@ -992,8 +1196,11 @@ impl FusionBlossomDecoder {
         }
     }
 
-    /// Get or create the solver
-    fn get_or_create_solver(&mut self) -> &mut Solver {
+    /// Get or create the solver.
+    ///
+    /// # Errors
+    /// Returns Configuration for Parallel without a partition config.
+    fn get_or_create_solver(&mut self) -> Result<&mut Solver> {
         if self.solver.is_none() {
             let initializer = self.get_or_create_initializer();
 
@@ -1010,7 +1217,9 @@ impl FusionBlossomDecoder {
                     let partition_info = self
                         .partition_config
                         .as_ref()
-                        .expect("partition_config must be set for Parallel solver")
+                        .ok_or_else(|| FusionBlossomError::Configuration(
+                            "solver type Parallel requires a partition config; set a partition config before decoding".to_string()
+                        ))?
                         .info();
                     let solver = SolverDualParallel::new(
                         &initializer,
@@ -1027,20 +1236,29 @@ impl FusionBlossomDecoder {
             self.solver = Some(solver);
         }
 
-        self.solver.as_mut().expect("solver is initialized above")
+        Ok(self.solver.as_mut().expect("solver is initialized above"))
     }
 
     /// Decode a syndrome with advanced options and decoding options
     ///
     /// # Errors
     ///
-    /// This function currently does not return errors, but returns `Result` for API
-    /// consistency and future extensibility.
+    /// Returns [`FusionBlossomError::InvalidSyndrome`] for out-of-range or
+    /// duplicate defects, out-of-range erasure or dynamic-weight edge indices,
+    /// simultaneous nonempty erasures and dynamic weights, or negative/odd integer
+    /// dynamic weights (weights must be even), or weights above
+    /// `Weight::MAX / (num_nodes + 1)`.
+    /// Returns [`FusionBlossomError::Configuration`] for Parallel without a partition config.
+    /// Returns [`FusionBlossomError::Configuration`] if observable output cannot
+    /// be allocated.
     pub fn decode_with_options(
         &mut self,
         syndrome_data: SyndromeData,
         _options: DecodingOptions,
     ) -> Result<DecodingResult> {
+        self.validate_syndrome_data(&syndrome_data)?;
+        let mut observable = self.observable_output()?;
+
         // Convert defects to VertexIndex
         let defect_vertices: Vec<VertexIndex> = syndrome_data
             .defects
@@ -1051,7 +1269,7 @@ impl FusionBlossomDecoder {
         if defect_vertices.is_empty() {
             // No defects, return empty result
             return Ok(DecodingResult {
-                observable: vec![0; self.config.num_observables],
+                observable,
                 weight: 0.0,
                 matched_edges: Vec::new(),
                 perfect_matching: None,
@@ -1081,7 +1299,7 @@ impl FusionBlossomDecoder {
             };
 
         // Get or create solver, solve, extract results, then clear for next use.
-        let solver = self.get_or_create_solver();
+        let solver = self.get_or_create_solver()?;
 
         let (matched_edges, perfect_matching_info) = match solver {
             Solver::Legacy(s) => {
@@ -1105,7 +1323,6 @@ impl FusionBlossomDecoder {
         };
 
         // Calculate observables
-        let mut observable = vec![0u8; self.config.num_observables];
         let mut total_weight = 0.0;
 
         for &edge_idx in &matched_edges {
@@ -1145,14 +1362,10 @@ impl FusionBlossomDecoder {
     /// # Errors
     ///
     /// Returns [`FusionBlossomError::InvalidDimensions`] if the syndrome length doesn't
-    /// match the number of nodes in the decoder.
+    /// match the number of nodes in the decoder, and the allocation/solver
+    /// configuration errors documented by [`Self::decode_with_options`].
     pub fn decode(&mut self, syndrome: &ArrayView1<u8>) -> Result<DecodingResult> {
-        if syndrome.len() != self.num_nodes {
-            return Err(FusionBlossomError::InvalidDimensions {
-                expected: self.num_nodes,
-                actual: syndrome.len(),
-            });
-        }
+        self.validate_syndrome_length(syndrome.len())?;
 
         // Find defect vertices
         let mut defects = Vec::new();
@@ -1217,7 +1430,14 @@ impl FusionBlossomDecoder {
     /// Get per-edge observable bitmask.
     #[must_use]
     pub fn edge_obs_mask(&self, edge_idx: usize) -> u64 {
-        self.edge_obs_masks.get(edge_idx).copied().unwrap_or(0)
+        self.edge_obs_masks
+            .get(edge_idx)
+            .copied()
+            .unwrap_or_else(|| {
+                self.edge_observables.get(&edge_idx).map_or(0, |indices| {
+                    indices.iter().fold(0, |mask, &index| mask | (1 << index))
+                })
+            })
     }
 
     /// Compute observable mask from a set of matched edge indices.
@@ -1253,33 +1473,33 @@ impl FusionBlossomDecoder {
 
     /// Fast decode: syndrome bytes -> observable bitmask.
     /// Uses reusable buffers and pre-computed observable masks.
-    /// Handles padding for boundary node internally.
     ///
     /// # Errors
     ///
-    /// Returns a `FusionBlossomError` if the solver cannot decode the supplied
-    /// syndrome.
+    /// Returns [`FusionBlossomError::InvalidDimensions`] unless the syndrome has
+    /// exactly `num_nodes` entries, or [`FusionBlossomError::Configuration`] for
+    /// Parallel without a partition config.
     pub fn decode_to_obs_mask(&mut self, syndrome: &[u8]) -> Result<u64> {
+        self.validate_syndrome_length(syndrome.len())?;
         // Build obs masks on first call
         if self.edge_obs_masks.is_empty() && !self.edge_observables.is_empty() {
             self.build_obs_masks();
         }
 
-        // Fill defect buffer from syndrome (pad to num_nodes for boundary)
+        // Fill defect buffer from the detector syndrome.
         self.defect_buf.clear();
         for (i, &v) in syndrome.iter().enumerate() {
             if v != 0 {
                 self.defect_buf.push(i as VertexIndex);
             }
         }
-        // No defects in padding region (boundary node always 0)
 
         if self.defect_buf.is_empty() {
             return Ok(0);
         }
 
         let syndrome_pattern = SyndromePattern::new_vertices(self.defect_buf.clone());
-        let solver = self.get_or_create_solver();
+        let solver = self.get_or_create_solver()?;
 
         let matched_edges = match solver {
             Solver::Legacy(s) => s.solve_subgraph(&syndrome_pattern),
@@ -1500,7 +1720,7 @@ mod tests {
         })
         .unwrap();
 
-        let Solver::Serial(solver) = decoder.get_or_create_solver() else {
+        let Solver::Serial(solver) = decoder.get_or_create_solver().unwrap() else {
             panic!("expected serial solver");
         };
         assert_eq!(solver.primal_module.read_recursive().max_tree_size, 1);
@@ -1514,7 +1734,7 @@ mod tests {
         })
         .unwrap();
 
-        let Solver::Serial(solver) = decoder.get_or_create_solver() else {
+        let Solver::Serial(solver) = decoder.get_or_create_solver().unwrap() else {
             panic!("expected serial solver");
         };
         assert_eq!(
@@ -1534,9 +1754,34 @@ mod tests {
         .unwrap();
         decoder.set_partition_config(PartitionConfig::new(4));
 
-        let Solver::Parallel(solver) = decoder.get_or_create_solver() else {
+        let Solver::Parallel(solver) = decoder.get_or_create_solver().unwrap() else {
             panic!("expected parallel solver");
         };
         assert_eq!(solver.primal_module.read_recursive().max_tree_size, 1);
+    }
+    #[test]
+    fn sparse_validation_reuses_defect_buffer_after_warmup() {
+        let mut decoder = FusionBlossomDecoder::new(FusionBlossomConfig {
+            num_nodes: Some(4),
+            ..Default::default()
+        })
+        .unwrap();
+        let data = SyndromeData::from_defects(vec![3, 1, 0, 2]);
+        decoder.validate_syndrome_data(&data).unwrap();
+        assert!(decoder.defect_buf.capacity() >= data.defects.len());
+        let pointer = decoder.defect_buf.as_ptr();
+        let capacity = decoder.defect_buf.capacity();
+        for _ in 0..100 {
+            decoder.validate_syndrome_data(&data).unwrap();
+            assert_eq!(decoder.defect_buf.as_ptr(), pointer);
+            assert_eq!(decoder.defect_buf.capacity(), capacity);
+            assert_eq!(data.defects, [3, 1, 0, 2]);
+        }
+        assert!(matches!(
+            decoder.validate_syndrome_data(&SyndromeData::from_defects(vec![3, 1, 3])),
+            Err(FusionBlossomError::InvalidSyndrome(_))
+        ));
+        decoder.validate_syndrome_data(&data).unwrap();
+        assert_eq!(decoder.defect_buf.as_ptr(), pointer);
     }
 }

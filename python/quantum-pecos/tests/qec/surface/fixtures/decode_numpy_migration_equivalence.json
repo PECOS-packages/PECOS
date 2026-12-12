@@ -136,7 +136,7 @@
         ],
         "logical_x_flip": false,
         "logical_z_flip": true,
-        "decoding_weight_hex": "0x1.c2e8e4a719550p+4"
+        "decoding_weight_hex": "0x1.c2e8e4a719550p+3"
       }
     },
     {
@@ -262,7 +262,7 @@
         ],
         "logical_x_flip": false,
         "logical_z_flip": true,
-        "decoding_weight_hex": "0x1.c2e8e4a719550p+4"
+        "decoding_weight_hex": "0x1.c2e8e4a719550p+3"
       }
     },
     {
@@ -388,7 +388,7 @@
         ],
         "logical_x_flip": false,
         "logical_z_flip": true,
-        "decoding_weight_hex": "0x1.c2e8e4a719550p+4"
+        "decoding_weight_hex": "0x1.c2e8e4a719550p+3"
       }
     },
     {
@@ -1092,7 +1092,7 @@
         ],
         "logical_x_flip": false,
         "logical_z_flip": false,
-        "decoding_weight_hex": "0x1.342844a9724abp+4"
+        "decoding_weight_hex": "0x1.342844a9724abp+3"
       }
     },
     {
@@ -1218,7 +1218,7 @@
         ],
         "logical_x_flip": false,
         "logical_z_flip": false,
-        "decoding_weight_hex": "0x1.342844a9724abp+4"
+        "decoding_weight_hex": "0x1.342844a9724abp+3"
       }
     },
     {
@@ -1344,7 +1344,7 @@
         ],
         "logical_x_flip": false,
         "logical_z_flip": false,
-        "decoding_weight_hex": "0x1.342844a9724abp+4"
+        "decoding_weight_hex": "0x1.342844a9724abp+3"
       }
     },
     {
@@ -2312,7 +2312,7 @@
         ],
         "logical_x_flip": false,
         "logical_z_flip": false,
-        "decoding_weight_hex": "0x1.13d6bef1cac96p+5"
+        "decoding_weight_hex": "0x1.13d6bef1cac96p+4"
       }
     },
     {
@@ -2702,7 +2702,7 @@
         ],
         "logical_x_flip": false,
         "logical_z_flip": false,
-        "decoding_weight_hex": "0x1.13d6bef1cac96p+5"
+        "decoding_weight_hex": "0x1.13d6bef1cac96p+4"
       }
     },
     {
@@ -3092,7 +3092,7 @@
         ],
         "logical_x_flip": false,
         "logical_z_flip": false,
-        "decoding_weight_hex": "0x1.13d6bef1cac96p+5"
+        "decoding_weight_hex": "0x1.13d6bef1cac96p+4"
       }
     },
     {
@@ -5072,7 +5072,7 @@
         ],
         "logical_x_flip": false,
         "logical_z_flip": false,
-        "decoding_weight_hex": "0x1.10cb4096ce826p+5"
+        "decoding_weight_hex": "0x1.10cb4096ce826p+4"
       }
     },
     {
@@ -5462,7 +5462,7 @@
         ],
         "logical_x_flip": false,
         "logical_z_flip": false,
-        "decoding_weight_hex": "0x1.10cb4096ce826p+5"
+        "decoding_weight_hex": "0x1.10cb4096ce826p+4"
       }
     },
     {
@@ -5852,7 +5852,7 @@
         ],
         "logical_x_flip": false,
         "logical_z_flip": false,
-        "decoding_weight_hex": "0x1.10cb4096ce826p+5"
+        "decoding_weight_hex": "0x1.10cb4096ce826p+4"
       }
     },
     {

@@ -232,8 +232,6 @@ fn check_bounds_hook<S: CliffordGateable>(mut sim: S) {
     sim.validate_qubits(&repeated);
     sim.identity(&repeated);
     sim.apply_global_phase(pecos_core::Angle64::QUARTER_TURN, &repeated);
-    sim.mx(&[QubitId(0), QubitId(0)]);
-    sim.my(&[QubitId(1), QubitId(1)]);
 }
 
 #[test]

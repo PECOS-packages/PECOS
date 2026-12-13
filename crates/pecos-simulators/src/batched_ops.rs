@@ -15,7 +15,7 @@
 //! [`BatchedOps`] and [`RawOps`] apply a whole batch of one gate kind from
 //! plain `usize` indices, and [`CommandBuffer`] collects gates of several kinds
 //! and applies them in program order. On `SparseStab` these forward to the
-//! standard [`CliffordGateable`](crate::CliffordGateable) gate methods, so they
+//! standard [`CliffordGateable`] gate methods, so they
 //! give exactly the same state.
 //!
 //! # Example
@@ -166,7 +166,9 @@ pub trait RawOps {
     /// Apply CX gates using raw usize indices (pairs: [c0, t0, c1, t1, ...]).
     ///
     /// # Panics
-    /// Panics before mutation if the list has an odd length.
+    /// Panics before mutation if the list has an odd length. `SparseStab` also
+    /// panics before mutation if a pair repeats a qubit or an operand is outside
+    /// the register.
     fn cx_raw(&mut self, qubits: &[usize]) -> &mut Self;
 
     /// Measure qubits using raw usize indices.

@@ -3098,11 +3098,8 @@ fn test_prefix_tree_sampler_entangled_non_clifford_branches_and_order() {
     // leaves populated, so both children are exercised at multiple depths.
     let mut stn = StabMps::with_seed(4, 44_321);
     stn.h(&[QubitId(0), QubitId(1), QubitId(2), QubitId(3)]);
-    stn.cz(&[
-        (QubitId(0), QubitId(1)),
-        (QubitId(1), QubitId(2)),
-        (QubitId(2), QubitId(3)),
-    ]);
+    stn.cz(&[(QubitId(0), QubitId(1)), (QubitId(2), QubitId(3))]);
+    stn.cz(&[(QubitId(1), QubitId(2))]);
     stn.rz(Angle64::QUARTER_TURN / 2u64, &[QubitId(0), QubitId(2)]);
     let shots = stn.sample_bitstrings(5000);
     assert!(shots.windows(2).all(|pair| pair[0] <= pair[1]));

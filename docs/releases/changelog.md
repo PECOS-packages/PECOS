@@ -10,8 +10,12 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   a Clifford simulator after checking it (#1605). It rejects repeated qubits, a
   wrong angle count or qubit count, and operands beyond simulator capacity
   before anything is applied. The simulator traits now document that their
-  methods do not check that a batch is free of repeated qubits, and point to
-  `try_apply_gate` for a checked call.
+  methods do not check that a batch is free of repeated qubits.
+  `CliffordGateable` and `CliffordRotation` point to `try_apply_gate` for a
+  checked call, and `ArbitraryRotationGateable` points to `Gate::validate`.
+  `CircuitExecutor::run` reports an unsupported gate as "Gate type T is not
+  supported by Clifford gate dispatch; ..." with a remedy, instead of
+  "Unsupported gate type in circuit executor: T".
 
 - **Fixed:** `CommandBuffer` runs buffered gates in the order they were added.
   It used to group them by gate kind, so `h(&[0])` then `x(&[0])` ran X before

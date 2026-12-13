@@ -138,8 +138,9 @@ pub(crate) fn validate_pairs(
 /// # Batched-target precondition
 ///
 /// These methods do not check that a batch is free of repeated qubits; callers
-/// must ensure it. Qubits within one batch must be distinct: a single-qubit or measurement batch must not repeat a qubit, and
-/// no qubit may appear twice across all pairs of a two-qubit batch. Several
+/// must ensure it. Qubits within one batch must be distinct: a single-qubit or
+/// measurement batch must not repeat a qubit, and no qubit may appear twice
+/// across all pairs of a two-qubit batch. Several
 /// default decompositions collect one side of every pair into a single-qubit
 /// batch, so overlapping pairs would collapse into repeated applications; the
 /// result of a batch that breaks this rule is not defined. The default

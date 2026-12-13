@@ -257,7 +257,7 @@ fn bench_sparse_operations(c: &mut Criterion) {
                 sim.cz(&[(QubitId(10), QubitId(11))]);
                 sim.cz(&[(QubitId(12), QubitId(13))]);
                 sim.cz(&[(QubitId(14), QubitId(15))]);
-                sim.cz(&[(QubitId(10), QubitId(12))]);
+                sim.cz(&[(QubitId(8), QubitId(9))]);
             });
         });
 
@@ -271,7 +271,7 @@ fn bench_sparse_operations(c: &mut Criterion) {
                     (QubitId(10), QubitId(11)),
                     (QubitId(12), QubitId(13)),
                     (QubitId(14), QubitId(15)),
-                    (QubitId(10), QubitId(12)),
+                    (QubitId(8), QubitId(9)),
                 ]);
             });
         });
@@ -286,7 +286,7 @@ fn bench_sparse_operations(c: &mut Criterion) {
                 sim.cx(&[(QubitId(10), QubitId(11))]);
                 sim.cx(&[(QubitId(12), QubitId(13))]);
                 sim.cx(&[(QubitId(14), QubitId(15))]);
-                sim.cx(&[(QubitId(10), QubitId(12))]);
+                sim.cx(&[(QubitId(8), QubitId(9))]);
             });
         });
 
@@ -300,7 +300,7 @@ fn bench_sparse_operations(c: &mut Criterion) {
                     (QubitId(10), QubitId(11)),
                     (QubitId(12), QubitId(13)),
                     (QubitId(14), QubitId(15)),
-                    (QubitId(10), QubitId(12)),
+                    (QubitId(8), QubitId(9)),
                 ]);
             });
         });

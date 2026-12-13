@@ -753,7 +753,6 @@ mod tests {
             &[],
             &[(QubitId(2), QubitId(0))],
             &[(QubitId(2), QubitId(0)), (QubitId(1), QubitId(3))],
-            &[(QubitId(2), QubitId(0)), (QubitId(0), QubitId(1))],
         ];
         for theta in angles {
             for (axis, phi) in angles.into_iter().enumerate() {
@@ -769,8 +768,6 @@ mod tests {
                     actual.try_rxyxy2q(theta, phi, pairs).unwrap();
                     // At phi = 0 or pi, both factors are X up to sign, so
                     // their product is XX. At +/-pi/2, we get YY instead.
-                    // Applying each pair separately also checks overlapping
-                    // batches without relying on RXX or RYY batch behaviour.
                     for &pair in *pairs {
                         if axis % 2 == 0 {
                             expected.try_rxx(theta, &[pair]).unwrap();
@@ -790,7 +787,7 @@ mod tests {
 
     #[test]
     fn try_rxyxy2q_zero_theta_accepts_arbitrary_axis() {
-        let mut sim = SparseStab::new(3);
+        let mut sim = SparseStab::new(4);
         sim.h(&qid(0)).sz(&qid(0)).cx(&[(QubitId(0), QubitId(2))]);
         let before = (sim.stab_tableau(), sim.destab_tableau());
 
@@ -802,7 +799,7 @@ mod tests {
             sim.try_rxyxy2q(
                 theta,
                 pecos_core::radians!(0.123),
-                &[(QubitId(0), QubitId(1)), (QubitId(1), QubitId(2))],
+                &[(QubitId(0), QubitId(1)), (QubitId(2), QubitId(3))],
             )
             .unwrap();
             assert_eq!((sim.stab_tableau(), sim.destab_tableau()), before);
@@ -818,7 +815,7 @@ mod tests {
             (pecos_core::radians!(0.123), Angle64::HALF_TURN),
             (Angle64::HALF_TURN, pecos_core::radians!(0.123)),
         ] {
-            let mut sim = SparseStab::new(3);
+            let mut sim = SparseStab::new(4);
             sim.h(&qid(0)).sz(&qid(1)).cx(&[(QubitId(0), QubitId(2))]);
             let before = (sim.stab_tableau(), sim.destab_tableau());
 
@@ -828,7 +825,7 @@ mod tests {
                 sim.try_rxyxy2q(
                     theta,
                     phi,
-                    &[(QubitId(0), QubitId(1)), (QubitId(1), QubitId(2))],
+                    &[(QubitId(0), QubitId(1)), (QubitId(2), QubitId(3))],
                 )
                 .is_err(),
                 "theta={theta}, phi={phi}"

@@ -134,8 +134,12 @@ impl<'a> CircuitExecutor<'a> {
 /// - an operand exceeds simulator capacity;
 /// - [`Gate::validate`] rejects the gate, for example for a repeated qubit, the
 ///   wrong angle count, or a qubit count that is not a multiple of its arity;
-/// - the gate type is not supported by Clifford dispatch, such as `T`;
-/// - a rotation's angles do not make it a Clifford.
+/// - the gate type is not supported by Clifford dispatch, such as `T` or
+///   `QFree`;
+/// - a rotation is not recognized as Clifford. Each angle must lie on the
+///   Clifford grid (a multiple of pi/2, within the snapping tolerance) on its
+///   own, so some parameterizations that are Clifford as a whole, such as
+///   `U(pi, 0.3, 0.3)`, are rejected.
 ///
 /// # Examples
 ///
@@ -334,7 +338,7 @@ fn execute_gate_command<S: CliffordGateable>(
         }
         other => {
             return Err(format!(
-                "Gate type {other:?} is not supported by Clifford gate dispatch"
+                "Gate type {other:?} is not supported by Clifford gate dispatch; call the simulator's own method for it instead (non-Clifford rotations are on ArbitraryRotationGateable)"
             ));
         }
     }
@@ -550,21 +554,22 @@ mod tests {
     #[test]
     fn try_apply_gate_rejects_unsupported_and_non_clifford_gates_before_applying() {
         let zero = [Angle64::ZERO; 3];
-        // The non-Clifford part of this U2q is applied last, so a partial
-        // application would change the state before the error.
+        // U2q applies `after`, then `interaction`, then `before`. Both earlier
+        // parts are non-identity Cliffords and only `before[0]` is not, so a
+        // partial application would change the state before the error.
         let late_non_clifford = Gate::u2q(
             [
                 [pecos_core::radians!(0.3), Angle64::ZERO, Angle64::ZERO],
                 zero,
             ],
-            zero,
-            [zero, zero],
+            [Angle64::QUARTER_TURN, Angle64::ZERO, Angle64::ZERO],
+            [[Angle64::ZERO, Angle64::ZERO, Angle64::QUARTER_TURN], zero],
             &[(QubitId(0), QubitId(1))],
         );
         let rejected = [
             (
                 Gate::t(&[QubitId(0)]),
-                "Gate type T is not supported by Clifford gate dispatch",
+                "Gate type T is not supported by Clifford gate dispatch; call the simulator's own method for it instead (non-Clifford rotations are on ArbitraryRotationGateable)",
             ),
             (late_non_clifford, "U2q is not a Clifford rotation"),
         ];

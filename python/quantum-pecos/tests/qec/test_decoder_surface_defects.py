@@ -258,6 +258,7 @@ def test_legacy_measurement_protocol_decoders_keep_decode() -> None:
         ("belief_matching_hybrid:inner=pymatching", "graphlike"),
         ("tesseract", "any"),
         ("tesseract_trellis", "any"),
+        ("guided-frontier-rust", "any"),
         ("astar", "any"),
         ("bp_osd", "any"),
         ("bp_lsd", "any"),

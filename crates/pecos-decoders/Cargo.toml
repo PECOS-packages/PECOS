@@ -16,6 +16,7 @@ pecos-bp.workspace = true
 pecos-decoder-core.workspace = true
 pecos-random.workspace = true
 pecos-ldpc-decoders = { workspace = true, optional = true }
+pecos-guided-frontier = { workspace = true, optional = true }
 pecos-fusion-blossom = { workspace = true, optional = true }
 pecos-mwpf = { workspace = true, optional = true }
 pecos-pymatching = { workspace = true, optional = true }
@@ -28,6 +29,7 @@ rayon.workspace = true
 [features]
 default = []
 ldpc = ["dep:pecos-ldpc-decoders"]
+guided-frontier = ["dep:pecos-guided-frontier"]
 fusion-blossom = ["dep:pecos-fusion-blossom"]
 mwpf = ["dep:pecos-mwpf"]
 pymatching = ["dep:pecos-pymatching"]
@@ -35,7 +37,7 @@ tesseract = ["dep:pecos-tesseract"]
 chromobius = ["dep:pecos-chromobius"]
 relay-bp = ["dep:pecos-relay-bp"]
 uf = ["dep:pecos-uf-decoder"]
-all = ["ldpc", "fusion-blossom", "mwpf", "pymatching", "tesseract", "chromobius", "relay-bp", "uf"]
+all = ["ldpc", "guided-frontier", "fusion-blossom", "mwpf", "pymatching", "tesseract", "chromobius", "relay-bp", "uf"]
 
 [lints]
 workspace = true

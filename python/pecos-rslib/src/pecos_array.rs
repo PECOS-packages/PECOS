@@ -3098,120 +3098,154 @@ impl Array {
         }
     }
 
-    /// Build homogeneous flat builtin lists without recursive scalar dispatch.
-    fn try_from_flat_builtin_list(data: &Bound<'_, PyList>) -> PyResult<Option<Self>> {
-        let len = data.len();
-        let shape = IxDyn(&[len]);
-        let Some(first) = data.iter().next() else {
-            return Ok(Some(Self {
-                data: ArrayData::F64(ArrayD::from_shape_vec(shape, Vec::new()).map_err(
-                    |error| {
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "internal error constructing empty array: {error}"
-                        ))
-                    },
-                )?),
-            }));
-        };
-
-        if first.is_exact_instance_of::<PyBool>() {
-            let mut values = Vec::with_capacity(len);
-            for item in data.iter() {
-                if !item.is_exact_instance_of::<PyBool>() {
-                    return Ok(None);
-                }
-                values.push(item.extract::<bool>()?);
-            }
-            return Ok(Some(Self {
-                data: ArrayData::Bool(ArrayD::from_shape_vec(shape, values).map_err(|error| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "internal error constructing boolean array: {error}"
-                    ))
-                })?),
-            }));
+    /// Visit rectangular builtin lists, dispatching once per leaf row.
+    /// The first branch supplies the shape; every row is checked while collecting.
+    fn visit_builtin_list_rows(
+        data: &Bound<'_, PyList>,
+        shape: &[usize],
+        collect: &mut impl FnMut(&Bound<'_, PyList>) -> Option<()>,
+    ) -> Option<()> {
+        let (&len, child_shape) = shape.split_first()?;
+        if data.len() != len {
+            return None;
         }
+        if child_shape.is_empty() {
+            return collect(data);
+        }
+        for item in data.iter() {
+            let row = item.cast_exact::<PyList>().ok()?;
+            Self::visit_builtin_list_rows(row, child_shape, collect)?;
+        }
+        Some(())
+    }
 
-        if first.is_exact_instance_of::<PyInt>() {
-            let mut signed = Vec::with_capacity(len);
-            let mut unsigned = None::<Vec<u64>>;
-            for item in data.iter() {
-                if !item.is_exact_instance_of::<PyInt>() {
-                    return Ok(None);
+    /// Build homogeneous builtin lists of any supported depth in one typed pass.
+    /// Unsupported shapes, leaves and conversions fall back without invoking Python protocols.
+    fn try_from_builtin_list(data: &Bound<'_, PyList>, dtype: Option<DType>) -> Option<Self> {
+        // Inspect only the first branch, not all leaves. Exact lists exclude
+        // subclasses whose sequence or array protocols may have side effects.
+        let mut shape = Vec::new();
+        let mut first = data.clone().into_any();
+        while let Ok(row) = first.cast_exact::<PyList>() {
+            if shape.len() == MAX_ARRAY_DIMENSIONS {
+                return None;
+            }
+            shape.push(row.len());
+            // An empty row declines here; the general path owns empty shapes.
+            first = row.iter().next()?;
+        }
+        let len = shape
+            .iter()
+            .try_fold(1_usize, |len, &dim| len.checked_mul(dim))?;
+        let shape_view = IxDyn(&shape);
+
+        // The pass touches only exact builtin objects, so no Python code runs and,
+        // with the GIL held (abi3 on CPython 3.12+, where the cyclic GC runs only at
+        // the eval breaker), no list can change between the shape scan and the copy.
+        // Every row is length-checked against `shape`, so each buffer below holds
+        // exactly `len` values when the pass completes.
+        let storage = if first.is_exact_instance_of::<PyBool>() {
+            if dtype.is_some_and(|dtype| dtype != DType::Bool) {
+                return None;
+            }
+            let mut values = Vec::new();
+            values.try_reserve_exact(len).ok()?;
+            Self::visit_builtin_list_rows(data, &shape, &mut |row| {
+                for item in row.iter() {
+                    values.push(item.cast_exact::<PyBool>().ok()?.is_true());
                 }
-                if let Ok(value) = item.extract::<i64>() {
-                    if let Some(values) = &mut unsigned {
-                        let Ok(value) = u64::try_from(value) else {
-                            return Ok(None);
+                Some(())
+            })?;
+            ArrayData::Bool(
+                ArrayD::from_shape_vec(shape_view, values)
+                    .expect("every collected row matched the inferred shape"),
+            )
+        } else if first.is_exact_instance_of::<PyInt>() {
+            if dtype.is_some_and(|dtype| !matches!(dtype, DType::I64 | DType::U64)) {
+                return None;
+            }
+            // Promotion state spans all rows, exactly as for a flat list.
+            let mut signed = Vec::new();
+            signed.try_reserve_exact(len).ok()?;
+            let mut unsigned = None::<Vec<u64>>;
+            Self::visit_builtin_list_rows(data, &shape, &mut |row| {
+                for item in row.iter() {
+                    let integer = item.cast_exact::<PyInt>().ok()?;
+                    if let Ok(value) = integer.extract::<i64>() {
+                        if let Some(values) = &mut unsigned {
+                            values.push(u64::try_from(value).ok()?);
+                        } else {
+                            signed.push(value);
+                        }
+                    } else {
+                        let value = integer.extract::<u64>().ok()?;
+                        let values = if let Some(values) = &mut unsigned {
+                            values
+                        } else {
+                            if signed.iter().any(|&value| value < 0) {
+                                return None;
+                            }
+                            let mut values = Vec::new();
+                            values.try_reserve_exact(len).ok()?;
+                            values.extend(signed.drain(..).map(|value| value as u64));
+                            unsigned.insert(values)
                         };
                         values.push(value);
-                    } else {
-                        signed.push(value);
                     }
-                } else if let Ok(value) = item.extract::<u64>() {
-                    if unsigned.is_none() {
-                        if signed.iter().any(|&value| value < 0) {
-                            return Ok(None);
-                        }
-                        let mut values = Vec::with_capacity(len);
-                        values.extend(signed.drain(..).map(|value| value as u64));
-                        unsigned = Some(values);
-                    }
-                    unsigned
-                        .as_mut()
-                        .expect("unsigned buffer was initialized")
-                        .push(value);
-                } else {
-                    return Ok(None);
                 }
-            }
-            return Ok(Some(if let Some(values) = unsigned {
-                Self {
-                    data: ArrayData::U64(ArrayD::from_shape_vec(shape, values).map_err(
-                        |error| {
-                            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                                "internal error constructing unsigned integer array: {error}"
-                            ))
-                        },
-                    )?),
+                Some(())
+            })?;
+            if let Some(values) = unsigned {
+                if dtype.is_some_and(|dtype| dtype != DType::U64) {
+                    return None;
                 }
+                ArrayData::U64(
+                    ArrayD::from_shape_vec(shape_view, values)
+                        .expect("every collected row matched the inferred shape"),
+                )
+            } else if dtype == Some(DType::U64) {
+                // Every value fits i64; a requested u64 takes them when none is negative.
+                let values = signed
+                    .into_iter()
+                    .map(u64::try_from)
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()?;
+                ArrayData::U64(
+                    ArrayD::from_shape_vec(shape_view, values)
+                        .expect("every collected row matched the inferred shape"),
+                )
             } else {
-                Self {
-                    data: ArrayData::I64(ArrayD::from_shape_vec(shape, signed).map_err(
-                        |error| {
-                            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                                "internal error constructing signed integer array: {error}"
-                            ))
-                        },
-                    )?),
-                }
-            }));
-        }
-
-        if first.is_exact_instance_of::<PyFloat>() {
-            let mut values = Vec::with_capacity(len);
-            for item in data.iter() {
-                if !item.is_exact_instance_of::<PyFloat>() {
-                    return Ok(None);
-                }
-                values.push(item.cast::<PyFloat>()?.value());
+                ArrayData::I64(
+                    ArrayD::from_shape_vec(shape_view, signed)
+                        .expect("every collected row matched the inferred shape"),
+                )
             }
-            return Ok(Some(Self {
-                data: ArrayData::F64(ArrayD::from_shape_vec(shape, values).map_err(|error| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "internal error constructing floating-point array: {error}"
-                    ))
-                })?),
-            }));
-        }
-
-        Ok(None)
+        } else if first.is_exact_instance_of::<PyFloat>() {
+            if dtype.is_some_and(|dtype| dtype != DType::F64) {
+                return None;
+            }
+            let mut values = Vec::new();
+            values.try_reserve_exact(len).ok()?;
+            Self::visit_builtin_list_rows(data, &shape, &mut |row| {
+                for item in row.iter() {
+                    values.push(item.cast_exact::<PyFloat>().ok()?.value());
+                }
+                Some(())
+            })?;
+            ArrayData::F64(
+                ArrayD::from_shape_vec(shape_view, values)
+                    .expect("every collected row matched the inferred shape"),
+            )
+        } else {
+            return None;
+        };
+        Some(Self { data: storage })
     }
 
     /// Parse nested Python sequences into an array using native storage.
     fn from_nested_sequence(data: &Bound<'_, PyAny>, dtype: Option<DType>) -> PyResult<Self> {
-        if dtype.is_none()
-            && let Ok(list) = data.cast::<PyList>()
-            && let Some(array) = Self::try_from_flat_builtin_list(list)?
+        if let Ok(list) = data.cast_exact::<PyList>()
+            && let Some(array) = Self::try_from_builtin_list(list, dtype)
         {
             return Ok(array);
         }

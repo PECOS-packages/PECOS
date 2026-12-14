@@ -6,6 +6,14 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- `pecos_rslib.array` converts rectangular nested lists of plain floats, ints or
+  bools in a single typed pass, as it already did for flat lists, so a
+  100 x 1000 list of floats no longer costs about five times a flat list of the
+  same values. An explicit `dtype` takes this pass when it is the type the values
+  would infer, or `u64` for non-negative ints. Results and errors are unchanged.
+  A top-level `list` subclass now goes through the general conversion, which uses
+  its `len()` and `__getitem__`, as nested rows and explicit dtypes already did.
+
 - Per-gate boolean `noiseless` attributes now suppress owned noise sources in
   DEMs, samplers, MEMs, lookup decoders, fault catalogs, CSR export and Stim
   export. Ideal gates, record offsets and configuration validation are unchanged.

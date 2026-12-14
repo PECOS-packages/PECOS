@@ -12,6 +12,8 @@
 
 """Shared dtype resolution and native ingestion contracts."""
 
+import collections.abc
+import struct
 import subprocess
 import sys
 from typing import Any
@@ -548,6 +550,231 @@ def test_native_embedded_buffers_promote_signed_and_unsigned(factory: Any, rever
     result = pc.array(rows)
     assert result.dtype == dtypes.float64
     assert result.tolist() == [[float(row[0])] for row in rows]
+
+
+BUILTIN_INGEST_DTYPES = [None, "f64", "i64", "bool", "u8", "f32", "u64"]
+
+
+def nested_tuple_oracle(data: Any) -> Any:
+    if isinstance(data, (list, tuple)):
+        return tuple(nested_tuple_oracle(item) for item in data)
+    return data
+
+
+def assert_ingest_values_identical(actual: Any, expected: Any) -> None:
+    assert type(actual) is type(expected)
+    if isinstance(expected, list):
+        assert len(actual) == len(expected)
+        for actual_item, expected_item in zip(actual, expected, strict=True):
+            assert_ingest_values_identical(actual_item, expected_item)
+    elif isinstance(expected, float):
+        # Equality alone misses signed zero and rejects NaNs. Compare all bits,
+        # including NaN payloads, rather than using approximate float equality.
+        assert struct.pack("=d", actual) == struct.pack("=d", expected)
+    else:
+        assert actual == expected
+
+
+def assert_list_ingestion_matches_tuples(data: Any, dtype: str | None) -> None:
+    try:
+        expected = pc.array(nested_tuple_oracle(data), dtype=dtype)
+    except (TypeError, ValueError, OverflowError) as error:
+        with pytest.raises(type(error)) as actual_error:
+            pc.array(data, dtype=dtype)
+        expected_error = (type(error), str(error))
+        observed_error = (type(actual_error.value), str(actual_error.value))
+    else:
+        actual = pc.array(data, dtype=dtype)
+        assert actual.dtype == expected.dtype
+        assert actual.shape == expected.shape
+        assert_ingest_values_identical(actual.tolist(), expected.tolist())
+        return
+    assert observed_error == expected_error
+
+
+@pytest.mark.parametrize("dtype", BUILTIN_INGEST_DTYPES)
+@pytest.mark.parametrize("depth", [1, 2, 3])
+@pytest.mark.parametrize(
+    "values",
+    [
+        pytest.param([1.25, -0.0, 0.0, -2.5], id="floats"),
+        pytest.param([float("nan"), float("inf"), -float("inf"), -0.0], id="nonfinite"),
+        pytest.param(
+            [
+                struct.unpack("=d", struct.pack("=Q", 0x7FF8000000000042))[0],
+                -0.0,
+                1.0,
+                2.0,
+            ],
+            id="nan-payload",
+        ),
+        pytest.param([-(2**63), -(2**63) + 1, 2**63 - 2, 2**63 - 1], id="i64-bounds"),
+        pytest.param([0, 1, 254, 255], id="small-ints"),
+        pytest.param([2**63, 2**64 - 1, 2**63 + 1, 2**64 - 2], id="u64-all-rows"),
+        pytest.param([0, 2**63 - 1, 2**63, 2**64 - 1], id="u64-promotion"),
+        pytest.param([2**63, 2**64 - 1, 0, 2**63 - 1], id="u64-then-small"),
+        pytest.param([-1, -2, 2**63, 2**64 - 1], id="signed-unsigned-cross-row"),
+        pytest.param([2**63, 2**64 - 1, -1, -2], id="unsigned-signed-cross-row"),
+        pytest.param([1, 2, 2**64, 2**70], id="above-u64"),
+        pytest.param([1, 2, -(2**63) - 1, -(2**70)], id="below-i64"),
+        pytest.param([True, False, False, True], id="bools"),
+        pytest.param([1.0, 2.0, 3, 4], id="float-int"),
+        pytest.param([1, 2, 3.5, -0.0], id="int-float"),
+        pytest.param([1, 2, True, False], id="int-bool"),
+        pytest.param([True, False, 1, 2], id="bool-int"),
+    ],
+)
+def test_builtin_list_tuple_oracle(values: list[Any], depth: int, dtype: str | None) -> None:
+    data = values
+    if depth >= 2:
+        data = [values[:2], values[2:]]
+    if depth == 3:
+        data = [[[item] for item in row] for row in data]
+    assert_list_ingestion_matches_tuples(data, dtype)
+
+
+@pytest.mark.parametrize("dtype", BUILTIN_INGEST_DTYPES)
+@pytest.mark.parametrize(
+    "data",
+    [
+        pytest.param([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], id="non-square"),
+        pytest.param([[1.0, 2.0], [3.0]], id="ragged"),
+        pytest.param([[1.0], [[2.0]]], id="ragged-depth"),
+        pytest.param([[[1.0], [2.0]], [[3.0, 4.0], [5.0, 6.0]]], id="ragged-deep"),
+        pytest.param([[1.0], []], id="empty-last-row"),
+        pytest.param([[], [1.0]], id="empty-first-row"),
+        pytest.param([[], []], id="empty-rows"),
+        pytest.param([[]], id="single-empty-row"),
+        pytest.param([], id="empty"),
+        pytest.param([[1.0, 2.0], (3.0, 4.0)], id="tuple-row"),
+        pytest.param([[1.0, 2.0], range(3, 5)], id="range-row"),
+        pytest.param([[1.0, 2.0], np.array([3.0, 4.0])], id="numpy-row"),
+        pytest.param([[1.0, 2.0], pc.array([3.0, 4.0])], id="array-row"),
+        pytest.param([[1.0], [np.float64(2.0)]], id="numpy-scalar"),
+        pytest.param([[[1.0]], [2.0]], id="deeper-first-row"),
+        pytest.param([[1.0], 2.0], id="scalar-row"),
+    ],
+)
+def test_builtin_list_structure_tuple_oracle(data: Any, dtype: str | None) -> None:
+    assert_list_ingestion_matches_tuples(data, dtype)
+
+
+@pytest.mark.parametrize("dtype", BUILTIN_INGEST_DTYPES)
+@pytest.mark.parametrize("depth", [64, 65])
+@pytest.mark.parametrize("value", [1.5, 2**63, True])
+def test_builtin_list_depth_tuple_oracle(value: Any, depth: int, dtype: str | None) -> None:
+    for _ in range(depth):
+        value = [value]
+    assert_list_ingestion_matches_tuples(value, dtype)
+
+
+@pytest.mark.parametrize("dtype", BUILTIN_INGEST_DTYPES)
+def test_builtin_list_decline_has_no_scalar_side_effects(dtype: str | None) -> None:
+    class Scalar(int):
+        calls = 0
+
+        def __index__(self) -> int:
+            self.calls += 1
+            return 7
+
+        def __float__(self) -> float:
+            self.calls += 1
+            return 7.0
+
+    actual_scalar = Scalar(7)
+    expected_scalar = Scalar(7)
+    actual = pc.array([[1, 2], [3, actual_scalar]], dtype=dtype)
+    expected = pc.array(((1, 2), (3, expected_scalar)), dtype=dtype)
+    assert actual.dtype == expected.dtype
+    assert actual.shape == expected.shape
+    assert_ingest_values_identical(actual.tolist(), expected.tolist())
+    assert actual_scalar.calls == expected_scalar.calls
+
+
+@pytest.mark.parametrize("dtype", BUILTIN_INGEST_DTYPES)
+def test_builtin_list_declines_list_subclass(dtype: str | None) -> None:
+    class Row(list):
+        def __getitem__(self, index: Any) -> Any:
+            raise ValueError("list subclass sequence protocol")
+
+    for data in (Row([1.0]), [[1.0], Row([2.0])]):
+        with pytest.raises(ValueError, match="^list subclass sequence protocol$"):
+            pc.array(data, dtype=dtype)
+
+
+@pytest.mark.parametrize("dtype", BUILTIN_INGEST_DTYPES)
+def test_builtin_list_decline_has_no_row_protocol_side_effects(dtype: str | None) -> None:
+    class CountingRow(collections.abc.Sequence):
+        def __init__(self, values: list[Any]) -> None:
+            self.values = values
+            self.calls = 0
+
+        def __len__(self) -> int:
+            self.calls += 1
+            return len(self.values)
+
+        def __getitem__(self, index: int) -> Any:
+            self.calls += 1
+            return self.values[index]
+
+    def ingest(outer: type) -> tuple[Any, int]:
+        row = CountingRow([3.0, 4.0])
+        try:
+            result: Any = pc.array(outer([[1.0, 2.0], row]), dtype=dtype)
+            observed: Any = (result.dtype, result.shape, result.tolist())
+        except (TypeError, ValueError, OverflowError) as error:
+            observed = (type(error), str(error))
+        return observed, row.calls
+
+    observed = ingest(list)
+    assert observed == ingest(tuple)
+    assert observed[1] > 0, "the general path reads the row through its sequence protocol"
+
+
+@pytest.mark.performance
+@pytest.mark.parametrize(
+    ("leaf", "dtype"),
+    [
+        ("float", None),
+        ("float", "f64"),
+        ("int", None),
+        ("int", "i64"),
+        ("int", "u64"),
+        ("bool", None),
+        ("bool", "bool"),
+    ],
+)
+def test_nested_builtin_lists_ingest_at_typed_loop_cost(leaf: str, dtype: str | None) -> None:
+    """Rectangular nested builtin lists stay on the single-pass typed fast path.
+
+    The reference is the standard library's typed copy of the same flat list, so
+    the bound does not depend on any pecos ingestion path. The typed fast path
+    runs well below it; the general per-element path costs several times more.
+    """
+    import array
+    import time
+
+    count = 100000
+    flat: list[Any]
+    if leaf == "float":
+        flat, typecode = [float(i) for i in range(count)], "d"
+    elif leaf == "int":
+        flat, typecode = list(range(count)), "q"
+    else:
+        flat, typecode = [bool(i % 2) for i in range(count)], "b"
+    nested = [flat[i : i + 1000] for i in range(0, count, 1000)]
+
+    def elapsed(build: Any) -> float:
+        samples = []
+        for _ in range(5):
+            start = time.process_time()
+            build()
+            samples.append(time.process_time() - start)
+        return min(samples)
+
+    assert pc.array(nested, dtype=dtype).size == count
+    reference = elapsed(lambda: array.array(typecode, flat))
+    assert elapsed(lambda: pc.array(nested, dtype=dtype)) < 1.5 * reference
 
 
 @pytest.mark.performance

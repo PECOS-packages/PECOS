@@ -16,6 +16,10 @@ the raw syndromes, the exact detector/raw-syndrome payload sent to the decoder,
 and the correction and logical prediction returned.  Tests replay those inputs;
 they do not regenerate random cases.
 
+The PyMatching weight captures were subsequently halved to their true values
+for #1628, checked against graphs rebuilt with explicit edge weights. All
+other captured values retain the pre-migration values.
+
 The same script provides the migration performance smoke over the largest
 native batch-decode case used here::
 

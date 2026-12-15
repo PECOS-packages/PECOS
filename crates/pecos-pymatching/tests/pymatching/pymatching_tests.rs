@@ -782,16 +782,12 @@ fn test_error_probability_check() {
     // Initially no edges, so should return true (vacuously)
     assert!(decoder.all_edges_have_error_probabilities());
 
-    // Add edge with weight only (PyMatching may assign default error probability)
     decoder.add_edge(0, 1, &[0], Some(1.0), None, None).unwrap();
-    // PyMatching's behavior with edges without explicit error probabilities may vary
-    // So we just check that the method works without asserting specific behavior
-    let _ = decoder.all_edges_have_error_probabilities();
-
-    // Add edge with explicit error probability
+    assert!(!decoder.all_edges_have_error_probabilities());
     decoder.add_edge(1, 2, &[0], None, Some(0.1), None).unwrap();
-    // PyMatching may have different behavior, so we don't assert specific values
-    let _has_probs = decoder.all_edges_have_error_probabilities();
+    assert!(!decoder.all_edges_have_error_probabilities());
+    decoder.set_all_error_probabilities(0.1).unwrap();
+    assert!(decoder.all_edges_have_error_probabilities());
 }
 
 #[test]

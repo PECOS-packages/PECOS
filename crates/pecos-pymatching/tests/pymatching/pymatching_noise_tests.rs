@@ -104,44 +104,7 @@ fn test_reproducibility_with_same_seed() {
     );
 }
 
-#[test]
-fn test_various_error_models() {
-    // Test with different error probabilities
-    // Using fixed seed (42) for deterministic results
-    //
-    // NOTE: PyMatching uses a global RNG that is set via pm::set_seed() in the
-    // add_noise implementation. While this could theoretically cause issues with
-    // parallel tests, in practice the seed parameter to add_noise() properly
-    // sets the global seed each time, giving us deterministic results.
-    //
-    // These are the actual deterministic values we get with seed 42
-    let test_cases = vec![
-        (0.001, 10), // Actual value with seed 42
-        (0.01, 104), // Actual value with seed 42
-        (0.1, 914),  // Actual value with seed 42
-        (0.3, 2679), // Actual value with seed 42
-        (0.5, 4455), // Actual value with seed 42
-    ];
-
-    for (error_prob, expected_errors) in test_cases {
-        let decoder = create_decoder_with_error_prob(10, error_prob);
-        let result = decoder.add_noise(1000, 42).unwrap();
-
-        // Count total errors
-        let total_errors: usize = result
-            .errors
-            .iter()
-            .flat_map(|e| e.iter())
-            .filter(|&&b| b != 0)
-            .count();
-
-        // With fixed seed, we should get exactly the expected number
-        assert_eq!(
-            total_errors, expected_errors,
-            "Error count mismatch for p={error_prob}. Expected {expected_errors} but got {total_errors}"
-        );
-    }
-}
+// Seeded error-model reference checks live in the isolated noise_rng_reference binary.
 
 #[test]
 fn test_repetition_code_noise() {
@@ -329,7 +292,7 @@ fn test_noise_with_check_matrix() {
     let check_matrix = vec![vec![1, 1, 0, 0], vec![0, 1, 1, 0], vec![0, 0, 1, 1]];
 
     // Create decoder from check matrix with use_virtual_boundary=true
-    // This is necessary to avoid having 0 detectors when repetitions=1
+    // Single-detector columns use virtual boundary edges in this mode.
     let matrix = CheckMatrix::from_dense_vec(&check_matrix)
         .unwrap()
         .with_weights(vec![1.0; 4])

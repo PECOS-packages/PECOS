@@ -512,7 +512,7 @@ def test_pymatching_decode_phase_failure_stays_runtime_error():
 def _value_error_in_subprocess(pytester, call, setup=""):
     """Run `call` in a fresh interpreter, since before #1771 it ended the process."""
     script = (
-        "from pecos_rslib.decoders import PyMatchingDecoder\n"
+        "from pecos_rslib.decoders import PyMatchingDecoder, FusionBlossomDecoder\n"
         f"{setup}"
         "try:\n"
         f"    {call}\n"
@@ -617,3 +617,130 @@ def test_pymatching_unallocatable_node_names_the_node():
     with pytest.raises(ValueError, match=f"Failed to add boundary edge: node {2**64 - 2} needs a graph"):
         decoder.add_boundary_edge(2**64 - 2, [0], 1.0)
     assert (decoder.num_nodes, decoder.num_edges) == (4, 0)
+
+
+@pytest.mark.parametrize("add", ["add_edge", "add_boundary_edge"])
+@pytest.mark.parametrize(
+    ("weight", "probability", "message"),
+    [
+        (None, float("nan"), "error_probability NaN"),
+        (None, -0.1, "error_probability -0.1"),
+        (None, 1.5, "error_probability 1.5"),
+        (None, 0.0, "weight cannot be derived"),
+        (None, 1.0, "weight cannot be derived"),
+        (float("nan"), 0.1, "weight NaN"),
+        (float("inf"), None, "weight inf"),
+        (float("-inf"), None, "weight -inf"),
+    ],
+)
+def test_pymatching_edge_values_are_configuration_errors(add, weight, probability, message):
+    decoder = PyMatchingDecoder(2)
+    nodes = (0, 1) if add == "add_edge" else (0,)
+    with pytest.raises(ValueError, match=message) as exc:
+        getattr(decoder, add)(*nodes, [0], weight=weight, error_probability=probability)
+    if weight is not None:
+        assert "pass a finite weight" in str(exc.value)
+    elif probability in (0.0, 1.0):
+        assert "a weight cannot be derived" in str(exc.value)
+    else:
+        assert "pass a probability in [0, 1] or omit it" in str(exc.value)
+    assert decoder.num_edges == 0
+
+
+def test_pymatching_probability_only_matches_explicit_weight():
+    import math
+
+    results = []
+    for explicit in (False, True):
+        decoder = PyMatchingDecoder(2, num_observables=3)
+        for nodes, observable, p in (((0,), 0, 0.0001), ((0, 1), 1, 0.3), ((1,), 2, 0.3)):
+            add = decoder.add_edge if len(nodes) == 2 else decoder.add_boundary_edge
+            arguments = {"weight": math.log((1 - p) / p)} if explicit else {"error_probability": p}
+            add(*nodes, [observable], **arguments)
+        result = decoder.decode_syndrome([1, 0])
+        assert list(result.observable_flips) == [False, True, True]
+        assert result.weight == pytest.approx(2 * math.log(0.7 / 0.3), abs=1e-5)
+        results.append(result.weight)
+    assert results[0] == pytest.approx(results[1], abs=1e-10)
+
+
+@pytest.mark.parametrize("probability", [0.0, 0.1, 1.0])
+def test_pymatching_explicit_weight_survives_probability(probability):
+    decoder = PyMatchingDecoder(2, num_observables=1)
+    decoder.add_edge(0, 1, [0], weight=2.75, error_probability=probability)
+    result = decoder.decode_syndrome([1, 1])
+    assert list(result.observable_flips) == [True]
+    assert result.weight == pytest.approx(2.75, abs=1e-6)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_pymatching_check_matrix_nonfinite_weights(value):
+    matrix = CheckMatrix.from_dense([[1, 1, 0], [0, 1, 1]]).with_weights([1.0, value, 1.0])
+    with pytest.raises(ValueError, match="weight .* is not finite; pass a finite weight"):
+        PyMatchingDecoder.from_check_matrix(matrix)
+    matrix = CheckMatrix.from_dense([[1, 1, 0], [0, 1, 1]])
+    with pytest.raises(ValueError, match="weight .* is not finite; pass a finite weight"):
+        PyMatchingDecoder.from_check_matrix_with_repetitions(matrix, repetitions=3, timelike_weights=[1.0, value])
+
+
+def test_pymatching_shared_boundary_count_overflow():
+    matrix = CheckMatrix.from_dense([[1, 0, 0], [0, 1, 0], [0, 0, 1]])
+    repetitions = (2**64 - 1) // 3
+    with pytest.raises(ValueError, match=f"3 rows times {repetitions} repetitions plus one boundary node overflows"):
+        PyMatchingDecoder.from_check_matrix_with_repetitions(
+            matrix, repetitions=repetitions, use_virtual_boundary=False
+        )
+
+
+@pytest.mark.parametrize(
+    ("call", "message"),
+    [
+        ("FusionBlossomDecoder(2**64 - 1)", "num_nodes 18446744073709551615"),
+        (
+            "FusionBlossomDecoder(2, num_observables=2**64 - 1).decode_from_defects([])",
+            "num_observables 18446744073709551615",
+        ),
+        (
+            "d = FusionBlossomDecoder(2, num_observables=2**64 - 1); d.add_edge(0, 1, [0]); d.decode_from_defects([0, 1])",
+            "num_observables 18446744073709551615",
+        ),
+        ("d = FusionBlossomDecoder(2); d.add_edge(0, 1, [0]); d.decode_from_defects([2])", "defect index 2"),
+        (
+            "d = FusionBlossomDecoder(2); d.add_edge(0, 1, [0]); d.decode_from_defects([0, 0])",
+            "duplicate defect index 0",
+        ),
+        (
+            "d = FusionBlossomDecoder(2); d.add_edge(0, 1, [0]); d.decode_from_defects([0, 1], erasures=[1])",
+            "erasure edge index 1",
+        ),
+        (
+            "d = FusionBlossomDecoder(2); d.add_edge(0, 1, [0]); d.decode_from_defects([], erasures=[1])",
+            "erasure edge index 1",
+        ),
+        ("FusionBlossomDecoder.from_standard_code('phenomenological_planar', 0, 0.1)", "distance d 0"),
+        ("FusionBlossomDecoder.from_standard_code('code_capacity_rotated', 4, 0.1)", "distance d 4"),
+        ("FusionBlossomDecoder.from_standard_code('code_capacity_planar', 3, 0.5)", "error probability p 0.5"),
+        ("FusionBlossomDecoder.from_standard_code('circuit_level_planar', 3, float('nan'))", "error probability p NaN"),
+        (
+            "FusionBlossomDecoder.from_standard_code('code_capacity_planar', 3, 0.1, max_half_weight=-1)",
+            "max_half_weight -1",
+        ),
+        ("FusionBlossomDecoder.from_check_matrix([[1, 1], [1]], weights=[1.0, 1.0])", "row 1 has 1 columns"),
+        ("FusionBlossomDecoder.from_check_matrix([[1, 1], [1, 1, 1]])", "row 1 has 3 columns"),
+        ("FusionBlossomDecoder.from_check_matrix([[1, 1, 0], [0, 1, 1]], weights=[1.0])", "weights length 1"),
+    ],
+)
+def test_fusion_size_and_indices_fail_as_value_errors(pytester, call, message):
+    output = _value_error_in_subprocess(pytester, call)
+    assert "ValueError:" in output
+    assert message in output
+
+
+def test_fusion_constructor_does_not_allocate_unused_node_buffer(pytester):
+    script = (
+        "from pecos_rslib.decoders import FusionBlossomDecoder\n"
+        "decoder = FusionBlossomDecoder(2**63)\n"
+        "assert decoder.num_nodes == 2**63\n"
+    )
+    result = pytester.run(sys.executable, "-c", script, timeout=60)
+    assert result.ret == 0, result.stderr.str()

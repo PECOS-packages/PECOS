@@ -35,6 +35,9 @@ static std::mutex g_pymatching_rng_mutex;
 // pymatching_input_error_prefix(), which the Rust side reports as
 // PyMatchingError::InvalidGraph.
 //
+// Missing noise probabilities are graph content: Rust checks the edge query
+// before allocating outputs and reports InvalidGraph.
+//
 // Decode phase: the decode calls, noise sampling and the shortest-path query.
 // They fail because of the syndrome (for example an odd-parity syndrome with no
 // perfect matching), the query or an upstream invariant, so rethrow_decode_error
@@ -81,14 +84,10 @@ public:
     // Initialize MWPM decoder when needed
     void ensure_mwpm(bool include_search_graph) {
         if (!mwpm_ || (include_search_graph && !search_flooder_)) {
-            normalising_constant_ = user_graph_->get_edge_weight_normalising_constant(pm::NUM_DISTINCT_WEIGHTS);
-            if (normalising_constant_ == 0) {
-                normalising_constant_ = 1.0;
-            }
-
-            // Create MWPM instance using UserGraph's to_mwpm method
+            // Use the same doubled discretization constant as upstream decode.
             auto flooder = user_graph_->to_mwpm(pm::NUM_DISTINCT_WEIGHTS, include_search_graph);
             mwpm_ = std::make_unique<pm::Mwpm>(std::move(flooder));
+            normalising_constant_ = mwpm_->flooder.graph.normalising_constant;
 
             // Search flooder is included when requested
             search_flooder_ = include_search_graph ? &mwpm_->search_flooder : nullptr;
@@ -200,11 +199,7 @@ void PyMatchingGraph::add_edge(
         // Use data()+size() instead of begin()/end() iterators to avoid
         // Xcode 15.4 libc++ pointer_traits incompatibility with cxx iterators in C++20
         std::vector<size_t> obs_vec(observables.data(), observables.data() + observables.size());
-        if (std::isfinite(error_probability) && error_probability > 0 && error_probability < 1) {
-            pimpl_->user_graph_->add_or_merge_edge(node1, node2, obs_vec, NAN, error_probability, pm_strategy);
-        } else {
-            pimpl_->user_graph_->add_or_merge_edge(node1, node2, obs_vec, weight, NAN, pm_strategy);
-        }
+        pimpl_->user_graph_->add_or_merge_edge(node1, node2, obs_vec, weight, error_probability, pm_strategy);
         pimpl_->mwpm_.reset();  // Invalidate cached MWPM
     } catch (const std::exception&) {
         rethrow_graph_error("Failed to add edge: ");
@@ -241,11 +236,7 @@ void PyMatchingGraph::add_boundary_edge(
     pimpl_->grow_to_hold(node, "Failed to add boundary edge: ");
     try {
         std::vector<size_t> obs_vec(observables.data(), observables.data() + observables.size());
-        if (std::isfinite(error_probability) && error_probability > 0 && error_probability < 1) {
-            pimpl_->user_graph_->add_or_merge_boundary_edge(node, obs_vec, NAN, error_probability, pm_strategy);
-        } else {
-            pimpl_->user_graph_->add_or_merge_boundary_edge(node, obs_vec, weight, NAN, pm_strategy);
-        }
+        pimpl_->user_graph_->add_or_merge_boundary_edge(node, obs_vec, weight, error_probability, pm_strategy);
         pimpl_->mwpm_.reset();  // Invalidate cached MWPM
     } catch (const std::exception&) {
         rethrow_graph_error("Failed to add boundary edge: ");
@@ -719,8 +710,22 @@ void PyMatchingGraph::add_noise(
         pm::set_seed((uint32_t)rng_seed);
 
         for (size_t sample = 0; sample < num_samples; sample++) {
-            pimpl_->user_graph_->add_noise(
-                errors.data() + sample * num_observables, syndromes.data() + sample * num_nodes);
+            // Mirror UserGraph::add_noise, but read the edges instead of its
+            // sticky private probability flag. Preserve edge order and RNG draws.
+            for (const auto& edge : pimpl_->user_graph_->edges) {
+                if (pm::rand_float(0.0, 1.0) < edge.error_probability) {
+                    for (auto obs : edge.observable_indices) {
+                        errors[sample * num_observables + obs] ^= 1;
+                    }
+                    syndromes[sample * num_nodes + edge.node1] ^= 1;
+                    if (edge.node2 != SIZE_MAX) {
+                        syndromes[sample * num_nodes + edge.node2] ^= 1;
+                    }
+                }
+            }
+            for (auto node : pimpl_->user_graph_->boundary_nodes) {
+                syndromes[sample * num_nodes + node] = 0;
+            }
         }
     } catch (const std::exception&) {
         rethrow_decode_error("Noise simulation failed: ");
@@ -737,8 +742,13 @@ double PyMatchingGraph::get_edge_weight_normalising_constant(size_t num_distinct
     }
 }
 
-bool PyMatchingGraph::all_edges_have_error_probabilities() const {
-    return pimpl_->user_graph_->all_edges_have_error_probabilities();
+MissingProbabilityEdge PyMatchingGraph::first_edge_without_error_probability() const {
+    for (const auto& edge : pimpl_->user_graph_->edges) {
+        if (!(edge.error_probability >= 0 && edge.error_probability <= 1)) {
+            return {true, edge.node1, edge.node2};
+        }
+    }
+    return {false, 0, 0};
 }
 
 // ===== Validation =====
@@ -915,8 +925,8 @@ double get_edge_weight_normalising_constant(
     return graph.get_edge_weight_normalising_constant(num_distinct_weights);
 }
 
-bool all_edges_have_error_probabilities(const PyMatchingGraph& graph) {
-    return graph.all_edges_have_error_probabilities();
+MissingProbabilityEdge first_edge_without_error_probability(const PyMatchingGraph& graph) {
+    return graph.first_edge_without_error_probability();
 }
 
 void validate_detector_indices(

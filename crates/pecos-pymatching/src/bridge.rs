@@ -26,6 +26,13 @@ pub(crate) mod ffi {
         pub error_probability: f64,
     }
 
+    /// Allocation-free query result; node2 is SIZE_MAX for a boundary edge.
+    pub struct MissingProbabilityEdge {
+        pub found: bool,
+        pub node1: usize,
+        pub node2: usize,
+    }
+
     // Matched pair structure
     #[derive(Debug, Clone)]
     pub struct MatchedPair {
@@ -282,7 +289,7 @@ pub(crate) mod ffi {
         /// Sample noise from the edge error probabilities into `errors` (one
         /// byte per graph observable per sample) and `syndromes` (one byte per
         /// node, boundary nodes included, per sample). Both must be zeroed.
-        /// Leaves them zero unless every edge has an error probability.
+        /// Rust must first reject any edge returned by the missing-probability query.
         ///
         /// # Errors
         ///
@@ -309,8 +316,8 @@ pub(crate) mod ffi {
             num_distinct_weights: usize,
         ) -> Result<f64>;
 
-        /// Check if all edges have error probabilities set.
-        fn all_edges_have_error_probabilities(graph: &PyMatchingGraph) -> bool;
+        /// Find the first edge without a probability in [0, 1], without allocation.
+        fn first_edge_without_error_probability(graph: &PyMatchingGraph) -> MissingProbabilityEdge;
 
         // ===== Validation =====
 
@@ -365,6 +372,8 @@ pub(crate) mod ffi {
 /// graph or arguments, so `std::bad_alloc` and `std::length_error` count too.
 /// [`PyMatchingError`](crate::PyMatchingError) strips the marker and reports
 /// [`PyMatchingError::InvalidGraph`](crate::PyMatchingError::InvalidGraph).
+///
+/// Missing noise probabilities are graph content, rejected in Rust before allocation.
 ///
 /// Decode-phase failures (the decode calls and noise sampling) are not marked and
 /// stay [`PyMatchingError::Ffi`](crate::PyMatchingError::Ffi), including an

@@ -1230,6 +1230,9 @@ impl GeneralNoiseModel {
                     _ => {},
                 }
             }
+
+            // If the catalog is cached, 
+            catalog.rebuild_qubit_leakage_histories();
         }
 
         Ok(builder.build())
@@ -3479,12 +3482,203 @@ pub(crate) enum LeakageEvent {
     Apply(usize),
 }
 
+/// An individual leakage event that affects a single qubit. 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QubitLeakageEvent {
+    // A leakage reset event
+    Reset { site_index: usize },
+    // An event that requires observing the leakage state of the qubit
+    Observe { site_index: usize, qubit_index: usize },
+    // An event that applies a leakage event to the qubit
+    Apply { site_index: usize, qubit_index: usize },
+}
+
+/// Tracks the leakage history of an individual qubit
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QubitLeakageHistory {
+    /// A list of all possible leakage events
+    pub events: Vec<QubitLeakageEvent>,
+    /// Maps from a catalog site index to its corresopnding LeakageEvent index in `events`.
+    pub site_to_leakage_event: BTreeMap<usize, usize>,
+}
+
+/// Boolean leakage state for a single qubit's history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QubitLeakageState {
+    /// Note that this is the leakage state immediately after the corresponding event
+    pub after_event: Vec<bool>,
+}
+
+/// Proposal-local leakage state. The catalog and its timelines remain shared.
+/// Use the same unchanged catalog throughout this state's lifetime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneralLeakageState {
+    qubits: BTreeMap<usize, QubitLeakageState>,
+    incoming: Vec<Vec<bool>>,
+    outcomes: BTreeMap<usize, GeneralSampledOutcome>,
+}
+
+impl GeneralLeakageState {
+    /// Build the initial leakage state from the fault catalog and sampled history
+    #[must_use]
+    pub fn new(catalog: &GeneralFaultCatalog, history: &[GeneralSampledFault]) -> Self {
+
+        // Set up an empty state
+        let mut state = Self {
+            qubits: BTreeMap::new(),
+            incoming: Vec::with_capacity(catalog.sites.len()),
+            outcomes: BTreeMap::new(),
+        };
+
+        // Initialize all leakage states as not-leaked (false)
+        for site in catalog.sites.iter() {
+            state.incoming.push(vec![false; site.qubits.len()]);
+        }
+
+        // Record the sampled outcomes for each site in the catalog
+        for fault in history {
+            state.outcomes.insert(fault.site_uid, fault.outcome);
+        }
+
+        // Initialize the leakage state for each qubit based on its timeline in the catalog
+        for (&qubit, timeline) in catalog.qubit_leakage_histories.iter() {
+
+            // Insert an initial leakage state for this qubit, marking all events as not-leaked
+            state.qubits.insert(qubit, QubitLeakageState {
+                after_event: vec![false; timeline.events.len()],
+            });
+
+            // Recompute the leakage state for this qubit starting from the first event
+            state.recompute_qubit(catalog, qubit, 0, false);
+        }
+        state
+    }
+
+    /// Incoming leakage in site qubit order, indexed by catalog position.
+    #[must_use]
+    pub fn incoming_at_site(&self, site_index: usize) -> &[bool] {
+        &self.incoming[site_index]
+    }
+
+    /// Replace the outcome for a given site, then update the remaining leakage states
+    /// for affected qubits
+    pub fn update_outcome(
+        &mut self,
+        catalog: &GeneralFaultCatalog,
+        site_index: usize,
+        outcome: Option<GeneralSampledOutcome>,
+    ) {
+        // Get the site and its previous outcome
+        let site = &catalog.sites[site_index];
+        let previous = match outcome {
+            Some(outcome) => self.outcomes.insert(site.uid, outcome),
+            None => self.outcomes.remove(&site.uid),
+        };
+
+        // Loop over each qubit in the site to determine if its leakage state needs updating
+        for (qubit_index, &qubit) in site.qubits.iter().enumerate() {
+            // Unchanged leakage effect means no update is needed for this qubit
+            if Self::leakage_effect(previous, qubit_index)
+                == Self::leakage_effect(outcome, qubit_index) {
+                continue;
+            }
+            // Recompute the leakage state for this qubit starting from
+            // this site onward
+            let start = catalog.qubit_leakage_histories[&qubit]
+                .site_to_leakage_event[&site_index];
+            self.recompute_qubit(catalog, qubit, start, true);
+        }
+    }
+
+    /// None preserves the incoming state; Some sets it to leaked or not leaked.
+    /// These are the same typed effects used by full leakage reconstruction.
+    fn leakage_effect(outcome: Option<GeneralSampledOutcome>, qubit_index: usize) -> Option<bool> {
+        match outcome? {
+            // Leaked outcomes indicate the qubit is now in a leaked state
+            GeneralSampledOutcome::Prep(PrepFaultOutcome::Leak(LeakageFaultOutcome::Leak))
+            | GeneralSampledOutcome::IdleLinear(IdleFaultOutcome::Leak(LeakageFaultOutcome::Leak))
+            | GeneralSampledOutcome::IdleSin(IdleFaultOutcome::Leak(LeakageFaultOutcome::Leak))
+            | GeneralSampledOutcome::SingleQubit(SingleQubitFaultOutcome::EmissionLeak(LeakageFaultOutcome::Leak))
+            | GeneralSampledOutcome::Crosstalk(CrosstalkFaultOutcome::Leak(LeakageFaultOutcome::Leak)) => Some(true),
+            // Seep outcomes indicate the qubit is now in a non-leaked state
+            GeneralSampledOutcome::SingleQubit(SingleQubitFaultOutcome::SeepI
+                | SingleQubitFaultOutcome::SeepX | SingleQubitFaultOutcome::SeepY
+                | SingleQubitFaultOutcome::SeepZ) => Some(false),
+            // Two-qubit emission outcomes indicate the qubit may be leaked depending on the effect
+            GeneralSampledOutcome::TwoQubit(TwoQubitFaultOutcome::Emission(effects)) => {
+                if effects[qubit_index] == IdleFaultOutcome::Leak(LeakageFaultOutcome::Leak) {
+                    Some(true)
+                } else { None }
+            }
+            // Two-qubit seep outcomes indicate the qubit may be non-leaked depending on the effect
+            GeneralSampledOutcome::TwoQubit(TwoQubitFaultOutcome::Seep(effects)) => {
+                if effects[qubit_index].is_some() { Some(false) } else { None }
+            }
+            _ => None,
+        }
+    }
+
+    /// Recompute the leakage state for a specific qubit starting from a given event index.
+    /// If `stop_when_unchanged` is true, the recomputation stops early if the leakage state
+    /// does not change compared to the previous state.
+    fn recompute_qubit(
+        &mut self,
+        catalog: &GeneralFaultCatalog,
+        qubit: usize,
+        start: usize,
+        stop_when_unchanged: bool,
+    ) {
+        // Grab the qubit's leakage history
+        let timeline = &catalog.qubit_leakage_histories[&qubit];
+
+        // Grab the state of this qubit
+        let state = self.qubits.get_mut(&qubit).expect("Qubit state was initialized");
+
+        // Determine whether the qubit is leaked based on the previous event's state
+        let mut leaked = if start == 0 { false } else { state.after_event[start - 1] };
+
+        // Loop over the remaining events in the qubit's leakage history
+        for index in start..timeline.events.len() {
+
+            // Record the previous leakage state before processing this event
+            let previous = state.after_event[index];
+
+            // Update the leakage state based on the current event in the timeline
+            match timeline.events[index] {
+                // Reset fixes the leakage state to not-leaked deterministically
+                QubitLeakageEvent::Reset { .. } => leaked = false,
+                // Observe records the leakage state, but does not change it
+                QubitLeakageEvent::Observe { site_index, qubit_index } => {
+                    self.incoming[site_index][qubit_index] = leaked;
+                }
+                // Apply updates the leakage state based on the outcome of the fault at this site
+                QubitLeakageEvent::Apply { site_index, qubit_index } => {
+                    let uid = catalog.sites[site_index].uid;
+                    if let Some(value) = Self::leakage_effect(self.outcomes.get(&uid).copied(), qubit_index) {
+                        leaked = value;
+                    }
+                }
+            }
+            state.after_event[index] = leaked;
+            // All later outcomes are unchanged, so matching at this boundary
+            // means the remainder of the old cached timeline is still correct.
+            if stop_when_unchanged && leaked == previous {
+                break;
+            }
+        }
+    }
+}
+
 // A fault catalog
 #[derive(Debug, Clone, PartialEq)]
 pub struct GeneralFaultCatalog {
     /// Ordered fault sites, shared when a catalog is cloned.
     /// Use `Arc::make_mut` for independent edits to a cloned catalog.
     pub sites: Arc<Vec<GeneralFaultSite>>,
+    /// Qubit ID -> ordered events, shared across catalog clones.
+    /// Rebuild after structural edits to sites or leakage events. Changes only
+    /// to outcome probabilities do not require rebuilding this metadata.
+    pub qubit_leakage_histories: Arc<BTreeMap<usize, QubitLeakageHistory>>,
     // Each clone keeps its own RNG so sampling streams remain independent.
     pub(crate) rng: Option<PecosRng>,
     // Tracking of leakage events
@@ -3497,11 +3691,59 @@ impl Default for GeneralFaultCatalog {
             sites: Arc::new(Vec::new()),
             rng: None,
             leakage_events: Arc::new(Vec::new()),
+            qubit_leakage_histories: Arc::new(BTreeMap::new()),
         }
     }
 }
 
 impl GeneralFaultCatalog {
+
+    /// Rebuilds the per-qubit leakage history. 
+    pub fn rebuild_qubit_leakage_histories(&mut self) {
+
+        // Map from site UID to its index in the catalog for quick lookup.
+        let mut site_indices = BTreeMap::new();
+        for (index, site) in self.sites.iter().enumerate() {
+            site_indices.insert(site.uid, index);
+        }
+
+        // Leakage histories are stored in a map from the qubit ID to the corresponding history
+        let mut leakage_histories = BTreeMap::<usize, QubitLeakageHistory>::new();
+        for &event in self.leakage_events.iter() {
+            let uid = match event {
+                LeakageEvent::Observe(uid) | LeakageEvent::Apply(uid) => uid,
+            };
+            let site_index = site_indices[&uid];
+            let site = &self.sites[site_index];
+
+            // Loop over qubits affected by this leakage event
+            for (qubit_index, &qubit) in site.qubits.iter().enumerate() {
+
+                // Get the leakage history for this qubit, creating it if it doesn't exist yet.
+                let leakage_history = leakage_histories.entry(qubit).or_default();
+                match event {
+                    LeakageEvent::Observe(_) => {
+                        // Observe events cannot change the leakage state, but we record them in the history
+                        if site.kind == GeneralFaultSiteKind::Prep && qubit_index == 0 {
+                            leakage_history.events.push(QubitLeakageEvent::Reset { site_index });
+                        }
+                        leakage_history.events.push(QubitLeakageEvent::Observe {
+                            site_index, qubit_index,
+                        });
+                    }
+                    LeakageEvent::Apply(_) => {
+                        // Apply events indicate that a leakage event can occur on this qubit at this site
+                        leakage_history.site_to_leakage_event.insert(site_index, leakage_history.events.len());
+                        leakage_history.events.push(QubitLeakageEvent::Apply {
+                            site_index, qubit_index,
+                        });
+                    }
+                }
+            }
+        }
+        self.qubit_leakage_histories = Arc::new(leakage_histories);
+    }
+
     /// Build a sparse history from the selected outcome at each site.
     pub(crate) fn fault_history_from_digits(&self, digits: &[usize]) -> GeneralFaultHistory {
         let mut history = Vec::new();
@@ -3555,6 +3797,77 @@ mod tests {
     use crate::byte_message::ByteMessageBuilder;
     use crate::byte_message::GateType;
     use pecos_core::Angle64;
+
+    #[test]
+    fn qubit_leakage_histories_preserve_event_order_and_indices() {
+        use QubitLeakageEvent::{Apply, Observe, Reset};
+
+        let mut noise = GeneralNoiseModel::builder().with_p1(0.2).with_p2(0.2)
+            .with_p_meas_crosstalk_local(1.0).build();
+        noise.set_catalog_faults_enabled(true);
+        let first = ByteMessage::quantum_operations_builder()
+            .pz(&[17, 42])
+            .add_gate_command(&Gate::new(GateType::MeasCrosstalkLocalPayload,
+                vec![], vec![], vec![QubitId(17)]))
+            .cx(&[(17, 42)]).build();
+        noise.apply_noise_on_start(&first).unwrap();
+        let snapshot = noise.fault_catalog().unwrap().clone();
+        assert_eq!(snapshot.qubit_leakage_histories[&17].events, vec![
+            Reset { site_index: 0 },
+            Observe { site_index: 0, qubit_index: 0 },
+            Apply { site_index: 0, qubit_index: 0 },
+            Observe { site_index: 2, qubit_index: 0 },
+            Observe { site_index: 3, qubit_index: 0 },
+            Apply { site_index: 3, qubit_index: 0 },
+            // Crosstalk applies after the same-message two-qubit gate.
+            Apply { site_index: 2, qubit_index: 0 },
+        ]);
+        assert_eq!(snapshot.qubit_leakage_histories[&42].events, vec![
+            Reset { site_index: 1 },
+            Observe { site_index: 1, qubit_index: 0 },
+            Apply { site_index: 1, qubit_index: 0 },
+            Observe { site_index: 3, qubit_index: 1 },
+            Apply { site_index: 3, qubit_index: 1 },
+        ]);
+        for timeline in snapshot.qubit_leakage_histories.values() {
+            for (&site_index, &position) in &timeline.site_to_leakage_event {
+                assert!(matches!(timeline.events[position], Apply { site_index: index, .. }
+                    if index == site_index));
+            }
+        }
+        assert_eq!(snapshot.qubit_leakage_histories[&17].site_to_leakage_event.len(), 3);
+        assert_eq!(snapshot.qubit_leakage_histories[&42].site_to_leakage_event.len(), 2);
+
+        // Catalog clones share fixed metadata until new events are appended.
+        let cloned = snapshot.clone();
+        assert!(Arc::ptr_eq(&snapshot.qubit_leakage_histories, &cloned.qubit_leakage_histories));
+        noise.apply_noise_on_continue_processing(
+            ByteMessage::outcomes_builder().add_outcomes(&[0]).build()).unwrap();
+        noise.apply_noise_on_start(&ByteMessage::quantum_operations_builder()
+            .pz(&[17]).mz(&[17]).build()).unwrap();
+        let extended = noise.fault_catalog().unwrap();
+        // Repreparation also creates a spectator crosstalk site (5) on qubit 42.
+        assert_eq!(&extended.qubit_leakage_histories[&17].events[7..], &[
+            Reset { site_index: 4 },
+            Observe { site_index: 4, qubit_index: 0 },
+            Apply { site_index: 4, qubit_index: 0 },
+            Observe { site_index: 6, qubit_index: 0 },
+        ]);
+        assert!(!extended.qubit_leakage_histories[&17].site_to_leakage_event.contains_key(&6));
+        assert_eq!(snapshot.qubit_leakage_histories[&17].events.len(), 7);
+
+        // Index mappings must not assume that a site UID is its vector position.
+        let mut renumbered = snapshot.clone();
+        for site in Arc::make_mut(&mut renumbered.sites) {
+            site.uid = 10 + 2 * site.uid;
+        }
+        for event in Arc::make_mut(&mut renumbered.leakage_events) {
+            let (LeakageEvent::Observe(uid) | LeakageEvent::Apply(uid)) = event;
+            *uid = 10 + 2 * *uid;
+        }
+        renumbered.rebuild_qubit_leakage_histories();
+        assert_eq!(renumbered.qubit_leakage_histories, snapshot.qubit_leakage_histories);
+    }
 
     fn assert_float_eq(actual: f64, expected: f64) {
         assert!(

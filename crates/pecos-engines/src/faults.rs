@@ -206,6 +206,44 @@ pub enum FaultSite {
     General(GeneralFaultSite),
 }
 
+/// Borrow catalog storage during probability scans instead of cloning each site.
+enum FaultSiteRef<'a> {
+    Depolarizing(&'a DepolarizingFaultSite),
+    General(&'a GeneralFaultSite),
+}
+
+impl FaultSiteRef<'_> {
+    fn uid(&self) -> usize {
+        match self {
+            Self::Depolarizing(site) => site.uid,
+            Self::General(site) => site.uid,
+        }
+    }
+
+    fn qubits(&self) -> &[usize] {
+        match self {
+            Self::Depolarizing(site) => &site.qubits,
+            Self::General(site) => &site.qubits,
+        }
+    }
+
+    fn outcome_label_log_probability(
+        &self, label: &str, leaked: &[bool], measurement: Option<bool>,
+    ) -> Option<f64> {
+        // Search borrowed outcomes and copy only the matching, fixed-size record.
+        // Keep probability dispatch centralized in FaultOutcome::log_probability.
+        let outcome = match self {
+            Self::Depolarizing(site) => site.outcomes.iter()
+                .find(|outcome| outcome.label == label)
+                .map(|outcome| FaultOutcome::Depolarizing(outcome.clone())),
+            Self::General(site) => site.outcomes.iter()
+                .find(|outcome| outcome.label == label)
+                .map(|outcome| FaultOutcome::General(outcome.clone())),
+        };
+        outcome.map(|outcome| outcome.log_probability(leaked, measurement))
+    }
+}
+
 impl FaultSite {
     #[must_use]
     pub fn uid(&self) -> usize {
@@ -239,6 +277,18 @@ impl FaultSite {
         }
     }
 
+    /// Iterate over fixed-size outcome records without allocating a vector.
+    pub fn iter_outcomes(&self) -> impl Iterator<Item = FaultOutcome> + '_ {
+        let count = match self {
+            Self::Depolarizing(site) => site.outcomes.len(),
+            Self::General(site) => site.outcomes.len(),
+        };
+        (0..count).map(|index| match self {
+            Self::Depolarizing(site) => FaultOutcome::Depolarizing(site.outcomes[index].clone()),
+            Self::General(site) => FaultOutcome::General(site.outcomes[index].clone()),
+        })
+    }
+
     #[must_use]
     pub fn outcomes(&self) -> Vec<FaultOutcome> {
         match self {
@@ -252,8 +302,11 @@ impl FaultSite {
     pub fn outcome_label_log_probability(
         &self, label: &str, leaked: &[bool], measurement: Option<bool>,
     ) -> Option<f64> {
-        self.outcomes().into_iter().find(|outcome| outcome.label() == label)
-            .map(|outcome| outcome.log_probability(leaked, measurement))
+        let site = match self {
+            Self::Depolarizing(site) => FaultSiteRef::Depolarizing(site),
+            Self::General(site) => FaultSiteRef::General(site),
+        };
+        site.outcome_label_log_probability(label, leaked, measurement)
     }
 
 }
@@ -366,6 +419,14 @@ impl FaultCatalog {
                 let site = &catalog.sites[site_index];
                 FaultSite::General(site.clone())
             }
+        }
+    }
+
+    /// Borrow a site by catalog position for internal read-only scans.
+    fn site_ref_at(&self, site_index: usize) -> FaultSiteRef<'_> {
+        match self {
+            Self::Depolarizing(catalog) => FaultSiteRef::Depolarizing(&catalog.sites[site_index]),
+            Self::General(catalog) => FaultSiteRef::General(&catalog.sites[site_index]),
         }
     }
 
@@ -590,7 +651,8 @@ impl FaultCatalog {
         // Accumulate the log-probability of the fault history
         let mut log_probability = 0.0;
         let mut faults = history.iter().peekable();
-        for (index, site) in self.sites().enumerate() {
+        for index in 0..self.len() {
+            let site = self.site_ref_at(index);
             // Determine the fault label
             let label = if faults.peek().is_some_and(|fault| fault.site_uid() == site.uid()) {
                 faults.next().unwrap().outcome_label()
@@ -600,8 +662,8 @@ impl FaultCatalog {
             // Compute the log-probability of this fault outcome
             // Depolarizing sites need no stored state; general sites must have one.
             let leaked: &[bool] = match &site {
-                FaultSite::Depolarizing(_) => &[false; 2][..site.qubits().len()],
-                FaultSite::General(_) => match leakage_state {
+                FaultSiteRef::Depolarizing(_) => &[false; 2][..site.qubits().len()],
+                FaultSiteRef::General(_) => match leakage_state {
                     Some(state) => state.incoming_at_site(index),
                     None => &leakage[&site.uid()],
                 },
@@ -666,20 +728,31 @@ impl FaultCatalog {
         );
 
         // Try to reuse leakage information between self and other
-        if let (Self::General(left), Self::General(right), FaultHistory::General(faults)) =
+        if let (Self::General(left), Self::General(_), FaultHistory::General(faults)) =
             (self, other, history)
         {
-            let same_leakage_structure = left.qubit_leakage_histories == right.qubit_leakage_histories
-                && left.sites.iter().zip(right.sites.iter()).all(|(a, b)| {
-                    a.kind == b.kind && a.qubits == b.qubits
-                });
-            if same_leakage_structure {
+            if self.has_same_leakage_structure(other) {
                 let leakage = GeneralLeakageState::new(left, faults);
                 return self.fault_history_log_probability_with_leakage(history, None, Some(&leakage))
                     - other.fault_history_log_probability_with_leakage(history, None, Some(&leakage));
             }
         }
         self.fault_history_log_probability(history) - other.fault_history_log_probability(history)
+    }
+
+    /// Whether one history's indexed leakage state can be shared by two catalogs.
+    pub fn has_same_leakage_structure(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::General(left), Self::General(right)) => {
+                left.sites.len() == right.sites.len()
+                    && left.qubit_leakage_histories == right.qubit_leakage_histories
+                    && left.sites.iter().zip(right.sites.iter()).all(|(a, b)| {
+                        a.uid == b.uid && a.kind == b.kind && a.qubits == b.qubits
+                    })
+            }
+            (Self::Depolarizing(_), Self::Depolarizing(_)) => true,
+            _ => false,
+        }
     }
 
     fn check_valid_fault_history(&self, history: &FaultHistory) {
@@ -740,15 +813,16 @@ impl FaultCatalog {
     pub fn has_possible_support(&self, history: &FaultHistory) -> bool {
         let leakage = self.leakage_from_history(history);
         let mut faults = history.iter().peekable();
-        for site in self.sites() {
+        for index in 0..self.len() {
+            let site = self.site_ref_at(index);
             let label = if faults.peek().is_some_and(|fault| fault.site_uid() == site.uid()) {
                 faults.next().unwrap().outcome_label()
             } else {
                 "NoFault"
             };
             let leaked = match &site {
-                FaultSite::Depolarizing(_) => &[false; 2][..site.qubits().len()],
-                FaultSite::General(_) => leakage[&site.uid()].as_slice(),
+                FaultSiteRef::Depolarizing(_) => &[false; 2][..site.qubits().len()],
+                FaultSiteRef::General(_) => leakage[&site.uid()].as_slice(),
             };
             let zero = site.outcome_label_log_probability(label, leaked, Some(false)).unwrap();
             let one = site.outcome_label_log_probability(label, leaked, Some(true)).unwrap();
@@ -762,22 +836,19 @@ impl FaultCatalog {
     /// Whether any channel's probability depends on a pre-noise measurement bit.
     #[must_use]
     pub fn requires_measurements(&self) -> bool {
-        for site in self.sites() {
-            for outcome in site.outcomes() {
-                if let FaultOutcome::General(outcome) = outcome {
-                    if let Some(measured_one) =
-                        outcome.log_probability_if_not_leaked_measured_one
-                    {
-                        // Only return true if the measured_one and measured_zero probabilities differ
-                        if measured_one != outcome.log_probability_if_not_leaked {
-                            return true;
-                        }
+        let Self::General(catalog) = self else { return false };
+        for site in catalog.sites.iter() {
+            for outcome in site.outcomes.iter() {
+                if let Some(one) = outcome.log_probability_if_not_leaked_measured_one {
+                    if one != outcome.log_probability_if_not_leaked {
+                        return true;
                     }
                 }
             }
         }
         false
     }
+
 }
 
 /// FaultHistory

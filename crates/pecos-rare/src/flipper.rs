@@ -10,7 +10,7 @@
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
-use pecos_engines::faults::{FaultCatalog, FaultHistory};
+use pecos_engines::faults::{FaultCatalog, FaultHistory, FaultSite};
 use pecos_engines::noise::general::GeneralLeakageState;
 use pecos_random::{PecosRng, RngExt};
 
@@ -77,12 +77,59 @@ pub fn random_int(rng: &mut PecosRng, upper_bound: u64) -> u64 {
 }
 
 /// A proposal and the probabilities evaluated with its evolving leakage cache.
-/// The cache stays local, so rejecting a proposal cannot affect the current state.
+/// The candidate cache is committed separately, after final acceptance.
 pub struct FaultProposal {
     pub history: FaultHistory,
     pub log_hastings_correction: f64,
     pub current_log_probability: f64,
     pub proposed_log_probability: f64,
+    leakage: Option<GeneralLeakageState>,
+}
+
+/// Accepted leakage state for one chain. Proposals update a copy and commit only
+/// after final acceptance. Catalog snapshots share their immutable storage.
+#[derive(Default)]
+pub struct FaultProposalCache {
+    catalog: Option<FaultCatalog>,
+    history: Option<FaultHistory>,
+    leakage: Option<GeneralLeakageState>,
+    requires_measurements: bool,
+}
+
+impl FaultProposalCache {
+    fn prepare(&mut self, catalog: &FaultCatalog, history: &FaultHistory) {
+        // Arc identity detects catalog replacement, including copy-on-write edits.
+        let same_catalog = match (&self.catalog, catalog) {
+            (Some(FaultCatalog::General(a)), FaultCatalog::General(b)) => {
+                std::sync::Arc::ptr_eq(&a.sites, &b.sites)
+                    && std::sync::Arc::ptr_eq(&a.qubit_leakage_histories, &b.qubit_leakage_histories)
+            }
+            (Some(FaultCatalog::Depolarizing(a)), FaultCatalog::Depolarizing(b)) => {
+                std::sync::Arc::ptr_eq(&a.sites, &b.sites)
+            }
+            _ => false,
+        };
+        let same_structure = same_catalog || self.catalog.as_ref()
+            .is_some_and(|previous| previous.has_same_leakage_structure(catalog));
+        if !same_structure || self.history.as_ref() != Some(history) {
+            // Also handles external history changes, such as stabilizer moves.
+            self.leakage = None;
+            initialize_leakage(catalog, history, &mut self.leakage);
+            self.history = Some(history.clone());
+        }
+        if !same_catalog {
+            self.requires_measurements = catalog.requires_measurements();
+            self.catalog = Some(catalog.clone());
+        }
+    }
+
+    /// Commit after both the Metropolis test and logical-failure check accept.
+    /// Dropping a rejected proposal leaves this cache unchanged.
+    pub fn accept(&mut self, proposal: FaultProposal) -> FaultHistory {
+        self.history = Some(proposal.history.clone());
+        self.leakage = proposal.leakage;
+        proposal.history
+    }
 }
 
 /// Enum representing different types of fault flippers.
@@ -169,12 +216,22 @@ impl FaultFlipper {
 
     /// Performs a random fault flip then evaluates the resulting fault history probabilities
     pub fn random_flip_with_probabilities(&mut self, history: &FaultHistory) -> FaultProposal {
-        assert!(!self.requires_measurements(),
-            "Measurement-dependent probabilities are not supported by fault proposals");
+        self.try_random_flip_with_probabilities(history, &mut FaultProposalCache::default())
+            .expect("Measurement-dependent probabilities are not supported by fault proposals")
+    }
 
-        // Handle leakage before flipping
-        let mut leakage = None;
-        initialize_leakage(self.catalog(), history, &mut leakage);
+    /// Reuse a chain's accepted leakage state; report unsupported channels before
+    /// drawing randomness. Measurement requirements are checked once per catalog.
+    pub fn try_random_flip_with_probabilities(
+        &mut self,
+        history: &FaultHistory,
+        cache: &mut FaultProposalCache,
+    ) -> Result<FaultProposal, &'static str> {
+        cache.prepare(self.catalog(), history);
+        if cache.requires_measurements {
+            return Err("Measurement-dependent probabilities are not yet supported by metropolis_step");
+        }
+        let mut leakage = cache.leakage.clone();
 
         // Compute the log-probability of the current history
         let current_log_probability = self.catalog()
@@ -193,12 +250,13 @@ impl FaultFlipper {
             .fault_history_log_probability_with_leakage(&proposed, None, leakage.as_ref());
 
         // Return the result
-        FaultProposal {
+        Ok(FaultProposal {
             history: proposed,
             log_hastings_correction,
             current_log_probability,
             proposed_log_probability,
-        }
+            leakage,
+        })
     }
 
     /// Access the fault catalog associated with this flipper.
@@ -474,7 +532,7 @@ impl WeightedSingleFaultFlipper {
 
         // Compute the proposal correction using leakage before this site's flip.
         let (proposed, correction) = self.random_flip_and_log_ratio_with_leakage(
-            site.uid(), history, incoming);
+            &site, history, incoming);
         update_leakage(&self.fault_catalog, site_index, &proposed, leakage);
         (proposed, correction)
     }
@@ -482,23 +540,17 @@ impl WeightedSingleFaultFlipper {
     /// Reuse incoming leakage reconstructed for the current proposal history.
     fn random_flip_and_log_ratio_with_leakage(
         &mut self,
-        site_uid: usize,
+        site: &FaultSite,
         history: &FaultHistory,
         leakage: &[bool],
     ) -> (FaultHistory, f64) {
-        // Get the site and a label for the current outcome
-        let site = self.fault_catalog.get_site(site_uid);
-
+        // Reuse the site already selected by index; no UID lookup or second clone.
         // Grab all the outcomes
-        let outcomes = site
-            .outcomes()
-            .into_iter()
-            .collect::<Vec<_>>();
-        assert!(!outcomes.is_empty(), "Fault site has no outcomes");
+        assert!(site.iter_outcomes().next().is_some(), "Fault site has no outcomes");
 
         // Now figure out the probabilities of each outcome given the leakage state
         let mut total = 0.0;
-        for outcome in &outcomes {
+        for outcome in site.iter_outcomes() {
             total += outcome.probability(leakage, None);
         }
         assert!(total > 0.0, "Fault site has no positive-probability outcomes");
@@ -508,7 +560,7 @@ impl WeightedSingleFaultFlipper {
         let threshold = rng.next_f64() * total;
         let mut cumulative = 0.0;
         let mut chosen = None;
-        for outcome in &outcomes {
+        for outcome in site.iter_outcomes() {
             let probability = outcome.probability(leakage, None);
             if probability > 0.0 {
                 chosen = Some(outcome);
@@ -525,14 +577,14 @@ impl WeightedSingleFaultFlipper {
         let current_label = history.iter()
             .find(|fault| fault.site_uid() == site.uid())
             .map_or("NoFault", |fault| fault.outcome_label());
-        let current = outcomes.iter().find(|outcome| outcome.label() == current_label)
+        let current = site.iter_outcomes().find(|outcome| outcome.label() == current_label)
             .expect("Current outcome must belong to its site");
 
         // Compute the hastings correction
         let log_correction = current.log_probability(leakage, None) - chosen.log_probability(leakage, None);
 
         // Return the result
-        (history.with_outcome(&site, chosen.label()), log_correction)
+        (history.with_outcome(site, chosen.label()), log_correction)
     }
 
     /// Randomly flip the outcome of a history at a random site
@@ -664,6 +716,77 @@ mod tests {
     use super::*;
     use pecos_engines::{ByteMessage, DepolarizingNoiseModel};
     use pecos_engines::noise::general::GeneralNoiseModel;
+
+    #[test]
+    fn persistent_cache_matches_reconstruction_after_acceptance_and_rejection() {
+        let input = ByteMessage::quantum_operations_builder()
+            .pz(&[0]).pz(&[1]).h(&[0]).cx(&[(0, 1)]).h(&[1]).build();
+        let mut model = GeneralNoiseModel::builder()
+            .with_p_prep(0.3).with_prep_leak_ratio(0.5)
+            .with_p1(0.3).with_p1_emission_ratio(0.5)
+            .with_p2(0.3).with_p2_emission_ratio(0.5)
+            .with_p1_seepage_prob(0.5).with_p2_seepage_prob(0.5)
+            .with_leakage_scale(1.0).build();
+        model.set_catalog_faults_enabled(true);
+        model.apply_noise_on_start(&input).unwrap();
+        let catalog: FaultCatalog = model.fault_catalog().unwrap().clone().into();
+        let mut flipper = FaultFlipper::new_weighted_subregion(catalog.clone(), 1.0);
+        flipper.set_seed(42);
+        let mut cache = FaultProposalCache::default();
+        let mut history = FaultHistory::General(Vec::new());
+        let mut rejected_leakage_change = false;
+        for step in 0..128 {
+            let mut reference = flipper.clone();
+            let expected = reference.random_flip_with_probabilities(&history);
+            let actual = flipper.try_random_flip_with_probabilities(&history, &mut cache).unwrap();
+            assert_eq!(actual.history, expected.history);
+            assert_eq!(actual.log_hastings_correction, expected.log_hastings_correction);
+            assert_eq!(actual.current_log_probability, expected.current_log_probability);
+            assert_eq!(actual.proposed_log_probability, expected.proposed_log_probability);
+            assert_eq!(actual.leakage, expected.leakage);
+            if step % 2 == 0 && actual.proposed_log_probability.is_finite() {
+                history = cache.accept(actual);
+            } else {
+                for index in 0..catalog.len() {
+                    rejected_leakage_change |= actual.leakage.as_ref().unwrap().incoming_at_site(index)
+                        != cache.leakage.as_ref().unwrap().incoming_at_site(index);
+                }
+                // Both probability rejection and logical-failure rejection discard
+                // the candidate without committing its leakage state.
+                drop(actual);
+                assert_eq!(cache.history.as_ref(), Some(&history));
+            }
+        }
+        assert!(rejected_leakage_change);
+
+        // External history changes must rebuild the accepted cache.
+        history = FaultHistory::General(Vec::new());
+        cache.prepare(&catalog, &history);
+        let FaultCatalog::General(general) = &catalog else { unreachable!() };
+        assert_eq!(cache.leakage.as_ref().unwrap(), &GeneralLeakageState::new(general, &[]));
+
+        // A new catalog with different qubits must also rebuild it.
+        let mut changed = catalog.clone();
+        let FaultCatalog::General(general) = &mut changed else { unreachable!() };
+        for site in std::sync::Arc::make_mut(&mut general.sites) {
+            for qubit in &mut site.qubits { *qubit += 10; }
+        }
+        general.rebuild_qubit_leakage_histories();
+        cache.prepare(&changed, &history);
+        let FaultCatalog::General(general) = &changed else { unreachable!() };
+        assert_eq!(cache.leakage.as_ref().unwrap(), &GeneralLeakageState::new(general, &[]));
+
+        // A probability-only edit retains leakage but refreshes channel validation.
+        let mut changed = changed.clone();
+        let FaultCatalog::General(general) = &mut changed else { unreachable!() };
+        let site = &mut std::sync::Arc::make_mut(&mut general.sites)[0];
+        std::sync::Arc::make_mut(&mut site.outcomes)[0]
+            .log_probability_if_not_leaked_measured_one = Some(-123.0);
+        let previous = cache.leakage.clone();
+        let mut flipper = FaultFlipper::new_weighted(changed);
+        assert!(flipper.try_random_flip_with_probabilities(&history, &mut cache).is_err());
+        assert_eq!(cache.leakage, previous);
+    }
 
     #[test]
     fn subregion_catalog_updates_are_used_for_proposals_and_probabilities() {
@@ -807,7 +930,7 @@ mod tests {
                         let uid = catalog.site_at(index).uid();
                         let incoming = catalog.leakage_at_site(&expected, uid);
                         let (next, correction) = reference.site_flipper
-                            .random_flip_and_log_ratio_with_leakage(uid, &expected, &incoming);
+                            .random_flip_and_log_ratio_with_leakage(&catalog.site_at(index), &expected, &incoming);
                         expected = next;
                         expected_ratio += correction;
                     }

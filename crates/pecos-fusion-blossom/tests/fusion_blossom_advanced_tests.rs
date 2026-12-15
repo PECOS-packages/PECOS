@@ -261,21 +261,28 @@ mod tests {
             .and_then(|s| s.parse::<usize>().ok())
             .expect("Should parse number of nodes");
 
-        // Test decoding with a simple syndrome
+        // Preserve the original syndrome: vertex 10 is virtual for this d=5 code.
         let mut syndrome = vec![0u8; num_nodes];
-        if num_nodes > 10 {
-            syndrome[0] = 1;
-            syndrome[10] = 1;
-        } else if num_nodes > 1 {
-            syndrome[0] = 1;
-            syndrome[1] = 1;
-        }
-
+        syndrome[0] = 1;
+        syndrome[10] = 1;
+        assert!(decoder.virtual_vertices.contains(&10));
         let syndrome_array = ndarray::Array1::from_vec(syndrome);
         let result = decoder.decode(&syndrome_array.view());
+        assert!(matches!(result,
+            Err(pecos_fusion_blossom::FusionBlossomError::InvalidSyndrome(message))
+                if message.contains("virtual defect indices: [10]")));
 
-        // Should decode successfully
-        assert!(result.is_ok(), "Decoding failed: {:?}", result.err());
+        // Standard-code decoding still succeeds when only detector vertices fire.
+        let mut syndrome = vec![0; num_nodes];
+        for vertex in (0..num_nodes)
+            .filter(|v| !decoder.virtual_vertices.contains(v))
+            .take(2)
+        {
+            syndrome[vertex] = 1;
+        }
+        decoder
+            .decode(&ndarray::ArrayView1::from(&syndrome))
+            .unwrap();
     }
 
     #[test]

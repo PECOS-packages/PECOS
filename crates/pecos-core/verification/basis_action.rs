@@ -17,6 +17,15 @@ mod basis;
 
 verus! {
 
+// Require the production helper to expose the complete phase contract.
+// Without this call the model can still verify if the helper loses its annotation.
+fn check_basis_phase_contract(x: &[u64], z: &[u64], state: &[u64]) -> (result: u8)
+    ensures
+        result == phases(x@, z@, state@, z@.len()) % 4,
+{
+    basis::basis_state_phase_exponent_words(x, z, state)
+}
+
 spec fn low(x: u64) -> bool {
     x & 1 != 0
 }

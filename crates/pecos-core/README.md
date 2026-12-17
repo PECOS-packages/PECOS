@@ -24,6 +24,9 @@ pinned in [the Verus workflow](../../.github/workflows/verus.yml). The driver in
 [`verification/basis_action.rs`](verification/basis_action.rs) imports the same
 word loops that Vec and SmallVec use. It checks indexing, arithmetic and the
 phase against the single-qubit action table for arbitrary slice lengths.
+The driver also calls the kernel and requires the full phase result. Removing
+the kernel's contract or weakening it to a range check makes this call fail
+verification.
 
 Run `just kani --harness basis_action` to check the returned state and phase
 through the public Rust API for u128 and Vec inputs up to two words per plane.

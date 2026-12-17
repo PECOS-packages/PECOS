@@ -74,6 +74,8 @@ spec fn action(x: u64, z: u64, r: u64) -> nat
 }
 
 // Induct over bits, carrying an arbitrary XOR accumulator from earlier words.
+// Some SMT seeds exhaust the default budget for this induction.
+#[verifier::rlimit(20)]
 proof fn word(x: u64, z: u64, r: u64, acc: u64)
     ensures
         ((x & z).count_ones() as int + 2 * (acc ^ (r & z)).count_ones() as int) % 4 == (action(

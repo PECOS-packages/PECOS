@@ -1154,6 +1154,11 @@ fn exclude_final_mz(gates: &[Gate]) -> Vec<Gate> {
 
 fn extract_gates(py_tc: &Bound<'_, PyAny>) -> PyResult<Vec<Gate>> {
     let num_ticks: usize = py_tc.call_method0("num_ticks")?.extract()?;
+    let marked = crate::sim_neo_bindings::noiseless_python_batches(py_tc)?;
+    crate::sim_neo_bindings::reject_noiseless(
+        marked.first().copied(),
+        "EEG analyses use attribute-free gate lists and do not support per-batch noiseless; remove the attribute or use a noiseless-aware stochastic builder",
+    )?;
     let mut gates = Vec::new();
 
     for tick_idx in 0..num_ticks {

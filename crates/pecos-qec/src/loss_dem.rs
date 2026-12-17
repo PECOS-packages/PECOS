@@ -23,6 +23,7 @@
 //! are trusted. Record-free Z-herald rows are allowed because they never enter detectors.
 //! `idle_after_2q` is allowed only with zero Pauli idle noise; it still matters for future
 //! loss branches. Noiseless PZ/MZ/Idle require zero matching rates; MPZ checks only measurement noise.
+//! Per-batch `noiseless=true` is rejected; use `GeneralNoiseModel` type or operation exemptions instead.
 //!
 //! The neo builder allow-list remains unchanged. This bridge works on scaled built values,
 //! accepts custom Pauli/linear-idle models with ordinary DEM fit diagnostics and per-type exemptions, and handles loss

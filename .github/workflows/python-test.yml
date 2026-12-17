@@ -104,7 +104,7 @@ jobs:
         rustup show
 
     - name: Install just
-      uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+      uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
       with:
         tool: just@1.59.0
         fallback: none
@@ -198,7 +198,7 @@ jobs:
       run: cmake --version
 
     - name: Install just
-      uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+      uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
       with:
         tool: just@1.59.0
         fallback: none
@@ -329,7 +329,7 @@ jobs:
         rustup show
 
     - name: Install just
-      uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+      uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
       with:
         tool: just@1.59.0
         fallback: none
@@ -529,7 +529,7 @@ jobs:
 
     - name: Install just
       if: matrix.include-llvm
-      uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+      uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
       with:
         tool: just@1.59.0
         fallback: none
@@ -669,7 +669,7 @@ jobs:
       run: cmake --version
 
     - name: Install just
-      uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+      uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
       with:
         tool: just@1.59.0
         fallback: none
@@ -758,7 +758,7 @@ jobs:
       run: cmake --version
 
     - name: Install just
-      uses: taiki-e/install-action@8cca0918f8471c33515202b73f56ab27f2bed283 # v2.87.29
+      uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
       with:
         tool: just@1.59.0
         fallback: none

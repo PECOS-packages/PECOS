@@ -204,6 +204,8 @@ pub struct InfluenceBuilder<'a> {
 
 impl<'a> InfluenceBuilder<'a> {
     /// Create a new influence builder for the given circuit.
+    /// Structural construction reports unsupported gates first; noise attributes
+    /// are validated separately by noise builders and location/CSR exports.
     ///
     /// # Errors
     /// Returns the first unsupported gate with its circuit location.
@@ -603,6 +605,7 @@ impl<'a> InfluenceBuilder<'a> {
 
         // Extract locations using the cached traversal index
         map.locations = Self::extract_locations(propagator);
+        map.resolve_gate_noise(self.dag);
 
         // One order per map: measurements, meas_ids, detectors, and the
         // backward-propagation recorder all number measurements by the replay

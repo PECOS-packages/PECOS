@@ -60,6 +60,7 @@ pub struct PyMatchingEdge {
 /// # Errors
 ///
 /// Returns a [`PyMatchingError`] if:
+/// - A node id is `usize::MAX` ([`PyMatchingError::InvalidGraph`])
 /// - The decoder builder fails
 /// - Setting the number of observables fails
 /// - Adding an edge fails
@@ -70,10 +71,16 @@ pub fn pymatching_from_petgraph<S: std::hash::BuildHasher>(
 ) -> Result<PyMatchingDecoder, PyMatchingError> {
     // Find the maximum node ID to determine graph size
     let max_node_id = graph.node_weights().map(|n| n.id).max().unwrap_or(0);
+    let num_nodes = max_node_id.checked_add(1).ok_or_else(|| {
+        PyMatchingError::InvalidGraph(format!(
+            "node id {max_node_id} is out of range: BOUNDARY_NODE_MARKER (usize::MAX) is not a \
+             node; mark a boundary node with is_boundary instead"
+        ))
+    })?;
 
     // Create decoder with appropriate size
     let mut decoder = PyMatchingDecoder::builder()
-        .nodes(max_node_id + 1)
+        .nodes(num_nodes)
         .observables(num_observables)
         .build()?;
 
@@ -185,27 +192,10 @@ pub fn pymatching_to_petgraph(
         if let Some(node2) = edge.node2
             && node2 < num_nodes
         {
-            // Calculate weight from error probability if weight is NaN
-            let weight = if edge.weight.is_nan()
-                && edge.error_probability > 0.0
-                && edge.error_probability < 1.0
-            {
-                // Weight = -log((1-p)/p) where p is error probability
-                -((1.0 - edge.error_probability) / edge.error_probability).ln()
-            } else {
-                edge.weight
-            };
-
             let edge_data = PyMatchingEdge {
-                observables: edge.observables.clone(),
-                weight,
-                error_probability: if edge.error_probability.is_finite()
-                    && edge.error_probability > 0.0
-                {
-                    Some(edge.error_probability)
-                } else {
-                    None
-                },
+                observables: edge.observables,
+                weight: edge.weight,
+                error_probability: edge.error_probability,
             };
 
             if let (Some(&idx1), Some(&idx2)) = (node_map.get(&edge.node1), node_map.get(&node2)) {

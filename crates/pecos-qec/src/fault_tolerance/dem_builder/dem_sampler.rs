@@ -468,6 +468,9 @@ impl SamplingEngine {
     ) -> Result<Self, super::DemBuilderError> {
         use pecos_core::gate_type::GateType;
 
+        influence_map
+            .validate_noise_attributes()
+            .map_err(super::DemBuilderError::ConfigurationError)?;
         if per_location_probs.len() != influence_map.locations.len() {
             return Err(super::DemBuilderError::ConfigurationError(format!(
                 "per-location probability length mismatch: received {}, expected {}; pass one probability per influence-map location",
@@ -537,6 +540,12 @@ impl SamplingEngine {
 
         for loc in gate_locs.iter().flat_map(GateFaultLocation::gate_instances) {
             let loc_idx = loc.location_index();
+            let mut discarded = (BTreeMap::new(), Vec::new());
+            let (aggregated, idle_noise_residuals) = if influence_map.locations[loc_idx].noiseless {
+                (&mut discarded.0, &mut discarded.1)
+            } else {
+                (&mut aggregated, &mut idle_noise_residuals)
+            };
             let p = super::sampler::gate_location_prob(&loc, per_location_probs);
             if p == 0.0 {
                 continue;
@@ -2354,6 +2363,12 @@ impl<'a> SamplingEngineBuilder<'a> {
 
         // Process each fault location
         for (loc_idx, loc) in self.influence_map.locations.iter().enumerate() {
+            let mut discarded = (BTreeMap::new(), Vec::new());
+            let (aggregated, idle_noise_residuals) = if loc.noiseless {
+                (&mut discarded.0, &mut discarded.1)
+            } else {
+                (&mut aggregated, &mut idle_noise_residuals)
+            };
             match loc.gate_type {
                 GateType::PZ | GateType::QAlloc
                     // Prep errors: only "after" locations (X error for Z-basis prep)
@@ -2366,7 +2381,7 @@ impl<'a> SamplingEngineBuilder<'a> {
                             Pauli::X,
                             p,
                             &mechanism_context,
-                            &mut aggregated,
+                            aggregated,
                         );
                     }
                 }
@@ -2378,7 +2393,7 @@ impl<'a> SamplingEngineBuilder<'a> {
                             Pauli::Z,
                             p,
                             &mechanism_context,
-                            &mut aggregated,
+                            aggregated,
                         );
                     }
                 }
@@ -2395,7 +2410,7 @@ impl<'a> SamplingEngineBuilder<'a> {
                             Pauli::X,
                             p,
                             &mechanism_context,
-                            &mut aggregated,
+                            aggregated,
                         );
                     }
                 }
@@ -2407,7 +2422,7 @@ impl<'a> SamplingEngineBuilder<'a> {
                             Pauli::Z,
                             p,
                             &mechanism_context,
-                            &mut aggregated,
+                            aggregated,
                         );
                     }
                 }
@@ -2444,8 +2459,8 @@ impl<'a> SamplingEngineBuilder<'a> {
                             loc_idx,
                             rates,
                             &mechanism_context,
-                            &mut aggregated,
-                            &mut idle_noise_residuals,
+                            aggregated,
+                            idle_noise_residuals,
                         )?;
                     }
                 }
@@ -2461,8 +2476,8 @@ impl<'a> SamplingEngineBuilder<'a> {
                             loc_idx,
                             families,
                             &mechanism_context,
-                            &mut aggregated,
-                            &mut idle_noise_residuals,
+                            aggregated,
+                            idle_noise_residuals,
                         )?;
                     }
                 }
@@ -2485,6 +2500,14 @@ impl<'a> SamplingEngineBuilder<'a> {
                     // ordered (control, target) pair.
                     let loc0 = &self.influence_map.locations[pair[0]];
                     let loc1 = &self.influence_map.locations[pair[1]];
+                    debug_assert_eq!(loc0.node, loc1.node);
+                    debug_assert_eq!(loc0.noiseless, loc1.noiseless);
+                    let mut discarded = (BTreeMap::new(), Vec::new());
+                    let (aggregated, idle_noise_residuals) = if loc0.noiseless {
+                        (&mut discarded.0, &mut discarded.1)
+                    } else {
+                        (&mut aggregated, &mut idle_noise_residuals)
+                    };
                     let gate_type = loc0.gate_type;
                     let pair_qubits: Vec<_> = loc0
                         .qubits
@@ -2499,8 +2522,8 @@ impl<'a> SamplingEngineBuilder<'a> {
                             pair[1],
                             rates,
                             &mechanism_context,
-                            &mut aggregated,
-                            &mut idle_noise_residuals,
+                            aggregated,
+                            idle_noise_residuals,
                         )?;
                     }
                 }

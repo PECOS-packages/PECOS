@@ -80,11 +80,16 @@ impl LookupDecoder {
     /// Returns a configuration error if a fault location contains duplicate
     /// qubits, a gate-rate key would not apply as written, or `noise` requests
     /// idle noise and the map has no idle location to carry it.
+    ///
+    /// # Panics
+    /// Panics if a gate instance lacks its first-operand location in the map.
     pub fn build(
         map: &DagFaultInfluenceMap,
         noise: &NoiseConfig,
         max_weight: usize,
     ) -> Result<Self, DemBuilderError> {
+        map.validate_noise_attributes()
+            .map_err(DemBuilderError::ConfigurationError)?;
         noise
             .measurement_noise_kind
             .reject_record_noise(noise.p_meas, None, "LookupDecoder")?;
@@ -123,6 +128,7 @@ impl LookupDecoder {
         }
 
         for loc in locs.iter().flat_map(GateFaultLocation::gate_instances) {
+            let noiseless = map.locations[loc.location_index()].noiseless;
             let p = gate_location_prob(&loc, &loc_probs);
 
             let events = loc
@@ -219,6 +225,10 @@ impl LookupDecoder {
                 })
                 .collect();
 
+            // Structural enumeration (and its validation) includes marked gates.
+            if noiseless {
+                continue;
+            }
             loc_no_fault_probs.push(no_fault);
             loc_events.push(event_data);
         }

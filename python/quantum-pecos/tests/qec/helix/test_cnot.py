@@ -94,19 +94,27 @@ def test_records_determinism_and_completeness(pair):
         _, fired, observables = simulate_tick_circuit(circuit, seed)
         assert fired == 0
         assert observables == dict.fromkeys(range(4), 0)
-    shots = stim.Circuit(tick_circuit_to_stim(circuit)).compile_sampler(seed=17).sample(2048)
-    space = deterministic_parity_basis(shots)
+    # With records + 65 independent uniform shots, a miss has probability below 2**-64.
+    # A miss makes a random parity look deterministic, allowing a false pass or false failure.
+    num_shots = definitions["num_measurements"] + 65
+    pecos_shots = [simulate_tick_circuit(circuit, seed)[0] for seed in range(17, 17 + num_shots)]
+    # PECOS replay is the oracle; the Stim export's samples must give the same parity space.
+    stim_shots = (
+        stim.Circuit(tick_circuit_to_stim(circuit)).compile_sampler(seed=17).sample(num_shots).astype(int).tolist()
+    )
     entries = [*definitions["detectors"], *definitions["observables"]]
-    for entry in entries:
-        assert (shots[:, entry["measurements"]].sum(axis=1) % 2 == entry.get("reference", 0)).all()
     emitted = [sum(1 << record for record in entry["measurements"]) for entry in entries]
 
     def pauli(mask):
         return PauliString.from_str("".join("Z" if mask >> q & 1 else "I" for q in range(len(refs))))
 
     group = PauliStabilizerGroup([pauli(mask) for mask in emitted])
-    assert group.rank() == len(emitted) == len(space)
-    assert all(group.contains(pauli(mask)) for mask in space)
+    for shots in (pecos_shots, stim_shots):
+        space = deterministic_parity_basis(shots)
+        for entry in entries:
+            assert all(sum(shot[r] for r in entry["measurements"]) % 2 == entry.get("reference", 0) for shot in shots)
+        assert group.rank() == len(emitted) == len(space)
+        assert all(group.contains(pauli(mask)) for mask in space)
 
 
 @pytest.mark.parametrize("pair", PAIRS)
@@ -201,8 +209,8 @@ def test_removed_cnot_fires_original_detectors(pair):
     records = {ref: record for record, ref in enumerate(helix_result_refs(mutated))}
     detectors = original.circuit_definitions()["detectors"]
     carried = [[records[original_refs[r]] for r in entry["measurements"]] for entry in detectors]
-    shots = stim.Circuit(tick_circuit_to_stim(mutated)).compile_sampler(seed=31).sample(64)
-    fired = {index for index, parity in enumerate(carried) if (shots[:, parity].sum(axis=1) % 2).any()}
+    shots = [simulate_tick_circuit(mutated, seed)[0] for seed in range(31, 95)]
+    fired = {index for index, parity in enumerate(carried) if any(sum(shot[r] for r in parity) % 2 for shot in shots)}
     cross_block = {
         index
         for index, entry in enumerate(detectors)

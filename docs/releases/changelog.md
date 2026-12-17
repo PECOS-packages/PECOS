@@ -6,6 +6,82 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- `pecos_rslib.array` converts rectangular nested lists of plain floats, ints or
+  bools in a single typed pass, as it already did for flat lists, so a
+  100 x 1000 list of floats no longer costs about five times a flat list of the
+  same values. An explicit `dtype` takes this pass when it is the type the values
+  would infer, or `u64` for non-negative ints. Results and errors are unchanged.
+  A top-level `list` subclass now goes through the general conversion, which uses
+  its `len()` and `__getitem__`, as nested rows and explicit dtypes already did.
+
+- **Breaking:** PyMatching now derives absent matching weights as `ln((1-p)/p)`
+  when a probability is supplied (unlike upstream's default 1.0), preserves explicit
+  weights, and halves reported decode `weight` to its true value (#1628).
+  Explicit probabilities outside [0, 1] and non-finite weights are rejected;
+  probabilities 0 and 1 require an explicit weight and are stored and sampled.
+  Rust `EdgeConfig.weight` and builder edge-weight arguments are now `Option<f64>`;
+  `EdgeData.error_probability`, returned by Rust-only `get_edge_data` and related
+  accessors, is also `Option<f64>`. Rust-only `add_noise` rejects graphs missing
+  any edge probability instead of returning silent zero samples (#1777).
+  Petgraph exports stored matching weights without reconstruction; probabilities
+  0 and 1 round-trip as `Some`. Derived weights use upstream's exact formula;
+  probabilities too small to derive a finite weight require an explicit weight.
+  `use_virtual_boundary=false` adds one shared boundary node only when needed,
+  keeping every row in every round as a detector; node counts change, and the
+  Rust-only boundary accessors report the new boundary set and return false
+  from `has_boundary_edge` for ordinary edges to that node (#1775).
+
+- **Fixed:** PyMatching no longer decodes with NaN weights or drops detectors
+  with `use_virtual_boundary=false` (#1628, #1775), and noise sampling recovers
+  after replacing missing probabilities (#1777). Fusion Blossom rejects
+  overflowing node counts, unallocatable observable outputs, invalid standard-code
+  parameters, generated observable indices above 63, invalid defect/edge indices,
+  simultaneous erasures and dynamic weights, negative/odd integer dynamic weights,
+  non-finite edge weights, self-loops, and Parallel solving without a partition
+  config as errors instead of panicking or aborting (#1776). Floating dynamic
+  weights on the advanced and update paths must be finite and non-negative,
+  round down to even integer milliunits, and fit i32; static and raw dynamic
+  weights must stay within the library's vertex-dependent overflow bound. Edges
+  added after a decode are now used by later decodes instead of being ignored,
+  and out-of-shape sparse matrix indices are errors instead of panics (#1776).
+  PyMatching builder presets return `Configuration` errors for repetition size
+  0, zero lattice dimensions and overflowing lattice node counts instead of
+  panicking (#1776).
+  Huge standard-code and solve-time library allocations remain outside this fix.
+
+- Per-gate boolean `noiseless` attributes now suppress owned noise sources in
+  DEMs, samplers, MEMs, lookup decoders, fault catalogs, CSR export and Stim
+  export. Ideal gates, record offsets and configuration validation are unchanged.
+  The attribute applies to every application in a TickCircuit gate batch;
+  absent or false leaves noise enabled. Non-boolean values are rejected.
+  Inline channels and explicit location channels obey the flag while retaining
+  channel validation and fitting. Loss-conditioned DEM and engine-backed loss
+  entry points reject per-batch `noiseless=true`; use `GeneralNoiseModel` type
+  or operation exemptions there.
+  Experimental `fault_catalog` and `sim_neo` stochastic `meas_sampling` honour
+  the attribute. `sim_neo` engine backends with `.noise()`, marked inline
+  channels, coherent sampling and EEG analyses reject marked batches because
+  their noise paths use attribute-free gate lists or engine commands. Ideal
+  engine runs accept marked gates.
+  `pecos.qec.analysis.fit_dem_from_simulation` follows its selected sampling
+  backend's rules; `build_adaptive_dem` rejects marked batches
+  because its EEG targets cannot honour them. The exp circuit rebuild carries
+  only true `noiseless` marks; other batch attributes do not affect its batching
+  or measurement record order.
+  `DemBuild::with_idle_after_2q` inserts separate Idle gates that carry no
+  attributes and are always noisy, even after a noiseless gate.
+  **Breaking:** Rust `DagFaultInfluenceMap::export_csr` now returns `Result`.
+  CSR export preserves location numbering with empty rows for marked locations.
+  Python `get_locations`, `get_location` and `export_csr` may now raise `ValueError` for a
+  non-boolean attribute. Pure propagation queries remain independent of the flag.
+  Python `FaultLocation` (`PyFaultLocation`) exposes a new `noiseless` property.
+  The public `DagFaultInfluenceMap::validate_noise_attributes` method validates
+  resolved attributes before noise consumers use them.
+  **Breaking:** `DagSpacetimeLocation` has a new public `noiseless` field, which
+  must be supplied by struct-literal construction. `FaultCatalogError` adds a
+  `NoiseAttribute` variant. Catalog positions compact when marked gates are
+  omitted; entries retain their original `(tick, gate_index)` provenance.
+
 - Added experimental detector-conditioned quantum processes and exact reference
   compilation in `pecos.experimental.detector_models`, with explicit coherent,
   leakage, vacancy, and readout semantics, JSON serialization, and a compact
@@ -105,6 +181,49 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   and `shot_start` rejects a shot that was never ended with `shot_end`. Both were
   documented caller obligations; reusing a failed instance, for example through
   Selene's interactive `next_shot`, now fails instead of continuing.
+
+- **Breaking:** PyMatching `add_noise` syndromes have one entry per node
+  (`num_nodes`, boundary nodes included and always 0) instead of
+  `num_detectors`, as upstream PyMatching's `add_noise` returns (#1771); with no
+  boundary the length is unchanged. With a boundary the old buffer was too short
+  and upstream wrote past it. `DecodeBuffer::new` and
+  `PyMatchingDecoder::create_decode_buffer` now return `Result`, with
+  `PyMatchingError::InvalidGraph` when the observable buffer cannot be
+  allocated. The check-matrix constructors reject `weights` or
+  `error_probabilities` longer than the column count with
+  `PyMatchingError::Configuration` (`ValueError`); before, the extra entries
+  were ignored. `PyMatchingBuilder::from_check_matrix` now applies a config with
+  one repetition, which it used to ignore, so that config's `weights`,
+  `error_probabilities` and `use_virtual_boundary` take effect and are checked.
+
+- **Fixed:** PyMatching inputs that ended the process now raise errors (#1771).
+  `add_edge`, `add_edge_with_config`, `add_boundary_edge`, the builder and
+  `pymatching_from_petgraph` reject node `usize::MAX` (`BOUNDARY_NODE_MARKER`,
+  `2**64 - 1` from Python, which segfaulted) and observable `usize::MAX` (which
+  panicked after inserting the edge) with `PyMatchingError::InvalidGraph`
+  (`ValueError`) before the edge is added. A node too large to allocate, such as
+  `2**64 - 2`, names the node and the node count it needs. Decoder outputs are
+  allocated in Rust: a graph whose observable or node count makes one shot's
+  output unallocatable is `InvalidGraph` (`ValueError`) from `decode` past 64
+  observables, `decode_batch_with_config` and `add_noise`, instead of
+  `RuntimeError` or an abort, and a batch too large only because of `num_shots`
+  or `num_samples` is `PyMatchingError::Configuration` (`ValueError`).
+  `from_check_matrix_with_config` (Python
+  `from_check_matrix_with_repetitions`) rejects `repetitions=0`, a rows times
+  repetitions product that overflows, per-column `weights` or
+  `error_probabilities` shorter than the column count, and a column count too
+  large to allocate with `Configuration` (`ValueError`) instead of panicking or
+  aborting. A matrix with no rows no longer loops over every repetition.
+  `get_shortest_path` no longer returns an empty path on an upstream
+  failure: a matcher-build failure such as an edge weight above upstream's
+  maximum is `InvalidGraph`; two boundary nodes, and a target reachable only
+  through a boundary node (which segfaulted), are `Configuration`. When one node
+  is a boundary node it returns upstream's path to the nearest boundary, instead
+  of `Configuration` when the given boundary node itself is not connected.
+  After `set_all_error_probabilities`, `get_shortest_path` uses the new weights
+  instead of the weights of its first call. `FusionBlossomDecoder` with no nodes
+  reports an out-of-bounds node instead of panicking while formatting the
+  error.
 
 - **Breaking:** More decoder input errors keep their category, and syndrome
   length errors convert to one `DecoderError` variant (#1749). PyMatching now

@@ -175,6 +175,18 @@ pub(super) fn build_inline_dem(
     circuit: &DagCircuit,
     noise: &NoiseConfig,
 ) -> Result<DetectorErrorModel, DemBuilderError> {
+    let mut noiseless_nodes = BTreeSet::new();
+    for (node, gate) in circuit.iter_gates() {
+        if crate::fault_tolerance::noise_attributes::resolve_noiseless(
+            circuit.get_gate_attr(node, "noiseless"),
+            gate.gate_type,
+            crate::fault_tolerance::propagator::UnsupportedGateLocation::DagNode { node },
+        )
+        .map_err(DemBuilderError::ConfigurationError)?
+        {
+            noiseless_nodes.insert(node);
+        }
+    }
     require_no_external_noise(noise)?;
     let definitions = definitions_from_dag_circuit(circuit)?;
     let mut ideal = circuit.clone();
@@ -256,6 +268,9 @@ pub(super) fn build_inline_dem(
         .map(|(index, loc)| ((loc.node, loc.qubits[0]), index))
         .collect();
     for (node, qubits, terms) in channels {
+        if noiseless_nodes.contains(&node) {
+            continue;
+        }
         for (word, probability) in terms {
             if probability == 0.0 {
                 continue;

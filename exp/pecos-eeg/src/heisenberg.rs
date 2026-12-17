@@ -1779,6 +1779,23 @@ fn matrix_phase(re: f64, im: f64, phase: u8) -> (f64, f64) {
     }
 }
 
+/// Build the (image index, phase exponent) table for the exact matrix walk.
+/// Exposed for the EEG table benchmark. The caller supplies the dimension
+/// of a register of at most 20 qubits and a label within that register.
+#[doc(hidden)]
+#[must_use]
+pub fn pauli_action_table(label: &Bm, dim: usize) -> Vec<(usize, u8)> {
+    (0..dim)
+        .map(|i| {
+            let state = SmallVec::from_slice(&[u64::try_from(i).expect("basis index fits in u64")]);
+            let (image, phase) = label.apply_to_basis_state(&state);
+            // The dense walk is limited to 20 qubits, so one word suffices.
+            let index = usize::try_from(image[0]).expect("basis image fits in usize");
+            (index, phase)
+        })
+        .collect()
+}
+
 /// Apply a O + b P O P + i c (P O - O P), using P's monomial action.
 fn matrix_pauli_adjoint(
     re: &mut [f64],
@@ -1788,15 +1805,7 @@ fn matrix_pauli_adjoint(
     n: usize,
 ) {
     let dim = 1usize << n;
-    let action: Vec<_> = (0..dim)
-        .map(|i| {
-            let state = SmallVec::from_slice(&[u64::try_from(i).expect("basis index fits in u64")]);
-            let (image, phase) = label.apply_to_basis_state(&state);
-            // The dense walk is limited to 20 qubits, so one word suffices.
-            let index = usize::try_from(image[0]).expect("basis image fits in usize");
-            (index, phase)
-        })
-        .collect();
+    let action = pauli_action_table(label, dim);
     let mut new_re = vec![0.0; dim * dim];
     let mut new_im = vec![0.0; dim * dim];
     for (i, &(pi, phase_i)) in action.iter().enumerate() {

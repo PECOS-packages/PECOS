@@ -38,6 +38,7 @@ num.workspace = true
 quizx.workspace = true
 num-complex.workspace = true
 pecos = { workspace = true, features = ["runtime"] }
+pecos-eeg.workspace = true
 pecos-engines.workspace = true
 pecos-neo.workspace = true
 pecos-qec.workspace = true

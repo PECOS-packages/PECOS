@@ -15,6 +15,7 @@ use pecos_core::pauli::pauli_bitmask::{
     conjugate_cx_in_place, conjugate_cz_in_place, conjugate_h_in_place, conjugate_sz_in_place,
 };
 use pecos_core::{PauliBitmask, PauliBitmaskSmall, PauliBitmaskVec};
+use pecos_eeg::{Bm, heisenberg::pauli_action_table};
 use std::hint::black_box;
 
 macro_rules! define_operand_builders {
@@ -136,26 +137,12 @@ fn z_only_small(sites: &[usize]) -> PauliBitmaskSmall {
 }
 
 fn bench_basis_state<M: Measurement>(group: &mut BenchmarkGroup<M>) {
-    // Mirror the action table in pecos-eeg's matrix_pauli_adjoint. Even
-    // |0000> uses one inline word. Time the table, excluding the matrix update.
-    for (name, label) in [
-        ("x", PauliBitmaskSmall::x(0)),
-        ("y", PauliBitmaskSmall::y(0)),
-        ("z", PauliBitmaskSmall::z(0)),
-    ] {
+    // Time the exact EEG table construction, excluding the matrix update.
+    for (name, label) in [("x", Bm::x(0)), ("y", Bm::y(0)), ("z", Bm::z(0))] {
         group.bench_function(
             format!("apply_to_basis_state/eeg_table/{name}/4q"),
             move |b| {
-                b.iter(|| {
-                    let label = black_box(&label);
-                    (0_u64..black_box(1 << 4))
-                        .map(|i| {
-                            let state = [i].as_slice().into();
-                            let (image, phase) = label.apply_to_basis_state(&state);
-                            (usize::try_from(image[0]).expect("four-bit index"), phase)
-                        })
-                        .collect::<Vec<_>>()
-                });
+                b.iter(|| pauli_action_table(black_box(&label), black_box(1 << 4)));
             },
         );
     }

@@ -107,6 +107,20 @@ public:
         return result;
     }
 
+    rust::Vec<size_t> get_unflippable_detectors() const {
+        std::vector<bool> touched(get_num_detectors(), false);
+        for (const auto& error : decoder_->errors) {
+            for (int detector : error.symptom.detectors) {
+                touched.at(detector) = true;
+            }
+        }
+        rust::Vec<size_t> result;
+        for (size_t detector = 0; detector < touched.size(); ++detector) {
+            if (!touched[detector]) result.push_back(detector);
+        }
+        return result;
+    }
+
     size_t get_num_detectors() const {
         return config_.dem.count_detectors();
     }
@@ -329,6 +343,20 @@ public:
         return result;
     }
 
+    rust::Vec<size_t> get_unflippable_detectors() const {
+        std::vector<bool> touched(get_num_detectors(), false);
+        for (const auto& error : decoder_->errors) {
+            for (int detector : error.symptom.detectors) {
+                touched.at(detector) = true;
+            }
+        }
+        rust::Vec<size_t> result;
+        for (size_t detector = 0; detector < touched.size(); ++detector) {
+            if (!touched[detector]) result.push_back(detector);
+        }
+        return result;
+    }
+
     size_t get_num_detectors() const {
         return decoder_->num_detectors;
     }
@@ -507,4 +535,20 @@ size_t trellis_num_errors(const TesseractTrellisDecoderWrapper& decoder) {
 
 size_t trellis_num_observables(const TesseractTrellisDecoderWrapper& decoder) {
     return decoder.get_num_observables();
+}
+
+rust::Vec<size_t> get_unflippable_detectors(const TesseractDecoderWrapper& decoder) {
+    return decoder.get_unflippable_detectors();
+}
+
+rust::Vec<size_t> trellis_unflippable_detectors(const TesseractTrellisDecoderWrapper& decoder) {
+    return decoder.get_unflippable_detectors();
+}
+
+rust::Vec<size_t> TesseractDecoderWrapper::get_unflippable_detectors() const {
+    return pimpl_->get_unflippable_detectors();
+}
+
+rust::Vec<size_t> TesseractTrellisDecoderWrapper::get_unflippable_detectors() const {
+    return pimpl_->get_unflippable_detectors();
 }

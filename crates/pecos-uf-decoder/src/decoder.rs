@@ -131,6 +131,7 @@ pub struct UfDecoder {
     adj_data: Vec<(usize, u32)>,
     /// CSR adjacency: offset[i]..offset[i+1] is the range in `adj_data` for node i.
     adj_offset: Vec<u32>,
+    pub(crate) unflippable: Vec<usize>,
     /// Number of detectors.
     num_detectors: usize,
     /// Config. Crate-visible so wrappers (e.g. `BpUfDecoder`) honour the same
@@ -173,6 +174,12 @@ pub struct UfDecoder {
 }
 
 impl UfDecoder {
+    pub(crate) fn check_unflippable(&self, syndrome: &[u8]) -> Result<(), DecoderError> {
+        pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome, |v| {
+            v != 0
+        })
+    }
+
     /// Build in the edge order established alongside commit-window provenance.
     ///
     /// # Errors
@@ -307,6 +314,9 @@ impl UfDecoder {
         Ok(Self {
             edges,
             adj_data,
+            unflippable: (0..num_detectors)
+                .filter(|&d| adj_offset[d] == adj_offset[d + 1])
+                .collect(),
             adj_offset,
             num_detectors,
             config,
@@ -960,11 +970,12 @@ impl UfDecoder {
     ///
     /// # Errors
     ///
-    /// Returns `DecoderError` if decoding fails.
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
     pub fn decode_full_matching(
         &mut self,
         syndrome: &[u8],
     ) -> Result<(u64, Vec<usize>), DecoderError> {
+        self.check_unflippable(syndrome)?;
         self.reset();
         for (i, &v) in syndrome.iter().enumerate() {
             if v != 0 && i < self.num_detectors {
@@ -1038,6 +1049,8 @@ impl UfDecoder {
 }
 
 impl pecos_decoder_core::EdgeDecoder for UfDecoder {
+    /// # Errors
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
     fn decode_to_edges(&mut self, syndrome: &[u8]) -> Result<Vec<usize>, DecoderError> {
         self.decode_full_matching(syndrome).map(|(_, edges)| edges)
     }
@@ -1046,10 +1059,13 @@ impl pecos_decoder_core::EdgeDecoder for UfDecoder {
 // === Trait implementations ===
 
 impl pecos_decoder_core::ObservableDecoder for UfDecoder {
+    /// # Errors
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, DecoderError> {
+        self.check_unflippable(syndrome)?;
         Ok(pecos_decoder_core::obs_mask::ObsMask::from_u64(
             self.decode_syndrome(syndrome),
         ))
@@ -1057,7 +1073,10 @@ impl pecos_decoder_core::ObservableDecoder for UfDecoder {
 }
 
 impl pecos_decoder_core::correlated_decoder::MatchingDecoder for UfDecoder {
+    /// # Errors
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
     fn decode_with_matching(&mut self, syndrome: &[u8]) -> Result<(u64, Vec<usize>), DecoderError> {
+        self.check_unflippable(syndrome)?;
         // Count defects for predecoder.
         let num_defects = syndrome
             .iter()
@@ -1089,6 +1108,8 @@ impl pecos_decoder_core::correlated_decoder::MatchingDecoder for UfDecoder {
         Ok(self.peel_correction_with_edges())
     }
 
+    /// # Errors
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
     fn decode_with_weights(
         &mut self,
         syndrome: &[u8],
@@ -1143,6 +1164,8 @@ impl pecos_decoder_core::correlated_decoder::EdgeTrackingDecoder for UfDecoder {
 }
 
 impl pecos_decoder_core::erasure::ObservableErasureDecoder for UfDecoder {
+    /// # Errors
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
     fn decode_with_erasures(
         &mut self,
         syndrome: &[u8],

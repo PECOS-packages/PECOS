@@ -3417,3 +3417,68 @@ mod projection_tests {
         assert!(DecoderSpec::parse("beamsearch:phase2=astar").is_err());
     }
 }
+
+#[cfg(all(test, feature = "uf", feature = "tesseract", feature = "ldpc"))]
+mod unflippable_tests {
+    use super::*;
+
+    #[test]
+    fn every_affected_spec_rejects_unflippable_detector() {
+        let dem = "error(0.02) D0 L0\nerror(0.03) D1\ndetector D2\n";
+        for name in [
+            "astar",
+            "astar_full",
+            "tesseract",
+            "tesseract_trellis",
+            "pecos_uf",
+            "pecos_uf:balanced",
+            "pecos_uf:accurate",
+            "pecos_uf_correlated",
+            "pecos_uf:bp",
+            "pecos_uf:bp_serial",
+            "union_find",
+            "ensemble:astar,pecos_uf",
+        ] {
+            let mut issue_decoder = DecoderSpec::parse(name)
+                .unwrap()
+                .build(&DecodeModel::SingleDem(dem.replace(" L0", "")))
+                .unwrap();
+            let error = issue_decoder.decode_obs(&[0, 0, 1]).unwrap_err();
+            assert!(
+                matches!(error, DecoderError::InvalidSyndrome(_)),
+                "{name}: {error}"
+            );
+            assert!(error.to_string().contains("detector 2"), "{name}: {error}");
+            let mut decoder = DecoderSpec::parse(name)
+                .unwrap()
+                .build(&DecodeModel::SingleDem(dem.to_string()))
+                .unwrap();
+            let error = decoder.decode_obs(&[0, 0, 1]).unwrap_err();
+            assert!(
+                matches!(error, DecoderError::InvalidSyndrome(_)),
+                "{name}: {error}"
+            );
+            assert!(error.to_string().contains("detector 2"), "{name}: {error}");
+            assert_eq!(
+                decoder.decode_obs(&[1, 0, 0]).unwrap().to_u64(),
+                Some(1),
+                "{name}"
+            );
+            assert_eq!(
+                decoder.decode_obs(&[0, 0, 0]).unwrap().to_u64(),
+                Some(0),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn window_crossing_edge_keeps_support() {
+        let dem = "error(0.1) D1 D2 L0\nerror(0.01) D0\nerror(0.01) D2\ndetector(0, 0, 0) D0\ndetector(0, 0, 1) D1\ndetector(0, 0, 2) D2\n";
+        let mut decoder = DecoderSpec::parse("windowed:step=1,buf=1,inner=pecos_uf")
+            .unwrap()
+            .build(&DecodeModel::SingleDem(dem.to_string()))
+            .unwrap();
+        assert_eq!(decoder.decode_obs(&[0, 1, 1]).unwrap().to_u64(), Some(1));
+    }
+}

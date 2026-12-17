@@ -29,6 +29,17 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   running pair by pair. The flat-pair methods `cx_batched`, `cz_batched` and
   `cx_raw` now panic on an odd-length qubit list instead of silently dropping
   the last qubit (#1605).
+- **Fixed:** A*, PECOS UF (including correlated and BP modes), Tesseract and
+  Tesseract Trellis now reject shots firing detectors no mechanism in the
+  decoder's model can flip, naming the detector and raising `ValueError` in
+  Python. This includes logical-subgraph and dual-DEM BP+UF routes where a
+  projection removes all mechanisms touching a fired detector. Union Find
+  rejects these shots before entering C++, so they no longer hang (#1266).
+
+- **Breaking:** the Rust `LdpcError` enum has a new variant,
+  `InvalidSyndrome(String)`, for the unflippable-detector error above. Exhaustive
+  matches on `LdpcError` need a new arm; the error converts to
+  `DecoderError::InvalidSyndrome` and raises `ValueError` in Python.
 
 - **Fixed:** Fusion Blossom (and k-MWPM, which uses it) now returns an error naming
   the fired detectors when a syndrome has an odd number of detection events in a

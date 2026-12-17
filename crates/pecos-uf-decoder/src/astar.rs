@@ -108,6 +108,7 @@ pub struct AStarDecoder {
     mechanisms: Vec<Mechanism>,
     /// Per-detector: list of mechanism indices incident to this detector.
     det_to_mechs: Vec<Vec<usize>>,
+    unflippable: Vec<usize>,
     num_detectors: usize,
     num_mechanisms: usize,
     config: AStarConfig,
@@ -170,6 +171,11 @@ impl AStarDecoder {
 
         Ok(Self {
             mechanisms,
+            unflippable: det_to_mechs
+                .iter()
+                .enumerate()
+                .filter_map(|(d, m)| m.is_empty().then_some(d))
+                .collect(),
             det_to_mechs,
             num_detectors,
             num_mechanisms,
@@ -247,6 +253,11 @@ impl AStarDecoder {
 
         Ok(Self {
             mechanisms,
+            unflippable: det_to_mechs
+                .iter()
+                .enumerate()
+                .filter_map(|(d, m)| m.is_empty().then_some(d))
+                .collect(),
             det_to_mechs,
             num_detectors,
             num_mechanisms,
@@ -308,10 +319,17 @@ impl AStarDecoder {
 }
 
 impl ObservableDecoder for AStarDecoder {
+    /// # Errors
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, DecoderError> {
+        pecos_decoder_core::errors::check_unflippable_detectors(
+            &self.unflippable,
+            syndrome,
+            |v| v != 0,
+        )?;
         let n = self.num_detectors;
         let m = self.num_mechanisms;
 

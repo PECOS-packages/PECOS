@@ -157,6 +157,7 @@ pub struct TesseractTrellisDecoder {
     inner: UniquePtr<ffi::TesseractTrellisDecoderWrapper>,
     config: TesseractTrellisConfig,
     num_detectors: usize,
+    unflippable: Vec<usize>,
     num_errors: usize,
     num_observables: usize,
 }
@@ -181,6 +182,7 @@ impl TesseractTrellisDecoder {
         let num_errors = ffi::trellis_num_errors(&inner);
         let num_observables = ffi::trellis_num_observables(&inner);
         Ok(Self {
+            unflippable: ffi::trellis_unflippable_detectors(&inner),
             inner,
             config,
             num_detectors,
@@ -247,11 +249,18 @@ impl TesseractTrellisDecoder {
 }
 
 impl pecos_decoder_core::ObservableDecoder for TesseractTrellisDecoder {
+    /// # Errors
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, pecos_decoder_core::DecoderError> {
         check_syndrome_length(self.num_detectors, syndrome.len())?;
+        pecos_decoder_core::errors::check_unflippable_detectors(
+            &self.unflippable,
+            syndrome,
+            |v| v != 0,
+        )?;
         let result = self
             .decode_detections(&fired_detectors(syndrome.iter()).view())
             .map_err(pecos_decoder_core::DecoderError::from)?;

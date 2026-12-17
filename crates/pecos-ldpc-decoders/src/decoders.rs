@@ -934,6 +934,7 @@ impl FlipDecoder {
 pub struct UnionFindDecoder {
     inner: UniquePtr<ffi::UnionFindDecoder>,
     uf_method: UfMethod,
+    unflippable: Vec<usize>,
 }
 
 /// Union Find method
@@ -971,9 +972,18 @@ impl UnionFindDecoder {
         let decoder = ffi::create_union_find_decoder(&pcm_repr, uf_method.to_ffi())
             .map_err(|e| LdpcError::Ldpc(e.what().to_string()))?;
 
+        let mut touched = vec![false; pcm.rows];
+        for &row in &pcm.row_indices {
+            touched[row as usize] = true;
+        }
         Ok(Self {
             inner: decoder,
             uf_method,
+            unflippable: touched
+                .iter()
+                .enumerate()
+                .filter_map(|(d, &t)| (!t).then_some(d))
+                .collect(),
         })
     }
 
@@ -990,6 +1000,7 @@ impl UnionFindDecoder {
     /// Returns `LdpcError::InvalidDimensions` if the syndrome length doesn't match the check
     /// count, `LdpcError::InvalidInput` if the LLR length doesn't match the bit count or an LLR
     /// is NaN (infinite LLRs are allowed),
+    /// `LdpcError::InvalidSyndrome` if a fired check has an all-zero PCM row,
     /// or `LdpcError::Ldpc` if the C++ decoder encounters an error.
     pub fn decode(
         &mut self,
@@ -1029,6 +1040,13 @@ impl UnionFindDecoder {
             bits_per_step
         };
         let syndrome_vec: Vec<u8> = syndrome.to_vec();
+        if let Some(message) = pecos_decoder_core::errors::unflippable_detector_message(
+            &self.unflippable,
+            &syndrome_vec,
+            |v| v == 1,
+        ) {
+            return Err(LdpcError::InvalidSyndrome(message));
+        }
         let result = ffi::decode_union_find(
             self.inner.pin_mut(),
             &syndrome_vec,
@@ -1095,6 +1113,8 @@ impl WeightedUnionFindDecoder {
 }
 
 impl pecos_decoder_core::ObservableDecoder for WeightedUnionFindDecoder {
+    /// # Errors
+    /// Returns `DecoderError::InvalidSyndrome` if a fired check has an all-zero PCM row.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],

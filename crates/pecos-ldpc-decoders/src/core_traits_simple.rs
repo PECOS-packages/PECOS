@@ -15,6 +15,9 @@ use pecos_decoder_core::{Decoder, DecodingResultTrait, StandardDecodingResult};
 impl From<LdpcError> for pecos_decoder_core::DecoderError {
     fn from(e: LdpcError) -> Self {
         match e {
+            LdpcError::InvalidSyndrome(msg) => {
+                pecos_decoder_core::DecoderError::InvalidSyndrome(msg)
+            }
             LdpcError::InvalidDimensions { expected, actual } => {
                 pecos_decoder_core::DecoderError::InvalidDimensions { expected, actual }
             }

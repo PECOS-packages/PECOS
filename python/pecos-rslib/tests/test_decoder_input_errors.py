@@ -785,3 +785,38 @@ def test_fusion_constructor_does_not_allocate_unused_node_buffer(pytester):
     )
     result = pytester.run(sys.executable, "-c", script, timeout=60)
     assert result.ret == 0, result.stderr.str()
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "astar", "astar_full", "tesseract", "tesseract_trellis",
+        "pecos_uf", "pecos_uf:balanced", "pecos_uf:accurate",
+        "pecos_uf_correlated", "pecos_uf:bp", "pecos_uf:bp_serial",
+        "union_find", "ensemble:astar,pecos_uf",
+    ],
+)
+def test_unflippable_detector_names_shot(pytester, spec):
+    dem = "error(0.02) D0\nerror(0.03) D1\ndetector D2\n"
+    if spec == "union_find":
+        output = _value_error_in_subprocess(
+            pytester,
+            f"SampleBatch([[0, 0, 1]], [0]).decode({dem!r}, {spec!r}, predictions=True)",
+            setup="from pecos.qec import SampleBatch\n",
+        )
+        assert "shot 0:" in output
+        assert "detector 2 fired" in output
+    else:
+        with pytest.raises(ValueError, match="shot 0:.*detector 2 fired"):
+            SampleBatch([[0, 0, 1]], [0]).decode(dem, spec, predictions=True)
+
+
+@pytest.mark.parametrize("family", ["pecos_uf", "pecos_uf_correlated", "tesseract", "tesseract_trellis"])
+def test_logical_projection_rejects_unflippable_detectors(family):
+    dem = "error(0.1) D0 D1 D2 L0\nerror(0.02) D3 L0\ndetector D4"
+    decoder = LogicalSubgraphDecoder.from_membership(dem, [[0, 1, 2, 3, 4]], family)
+    with pytest.raises(ValueError, match="detector 0 fired"):
+        decoder.decode(bytes([1, 1, 1, 0, 0]))
+    assert decoder.decode(bytes([0, 0, 0, 1, 0])) == 1
+    with pytest.raises(ValueError, match="detector 4 fired"):
+        decoder.decode(bytes([0, 0, 0, 0, 1]))

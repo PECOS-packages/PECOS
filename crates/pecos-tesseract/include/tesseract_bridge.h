@@ -26,6 +26,7 @@ public:
     DecodingResultRepr decode_detections_with_order(const rust::Slice<const uint64_t> detections, size_t det_order);
 
     // Getter methods
+    rust::Vec<size_t> get_unflippable_detectors() const;
     size_t get_num_detectors() const;
     size_t get_num_errors() const;
     size_t get_num_observables() const;
@@ -56,6 +57,7 @@ public:
     ~TesseractTrellisDecoderWrapper();
 
     TesseractTrellisResultRepr decode_detections(const rust::Slice<const uint64_t> detections);
+    rust::Vec<size_t> get_unflippable_detectors() const;
     size_t get_num_detectors() const;
     size_t get_num_errors() const;
     size_t get_num_observables() const;
@@ -125,3 +127,7 @@ TesseractTrellisResultRepr trellis_decode_detections(
 size_t trellis_num_detectors(const TesseractTrellisDecoderWrapper& decoder);
 size_t trellis_num_errors(const TesseractTrellisDecoderWrapper& decoder);
 size_t trellis_num_observables(const TesseractTrellisDecoderWrapper& decoder);
+
+rust::Vec<size_t> get_unflippable_detectors(const TesseractDecoderWrapper& decoder);
+
+rust::Vec<size_t> trellis_unflippable_detectors(const TesseractTrellisDecoderWrapper& decoder);

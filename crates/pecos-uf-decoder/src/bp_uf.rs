@@ -123,6 +123,7 @@ impl BpUfConfig {
 pub struct BpUfDecoder {
     /// Inner UF decoder.
     uf: UfDecoder,
+    unflippable: Vec<usize>,
     /// Pre-computed sparse BP graph for Tanner graph BP.
     bp_graph: BpGraph,
     /// Matching graph (stored for matching-graph BP mode).
@@ -216,6 +217,7 @@ impl BpUfDecoder {
         let matching_graph_stored = Some(graph);
 
         Ok(Self {
+            unflippable: uf.unflippable.clone(),
             uf,
             bp_graph: bp_graph_data,
             matching_graph: matching_graph_stored,
@@ -298,7 +300,12 @@ impl BpUfDecoder {
         let bp_scratch = BpScratch::new(&bp_graph);
         let mechanism_count = bp_graph.mechanism_count();
 
+        let mut unflippable = uf.unflippable.clone();
+        // The full BP model may retain trailing detector declarations that the
+        // matching projection omitted. These still belong to the input syndrome.
+        unflippable.extend(uf.num_detectors()..bp_dcm.num_detectors);
         Ok(Self {
+            unflippable,
             uf,
             bp_graph,
             matching_graph: None, // dual_dem mode uses Tanner graph BP
@@ -464,11 +471,18 @@ impl pecos_decoder_core::bp_matching::BpWeightProvider for BpUfDecoder {
 }
 
 impl pecos_decoder_core::ObservableDecoder for BpUfDecoder {
+    /// # Errors
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, DecoderError> {
         check_syndrome_length(self.bp_graph.check_count(), syndrome.len())?;
+        pecos_decoder_core::errors::check_unflippable_detectors(
+            &self.unflippable,
+            syndrome,
+            |v| v != 0,
+        )?;
         // Fast path: cluster predecoder handles isolated cases without BP.
         // This catches 0 defects, single defects, and isolated pairs. Gated on
         // the UF config like the plain `UfDecoder` paths. It deliberately runs

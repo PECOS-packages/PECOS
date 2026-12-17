@@ -359,28 +359,32 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
         crate::qubit_validation::check_qubit(qubit, self.num_qubits, "DenseStab");
     }
 
+    /// Construct a tableau with the supplied random number generator.
+    ///
+    /// # Panics
+    /// Panics if the packed tableau size overflows `usize`.
     #[inline]
     #[must_use]
     pub fn with_rng(num_qubits: usize, rng: R) -> Self {
         let words_per_row = num_qubits.div_ceil(64);
-        let words_per_col = num_qubits.div_ceil(64);
-
-        let row_size = num_qubits * words_per_row;
-        let col_size = num_qubits * words_per_col;
+        let words_per_col = words_per_row;
+        let matrix_size = num_qubits
+            .checked_mul(words_per_row)
+            .expect("DenseStab tableau size overflows usize");
         let sign_size = words_per_col;
 
         let mut sim = Self {
             num_qubits,
             words_per_row,
             words_per_col,
-            stab_row_x: vec![0; row_size],
-            stab_row_z: vec![0; row_size],
-            stab_col_x: vec![0; col_size],
-            stab_col_z: vec![0; col_size],
-            destab_row_x: vec![0; row_size],
-            destab_row_z: vec![0; row_size],
-            destab_col_x: vec![0; col_size],
-            destab_col_z: vec![0; col_size],
+            stab_row_x: vec![0; matrix_size],
+            stab_row_z: vec![0; matrix_size],
+            stab_col_x: vec![0; matrix_size],
+            stab_col_z: vec![0; matrix_size],
+            destab_row_x: vec![0; matrix_size],
+            destab_row_z: vec![0; matrix_size],
+            destab_col_x: vec![0; matrix_size],
+            destab_col_z: vec![0; matrix_size],
             stab_signs_minus: vec![0; sign_size],
             stab_signs_i: vec![0; sign_size],
             destab_signs_minus: vec![0; sign_size],
@@ -515,6 +519,7 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
     }
 
     fn apply_h(&mut self, qubit: usize) {
+        self.check_qubit(qubit);
         let words_per_row = self.words_per_row;
         let words_per_col = self.words_per_col;
         let num_qubits = self.num_qubits;
@@ -597,6 +602,7 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
     }
 
     fn apply_s(&mut self, qubit: usize) {
+        self.check_qubit(qubit);
         let words_per_row = self.words_per_row;
         let words_per_col = self.words_per_col;
         let num_qubits = self.num_qubits;
@@ -1086,15 +1092,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> QuantumSimulator for DenseStab<R> {
 }
 
 impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
-    #[inline]
-    fn validate_qubits(&self, qubits: &[QubitId]) {
-        for q in qubits {
-            self.check_qubit(q.index());
-        }
-    }
-
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.validate_qubits(qubits);
         for &q in qubits {
             self.apply_h(q.index());
         }
@@ -1102,7 +1100,6 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
     }
 
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.validate_qubits(qubits);
         for &q in qubits {
             self.apply_s(q.index());
         }
@@ -1110,7 +1107,6 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
     }
 
     fn szdg(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.validate_qubits(qubits);
         // S†: X → (-i)XZ, Z → Z
         // Multiply phase by -i for generators with X:
         // -i = (-1)*i, so first multiply by i (toggle i, and if i was set, i*i=-1 toggle minus)
@@ -1118,6 +1114,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
         // Combined: toggle minus for X without i, then toggle i
         for &q in qubits {
             let qubit = q.index();
+            self.check_qubit(qubit);
             let col_base = qubit * self.words_per_col;
             let qubit_word = qubit / 64;
             let mask = 1u64 << (qubit % 64);
@@ -1171,7 +1168,6 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
     }
 
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.validate_qubits(qubits);
         for &q in qubits {
             let qubit = q.index();
             let col_base = qubit * self.words_per_col;
@@ -1184,7 +1180,6 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
     }
 
     fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.validate_qubits(qubits);
         for &q in qubits {
             let qubit = q.index();
             let col_base = qubit * self.words_per_col;
@@ -1199,7 +1194,6 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
     }
 
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.validate_qubits(qubits);
         for &q in qubits {
             let qubit = q.index();
             let col_base = qubit * self.words_per_col;
@@ -1212,10 +1206,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
     }
 
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
-        for &(a, b) in pairs {
-            self.validate_qubits(&[a, b]);
-        }
+        crate::clifford_gateable::validate_pairs(pairs, "CX", |a, b| self.check_qubit(a.max(b)));
 
         // DOD optimization: for multiple gates, batch stab updates then destab updates
         // This keeps each data structure hot in cache
@@ -1264,10 +1255,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
     }
 
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CZ");
-        for &(a, b) in pairs {
-            self.validate_qubits(&[a, b]);
-        }
+        crate::clifford_gateable::validate_pairs(pairs, "CZ", |a, b| self.check_qubit(a.max(b)));
 
         // CZ: X_1 -> X_1 Z_2, X_2 -> Z_1 X_2, Z -> Z
         // Sign: toggle minus for generators with X on both qubits
@@ -1360,11 +1348,11 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
     }
 
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
-        self.validate_qubits(qubits);
         let mut results = Vec::with_capacity(qubits.len());
 
         for &q in qubits {
             let qubit = q.index();
+            self.check_qubit(qubit);
             let deterministic = col_is_empty(&self.stab_col_x, self.words_per_col, qubit);
 
             let result = if deterministic {

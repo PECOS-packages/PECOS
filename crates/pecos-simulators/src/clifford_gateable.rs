@@ -31,6 +31,16 @@ pub struct MeasurementResult {
 /// Reuse of a qubit across different pairs is not checked here.
 #[inline]
 pub(crate) fn validate_distinct_pairs(pairs: &[(QubitId, QubitId)], gate: &str) {
+    validate_pairs(pairs, gate, |_, _| {});
+}
+
+/// Allow a kernel's bounds guard to share the existing distinctness pass.
+#[inline]
+pub(crate) fn validate_pairs(
+    pairs: &[(QubitId, QubitId)],
+    gate: &str,
+    check_bounds: impl Fn(usize, usize),
+) {
     for &(a, b) in pairs {
         assert_ne!(
             a,
@@ -38,6 +48,7 @@ pub(crate) fn validate_distinct_pairs(pairs: &[(QubitId, QubitId)], gate: &str) 
             "{gate} requires distinct qubits; repeated qubit {} appears twice in a pair",
             a.index()
         );
+        check_bounds(a.index(), b.index());
     }
 }
 

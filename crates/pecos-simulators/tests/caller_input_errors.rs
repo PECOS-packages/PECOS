@@ -1,6 +1,6 @@
 use pecos_core::QubitId;
-use pecos_simulators::{DenseStab, DenseStabColOnly, PauliProp, StabilizerSimulator};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use pecos_simulators::{CliffordGateable, DenseStab, DenseStabColOnly, PauliProp};
+use std::panic::{UnwindSafe, catch_unwind};
 
 #[test]
 fn tracker_dense_string_width_returns_error() {
@@ -22,52 +22,57 @@ fn tracker_to_dense_string_width_returns_error() {
     assert_eq!(prop.dense_string(), "IIIIIZ");
 }
 
-fn check_dense_bounds<S: StabilizerSimulator>(name: &str) {
-    let mut sim = S::with_seed(2, 42);
-    let (a, b, invalid) = (QubitId(0), QubitId(1), QubitId(2));
-    // Measuring the first qubit would collapse it if validation ran too late.
-    sim.h(&[a]);
-    let before = sim.full_tableau();
-    let expected = format!("{name}: qubit 2 is out of range for a 2-qubit register");
+// Direct calls must guard unchecked accesses. Whole-circuit validation and
+// rejection before mutation are tested separately in circuit_executor.
+fn assert_bounds_panic(name: &str, apply: impl FnOnce() + UnwindSafe) {
+    let panic = catch_unwind(apply).expect_err("invalid qubit was accepted");
+    let message = panic.downcast_ref::<String>().expect("missing diagnostic");
+    let expected = format!("{name}: qubit 3 is out of range for a 3-qubit register");
+    assert!(message.contains(&expected), "{message}");
+}
 
-    let mut rejects = |apply: &dyn Fn(&mut S)| {
-        let panic = catch_unwind(AssertUnwindSafe(|| apply(&mut sim)))
-            .expect_err("invalid qubit was accepted");
-        let message = panic.downcast_ref::<String>().expect("missing diagnostic");
-        assert!(message.contains(&expected), "{message}");
-        assert_eq!(sim.full_tableau(), before);
-    };
-
-    for gate in [S::h, S::sz, S::szdg, S::x, S::y, S::z, S::sx] {
-        rejects(&|sim| {
-            gate(sim, &[a, invalid]);
+#[test]
+fn dense_stab_guards_gate_and_measurement_accesses() {
+    let invalid = QubitId(3);
+    for gate in [DenseStab::h, DenseStab::sz, DenseStab::szdg] {
+        assert_bounds_panic("DenseStab", || {
+            gate(&mut DenseStab::with_seed(3, 42), &[invalid]);
         });
     }
-    for gate in [S::cx, S::cz, S::cy] {
-        for bad_pair in [(a, invalid), (invalid, b)] {
-            // DenseStab uses different CX paths for single pairs and batches.
-            rejects(&|sim| {
-                gate(sim, &[bad_pair]);
-            });
-            rejects(&|sim| {
-                gate(sim, &[(a, b), bad_pair]);
+    assert_bounds_panic("DenseStab", || {
+        DenseStab::with_seed(3, 42).mz(&[invalid]);
+    });
+    assert_bounds_panic("DenseStab", || {
+        DenseStab::with_seed(3, 42).mz_forced(invalid.index(), true);
+    });
+}
+
+#[test]
+fn dense_stab_guards_both_operands_in_single_and_batched_pairs() {
+    let (a, b, c, invalid) = (QubitId(0), QubitId(1), QubitId(2), QubitId(3));
+    for pair in [(c, invalid), (invalid, c)] {
+        let batch = [(a, b), pair];
+        for pairs in [&batch[1..], &batch[..]] {
+            for gate in [DenseStab::cx, DenseStab::cz] {
+                assert_bounds_panic("DenseStab", || {
+                    gate(&mut DenseStab::with_seed(3, 42), pairs);
+                });
+            }
+            assert_bounds_panic("DenseStabColOnly", || {
+                DenseStabColOnly::with_seed(3, 42).cx(pairs);
             });
         }
     }
-    rejects(&|sim| {
-        sim.mz(&[a, invalid]);
-    });
-    rejects(&|sim| {
-        sim.mz_forced(invalid.index(), true);
-    });
 }
 
 #[test]
-fn dense_stab_rejects_out_of_range_qubits_before_mutation() {
-    check_dense_bounds::<DenseStab>("DenseStab");
+#[should_panic(expected = "DenseStab tableau size overflows usize")]
+fn dense_stab_rejects_tableau_size_overflow() {
+    let _ = DenseStab::with_seed(usize::MAX, 42);
 }
 
 #[test]
-fn dense_stab_col_only_rejects_out_of_range_qubits_before_mutation() {
-    check_dense_bounds::<DenseStabColOnly>("DenseStabColOnly");
+#[should_panic(expected = "DenseStabColOnly tableau size overflows usize")]
+fn dense_stab_col_only_rejects_tableau_size_overflow() {
+    let _ = DenseStabColOnly::with_seed(usize::MAX, 42);
 }

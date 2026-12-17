@@ -80,6 +80,8 @@ fn xor_cols(data: &mut [u64], words_per_col: usize, col_a: usize, col_b: usize) 
     let base_b = col_b * words_per_col;
     debug_assert!(base_a + words_per_col <= data.len());
     debug_assert!(base_b + words_per_col <= data.len());
+    // SAFETY: CX validates both qubits before calling this helper. Each column
+    // has words_per_col words, and all loads and stores stay within that width.
     unsafe {
         match words_per_col {
             1 => {
@@ -261,6 +263,11 @@ impl DenseStabColOnly<PecosRng> {
 }
 
 impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
+    #[inline]
+    fn check_qubit(&self, qubit: usize) {
+        crate::qubit_validation::check_qubit(qubit, self.num_qubits, "DenseStabColOnly");
+    }
+
     #[inline]
     #[must_use]
     pub fn with_rng(num_qubits: usize, rng: R) -> Self {
@@ -718,7 +725,11 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
     }
 
     /// Measure qubit with forced outcome for non-deterministic cases.
+    ///
+    /// # Panics
+    /// Panics if `qubit` is outside the register.
     pub fn mz_forced(&mut self, qubit: usize, forced_outcome: bool) -> MeasurementResult {
+        self.check_qubit(qubit);
         if let Some(result) = self.deterministic_meas(qubit) {
             return result;
         }
@@ -754,7 +765,15 @@ impl<R: SeedableRng + Rng + Debug + Clone> RngManageable for DenseStabColOnly<R>
 }
 
 impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStabColOnly<R> {
+    #[inline]
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+    }
+
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.apply_h(q.index());
         }
@@ -762,6 +781,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStabColOnly
     }
 
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.apply_sz(q.index());
         }
@@ -770,6 +790,10 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStabColOnly
 
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
+        for &(a, b) in pairs {
+            self.validate_qubits(&[a, b]);
+        }
+
         for &(control, target) in pairs {
             self.apply_cx(control.index(), target.index());
         }
@@ -777,6 +801,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStabColOnly
     }
 
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         qubits.iter().map(|q| self.mz_internal(q.index())).collect()
     }
 }

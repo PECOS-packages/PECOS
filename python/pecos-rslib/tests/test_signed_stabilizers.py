@@ -76,10 +76,7 @@ def test_signed_bell_and_forced_measurement(outcome: int) -> None:
     # -YY = +X(0)X(2)Z(0)Z(2).
     assert state.signed_stabilizers()[2] == ([0, 2], [0, 2], 0)
     check_rows(state)
-    assert (
-        state.run_gate_internal("MZForced", (0,), {"forced_outcome": outcome})
-        == outcome
-    )
+    assert state.run_gate_internal("MZForced", (0,), {"forced_outcome": outcome}) == outcome
     check_rows(state)
     assert state.signed_stabilizers()[::2] == [([], [0, 2], 2), ([], [0], 2 * outcome)]
 

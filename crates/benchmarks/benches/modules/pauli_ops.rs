@@ -136,6 +136,27 @@ fn z_only_small(sites: &[usize]) -> PauliBitmaskSmall {
 }
 
 fn bench_basis_state<M: Measurement>(group: &mut BenchmarkGroup<M>) {
+    bench_apply_to_basis_state!(
+        group,
+        "apply_to_basis_state/dense/u128/128q",
+        dense_u128(128, 0),
+        dense_u128(128, 1).x_bits
+    );
+    bench_apply_to_basis_state!(
+        group,
+        "apply_to_basis_state/dense/vec_u64/1024q",
+        dense_vec(1024, 0),
+        dense_vec(1024, 1).x_bits
+    );
+    // Compare inline storage with the first word past the SmallVec capacity.
+    for width in [512, 513] {
+        bench_apply_to_basis_state!(
+            group,
+            format!("apply_to_basis_state/dense/smallvec_u64/{width}q"),
+            dense_small(width, 0),
+            dense_small(width, 1).x_bits
+        );
+    }
     // States are the public X plane of a deterministically built Pauli:
     // dense_small marks roughly two thirds of the register's qubits.
     // Dense Pauli acting on a dense wide state: the full-walk shape.

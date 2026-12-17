@@ -14,6 +14,9 @@ use crate::qubit_support::assert_distinct_qubits;
 use smallvec::SmallVec;
 use std::fmt;
 
+mod basis;
+use basis::basis_state_phase_exponent_words;
+
 /// Per-word quarter-phase contribution of a Pauli product, for the
 /// `u64`-word backends. `lx`/`lz` are the lhs X/Z plane words, `rx`/`rz`
 /// the rhs. Un-negated masks from both operands suppress zero-padding bits.
@@ -74,19 +77,6 @@ fn mul_phase_exponent_words(lx: &[u64], lz: &[u64], rx: &[u64], rz: &[u64]) -> u
         total = (total + phase_terms_u64(lx, lz, rx, rz)) % 4;
     }
     (total % 4) as u8
-}
-
-/// With Y = iXZ, each Y contributes i, and each Z or Y acting on a set
-/// input bit contributes a minus sign. Each intersection ends at the shorter
-/// slice because missing words are zero.
-fn basis_state_phase_exponent_words(x: &[u64], z: &[u64], state: &[u64]) -> u8 {
-    let y_phase = x
-        .iter()
-        .zip(z)
-        .fold(0, |n, (x, z)| (n + (x & z).count_ones()) % 4);
-    // Only the parity matters for the sign. XOR preserves it across words.
-    let sign = state.iter().zip(z).fold(0, |acc, (r, z)| acc ^ (r & z));
-    ((y_phase + 2 * sign.count_ones()) % 4) as u8
 }
 
 /// Whether every `u64` word is zero.

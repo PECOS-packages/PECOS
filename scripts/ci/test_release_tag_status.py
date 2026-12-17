@@ -39,6 +39,7 @@ EXPECTED = {
     "selene-general-noise-semantics.yml",
     "selene-plugins.yml",
     "test-docs-examples.yml",
+    "verus.yml",
 }
 
 

@@ -1,18 +1,20 @@
 // Copyright 2026 The PECOS Developers
 //
 // Licensed under the Apache License, Version 2.0
-//! Standalone Verus model of the phase in `basis_state_phase_exponent_words`.
-//! Run from the workspace root with Verus 0.2026.12.13.c2ee748 using
-//! `verus --crate-type=lib --no-cheating crates/pecos-core/verification/basis_action.rs`.
+//! Verus driver for the production word-backed basis phase. Run `just verus`.
 //!
-//! `agreement` relates the two separate folds to the single-site action
-//! table for any prefix of any three zero-extended word sequences. Choose
-//! the maximum input length for the complete phase. The model assumes
-//! ordinary zip and fold semantics. The Kani harnesses in pauli_bitmask.rs
-//! check the actual Rust, including the returned label, at bounded lengths.
+//! The loop invariants connect the Rust accumulators to `ys` and `signs`.
+//! `agreement` relates these to the one-qubit action table over an arbitrary
+//! prefix. Taking the Z length suffices because sites with Z clear have
+//! zero phase. Kani separately checks both outputs of the public operation
+//! for u128 and for Vec inputs of up to two words per plane.
 #![feature(proc_macro_hygiene)]
 use vstd::bits::nat_count_ones;
 use vstd::prelude::*;
+
+#[path = "../src/pauli/pauli_bitmask/basis.rs"]
+mod basis;
+
 verus! {
 
 spec fn low(x: u64) -> bool {
@@ -111,7 +113,7 @@ spec fn phases(x: Seq<u64>, z: Seq<u64>, r: Seq<u64>, n: nat) -> nat
     }
 }
 
-// A fold over two zipped planes stops as soon as either runs out.
+// Each intersection stops at the shorter plane.
 spec fn ys(x: Seq<u64>, z: Seq<u64>, n: nat) -> nat
     decreases n,
 {
@@ -139,6 +141,18 @@ spec fn signs(r: Seq<u64>, z: Seq<u64>, n: nat) -> u64
         } else {
             prev
         }
+    }
+}
+
+// After the shorter input ends, extra zero-padded words change neither fold.
+proof fn stopped(a: Seq<u64>, z: Seq<u64>, n: nat)
+    ensures
+        n > a.len() ==> ys(a, z, n) == ys(a, z, a.len()),
+        n > a.len() ==> signs(a, z, n) == signs(a, z, a.len()),
+    decreases n,
+{
+    if n > a.len() {
+        stopped(a, z, (n - 1) as nat);
     }
 }
 

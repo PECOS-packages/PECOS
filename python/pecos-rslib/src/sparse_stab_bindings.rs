@@ -471,6 +471,27 @@ impl PySparseStab {
         self.inner.stab_tableau()
     }
 
+    /// Snapshot the stabilizer generators in the row order of stabs.get_gens_data().
+    ///
+    /// Each (xs, zs, p) represents i**p X(xs) Z(zs), with p in {0, 1, 2, 3}.
+    /// The supports are sorted lists of zero-based qubit indices and may be empty.
+    /// For example, ([0], [0], 1) is +Y and ([0], [0], 3) is -Y.
+    fn signed_stabilizers(&self) -> Vec<(Vec<usize>, Vec<usize>, u8)> {
+        let gens = self.inner.stabs();
+        let sorted = |support: &SparseStabSet| {
+            let mut indices: Vec<_> = support.iter().collect();
+            indices.sort_unstable();
+            indices
+        };
+        (0..gens.num_generators())
+            .map(|i| {
+                let phase =
+                    2 * u8::from(gens.signs_minus.contains(i)) + u8::from(gens.signs_i.contains(i));
+                (sorted(&gens.row_x[i]), sorted(&gens.row_z[i]), phase)
+            })
+            .collect()
+    }
+
     fn destab_tableau(&self) -> String {
         self.inner.destab_tableau()
     }

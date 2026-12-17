@@ -120,7 +120,9 @@ impl pecos_decoder_core::correlated_decoder::MatchingDecoder for FusionBlossomDe
     /// # Errors
     ///
     /// Returns an error for invalid syndrome dimensions or override edge indices,
-    /// or if the solver configuration is invalid.
+    /// defects on virtual (boundary) vertices,
+    /// an odd number of detection events in a connected component with no boundary
+    /// (no matching exists), or if the solver configuration is invalid.
     fn decode_with_weights(
         &mut self,
         syndrome: &[u8],
@@ -369,8 +371,11 @@ impl AdvancedDecoder for FusionBlossomDecoder {
     /// Returns a configuration error for negative, non-finite or overflowing
     /// floating weights (scaled above `Weight::MAX / (num_nodes + 1)` or
     /// outside i32); valid weights round down to even library integer milliunits.
-    /// Decode also rejects invalid syndrome dimensions/indices and simultaneous
+    /// Decode also rejects invalid syndrome dimensions/indices, defects on virtual
+    /// (boundary) vertices and simultaneous
     /// nonempty erasures and dynamic weights, and requires a partition config for Parallel.
+    /// An odd number of detection events in a connected component with no boundary
+    /// returns an invalid syndrome error because no matching exists.
     fn decode_advanced(
         &mut self,
         syndrome: &ArrayView1<u8>,

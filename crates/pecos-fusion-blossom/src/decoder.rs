@@ -1,6 +1,6 @@
 //! Fusion Blossom decoder implementation
 
-use super::errors::{FusionBlossomError, Result};
+use super::errors::{FusionBlossomError, Result, format_detector_list};
 use fusion_blossom::{
     example_codes::{
         CircuitLevelPlanarCode, CodeCapacityPlanarCode, CodeCapacityRotatedCode, ExampleCode,
@@ -206,6 +206,95 @@ pub struct ParsedCorrelatedDem {
     pub mechanisms: Vec<(Vec<usize>, Vec<usize>, f64)>,
 }
 
+/// Connected components and reusable parity scratch space for one initializer.
+struct ComponentParity {
+    component_of: Vec<usize>,
+    has_boundary: Vec<bool>,
+    is_virtual: Vec<bool>,
+    odd: Vec<bool>,
+}
+
+impl ComponentParity {
+    fn new(initializer: &SolverInitializer) -> Self {
+        let mut adjacent = vec![Vec::new(); initializer.vertex_num];
+        for &(a, b, _) in &initializer.weighted_edges {
+            adjacent[a].push(b);
+            adjacent[b].push(a);
+        }
+        let mut component_of = vec![usize::MAX; initializer.vertex_num];
+        let mut has_boundary = Vec::new();
+        let mut queue = Vec::new();
+        for start in 0..initializer.vertex_num {
+            if component_of[start] != usize::MAX {
+                continue;
+            }
+            let component = has_boundary.len();
+            has_boundary.push(false);
+            component_of[start] = component;
+            queue.clear();
+            queue.push(start);
+            let mut next = 0;
+            while next < queue.len() {
+                let vertex = queue[next];
+                next += 1;
+                for &neighbor in &adjacent[vertex] {
+                    if component_of[neighbor] == usize::MAX {
+                        component_of[neighbor] = component;
+                        queue.push(neighbor);
+                    }
+                }
+            }
+        }
+        let mut is_virtual = vec![false; initializer.vertex_num];
+        for &vertex in &initializer.virtual_vertices {
+            has_boundary[component_of[vertex]] = true;
+            is_virtual[vertex] = true;
+        }
+        Self {
+            component_of,
+            odd: vec![false; has_boundary.len()],
+            has_boundary,
+            is_virtual,
+        }
+    }
+
+    /// Defects must already be validated and sorted in ascending order.
+    fn validate(&mut self, defects: &[VertexIndex]) -> Result<()> {
+        if defects.iter().any(|&vertex| self.is_virtual[vertex]) {
+            let virtual_defects: Vec<_> = defects
+                .iter()
+                .copied()
+                .filter(|&vertex| self.is_virtual[vertex])
+                .collect();
+            return Err(FusionBlossomError::InvalidSyndrome(format!(
+                "virtual defect indices: {}; virtual (boundary) vertices cannot be detection \
+                 events; pass defects only on detector vertices",
+                format_detector_list(&virtual_defects)
+            )));
+        }
+        for &vertex in defects {
+            self.odd[self.component_of[vertex]] ^= true;
+        }
+        let failing_component = defects.iter().find_map(|&vertex| {
+            let component = self.component_of[vertex];
+            (self.odd[component] && !self.has_boundary[component]).then_some(component)
+        });
+        // Reset only touched components, including on failure, in O(defects).
+        for &vertex in defects {
+            self.odd[self.component_of[vertex]] ^= true;
+        }
+        if let Some(component) = failing_component {
+            let detectors = defects
+                .iter()
+                .copied()
+                .filter(|&vertex| self.component_of[vertex] == component)
+                .collect();
+            return Err(FusionBlossomError::NoMatching { detectors });
+        }
+        Ok(())
+    }
+}
+
 /// Fusion Blossom decoder
 pub struct FusionBlossomDecoder {
     config: FusionBlossomConfig,
@@ -225,6 +314,8 @@ pub struct FusionBlossomDecoder {
     solver: Option<Solver>,
     /// Cached initializer
     initializer: Option<SolverInitializer>,
+    /// Component structure for the cached initializer, built on first nonempty decode
+    component_parity: Option<ComponentParity>,
     /// Partition config for parallel solver (None for serial)
     partition_config: Option<PartitionConfig>,
     /// Reusable buffer for defect vertices
@@ -418,6 +509,7 @@ impl FusionBlossomDecoder {
             virtual_vertices: Vec::new(),
             solver: None,
             initializer: None,
+            component_parity: None,
             defect_buf: Vec::new(),
         })
     }
@@ -977,6 +1069,7 @@ impl FusionBlossomDecoder {
             virtual_vertices: initializer.virtual_vertices.clone(),
             solver: None,
             initializer: Some(initializer),
+            component_parity: None,
             partition_config: None,
             defect_buf: Vec::new(),
         };
@@ -1173,10 +1266,8 @@ impl FusionBlossomDecoder {
     }
 
     /// Get or create the initializer
-    fn get_or_create_initializer(&mut self) -> SolverInitializer {
-        if let Some(ref initializer) = self.initializer {
-            initializer.clone()
-        } else {
+    fn get_or_create_initializer(&mut self) -> &SolverInitializer {
+        if self.initializer.is_none() {
             // add_boundary_edge appends one boundary vertex after the nodes;
             // standard codes already count their virtual vertices in num_nodes.
             let vertex_num = if self.boundary_node == Some(self.num_nodes as VertexIndex) {
@@ -1191,9 +1282,26 @@ impl FusionBlossomDecoder {
                 self.virtual_vertices.clone(),
             );
 
-            self.initializer = Some(initializer.clone());
-            initializer
+            self.initializer = Some(initializer);
         }
+        self.initializer
+            .as_ref()
+            .expect("initializer is initialized above")
+    }
+
+    /// Validate the sorted defect buffer against the graph used by the solver.
+    fn validate_component_parity(&mut self) -> Result<()> {
+        if self.defect_buf.is_empty() {
+            return Ok(());
+        }
+        if self.component_parity.is_none() {
+            let initializer = self.get_or_create_initializer();
+            self.component_parity = Some(ComponentParity::new(initializer));
+        }
+        self.component_parity
+            .as_mut()
+            .expect("component parity is initialized above")
+            .validate(&self.defect_buf)
     }
 
     /// Get or create the solver.
@@ -1202,7 +1310,7 @@ impl FusionBlossomDecoder {
     /// Returns Configuration for Parallel without a partition config.
     fn get_or_create_solver(&mut self) -> Result<&mut Solver> {
         if self.solver.is_none() {
-            let initializer = self.get_or_create_initializer();
+            let initializer = self.get_or_create_initializer().clone();
 
             let solver = match self.config.solver_type {
                 SolverType::Legacy => Solver::Legacy(LegacySolverSerial::new(&initializer)),
@@ -1244,10 +1352,13 @@ impl FusionBlossomDecoder {
     /// # Errors
     ///
     /// Returns [`FusionBlossomError::InvalidSyndrome`] for out-of-range or
-    /// duplicate defects, out-of-range erasure or dynamic-weight edge indices,
+    /// duplicate defects, defects on virtual (boundary) vertices,
+    /// out-of-range erasure or dynamic-weight edge indices,
     /// simultaneous nonempty erasures and dynamic weights, or negative/odd integer
     /// dynamic weights (weights must be even), or weights above
     /// `Weight::MAX / (num_nodes + 1)`.
+    /// Returns [`FusionBlossomError::NoMatching`] for an odd number of detection
+    /// events in a connected component with no boundary.
     /// Returns [`FusionBlossomError::Configuration`] for Parallel without a partition config.
     /// Returns [`FusionBlossomError::Configuration`] if observable output cannot
     /// be allocated.
@@ -1257,6 +1368,7 @@ impl FusionBlossomDecoder {
         _options: DecodingOptions,
     ) -> Result<DecodingResult> {
         self.validate_syndrome_data(&syndrome_data)?;
+        self.validate_component_parity()?;
         let mut observable = self.observable_output()?;
 
         // Convert defects to VertexIndex
@@ -1362,8 +1474,8 @@ impl FusionBlossomDecoder {
     /// # Errors
     ///
     /// Returns [`FusionBlossomError::InvalidDimensions`] if the syndrome length doesn't
-    /// match the number of nodes in the decoder, and the allocation/solver
-    /// configuration errors documented by [`Self::decode_with_options`].
+    /// match the number of nodes in the decoder, and the syndrome, allocation and
+    /// solver configuration errors documented by [`Self::decode_with_options`].
     pub fn decode(&mut self, syndrome: &ArrayView1<u8>) -> Result<DecodingResult> {
         self.validate_syndrome_length(syndrome.len())?;
 
@@ -1393,6 +1505,7 @@ impl FusionBlossomDecoder {
     pub fn clear_solver_cache(&mut self) {
         self.solver = None;
         self.initializer = None;
+        self.component_parity = None;
     }
 
     /// Get the boundary node index, if one exists.
@@ -1479,6 +1592,9 @@ impl FusionBlossomDecoder {
     /// Returns [`FusionBlossomError::InvalidDimensions`] unless the syndrome has
     /// exactly `num_nodes` entries, or [`FusionBlossomError::Configuration`] for
     /// Parallel without a partition config.
+    /// Returns [`FusionBlossomError::InvalidSyndrome`] for defects on virtual (boundary) vertices.
+    /// Returns [`FusionBlossomError::NoMatching`] for an odd number of detection
+    /// events in a connected component with no boundary.
     pub fn decode_to_obs_mask(&mut self, syndrome: &[u8]) -> Result<u64> {
         self.validate_syndrome_length(syndrome.len())?;
         // Build obs masks on first call
@@ -1498,6 +1614,7 @@ impl FusionBlossomDecoder {
             return Ok(0);
         }
 
+        self.validate_component_parity()?;
         let syndrome_pattern = SyndromePattern::new_vertices(self.defect_buf.clone());
         let solver = self.get_or_create_solver()?;
 
@@ -1759,6 +1876,50 @@ mod tests {
         };
         assert_eq!(solver.primal_module.read_recursive().max_tree_size, 1);
     }
+
+    #[test]
+    fn component_parity_reuses_buffers_after_warmup() {
+        let mut decoder = FusionBlossomDecoder::new(FusionBlossomConfig {
+            num_nodes: Some(4),
+            ..Default::default()
+        })
+        .unwrap();
+        decoder.add_edge(0, 1, &[], Some(0.0)).unwrap();
+        decoder.add_edge(2, 3, &[], Some(1.0)).unwrap();
+        decoder.defect_buf.extend([0, 1, 2, 3]);
+        decoder.validate_component_parity().unwrap();
+        let buffers = |decoder: &FusionBlossomDecoder| {
+            let parity = decoder.component_parity.as_ref().unwrap();
+            (
+                parity.component_of.as_ptr(),
+                parity.has_boundary.as_ptr(),
+                parity.is_virtual.as_ptr(),
+                parity.odd.as_ptr(),
+                decoder.defect_buf.as_ptr(),
+                decoder.defect_buf.capacity(),
+            )
+        };
+        let original = buffers(&decoder);
+        for _ in 0..100 {
+            decoder.defect_buf.clear();
+            decoder.defect_buf.extend([0, 1]);
+            decoder.validate_component_parity().unwrap();
+            assert_eq!(buffers(&decoder), original);
+            decoder.defect_buf.pop();
+            assert!(decoder.validate_component_parity().is_err());
+            assert_eq!(buffers(&decoder), original);
+            assert!(
+                decoder
+                    .component_parity
+                    .as_ref()
+                    .unwrap()
+                    .odd
+                    .iter()
+                    .all(|&odd| !odd)
+            );
+        }
+    }
+
     #[test]
     fn sparse_validation_reuses_defect_buffer_after_warmup() {
         let mut decoder = FusionBlossomDecoder::new(FusionBlossomConfig {

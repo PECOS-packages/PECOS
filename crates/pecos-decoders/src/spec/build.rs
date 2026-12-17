@@ -599,6 +599,10 @@ fn build_fusion_parallel_from_graph(
         round_ends.push(next_id);
     }
     let total_vertices = next_id;
+    let mut new_to_old = vec![None; total_vertices];
+    for (old_id, &new_id) in old_to_new.iter().enumerate() {
+        new_to_old[new_id] = Some(old_id);
+    }
     let engine_config = FusionBlossomEngineConfig {
         num_nodes: Some(total_vertices),
         num_observables: graph.num_observables,
@@ -665,6 +669,7 @@ fn build_fusion_parallel_from_graph(
     Ok(Box::new(RelabeledFusionBlossomDecoder {
         decoder,
         old_to_new,
+        new_to_old,
     }))
 }
 
@@ -672,6 +677,7 @@ fn build_fusion_parallel_from_graph(
 struct RelabeledFusionBlossomDecoder {
     decoder: crate::FusionBlossomDecoder,
     old_to_new: Vec<usize>,
+    new_to_old: Vec<Option<usize>>,
 }
 
 #[cfg(feature = "fusion-blossom")]
@@ -688,7 +694,21 @@ impl ObservableDecoder for RelabeledFusionBlossomDecoder {
                 relabeled[new_id] = value;
             }
         }
-        self.decoder.decode_obs(&relabeled)
+        self.decoder
+            .decode_to_obs_mask(&relabeled)
+            .map(pecos_decoder_core::obs_mask::ObsMask::from_u64)
+            .map_err(|error| {
+                if let crate::FusionBlossomError::NoMatching { mut detectors } = error {
+                    for detector in &mut detectors {
+                        *detector = self.new_to_old[*detector]
+                            .expect("no-matching defects are mapped detector vertices");
+                    }
+                    detectors.sort_unstable();
+                    crate::FusionBlossomError::NoMatching { detectors }.into()
+                } else {
+                    error.into()
+                }
+            })
     }
 }
 
@@ -2399,6 +2419,54 @@ mod tests {
             .unwrap();
         assert!(decoder.decode_obs(&[0, 0]).is_ok());
         assert!(decoder.decode_obs(&[1, 0]).is_ok());
+    }
+
+    #[cfg(feature = "fusion-blossom")]
+    #[test]
+    fn relabeled_fusion_blossom_errors_name_caller_detectors() {
+        const DEM: &str = "detector(0,0,0) D0\n\
+            detector(0,0,1) D1\n\
+            detector(0,0,1) D2\n\
+            error(0.1) D0\nerror(0.1) D1 D2\n";
+        for (family, dem, count) in [
+            ("fusion_blossom_parallel", DEM.to_string(), 3),
+            (
+                "fusion_blossom",
+                format!("{DEM}detector(0,0,1) D499\n"),
+                500,
+            ),
+        ] {
+            let mut decoder = DecoderSpec::parse(family)
+                .unwrap()
+                .build(&DecodeModel::SingleDem(dem))
+                .unwrap();
+            let mut syndrome = vec![0; count];
+            syndrome[1] = 1;
+            let result = decoder.decode_obs(&syndrome);
+            assert!(matches!(result, Err(DecoderError::InvalidSyndrome(message))
+                if message.contains("fired detectors: [1]") && message.contains("no matching exists")));
+        }
+    }
+
+    #[cfg(feature = "fusion-blossom")]
+    #[test]
+    fn relabeled_fusion_blossom_errors_sort_before_truncating() {
+        use std::fmt::Write;
+
+        let mut dem = String::new();
+        for detector in 0..13 {
+            writeln!(dem, "detector(0,0,{}) D{detector}", 12 - detector).unwrap();
+            if detector > 0 {
+                writeln!(dem, "error(0.1) D{} D{detector}", detector - 1).unwrap();
+            }
+        }
+        let mut decoder = DecoderSpec::parse("fusion_blossom_parallel")
+            .unwrap()
+            .build(&DecodeModel::SingleDem(dem))
+            .unwrap();
+        let result = decoder.decode_obs(&[1; 13]);
+        assert!(matches!(result, Err(DecoderError::InvalidSyndrome(message))
+            if message.contains("fired detectors: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] (first 10 of 13 total)")));
     }
 
     #[cfg(feature = "tesseract")]

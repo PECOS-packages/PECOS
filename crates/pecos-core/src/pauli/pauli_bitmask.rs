@@ -17,18 +17,8 @@ use std::fmt;
 mod basis;
 use basis::basis_state_phase_exponent_words;
 
-/// Per-word quarter-phase contribution of a Pauli product, for the
-/// `u64`-word backends. `lx`/`lz` are the lhs X/Z plane words, `rx`/`rz`
-/// the rhs. Un-negated masks from both operands suppress zero-padding bits.
-#[inline]
-fn phase_terms_u64(lx: u64, lz: u64, rx: u64, rz: u64) -> u64 {
-    u64::from((lx & !lz & rx & rz).count_ones()) // X*Y = iZ   (+1)
-        + 3 * u64::from((lx & lz & rx & !rz).count_ones()) // Y*X = -iZ  (+3)
-        + 3 * u64::from((lx & !lz & !rx & rz).count_ones()) // X*Z = -iY  (+3)
-        + u64::from((!lx & lz & rx & !rz).count_ones()) // Z*X = iY   (+1)
-        + u64::from((lx & lz & !rx & rz).count_ones()) // Y*Z = iX   (+1)
-        + 3 * u64::from((!lx & lz & rx & rz).count_ones()) // Z*Y = -iX  (+3)
-}
+mod product;
+use product::{mul_phase_exponent_words, phase_terms};
 
 /// Symplectic inner-product population count across zero-padded `u64` words.
 fn and_count_ones_xor_words(
@@ -51,32 +41,6 @@ fn and_count_ones_xor_words(
         count += ((sx & oz) ^ (sz & ox)).count_ones();
     }
     count
-}
-
-/// Quarter-phase exponent of a Pauli product across `u64` words.
-fn mul_phase_exponent_words(lx: &[u64], lz: &[u64], rx: &[u64], rz: &[u64]) -> u8 {
-    // A word only contributes where BOTH operands have stored bits, so
-    // bound the walk by the shorter operand's plane length.
-    let lhs_len = lx.len().max(lz.len());
-    let rhs_len = rx.len().max(rz.len());
-    let common_len = lhs_len.min(rhs_len);
-    let mut total = 0u64;
-    for i in 0..common_len {
-        let lx = lx.get(i).copied().unwrap_or(0);
-        let lz = lz.get(i).copied().unwrap_or(0);
-        let rx = rx.get(i).copied().unwrap_or(0);
-        let rz = rz.get(i).copied().unwrap_or(0);
-        // Every term needs a set bit from each operand, so a word where
-        // either side is all identity contributes nothing. Sparse Paulis
-        // on a wide register are mostly such words.
-        if (lx | lz) == 0 || (rx | rz) == 0 {
-            continue;
-        }
-        // Reduce mod 4 each word so the accumulator stays small
-        // regardless of input length.
-        total = (total + phase_terms_u64(lx, lz, rx, rz)) % 4;
-    }
-    (total % 4) as u8
 }
 
 /// Whether every `u64` word is zero.
@@ -177,19 +141,7 @@ impl BitmaskStorage for u128 {
         ((*self & other_z) ^ (self_z & other_x)).count_ones()
     }
     fn mul_phase_exponent(&self, self_z: &Self, other_x: &Self, other_z: &Self) -> u8 {
-        // Same six terms as `phase_terms_u64`, on the full u128 width.
-        let lx = *self;
-        let lz = *self_z;
-        let rx = *other_x;
-        let rz = *other_z;
-        let mut total = 0u64;
-        total += u64::from((lx & !lz & rx & rz).count_ones());
-        total += 3 * u64::from((lx & lz & rx & !rz).count_ones());
-        total += 3 * u64::from((lx & !lz & !rx & rz).count_ones());
-        total += u64::from((!lx & lz & rx & !rz).count_ones());
-        total += u64::from((lx & lz & !rx & rz).count_ones());
-        total += 3 * u64::from((!lx & lz & rx & rz).count_ones());
-        (total % 4) as u8
+        (phase_terms(*self, *self_z, *other_x, *other_z) % 4) as u8
     }
     fn basis_state_phase_exponent(&self, self_z: &Self, state: &Self) -> u8 {
         let ys = (self & self_z).count_ones();
@@ -2633,6 +2585,7 @@ mod tests {
 /// Run with `cargo kani -p pecos-core`.
 #[cfg(kani)]
 mod verification {
+    use super::product::{phase_masks, phase_terms_u64};
     use super::*;
 
     /// Product phase exponent from the Y = iXZ derivation, over 128 qubits.
@@ -2672,29 +2625,38 @@ mod verification {
     }
 
     // Proving the product phase against the spec for all 64 or 128 qubits at
-    // once does not finish: the solver must show two different popcount
-    // circuits agree, and the cost grows from 30 s at 8 bits to over 5 minutes
-    // at 16. The proofs below check every single-qubit product at every bit
-    // position. Full width then follows from the code's shape, which is not
-    // machine-checked: each term is a popcount of a bitwise (same-position)
-    // mask, so qubits contribute independently and the sums cannot overflow.
-    // The 8-qubit window proofs are a bounded check of that shape; they would
-    // miss a term that mixes positions further apart, such as a shifted mask.
+    // once requires comparing different popcount circuits. Use the product
+    // table at full width and the independent arithmetic oracle on windows.
 
-    /// One symbolic qubit `(x, z)` at symbolic position `pos`, other bits clear.
-    fn one_qubit_u128(pos: u32, x: bool, z: bool) -> (u128, u128) {
-        (u128::from(x) << pos, u128::from(z) << pos)
-    }
-
+    /// Check both bits of every site's phase exponent against the six
+    /// nontrivial products, the public u128 product and the word adapter.
     #[kani::proof]
-    fn phase_terms_u64_matches_spec_on_each_qubit() {
-        let pos: u32 = kani::any();
-        kani::assume(pos < 64);
-        let (lx, lz) = one_qubit_u128(pos, kani::any(), kani::any());
-        let (rx, rz) = one_qubit_u128(pos, kani::any(), kani::any());
-        let word = |v: u128| u64::try_from(v).expect("pos < 64 keeps the qubit in the low word");
-        let got = (phase_terms_u64(word(lx), word(lz), word(rx), word(rz)) % 4) as u8;
-        assert_eq!(got, spec_mul_exponent(lx, lz, rx, rz));
+    fn phase_masks_match_product_table() {
+        let (lx, lz, rx, rz): (u128, u128, u128, u128) = kani::any();
+        let (x1, y1, z1) = (lx & !lz, lx & lz, !lx & lz);
+        let (x2, y2, z2) = (rx & !rz, rx & rz, !rx & rz);
+        let plus_i = (x1 & y2) | (y1 & z2) | (z1 & x2);
+        let minus_i = (x1 & z2) | (y1 & x2) | (z1 & y2);
+        assert_eq!(phase_masks(lx, lz, rx, rz), (plus_i | minus_i, minus_i));
+        let expected = (plus_i | minus_i).count_ones() + 2 * minus_i.count_ones();
+        let left = PauliBitmask {
+            x_bits: lx,
+            z_bits: lz,
+        };
+        let right = PauliBitmask {
+            x_bits: rx,
+            z_bits: rz,
+        };
+        let (product, phase) = left.multiply_with_phase(&right);
+        assert_eq!(product.x_bits, lx ^ rx);
+        assert_eq!(product.z_bits, lz ^ rz);
+        assert_eq!(phase, (expected % 4) as u8);
+
+        // The word backend sees only the low half of each symbolic plane.
+        let lo = |bits: u128| bits as u64;
+        let word = phase_terms_u64(lo(lx), lo(lz), lo(rx), lo(rz));
+        let expected = lo(plus_i | minus_i).count_ones() + 2 * lo(minus_i).count_ones();
+        assert_eq!(word, u64::from(expected));
     }
 
     #[kani::proof]
@@ -2705,18 +2667,6 @@ mod verification {
         assert_eq!(
             got,
             spec_mul_exponent(lx.into(), lz.into(), rx.into(), rz.into())
-        );
-    }
-
-    #[kani::proof]
-    fn u128_mul_phase_exponent_matches_spec_on_each_qubit() {
-        let pos: u32 = kani::any();
-        kani::assume(pos < 128);
-        let (lx, lz) = one_qubit_u128(pos, kani::any(), kani::any());
-        let (rx, rz) = one_qubit_u128(pos, kani::any(), kani::any());
-        assert_eq!(
-            lx.mul_phase_exponent(&lz, &rx, &rz),
-            spec_mul_exponent(lx, lz, rx, rz)
         );
     }
 
@@ -2733,11 +2683,8 @@ mod verification {
         );
     }
 
-    /// The word backend is the mod-4 sum of `phase_terms_u64` over zero-padded
-    /// words, for planes of up to two words. With the `phase_terms_u64` proofs
-    /// this checks the backend against the spec on each qubit; checking it
-    /// directly did not finish in 30 minutes. Longer planes rely on the loop
-    /// treating every word alike, which is not machine-checked.
+    /// Check the Vec trait adapter on up to two words per plane. Verus checks
+    /// the shared slice kernel for arbitrary lengths.
     #[kani::proof]
     #[kani::unwind(3)]
     fn vec_mul_phase_exponent_is_the_padded_word_sum() {

@@ -15,6 +15,7 @@ use pecos_core::pauli::pauli_bitmask::{
     conjugate_cx_in_place, conjugate_cz_in_place, conjugate_h_in_place, conjugate_sz_in_place,
 };
 use pecos_core::{PauliBitmask, PauliBitmaskSmall, PauliBitmaskVec};
+use pecos_eeg::{Bm, heisenberg::pauli_action_table};
 use std::hint::black_box;
 
 macro_rules! define_operand_builders {
@@ -136,6 +137,16 @@ fn z_only_small(sites: &[usize]) -> PauliBitmaskSmall {
 }
 
 fn bench_basis_state<M: Measurement>(group: &mut BenchmarkGroup<M>) {
+    // Time the exact EEG table construction, excluding the matrix update.
+    for (name, label) in [("x", Bm::x(0)), ("y", Bm::y(0)), ("z", Bm::z(0))] {
+        group.bench_function(
+            format!("apply_to_basis_state/eeg_table/{name}/4q"),
+            move |b| {
+                b.iter(|| pauli_action_table(black_box(&label), black_box(1 << 4)));
+            },
+        );
+    }
+
     bench_apply_to_basis_state!(
         group,
         "apply_to_basis_state/dense/u128/128q",

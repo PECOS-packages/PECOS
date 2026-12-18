@@ -326,11 +326,13 @@ For longer classical calculations, use `WasmOptions(modules, timeout_seconds=10.
 Pass it as the second argument to `build` or `compile_wasm`, or as `wasm=options`
 to `Guppy`, `Hugr`, `Hugr.from_bytes`, or `Hugr.from_file`.
 
-The timeout must be a positive finite number of seconds. It applies separately
-to the module start function, optional `init`, and each exported call, not to
-compilation or the complete shot. The epoch clock has approximately 10 ms
-resolution; positive fractional ticks round up, and very large values saturate
-with counter headroom. Selene's overall run timeout remains a separate limit.
+The timeout must be a positive finite number of seconds. The module start
+function, optional `init`, and each exported call get separate budgets.
+Compilation time is excluded. PECOS rounds each budget up to a multiple of
+10 ms and caps very large values. It measures elapsed time from the start of
+each execution. Wasmtime interrupts at the first epoch check at or after
+expiry, so execution can continue past the deadline if the check is late.
+Selene's overall run timeout remains a separate limit.
 
 Default programs retain the existing registration ABI. Custom limits require
 the updated native runtime exporting `pecos_wasm_v2_register`: rebuild or upgrade

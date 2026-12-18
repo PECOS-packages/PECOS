@@ -678,7 +678,7 @@ impl LogicalSubgraphDecoder {
     ///
     /// # Errors
     ///
-    /// Returns [`DecoderError::InvalidDimensions`] if any syndrome's length
+    /// Returns [`DecoderError::Shot`] wrapping `InvalidDimensions` if any syndrome's length
     /// differs from the full-DEM detector count, before decoding any shot, and
     /// propagates inner decoder failures. Unflippable firings return
     /// `InvalidSyndrome` naming the shot and a global detector before dispatch.
@@ -693,7 +693,8 @@ impl LogicalSubgraphDecoder {
     /// Decode a chunk of shots, numbering errors from `first_shot`.
     ///
     /// # Errors
-    /// Same validation and decode errors as [`Self::decode_count_batched`].
+    /// Same validation and decode errors as [`Self::decode_count_batched`], with
+    /// wrong-length errors wrapped in `DecoderError::Shot`.
     pub fn decode_count_batched_with_offset(
         &mut self,
         syndromes: &[Vec<u8>],
@@ -701,7 +702,12 @@ impl LogicalSubgraphDecoder {
         first_shot: usize,
     ) -> Result<usize, DecoderError> {
         for (index, syn) in syndromes.iter().enumerate() {
-            check_syndrome_length(self.num_detectors, syn.len())?;
+            check_syndrome_length(self.num_detectors, syn.len()).map_err(|source| {
+                DecoderError::Shot {
+                    shot: first_shot + index,
+                    source: Box::new(source),
+                }
+            })?;
             if let Some(message) =
                 crate::errors::unflippable_detector_message(&self.unflippable, |d| syn[d] != 0)
             {

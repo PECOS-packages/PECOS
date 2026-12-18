@@ -1361,10 +1361,6 @@ impl PyMatchingDecoder {
     /// or if the result, one entry per graph observable past 64 observables,
     /// cannot be allocated. Also returns an error if decoding fails.
     ///
-    /// # Panics
-    ///
-    /// This function will not panic. The internal `expect()` is safe because
-    /// the value `(obs_mask >> i) & 1` is always 0 or 1, which fits in a `u8`.
     #[must_use = "The decoding result should be used"]
     pub fn decode(&mut self, detection_events: &[u8]) -> Result<DecodingResult> {
         self.validate_syndrome(detection_events)?;
@@ -1372,6 +1368,10 @@ impl PyMatchingDecoder {
         self.decode_validated(detection_events)
     }
 
+    /// # Panics
+    ///
+    /// This function will not panic. The internal `expect()` is safe because
+    /// the value `(obs_mask >> i) & 1` is always 0 or 1, which fits in a `u8`.
     pub(crate) fn decode_validated(&mut self, detection_events: &[u8]) -> Result<DecodingResult> {
         // Use optimized method for ≤64 observables, extended method otherwise
         if self.config.num_observables <= OPTIMIZED_OBSERVABLE_LIMIT {

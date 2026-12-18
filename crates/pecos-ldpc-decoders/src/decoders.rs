@@ -133,6 +133,7 @@ impl BpOsdDecoder {
         serial_schedule_order: Option<&[i32]>,
         random_schedule_seed: Option<i32>,
     ) -> Result<Self, LdpcError> {
+        let sparse_repr = pcm.to_ffi_repr()?;
         // Validate input type if OSD is enabled
         if osd_method != OsdMethod::Off && input_vector_type != InputVectorType::Syndrome {
             return Err(LdpcError::InvalidInput(
@@ -141,9 +142,6 @@ impl BpOsdDecoder {
         }
         // Prepare channel probabilities
         let channel_probs = prepare_channel_probs(pcm.cols, error_rate, error_channel)?;
-
-        // Create sparse matrix representation for FFI
-        let sparse_repr = pcm.to_ffi_repr();
 
         let (actual_max_iter, osd_order) = validate_bp_tuning(
             max_iter,
@@ -380,6 +378,7 @@ impl BpLsdDecoder {
         serial_schedule_order: Option<&[i32]>,
         random_schedule_seed: Option<i32>,
     ) -> Result<Self, LdpcError> {
+        let sparse_repr = pcm.to_ffi_repr()?;
         if lsd_method == OsdMethod::Off {
             return Err(LdpcError::InvalidInput(format!(
                 "lsd_method Off with lsd_order {lsd_order}: LSD cannot be disabled; use Osd0 with lsd_order 0 for LSD-0, or OsdCs/OsdE with a positive order for reprocessing"
@@ -413,9 +412,6 @@ impl BpLsdDecoder {
 
         // Prepare channel probabilities
         let channel_probs = prepare_channel_probs(pcm.cols, error_rate, error_channel)?;
-
-        // Create sparse matrix representation for FFI
-        let sparse_repr = pcm.to_ffi_repr();
 
         let (actual_max_iter, lsd_order) = validate_bp_tuning(
             max_iter,
@@ -682,9 +678,7 @@ impl SoftInfoBpDecoder {
         serial_schedule_order: Option<&[i32]>,
         random_schedule_seed: Option<i32>,
     ) -> Result<Self, LdpcError> {
-        // Create sparse matrix representation for FFI
-        let pcm_repr = pcm.to_ffi_repr();
-
+        let pcm_repr = pcm.to_ffi_repr()?;
         let channel_probs = prepare_channel_probs(pcm.cols, error_rate, error_channel)?;
 
         // Handle adaptive iterations (0 means use n as max_iter)
@@ -857,7 +851,7 @@ impl FlipDecoder {
         pfreq: usize,
         seed: i32,
     ) -> Result<Self, LdpcError> {
-        let pcm_repr = pcm.to_ffi_repr();
+        let pcm_repr = pcm.to_ffi_repr()?;
 
         // Handle adaptive iterations
         let actual_max_iter = if max_iter == 0 { pcm.cols } else { max_iter };
@@ -965,36 +959,16 @@ impl UnionFindDecoder {
     ///
     /// # Errors
     ///
-    /// Returns `LdpcError::InvalidInput` for mismatched index lengths or an out-of-range row/column, or
+    /// Returns `LdpcError::InvalidInput` for mismatched index lengths, an out-of-range
+    /// row/column, or dimensions above `u32::MAX`, or
     /// `LdpcError::Ldpc` if the C++ decoder construction fails.
     pub fn new(pcm: &SparseMatrix, uf_method: UfMethod) -> Result<Self, LdpcError> {
-        if pcm.row_indices.len() != pcm.col_indices.len() {
-            return Err(LdpcError::InvalidInput(format!(
-                "PCM has {} row indices but {} column indices; supply one column index for each row index",
-                pcm.row_indices.len(),
-                pcm.col_indices.len()
-            )));
-        }
-        for &column in &pcm.col_indices {
-            if column as usize >= pcm.cols {
-                return Err(LdpcError::InvalidInput(format!(
-                    "PCM column {column} is outside {} columns; use column indices below {}",
-                    pcm.cols, pcm.cols
-                )));
-            }
-        }
+        let pcm_repr = pcm.to_ffi_repr()?;
         let mut touched = vec![false; pcm.rows];
         for &row in &pcm.row_indices {
-            let Some(entry) = touched.get_mut(row as usize) else {
-                return Err(LdpcError::InvalidInput(format!(
-                    "PCM row {row} is outside {} rows; use row indices below {}",
-                    pcm.rows, pcm.rows
-                )));
-            };
+            let entry = &mut touched[row as usize];
             *entry = true;
         }
-        let pcm_repr = pcm.to_ffi_repr();
-
         let decoder = ffi::create_union_find_decoder(&pcm_repr, uf_method.to_ffi())
             .map_err(|e| LdpcError::Ldpc(e.what().to_string()))?;
 
@@ -1111,18 +1085,10 @@ impl UnionFindDecoder {
 pub struct WeightedUnionFindDecoder {
     decoder: UnionFindDecoder,
     dem: pecos_decoder_core::DemCheckMatrix,
-    support: pecos_decoder_core::dem::DemSupport,
     llrs: Vec<f64>,
 }
 
 impl WeightedUnionFindDecoder {
-    /// Attach the deterministic bias and dead rows returned by DEM support reduction.
-    #[must_use]
-    pub fn with_support(mut self, support: pecos_decoder_core::dem::DemSupport) -> Self {
-        self.support = support;
-        self
-    }
-
     /// Wrap a Union-Find decoder with DEM priors and observable mappings.
     ///
     /// `llrs` is either empty (unweighted growth) or holds one weight per
@@ -1144,40 +1110,30 @@ impl WeightedUnionFindDecoder {
                 llrs.len()
             )));
         }
-        Ok(Self {
-            decoder,
-            dem,
-            support: pecos_decoder_core::dem::DemSupport::default(),
-            llrs,
-        })
+        Ok(Self { decoder, dem, llrs })
     }
 }
 
 impl pecos_decoder_core::ObservableDecoder for WeightedUnionFindDecoder {
     /// # Errors
-    /// Returns `DecoderError::InvalidDimensions` for a wrong syndrome length and
-    /// `DecoderError::InvalidConfiguration` for mismatched support dimensions.
+    /// Returns `DecoderError::InvalidDimensions` for a wrong syndrome length.
     /// Returns `DecoderError::InvalidSyndrome` for non-binary bytes or a fired
-    /// check with an all-zero PCM row after applying the deterministic bias
+    /// check with an all-zero PCM row
     /// (called a detector in the message). Propagates native decode failures.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, pecos_decoder_core::DecoderError> {
-        let mut biased = syndrome.to_vec();
-        self.support
-            .bias_syndrome(&mut biased, self.dem.num_detectors)?;
-        let syndrome = Array1::from_vec(biased);
+        let syndrome = Array1::from_vec(syndrome.to_vec());
         // With LLRs, grow one bit at a time in LLR order; with empty LLRs
         // (unweighted), the C++ growth adds all candidates per step.
         let result = self
             .decoder
             .decode(&syndrome.view(), &self.llrs, 1)
             .map_err(pecos_decoder_core::DecoderError::from)?;
-        let mut observables = self
+        let observables = self
             .dem
             .observables_obsmask_from_correction(result.decoding.as_slice().unwrap_or(&[]));
-        observables ^= self.support.observable_bias();
         Ok(observables)
     }
 }

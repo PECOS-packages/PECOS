@@ -101,7 +101,7 @@ impl MbpDecoder {
     ///
     /// # Errors
     ///
-    /// Returns `LdpcError::InvalidInput` if the matrices have invalid dimensions or if parameters are out of range.
+    /// Returns `LdpcError::InvalidInput` if the matrices have invalid dimensions or coordinates, or if parameters are out of range.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         hx: &SparseMatrix,
@@ -123,8 +123,8 @@ impl MbpDecoder {
         let (error_rate, normalized_bias) = mbp_channel(error_rate, xyz_bias)?;
 
         // Create sparse matrix representations
-        let hx_repr = hx.to_ffi_repr();
-        let hz_matrix_repr = hz.to_ffi_repr();
+        let hx_repr = hx.to_ffi_repr()?;
+        let hz_matrix_repr = hz.to_ffi_repr()?;
 
         let inner = ffi::create_mbp_decoder(
             &hx_repr,

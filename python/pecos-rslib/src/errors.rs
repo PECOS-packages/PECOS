@@ -49,6 +49,7 @@ pub(crate) fn decoder_error(error: &pecos_decoder_core::DecoderError, message: S
         return exception;
     }
     match error {
+        DecoderError::Shot { source, .. } => decoder_error(source, message),
         DecoderError::BackendUnavailable { family: "mwpf", .. } => PyValueError::new_err(
             "MWPF decoder is not available in this build. \
              Install cmake (run `pecos setup`) and rebuild. \

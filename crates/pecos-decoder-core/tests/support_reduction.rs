@@ -136,7 +136,7 @@ fn exact_support_wrapper_methods_and_validation() {
     );
     assert!(matches!(
         decoder.decode_batch_to_observables(&[1, 0, 0, 1, 0, 1], 2, 3),
-        Err(DecoderError::InvalidSyndrome(_))
+        Err(DecoderError::Shot { shot: 1, source }) if matches!(*source, DecoderError::InvalidSyndrome(_))
     ));
     let mut plain = CheckMatrixObservableDecoder::new(Echo, matrix);
     // new() must not infer dead rows or biases.
@@ -271,4 +271,23 @@ fn check_matrix_wrapper_preserves_backend_error_type() {
         decoder.decode_obs(&[0]),
         Err(DecoderError::InvalidConfiguration(message)) if message == "backend configuration"
     ));
+}
+
+#[test]
+fn dead_detector_count_grammar() {
+    let (_, support) = pecos_decoder_core::DemCheckMatrix::from_dem_str("detector D1")
+        .unwrap()
+        .reduce_support();
+    for (mut syndrome, text) in [
+        (vec![1, 0], "(1 dead detector fired)"),
+        (vec![1, 1], "(2 dead detectors fired)"),
+    ] {
+        assert!(
+            support
+                .bias_syndrome(&mut syndrome, 2)
+                .unwrap_err()
+                .to_string()
+                .contains(text)
+        );
+    }
 }

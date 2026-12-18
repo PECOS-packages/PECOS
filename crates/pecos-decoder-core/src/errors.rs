@@ -8,6 +8,13 @@ use thiserror::Error;
 /// Common error type for all decoder operations
 #[derive(Error, Debug)]
 pub enum DecoderError {
+    /// A batch error retaining the failing shot and original error category.
+    #[error("shot {shot}: {source}")]
+    Shot {
+        shot: usize,
+        source: Box<DecoderError>,
+    },
+
     /// Invalid input dimensions
     #[error("Invalid input dimensions: expected {expected}, got {actual}")]
     InvalidDimensions { expected: usize, actual: usize },

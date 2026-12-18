@@ -126,13 +126,47 @@ impl SparseMatrix {
     }
 
     /// Convert to FFI representation
-    pub(crate) fn to_ffi_repr(&self) -> super::bridge::ffi::SparseMatrixRepr {
-        super::bridge::ffi::SparseMatrixRepr {
-            rows: u32::try_from(self.rows).unwrap_or(0),
-            cols: u32::try_from(self.cols).unwrap_or(0),
+    pub(crate) fn to_ffi_repr(
+        &self,
+    ) -> Result<super::bridge::ffi::SparseMatrixRepr, crate::LdpcError> {
+        let (rows, cols) = self.validate_ffi_matrix()?;
+        Ok(super::bridge::ffi::SparseMatrixRepr {
+            rows,
+            cols,
             row_indices: self.row_indices.clone(),
             col_indices: self.col_indices.clone(),
+        })
+    }
+
+    fn validate_ffi_matrix(&self) -> Result<(u32, u32), crate::LdpcError> {
+        let dimension = |name, value| {
+            u32::try_from(value).map_err(|_| {
+                crate::LdpcError::InvalidInput(format!(
+                    "PCM {name} dimension {value} exceeds u32::MAX; use a dimension at most {}",
+                    u32::MAX
+                ))
+            })
+        };
+        let rows = dimension("row", self.rows)?;
+        let cols = dimension("column", self.cols)?;
+        if self.row_indices.len() != self.col_indices.len() {
+            return Err(crate::LdpcError::InvalidInput(format!(
+                "PCM has {} row indices but {} column indices; supply one column index for each row index",
+                self.row_indices.len(),
+                self.col_indices.len()
+            )));
         }
+        for (name, indices, bound) in [
+            ("row", &self.row_indices, rows),
+            ("column", &self.col_indices, cols),
+        ] {
+            if let Some(index) = indices.iter().find(|&&index| index >= bound) {
+                return Err(crate::LdpcError::InvalidInput(format!(
+                    "PCM {name} {index} is outside dimension {bound}; use {name} indices below {bound}"
+                )));
+            }
+        }
+        Ok((rows, cols))
     }
 }
 

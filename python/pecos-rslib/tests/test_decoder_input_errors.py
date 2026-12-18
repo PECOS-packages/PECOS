@@ -869,3 +869,23 @@ def test_logical_parallel_batch_names_shot(workers):
     batch = SampleBatch([[0] * 5] * 3 + [[0, 0, 0, 0, 1]], [0] * 4)
     with pytest.raises(ValueError, match="shot 3:.*detector 4 fired"):
         decoder.decode_count_parallel(batch, dem, coords, num_workers=workers)
+
+
+def test_logical_batch_routes_name_first_bad_shot():
+    dem = "error(0.1) D3 L0\ndetector(1,0,0) D3\ndetector(1,0,0) D4"
+    coords = [{"X": [(1.0, 0.0)], "Z": []}]
+    decoder = LogicalSubgraphDecoder(dem, coords, "pecos_uf")
+    with pytest.raises(ValueError, match="shot 1:.*detector 4"):
+        decoder.decode_batch([[0] * 5, [0, 0, 0, 0, 1]])
+    with pytest.raises(ValueError, match="shot 1:.*expected 5, got 4"):
+        decoder.decode_batch([[0] * 5, [0] * 4])
+
+
+def test_logical_parallel_names_lowest_bad_shot():
+    dem = "error(0.1) D3 L0\ndetector(1,0,0) D3\ndetector(1,0,0) D4"
+    coords = [{"X": [(1.0, 0.0)], "Z": []}]
+    decoder = LogicalSubgraphDecoder(dem, coords, "pecos_uf")
+    batch = SampleBatch([[0] * 5] * 50 + [[0, 0, 0, 0, 1]] * 50, [0] * 100)
+    for _ in range(10):
+        with pytest.raises(ValueError, match="shot 50:.*detector 4"):
+            decoder.decode_count_parallel(batch, dem, coords, num_workers=4)

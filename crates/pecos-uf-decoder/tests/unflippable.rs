@@ -211,3 +211,28 @@ fn skipped_hyperedge_is_unflippable() {
             .contains("detector 0 fired")
     );
 }
+
+#[test]
+fn logical_batch_length_names_shot() {
+    use pecos_decoder_core::logical_subgraph::LogicalSubgraphDecoder;
+    let mut decoder = LogicalSubgraphDecoder::from_membership(
+        "error(0.1) D3 L0\ndetector D4",
+        &[vec![3, 4]],
+        |sg| {
+            Ok(Box::new(UfDecoder::from_matching_graph(
+                sg,
+                UfDecoderConfig::default(),
+            )?) as Box<dyn ObservableDecoder + Send + Sync>)
+        },
+    )
+    .unwrap();
+    let error = decoder
+        .decode_count_batched_with_offset(&[vec![0; 5], vec![0; 4]], &[], 7)
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("shot 8: Invalid input dimensions"),
+        "{error}"
+    );
+}

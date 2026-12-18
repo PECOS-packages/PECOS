@@ -6057,11 +6057,10 @@ impl PyLogicalSubgraphDecoder {
     ) -> PyResult<Vec<Py<pyo3::PyAny>>> {
         use pecos_decoder_core::ObservableDecoder;
         let mut results = Vec::with_capacity(syndromes.len());
-        for syn in &syndromes {
-            let mask = self
-                .inner
-                .decode_obs(syn)
-                .map_err(decoder_build_error_to_py)?;
+        for (shot, syn) in syndromes.iter().enumerate() {
+            let mask = self.inner.decode_obs(syn).map_err(|error| {
+                crate::errors::decoder_error(&error, format!("shot {shot}: {error}"))
+            })?;
             results.push(obsmask_to_py(py, &mask)?);
         }
         Ok(results)
@@ -6185,7 +6184,9 @@ impl PyLogicalSubgraphDecoder {
                         chunk.iter().map(|&i| masks[i].clone()).collect();
                     dec.decode_count_batched_with_offset(&chunk_syns, &chunk_masks, chunk[0])
                 })
-                .try_reduce(|| 0, |a, b| Ok(a + b))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .sum()
         });
 
         errors.map_err(decoder_build_error_to_py)

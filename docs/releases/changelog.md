@@ -34,18 +34,26 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   for Tesseract and Tesseract Trellis reject shots firing detectors that no
   mechanism in the decoder's model can flip, raising `ValueError` in Python
   (#1266). Logical-subgraph and beam-search unflippable-detector errors name global
-  indices; other inner errors may still use local indices (#1868). CSS concatenated routes
+  indices; other inner errors may still use local indices. CSS concatenated routes
   name concatenated indices; separate-sector routes identify the sector.
-  PyMatching, logical-subgraph and CSS batch unflippable errors name the shot.
+  The default Rust `decode_batch_to_observables` prefixes per-shot errors.
+  Python logical `decode_batch` and CSS `decode_count_batch` prefix per-shot
+  errors. Logical `decode_count` and `decode_count_parallel` name unflippable and
+  wrong-length shots; parallel logical batches choose the first failing chunk in
+  shot order. PyMatching dense/packed batches name unflippable shots.
   This includes `irreducible=drop` shots whose fired detector's mechanisms were
-  all dropped. The `union_find` spec drops impossible mechanisms, applies
-  deterministic syndrome/observable biases for certain mechanisms, and, like
-  `belief_find`, refuses to build from a DEM with no uncertain mechanism. Union Find
+  all dropped. The `union_find` spec drops impossible mechanisms; certain
+  mechanisms retain their previous zero weight pending the parity check in #1868. Union Find
   rejects invalid caller-built PCM lengths and row/column indices with `InvalidInput`
-  before FFI. It rejects unflippable-detector and non-binary shots before C++, so it
+  before FFI. BP-OSD, BP-LSD, soft-information BP, Flip and quantum MBP also
+  validate caller-built matrices, including dimensions that exceed the FFI range.
+  Union Find rejects unflippable-detector and non-binary shots before C++, so it
   no longer hangs on these shots. Native Tesseract `decode_detections` and the
   Python `TesseractDecoder` and `TesseractTrellisDecoder` classes continue reporting
   `low_confidence`.
+
+- **Breaking:** `DecoderError` gains a `Shot { shot, source }` variant for batch
+  errors, retaining the source error category. Exhaustive matches need a new arm.
 
 - **Breaking:** the Rust `LdpcError` enum has a new variant,
   `InvalidSyndrome(String)`, for invalid syndromes above. Exhaustive matches on

@@ -93,3 +93,155 @@ fn caller_matrix_is_validated() {
         assert!(error.to_string().contains(text), "{error}");
     }
 }
+
+#[test]
+fn bposddecoder_validates_coordinates() {
+    let invalid = SparseMatrix {
+        rows: 1,
+        cols: 1,
+        row_indices: vec![0, 0],
+        col_indices: vec![0],
+    };
+    let result = pecos_ldpc_decoders::BpOsdDecoder::builder(&invalid)
+        .error_rate(0.1)
+        .build()
+        .map(|_| ());
+    assert!(
+        matches!(result, Err(LdpcError::InvalidInput(ref message)) if message.contains("2 row indices but 1 column indices")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn bplsddecoder_validates_coordinates() {
+    let invalid = SparseMatrix {
+        rows: 1,
+        cols: 1,
+        row_indices: vec![0, 0],
+        col_indices: vec![0],
+    };
+    let result = pecos_ldpc_decoders::BpLsdDecoder::builder(&invalid)
+        .error_rate(0.1)
+        .build()
+        .map(|_| ());
+    assert!(
+        matches!(result, Err(LdpcError::InvalidInput(ref message)) if message.contains("2 row indices but 1 column indices")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn softinfobpdecoder_validates_coordinates() {
+    let invalid = SparseMatrix {
+        rows: 1,
+        cols: 1,
+        row_indices: vec![0, 0],
+        col_indices: vec![0],
+    };
+    let result = pecos_ldpc_decoders::SoftInfoBpDecoder::builder(&invalid)
+        .error_rate(0.1)
+        .build()
+        .map(|_| ());
+    assert!(
+        matches!(result, Err(LdpcError::InvalidInput(ref message)) if message.contains("2 row indices but 1 column indices")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn flipdecoder_validates_coordinates() {
+    let invalid = SparseMatrix {
+        rows: 1,
+        cols: 1,
+        row_indices: vec![0, 0],
+        col_indices: vec![0],
+    };
+    let result = pecos_ldpc_decoders::FlipDecoder::builder(&invalid)
+        .build()
+        .map(|_| ());
+    assert!(
+        matches!(result, Err(LdpcError::InvalidInput(ref message)) if message.contains("2 row indices but 1 column indices")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn unionfinddecoder_validates_coordinates() {
+    let invalid = SparseMatrix {
+        rows: 1,
+        cols: 1,
+        row_indices: vec![0, 0],
+        col_indices: vec![0],
+    };
+    let result = pecos_ldpc_decoders::UnionFindDecoder::builder(&invalid)
+        .build()
+        .map(|_| ());
+    assert!(
+        matches!(result, Err(LdpcError::InvalidInput(ref message)) if message.contains("2 row indices but 1 column indices")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn belieffinddecoder_validates_coordinates() {
+    let invalid = SparseMatrix {
+        rows: 1,
+        cols: 1,
+        row_indices: vec![0, 0],
+        col_indices: vec![0],
+    };
+    let result = pecos_ldpc_decoders::BeliefFindDecoder::builder(&invalid)
+        .error_rate(0.1)
+        .build()
+        .map(|_| ());
+    assert!(
+        matches!(result, Err(LdpcError::InvalidInput(ref message)) if message.contains("2 row indices but 1 column indices")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn dimensions_fit_ffi() {
+    for (rows, cols, name) in [
+        (u32::MAX as usize + 1, 1, "row"),
+        (1, u32::MAX as usize + 1, "column"),
+    ] {
+        let pcm = SparseMatrix {
+            rows,
+            cols,
+            row_indices: vec![],
+            col_indices: vec![],
+        };
+        let error = UnionFindDecoder::new(&pcm, UfMethod::Inversion)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error, LdpcError::InvalidInput(ref m) if m.contains(name) && m.contains("u32::MAX"))
+        );
+    }
+}
+
+#[test]
+fn mbp_validates_coordinates() {
+    let invalid = SparseMatrix {
+        rows: 1,
+        cols: 1,
+        row_indices: vec![0, 0],
+        col_indices: vec![0],
+    };
+    let result = pecos_ldpc_decoders::MbpDecoder::new(
+        &invalid,
+        &invalid,
+        0.1,
+        [1.0; 3],
+        1,
+        pecos_ldpc_decoders::BpMethod::ProductSum,
+        1.0,
+        None,
+    )
+    .map(|_| ());
+    assert!(
+        matches!(result, Err(LdpcError::InvalidInput(ref m)) if m.contains("2 row indices but 1 column indices")),
+        "{result:?}"
+    );
+}

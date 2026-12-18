@@ -478,11 +478,7 @@ impl pecos_decoder_core::ObservableDecoder for BpUfDecoder {
         syndrome: &[u8],
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, DecoderError> {
         check_syndrome_length(self.bp_graph.check_count(), syndrome.len())?;
-        pecos_decoder_core::errors::check_unflippable_detectors(
-            &self.unflippable,
-            syndrome,
-            |v| v != 0,
-        )?;
+        pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
         // Fast path: cluster predecoder handles isolated cases without BP.
         // This catches 0 defects, single defects, and isolated pairs. Gated on
         // the UF config like the plain `UfDecoder` paths. It deliberately runs

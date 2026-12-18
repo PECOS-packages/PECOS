@@ -20,6 +20,20 @@ using namespace tesseract_decoder;
 
 namespace {
 
+static rust::Vec<size_t> unflippable_detectors(size_t num_detectors, const std::vector<common::Error>& errors) {
+        std::vector<bool> touched(num_detectors, false);
+        for (const auto& error : errors) {
+            for (int detector : error.symptom.detectors) {
+                touched.at(detector) = true;
+            }
+        }
+        rust::Vec<size_t> result;
+        for (size_t detector = 0; detector < touched.size(); ++detector) {
+            if (!touched[detector]) result.push_back(detector);
+        }
+        return result;
+}
+
 stim::DetectorErrorModel parse_dem(const std::string& dem_string) {
     try {
         return stim::DetectorErrorModel(dem_string);
@@ -108,17 +122,7 @@ public:
     }
 
     rust::Vec<size_t> get_unflippable_detectors() const {
-        std::vector<bool> touched(get_num_detectors(), false);
-        for (const auto& error : decoder_->errors) {
-            for (int detector : error.symptom.detectors) {
-                touched.at(detector) = true;
-            }
-        }
-        rust::Vec<size_t> result;
-        for (size_t detector = 0; detector < touched.size(); ++detector) {
-            if (!touched[detector]) result.push_back(detector);
-        }
-        return result;
+        return unflippable_detectors(get_num_detectors(), decoder_->errors);
     }
 
     size_t get_num_detectors() const {
@@ -344,17 +348,7 @@ public:
     }
 
     rust::Vec<size_t> get_unflippable_detectors() const {
-        std::vector<bool> touched(get_num_detectors(), false);
-        for (const auto& error : decoder_->errors) {
-            for (int detector : error.symptom.detectors) {
-                touched.at(detector) = true;
-            }
-        }
-        rust::Vec<size_t> result;
-        for (size_t detector = 0; detector < touched.size(); ++detector) {
-            if (!touched[detector]) result.push_back(detector);
-        }
-        return result;
+        return unflippable_detectors(get_num_detectors(), decoder_->errors);
     }
 
     size_t get_num_detectors() const {

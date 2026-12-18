@@ -1,3 +1,14 @@
+fn with_timeout(test: impl FnOnce() + Send + 'static) {
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        test();
+        let _ = send.send(());
+    });
+    receive
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("decoder failed or timed out");
+}
+
 use ndarray::arr1;
 use pecos_decoder_core::{DecoderError, DemCheckMatrix, ObservableDecoder};
 use pecos_ldpc_decoders::{
@@ -6,33 +17,58 @@ use pecos_ldpc_decoders::{
 
 #[test]
 fn zero_pcm_row_is_rejected_before_cpp() {
-    let matrix =
-        DemCheckMatrix::from_dem_str("error(0.02) D0 L0\nerror(0.03) D1\ndetector D2").unwrap();
-    let pcm = SparseMatrix::from_dense(&matrix.check_matrix.view());
-    for method in [UfMethod::Inversion, UfMethod::Peeling] {
-        let mut decoder = UnionFindDecoder::new(&pcm, method).unwrap();
-        let error = decoder
-            .decode(&arr1(&[0, 0, 1]).view(), &[], 0)
-            .unwrap_err();
-        assert!(matches!(error, LdpcError::InvalidSyndrome(_)));
-        assert!(error.to_string().contains("detector 2 fired"));
-        assert_eq!(
-            decoder
-                .decode(&arr1(&[1, 0, 0]).view(), &[], 0)
-                .unwrap()
-                .decoding,
-            arr1(&[1, 0])
+    with_timeout(|| {
+        let matrix =
+            DemCheckMatrix::from_dem_str("error(0.02) D0 L0\nerror(0.03) D1\ndetector D2").unwrap();
+        let pcm = SparseMatrix::from_dense(&matrix.check_matrix.view());
+        for method in [UfMethod::Inversion, UfMethod::Peeling] {
+            let mut decoder = UnionFindDecoder::new(&pcm, method).unwrap();
+            let error = decoder
+                .decode(&arr1(&[0, 0, 1]).view(), &[], 0)
+                .unwrap_err();
+            assert!(matches!(error, LdpcError::InvalidSyndrome(_)));
+            assert!(error.to_string().contains("detector 2 fired"));
+            assert_eq!(
+                decoder
+                    .decode(&arr1(&[1, 0, 0]).view(), &[], 0)
+                    .unwrap()
+                    .decoding,
+                arr1(&[1, 0])
+            );
+            // Upstream seeds clusters only for bytes equal to one.
+            assert!(matches!(
+                decoder.decode(&arr1(&[0, 0, 2]).view(), &[], 0),
+                Err(LdpcError::InvalidSyndrome(_))
+            ));
+            assert!(matches!(
+                decoder.decode(&arr1(&[0, 0, 1, 1]).view(), &[], 0),
+                Err(LdpcError::InvalidDimensions { .. })
+            ));
+            let mut weighted =
+                WeightedUnionFindDecoder::new(decoder, matrix.clone(), vec![]).unwrap();
+            let error = weighted.decode_obs(&[0, 0, 1]).unwrap_err();
+            assert!(matches!(error, DecoderError::InvalidSyndrome(_)));
+            assert!(error.to_string().contains("detector 2 fired"));
+            assert_eq!(weighted.decode_obs(&[1, 0, 0]).unwrap().to_u64(), Some(1));
+        }
+    });
+}
+
+#[test]
+fn nonbinary_and_invalid_rows_are_rejected() {
+    with_timeout(|| {
+        let pcm = SparseMatrix::from_dense(&ndarray::arr2(&[[1, 0], [1, 1]]).view());
+        let mut decoder = UnionFindDecoder::new(&pcm, UfMethod::Inversion).unwrap();
+        for syndrome in [[1, 2], [2, 1]] {
+            let error = decoder.decode(&arr1(&syndrome).view(), &[], 0).unwrap_err();
+            assert!(matches!(error, LdpcError::InvalidSyndrome(_)));
+            assert!(error.to_string().contains("must be 0 or 1"));
+        }
+        let mut invalid = pcm;
+        invalid.row_indices.push(2);
+        invalid.col_indices.push(0);
+        assert!(
+            matches!(UnionFindDecoder::new(&invalid, UfMethod::Inversion), Err(LdpcError::InvalidInput(message)) if message.contains("row 2"))
         );
-        // Upstream seeds clusters only for bytes equal to one.
-        assert!(decoder.decode(&arr1(&[0, 0, 2]).view(), &[], 0).is_ok());
-        assert!(matches!(
-            decoder.decode(&arr1(&[0, 0, 1, 1]).view(), &[], 0),
-            Err(LdpcError::InvalidDimensions { .. })
-        ));
-        let mut weighted = WeightedUnionFindDecoder::new(decoder, matrix.clone(), vec![]).unwrap();
-        let error = weighted.decode_obs(&[0, 0, 1]).unwrap_err();
-        assert!(matches!(error, DecoderError::InvalidSyndrome(_)));
-        assert!(error.to_string().contains("detector 2 fired"));
-        assert_eq!(weighted.decode_obs(&[1, 0, 0]).unwrap().to_u64(), Some(1));
-    }
+    });
 }

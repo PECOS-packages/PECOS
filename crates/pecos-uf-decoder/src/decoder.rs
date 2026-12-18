@@ -175,9 +175,7 @@ pub struct UfDecoder {
 
 impl UfDecoder {
     pub(crate) fn check_unflippable(&self, syndrome: &[u8]) -> Result<(), DecoderError> {
-        pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome, |v| {
-            v != 0
-        })
+        pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome)
     }
 
     /// Build in the edge order established alongside commit-window provenance.
@@ -413,6 +411,7 @@ impl UfDecoder {
     }
 
     /// Decode a syndrome and return the observable mask.
+    /// Does not validate the syndrome; use the guarded `ObservableDecoder` or `MatchingDecoder` routes.
     pub fn decode_syndrome(&mut self, syndrome: &[u8]) -> u64 {
         // Try cluster-detection predecoder (if enabled).
         if self.config.predecoder
@@ -1025,6 +1024,7 @@ impl UfDecoder {
     /// Erasure edges are pre-merged into clusters before growth begins.
     /// This is used by UIUF Phase 3 after the intersection step identifies
     /// likely Y errors as erasures.
+    /// Does not validate the syndrome; this inherent method shadows the guarded `ObservableErasureDecoder` method.
     pub fn decode_with_erasures(&mut self, syndrome: &[u8], erasure_edges: &[usize]) -> u64 {
         self.reset();
         for (i, &v) in syndrome.iter().enumerate() {

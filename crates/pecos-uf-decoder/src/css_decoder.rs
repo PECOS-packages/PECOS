@@ -242,6 +242,7 @@ impl CssUfDecoder {
     ///
     /// Returns [`DecoderError::InvalidDimensions`] if `x_syndrome` or
     /// `z_syndrome` does not have exactly one entry per detector of its DEM.
+    /// Returns `InvalidSyndrome` if either sector fires an unflippable detector.
     pub fn decode_css(
         &mut self,
         x_syndrome: &[u8],
@@ -265,6 +266,7 @@ impl CssUfDecoder {
     ///
     /// Returns [`DecoderError::InvalidDimensions`] if `x_syndrome` or
     /// `z_syndrome` does not have exactly one entry per detector of its DEM.
+    /// Returns `InvalidSyndrome` if either sector fires an unflippable detector.
     pub fn count_intersection_erasures(
         &mut self,
         x_syndrome: &[u8],
@@ -299,6 +301,8 @@ impl CssUfDecoder {
         ] {
             check_syndrome_length(expected, actual)?;
         }
+        self.x_decoder.check_unflippable(x_syndrome)?;
+        self.z_decoder.check_unflippable(z_syndrome)?;
         Ok(())
     }
 
@@ -348,6 +352,8 @@ impl pecos_decoder_core::ObservableDecoder for CssUfDecoder {
     ///
     /// The syndrome is split at `x_num_detectors` into X and Z parts.
     /// Returns the XOR of both observable masks.
+    /// # Errors
+    /// Rejects incorrect width or an unflippable firing in either sector.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],

@@ -128,6 +128,14 @@ struct SearchState {
     forbidden: Bitset,
 }
 
+fn unflippable_detectors(incidence: &[Vec<usize>]) -> Vec<usize> {
+    incidence
+        .iter()
+        .enumerate()
+        .filter_map(|(d, m)| m.is_empty().then_some(d))
+        .collect()
+}
+
 impl AStarDecoder {
     /// Build from a DEM string (graphlike — 2-detector edges only).
     ///
@@ -171,11 +179,7 @@ impl AStarDecoder {
 
         Ok(Self {
             mechanisms,
-            unflippable: det_to_mechs
-                .iter()
-                .enumerate()
-                .filter_map(|(d, m)| m.is_empty().then_some(d))
-                .collect(),
+            unflippable: unflippable_detectors(&det_to_mechs),
             det_to_mechs,
             num_detectors,
             num_mechanisms,
@@ -253,11 +257,7 @@ impl AStarDecoder {
 
         Ok(Self {
             mechanisms,
-            unflippable: det_to_mechs
-                .iter()
-                .enumerate()
-                .filter_map(|(d, m)| m.is_empty().then_some(d))
-                .collect(),
+            unflippable: unflippable_detectors(&det_to_mechs),
             det_to_mechs,
             num_detectors,
             num_mechanisms,
@@ -325,11 +325,7 @@ impl ObservableDecoder for AStarDecoder {
         &mut self,
         syndrome: &[u8],
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, DecoderError> {
-        pecos_decoder_core::errors::check_unflippable_detectors(
-            &self.unflippable,
-            syndrome,
-            |v| v != 0,
-        )?;
+        pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
         let n = self.num_detectors;
         let m = self.num_mechanisms;
 

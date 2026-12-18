@@ -19,7 +19,7 @@ fn unflippable_detector_and_valid_control() {
             let error = decoder.decode_obs(&[0, 0, value]).unwrap_err();
             assert!(matches!(error, DecoderError::InvalidSyndrome(_)));
             assert!(error.to_string().contains("detector 2 fired"));
-            assert!(error.to_string().contains("1 unflippable detectors fired"));
+            assert!(error.to_string().contains("1 unflippable detector fired"));
         }
         assert_eq!(decoder.decode_obs(&[1, 0, 0]).unwrap().to_u64(), Some(1));
         assert_eq!(decoder.decode_obs(&[0, 0, 0]).unwrap().to_u64(), Some(0));
@@ -54,10 +54,9 @@ fn uf_all_fallible_routes() {
         ),
         Err(DecoderError::InvalidSyndrome(_))
     ));
-    assert_eq!(decoder.decode_obs(&[]).unwrap().to_u64(), Some(0));
-    assert_eq!(decoder.decode_obs(&[1]).unwrap().to_u64(), Some(1));
-    assert!(decoder.decode_obs(&[0, 0, 1, 1]).is_err());
-    assert_eq!(decoder.decode_syndrome(syndrome), 0);
+    // Extra indices do not hide an in-model unflippable firing.
+    let error = decoder.decode_obs(&[0, 0, 1, 1]).unwrap_err();
+    assert!(error.to_string().contains("detector 2 fired"));
 }
 
 #[test]
@@ -80,29 +79,37 @@ fn dual_dem_rejects_matching_isolated_detector() {
 
 #[test]
 fn logical_projection_rejects_unflippable_detectors() {
-    let dem = "error(0.1) D0 D1 D2 L0\nerror(0.02) D3 L0\ndetector D4";
-    let mut decoder =
-        pecos_decoder_core::logical_subgraph::LogicalSubgraphDecoder::from_membership(
-            dem,
-            &[vec![0, 1, 2, 3, 4]],
-            |graph| {
-                Ok(Box::new(UfDecoder::from_matching_graph(
-                    graph,
-                    UfDecoderConfig::default(),
-                )?))
-            },
-        )
-        .unwrap();
-    let error = decoder.decode_obs(&[1, 1, 1, 0, 0]).unwrap_err();
-    assert!(matches!(error, DecoderError::InvalidSyndrome(_)));
-    assert!(error.to_string().contains("detector 0 fired"));
-    assert_eq!(
-        decoder.decode_obs(&[0, 0, 0, 1, 0]).unwrap().to_u64(),
-        Some(1)
-    );
-    let error = decoder.decode_obs(&[0, 0, 0, 0, 1]).unwrap_err();
-    assert!(matches!(error, DecoderError::InvalidSyndrome(_)));
-    assert!(error.to_string().contains("detector 4"));
+    for membership in [vec![vec![3, 4]], vec![vec![0], vec![3, 4]]] {
+        let dem = if membership.len() == 2 {
+            "error(0.1) D0 L0\nerror(0.02) D3 L1\ndetector D4"
+        } else {
+            "error(0.02) D3 L0\ndetector D4"
+        };
+        let mut decoder =
+            pecos_decoder_core::logical_subgraph::LogicalSubgraphDecoder::from_membership(
+                dem,
+                &membership,
+                |g| {
+                    Ok(Box::new(UfDecoder::from_matching_graph(
+                        g,
+                        UfDecoderConfig::default(),
+                    )?))
+                },
+            )
+            .unwrap();
+        assert!(
+            decoder
+                .decode_obs(&[0, 0, 0, 0, 1])
+                .unwrap_err()
+                .to_string()
+                .contains("detector 4 fired")
+        );
+        let expected = if membership.len() == 2 { 2 } else { 1 };
+        assert_eq!(
+            decoder.decode_obs(&[0, 0, 0, 1, 0]).unwrap().to_u64(),
+            Some(expected)
+        );
+    }
 }
 
 #[test]
@@ -119,4 +126,23 @@ fn dual_dem_keeps_trailing_full_model_detectors() {
     let error = decoder.decode_obs(&[0, 0, 1]).unwrap_err();
     assert!(matches!(error, DecoderError::InvalidSyndrome(_)));
     assert!(error.to_string().contains("detector 2"));
+}
+
+#[test]
+fn css_rejects_both_sectors() {
+    let mut decoder =
+        pecos_uf_decoder::CssUfDecoder::from_dems(DEM, DEM, UfDecoderConfig::default()).unwrap();
+    for (x, z) in [([0, 0, 1], [0, 0, 0]), ([0, 0, 0], [0, 0, 1])] {
+        assert!(
+            decoder
+                .decode_css(&x, &z)
+                .unwrap_err()
+                .to_string()
+                .contains("detector 2 fired")
+        );
+        assert!(decoder.count_intersection_erasures(&x, &z).is_err());
+        let syndrome: Vec<_> = x.into_iter().chain(z).collect();
+        assert!(decoder.decode_obs(&syndrome).is_err());
+    }
+    assert_eq!(decoder.decode_css(&[1, 0, 0], &[0, 0, 0]).unwrap(), (1, 0));
 }

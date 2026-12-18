@@ -61,7 +61,7 @@ pub(crate) mod ffi {
         include!("tesseract_bridge.h");
 
         type TesseractDecoderWrapper;
-        fn get_unflippable_detectors(decoder: &TesseractDecoderWrapper) -> Vec<usize>;
+        fn get_unflippable_detectors(decoder: &TesseractDecoderWrapper) -> Result<Vec<usize>>;
 
         /// Create a Tesseract decoder from a detector error model string.
         ///
@@ -187,7 +187,9 @@ pub(crate) mod ffi {
         ) -> Result<f64>;
 
         type TesseractTrellisDecoderWrapper;
-        fn trellis_unflippable_detectors(decoder: &TesseractTrellisDecoderWrapper) -> Vec<usize>;
+        fn trellis_unflippable_detectors(
+            decoder: &TesseractTrellisDecoderWrapper,
+        ) -> Result<Vec<usize>>;
 
         /// Create a Tesseract trellis-mode decoder from a detector error model string.
         ///

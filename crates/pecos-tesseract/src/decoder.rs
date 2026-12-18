@@ -270,7 +270,8 @@ impl TesseractDecoder {
         }
 
         Ok(Self {
-            unflippable: ffi::get_unflippable_detectors(&inner),
+            unflippable: ffi::get_unflippable_detectors(&inner)
+                .map_err(|e| TesseractError::InitializationFailed(e.what().to_string()))?,
             inner,
             config,
             num_detectors,
@@ -510,11 +511,7 @@ impl pecos_decoder_core::ObservableDecoder for TesseractDecoder {
         syndrome: &[u8],
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, pecos_decoder_core::DecoderError> {
         check_syndrome_length(self.num_detectors, syndrome.len())?;
-        pecos_decoder_core::errors::check_unflippable_detectors(
-            &self.unflippable,
-            syndrome,
-            |v| v != 0,
-        )?;
+        pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
         let result = self
             .decode_detections(&fired_detectors(syndrome.iter()).view())
             .map_err(pecos_decoder_core::DecoderError::from)?;

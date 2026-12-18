@@ -480,6 +480,28 @@ pub fn subgraphs_from_membership(
 // Decoder
 // ============================================================================
 
+fn unflippable_global(subgraphs: &[LogicalSubgraph]) -> Vec<usize> {
+    let mut result = Vec::new();
+    for sg in subgraphs {
+        let mut touched = vec![false; sg.detector_map.len()];
+        for edge in &sg.graph.edges {
+            touched[edge.node1 as usize] = true;
+            if let Some(node) = edge.node2 {
+                touched[node as usize] = true;
+            }
+        }
+        result.extend(
+            touched
+                .iter()
+                .enumerate()
+                .filter_map(|(d, &t)| (!t).then_some(sg.detector_map[d])),
+        );
+    }
+    result.sort_unstable();
+    result.dedup();
+    result
+}
+
 /// Per-logical-operator subgraph decoder.
 ///
 /// Wraps a factory function that creates per-subgraph inner decoders.
@@ -487,6 +509,7 @@ pub fn subgraphs_from_membership(
 /// perturbed ensemble, etc.).
 pub struct LogicalSubgraphDecoder {
     subgraphs: Vec<LogicalSubgraph>,
+    unflippable: Vec<usize>,
     decoders: Vec<Box<dyn ObservableDecoder + Send + Sync>>,
     num_observables: usize,
     /// Full-DEM detector count; every syndrome must have exactly this length.
@@ -547,6 +570,7 @@ impl LogicalSubgraphDecoder {
         }
 
         Ok(Self {
+            unflippable: unflippable_global(&subgraphs),
             subgraphs,
             decoders,
             num_observables,
@@ -591,6 +615,7 @@ impl LogicalSubgraphDecoder {
         }
 
         Ok(Self {
+            unflippable: unflippable_global(&subgraphs),
             subgraphs,
             decoders,
             num_observables,
@@ -655,7 +680,8 @@ impl LogicalSubgraphDecoder {
     ///
     /// Returns [`DecoderError::InvalidDimensions`] if any syndrome's length
     /// differs from the full-DEM detector count, before decoding any shot, and
-    /// propagates inner decoder failures.
+    /// propagates inner decoder failures. Unflippable firings return
+    /// `InvalidSyndrome` naming a global detector before dispatch.
     pub fn decode_count_batched(
         &mut self,
         syndromes: &[Vec<u8>],
@@ -663,6 +689,7 @@ impl LogicalSubgraphDecoder {
     ) -> Result<usize, DecoderError> {
         for syn in syndromes {
             check_syndrome_length(self.num_detectors, syn.len())?;
+            crate::errors::check_unflippable_detectors(&self.unflippable, syn)?;
         }
         let num_shots = syndromes.len();
         if num_shots == 0 {
@@ -730,6 +757,7 @@ impl ObservableDecoder for LogicalSubgraphDecoder {
     /// index. Supports more than 64 observables with no truncation.
     fn decode_obs(&mut self, syndrome: &[u8]) -> Result<ObsMask, DecoderError> {
         check_syndrome_length(self.num_detectors, syndrome.len())?;
+        crate::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
         let mut obs_mask = ObsMask::new();
 
         for (i, (sg, dec)) in self
@@ -762,6 +790,7 @@ impl ObservableDecoder for LogicalSubgraphDecoder {
 /// Parallel per-logical-operator subgraph decoder using rayon.
 pub struct ParallelLogicalSubgraphDecoder {
     subgraphs: Vec<LogicalSubgraph>,
+    unflippable: Vec<usize>,
     decoders: Vec<std::sync::Mutex<Box<dyn ObservableDecoder + Send>>>,
     /// Full-DEM detector count; every syndrome must have exactly this length.
     num_detectors: usize,
@@ -793,6 +822,7 @@ impl ParallelLogicalSubgraphDecoder {
         }
 
         Ok(Self {
+            unflippable: unflippable_global(&subgraphs),
             subgraphs,
             decoders,
             num_detectors: sdem.num_detectors,
@@ -804,11 +834,13 @@ impl ParallelLogicalSubgraphDecoder {
     /// # Errors
     ///
     /// Returns [`DecoderError::InvalidDimensions`] if the syndrome length differs
-    /// from the full-DEM detector count, or an error if any subgraph decoder fails.
+    /// from the full-DEM detector count, `InvalidSyndrome` naming a global
+    /// unflippable detector, or an error if any subgraph decoder fails.
     pub fn decode_parallel(&self, syndrome: &[u8]) -> Result<u64, DecoderError> {
         use rayon::prelude::*;
 
         check_syndrome_length(self.num_detectors, syndrome.len())?;
+        crate::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
 
         let results: Vec<Result<bool, DecoderError>> = self
             .subgraphs
@@ -1247,6 +1279,43 @@ mod tests {
                     Err(DecoderError::InvalidDimensions { expected: 2, actual }) if actual == length
                 ),
                 "length {length}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod global_error_tests {
+    use super::*;
+    struct Zero;
+    impl ObservableDecoder for Zero {
+        fn decode_obs(&mut self, _: &[u8]) -> Result<ObsMask, DecoderError> {
+            Ok(ObsMask::new())
+        }
+    }
+    #[test]
+    fn parallel_subgraph_reports_global_detector() {
+        let dem =
+            SparseDem::from_dem_str("error(0.1) D0 L0\nerror(0.02) D3 L1\ndetector D4").unwrap();
+        for membership in [vec![vec![3, 4]], vec![vec![0], vec![3, 4]]] {
+            let subgraphs = subgraphs_from_membership(&dem, &membership).unwrap();
+            let decoder = ParallelLogicalSubgraphDecoder {
+                unflippable: unflippable_global(&subgraphs),
+                decoders: subgraphs
+                    .iter()
+                    .map(|_| {
+                        std::sync::Mutex::new(Box::new(Zero) as Box<dyn ObservableDecoder + Send>)
+                    })
+                    .collect(),
+                subgraphs,
+                num_detectors: 5,
+            };
+            assert!(
+                decoder
+                    .decode_parallel(&[0, 0, 0, 0, 1])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("detector 4 fired")
             );
         }
     }

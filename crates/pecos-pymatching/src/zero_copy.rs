@@ -85,6 +85,7 @@ impl PyMatchingDecoder {
     /// Returns a [`PyMatchingError`](crate::PyMatchingError), checked in this
     /// order and before the buffer is written, if:
     /// - The syndrome length is outside the range [`Self::decode`] accepts
+    /// - An unflippable detector fires
     /// - The observable buffer is too small
     /// - Decoding fails
     pub fn decode_into(&mut self, syndrome: &[u8], observable_buffer: &mut [u8]) -> Result<f64> {
@@ -111,6 +112,7 @@ impl PyMatchingDecoder {
     /// Returns a [`PyMatchingError`](crate::PyMatchingError), checked in this
     /// order and before the buffer is written, if:
     /// - The syndrome length is outside the range [`Self::decode`] accepts
+    /// - An unflippable detector fires
     /// - The buffer's observable buffer is narrower than this decoder's
     ///   decoded observables, for example because it was created for another
     ///   decoder; call [`Self::create_decode_buffer`] again

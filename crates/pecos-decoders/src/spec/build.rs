@@ -915,7 +915,22 @@ fn build_belief_find(_dem: &str) -> Result<Box<dyn ObservableDecoder>, DecoderEr
 
 #[cfg(feature = "ldpc")]
 fn build_union_find(dem: &str) -> Result<Box<dyn ObservableDecoder>, DecoderError> {
-    let (matrix, sparse) = dem_matrix(dem)?;
+    let (mut matrix, _) = dem_matrix(dem)?;
+    let kept: Vec<_> = matrix
+        .error_priors
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &p)| (p > 0.0).then_some(i))
+        .collect();
+    matrix.check_matrix = matrix
+        .check_matrix
+        .select(pecos_decoder_core::ndarray::Axis(1), &kept);
+    matrix.observable_matrix = matrix
+        .observable_matrix
+        .select(pecos_decoder_core::ndarray::Axis(1), &kept);
+    matrix.error_priors = kept.iter().map(|&i| matrix.error_priors[i]).collect();
+    matrix.num_mechanisms = kept.len();
+    let sparse = crate::SparseMatrix::from_dense(&matrix.check_matrix.view());
     let decoder = crate::UnionFindDecoder::new(&sparse, crate::UfMethod::Inversion)
         .map_err(DecoderError::from)?;
     let llrs = matrix
@@ -3421,6 +3436,16 @@ mod projection_tests {
 #[cfg(all(test, feature = "uf", feature = "tesseract", feature = "ldpc"))]
 mod unflippable_tests {
     use super::*;
+    fn with_timeout(test: impl FnOnce() + Send + 'static) {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            test();
+            let _ = send.send(());
+        });
+        receive
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("decoder failed or timed out");
+    }
 
     #[test]
     fn every_affected_spec_rejects_unflippable_detector() {
@@ -3437,38 +3462,44 @@ mod unflippable_tests {
             "pecos_uf:bp",
             "pecos_uf:bp_serial",
             "union_find",
+            #[cfg(feature = "pymatching")]
+            "pymatching",
+            #[cfg(feature = "pymatching")]
+            "pymatching_uncorrelated",
             "ensemble:astar,pecos_uf",
         ] {
-            let mut issue_decoder = DecoderSpec::parse(name)
-                .unwrap()
-                .build(&DecodeModel::SingleDem(dem.replace(" L0", "")))
-                .unwrap();
-            let error = issue_decoder.decode_obs(&[0, 0, 1]).unwrap_err();
-            assert!(
-                matches!(error, DecoderError::InvalidSyndrome(_)),
-                "{name}: {error}"
-            );
-            assert!(error.to_string().contains("detector 2"), "{name}: {error}");
-            let mut decoder = DecoderSpec::parse(name)
-                .unwrap()
-                .build(&DecodeModel::SingleDem(dem.to_string()))
-                .unwrap();
-            let error = decoder.decode_obs(&[0, 0, 1]).unwrap_err();
-            assert!(
-                matches!(error, DecoderError::InvalidSyndrome(_)),
-                "{name}: {error}"
-            );
-            assert!(error.to_string().contains("detector 2"), "{name}: {error}");
-            assert_eq!(
-                decoder.decode_obs(&[1, 0, 0]).unwrap().to_u64(),
-                Some(1),
-                "{name}"
-            );
-            assert_eq!(
-                decoder.decode_obs(&[0, 0, 0]).unwrap().to_u64(),
-                Some(0),
-                "{name}"
-            );
+            with_timeout(move || {
+                let mut issue_decoder = DecoderSpec::parse(name)
+                    .unwrap()
+                    .build(&DecodeModel::SingleDem(dem.replace(" L0", "")))
+                    .unwrap();
+                let error = issue_decoder.decode_obs(&[0, 0, 1]).unwrap_err();
+                assert!(
+                    matches!(error, DecoderError::InvalidSyndrome(_)),
+                    "{name}: {error}"
+                );
+                assert!(error.to_string().contains("detector 2"), "{name}: {error}");
+                let mut decoder = DecoderSpec::parse(name)
+                    .unwrap()
+                    .build(&DecodeModel::SingleDem(dem.to_string()))
+                    .unwrap();
+                let error = decoder.decode_obs(&[0, 0, 1]).unwrap_err();
+                assert!(
+                    matches!(error, DecoderError::InvalidSyndrome(_)),
+                    "{name}: {error}"
+                );
+                assert!(error.to_string().contains("detector 2"), "{name}: {error}");
+                assert_eq!(
+                    decoder.decode_obs(&[1, 0, 0]).unwrap().to_u64(),
+                    Some(1),
+                    "{name}"
+                );
+                assert_eq!(
+                    decoder.decode_obs(&[0, 0, 0]).unwrap().to_u64(),
+                    Some(0),
+                    "{name}"
+                );
+            });
         }
     }
 
@@ -3480,5 +3511,62 @@ mod unflippable_tests {
             .build(&DecodeModel::SingleDem(dem.to_string()))
             .unwrap();
         assert_eq!(decoder.decode_obs(&[0, 1, 1]).unwrap().to_u64(), Some(1));
+    }
+    #[test]
+    fn union_find_zero_probability_and_nonbinary() {
+        with_timeout(|| {
+            for p in [0.0, 0.02] {
+                let dem = format!("error(0.02) D0\nerror(0.03) D1\nerror({p}) D2 L0");
+                let mut decoder = DecoderSpec::parse("union_find")
+                    .unwrap()
+                    .build(&DecodeModel::SingleDem(dem))
+                    .unwrap();
+                let result = decoder.decode_obs(&[0, 0, 1]);
+                if p == 0.0 {
+                    assert!(result.unwrap_err().to_string().contains("detector 2"));
+                } else {
+                    assert_eq!(result.unwrap().to_u64(), Some(1));
+                }
+            }
+            let dem = "error(0.1) D0 D1 L0\nerror(0.1) D0\nerror(0.1) D1";
+            let mut decoder = DecoderSpec::parse("union_find")
+                .unwrap()
+                .build(&DecodeModel::SingleDem(dem.into()))
+                .unwrap();
+            assert!(
+                decoder
+                    .decode_obs(&[1, 2])
+                    .unwrap_err()
+                    .to_string()
+                    .contains("index 1 must be 0 or 1")
+            );
+        });
+    }
+
+    #[test]
+    fn beam_errors_use_global_indices() {
+        use std::fmt::Write;
+        let mut dem = String::from("error(0.1) D0 L0\n");
+        for d in 0..12 {
+            write!(dem, "error(0.1) D{d} D{}\ndetector(0,0,{d}) D{d}\n", d + 1).unwrap();
+        }
+        // D12 is isolated: end the chain at D11.
+        dem = dem.replace("error(0.1) D11 D12\n", "");
+        dem.push_str("detector(0,0,12) D12\n");
+        for name in ["beamsearch", "beamsearch:step=3", "beamsearch:step=2,buf=1"] {
+            let mut decoder = DecoderSpec::parse(name)
+                .unwrap()
+                .build(&DecodeModel::SingleDem(dem.clone()))
+                .unwrap();
+            let mut syndrome = vec![0; 13];
+            syndrome[12] = 1;
+            assert!(
+                decoder
+                    .decode_obs(&syndrome)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("detector 12 fired")
+            );
+        }
     }
 }

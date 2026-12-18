@@ -965,17 +965,24 @@ impl UnionFindDecoder {
     ///
     /// # Errors
     ///
-    /// Returns `LdpcError::Ldpc` if the C++ decoder construction fails.
+    /// Returns `LdpcError::InvalidInput` for an out-of-range PCM row, or
+    /// `LdpcError::Ldpc` if the C++ decoder construction fails.
     pub fn new(pcm: &SparseMatrix, uf_method: UfMethod) -> Result<Self, LdpcError> {
+        let mut touched = vec![false; pcm.rows];
+        for &row in &pcm.row_indices {
+            let Some(entry) = touched.get_mut(row as usize) else {
+                return Err(LdpcError::InvalidInput(format!(
+                    "PCM row {row} is outside {} rows",
+                    pcm.rows
+                )));
+            };
+            *entry = true;
+        }
         let pcm_repr = pcm.to_ffi_repr();
 
         let decoder = ffi::create_union_find_decoder(&pcm_repr, uf_method.to_ffi())
             .map_err(|e| LdpcError::Ldpc(e.what().to_string()))?;
 
-        let mut touched = vec![false; pcm.rows];
-        for &row in &pcm.row_indices {
-            touched[row as usize] = true;
-        }
         Ok(Self {
             inner: decoder,
             uf_method,
@@ -1000,7 +1007,8 @@ impl UnionFindDecoder {
     /// Returns `LdpcError::InvalidDimensions` if the syndrome length doesn't match the check
     /// count, `LdpcError::InvalidInput` if the LLR length doesn't match the bit count or an LLR
     /// is NaN (infinite LLRs are allowed),
-    /// `LdpcError::InvalidSyndrome` if a fired check has an all-zero PCM row,
+    /// `LdpcError::InvalidSyndrome` if a fired check has an all-zero PCM row (called a detector in the message),
+    /// or a syndrome byte is not binary,
     /// or `LdpcError::Ldpc` if the C++ decoder encounters an error.
     pub fn decode(
         &mut self,
@@ -1039,11 +1047,15 @@ impl UnionFindDecoder {
         } else {
             bits_per_step
         };
+        if let Some((index, &value)) = syndrome.iter().enumerate().find(|&(_, &v)| v > 1) {
+            return Err(LdpcError::InvalidSyndrome(format!(
+                "syndrome index {index} must be 0 or 1, got {value}"
+            )));
+        }
         let syndrome_vec: Vec<u8> = syndrome.to_vec();
         if let Some(message) = pecos_decoder_core::errors::unflippable_detector_message(
             &self.unflippable,
             &syndrome_vec,
-            |v| v == 1,
         ) {
             return Err(LdpcError::InvalidSyndrome(message));
         }
@@ -1114,7 +1126,7 @@ impl WeightedUnionFindDecoder {
 
 impl pecos_decoder_core::ObservableDecoder for WeightedUnionFindDecoder {
     /// # Errors
-    /// Returns `DecoderError::InvalidSyndrome` if a fired check has an all-zero PCM row.
+    /// Returns `DecoderError::InvalidSyndrome` if a fired check has an all-zero PCM row (called a detector in the message).
     fn decode_obs(
         &mut self,
         syndrome: &[u8],
@@ -1214,6 +1226,7 @@ impl BeliefFindDecoder {
     /// # Errors
     ///
     /// Returns `LdpcError::InvalidDimensions` if the syndrome length doesn't match the check count,
+    /// `LdpcError::InvalidSyndrome` if the Union Find fallback rejects the syndrome,
     /// or `LdpcError::Ldpc` if BP produces a NaN log-probability ratio before
     /// Union Find fallback or either decoding stage fails.
     ///

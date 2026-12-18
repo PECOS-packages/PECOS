@@ -790,10 +790,20 @@ def test_fusion_constructor_does_not_allocate_unused_node_buffer(pytester):
 @pytest.mark.parametrize(
     "spec",
     [
-        "astar", "astar_full", "tesseract", "tesseract_trellis",
-        "pecos_uf", "pecos_uf:balanced", "pecos_uf:accurate",
-        "pecos_uf_correlated", "pecos_uf:bp", "pecos_uf:bp_serial",
-        "union_find", "ensemble:astar,pecos_uf",
+        "astar",
+        "astar_full",
+        "tesseract",
+        "tesseract_trellis",
+        "pecos_uf",
+        "pecos_uf:balanced",
+        "pecos_uf:accurate",
+        "pecos_uf_correlated",
+        "pecos_uf:bp",
+        "pecos_uf:bp_serial",
+        "union_find",
+        "ensemble:astar,pecos_uf",
+        "pymatching",
+        "pymatching_uncorrelated",
     ],
 )
 def test_unflippable_detector_names_shot(pytester, spec):
@@ -812,11 +822,36 @@ def test_unflippable_detector_names_shot(pytester, spec):
 
 
 @pytest.mark.parametrize("family", ["pecos_uf", "pecos_uf_correlated", "tesseract", "tesseract_trellis"])
-def test_logical_projection_rejects_unflippable_detectors(family):
-    dem = "error(0.1) D0 D1 D2 L0\nerror(0.02) D3 L0\ndetector D4"
-    decoder = LogicalSubgraphDecoder.from_membership(dem, [[0, 1, 2, 3, 4]], family)
-    with pytest.raises(ValueError, match="detector 0 fired"):
-        decoder.decode(bytes([1, 1, 1, 0, 0]))
-    assert decoder.decode(bytes([0, 0, 0, 1, 0])) == 1
+@pytest.mark.parametrize("membership", [[[3, 4]], [[0], [3, 4]]])
+def test_logical_projection_rejects_unflippable_detectors(family, membership):
+    dem = (
+        "error(0.1) D0 L0\nerror(0.02) D3 L1\ndetector D4" if len(membership) == 2 else "error(0.02) D3 L0\ndetector D4"
+    )
+    decoder = LogicalSubgraphDecoder.from_membership(dem, membership, family)
     with pytest.raises(ValueError, match="detector 4 fired"):
         decoder.decode(bytes([0, 0, 0, 0, 1]))
+    assert decoder.decode(bytes([0, 0, 0, 1, 0])) == (2 if len(membership) == 2 else 1)
+
+
+@pytest.mark.parametrize("sector", [0, 1])
+def test_css_unflippable_detector(sector):
+    from pecos_rslib.qec import CssUfDecoder
+
+    dem = "error(0.02) D0 L0\nerror(0.03) D1\ndetector D2"
+    decoder = CssUfDecoder(dem, dem)
+    syndromes = [bytes([0, 0, 0]), bytes([0, 0, 0])]
+    syndromes[sector] = bytes([0, 0, 1])
+    with pytest.raises(ValueError, match="detector 2 fired"):
+        decoder.decode_css(*syndromes)
+    with pytest.raises(ValueError, match="detector 2 fired"):
+        decoder.decode_count_batch([list(syndromes[0] + syndromes[1])], [0], 3)
+    assert decoder.decode_css(bytes([1, 0, 0]), bytes([0, 0, 0])) == (1, 0)
+
+
+@pytest.mark.parametrize("spec", ["beamsearch", "beamsearch:step=3", "beamsearch:step=2,buf=1"])
+def test_beam_unflippable_global_detector(spec):
+    dem = "error(0.1) D0 L0\n"
+    dem += "".join(f"error(0.1) D{d} D{d + 1}\n" for d in range(11))
+    dem += "".join(f"detector(0,0,{d}) D{d}\n" for d in range(13))
+    with pytest.raises(ValueError, match="detector 12 fired"):
+        SampleBatch([[0] * 12 + [1]], [0]).decode(dem, spec, predictions=True)

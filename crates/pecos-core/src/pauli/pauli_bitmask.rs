@@ -26,19 +26,19 @@ fn and_count_ones_xor_words(
     other_z: &[u64],
     self_z: &[u64],
     other_x: &[u64],
-) -> u32 {
+) -> u128 {
     let max = self_x
         .len()
         .max(other_z.len())
         .max(self_z.len())
         .max(other_x.len());
-    let mut count = 0u32;
+    let mut count = 0u128;
     for i in 0..max {
         let sx = self_x.get(i).copied().unwrap_or(0);
         let oz = other_z.get(i).copied().unwrap_or(0);
         let sz = self_z.get(i).copied().unwrap_or(0);
         let ox = other_x.get(i).copied().unwrap_or(0);
-        count += ((sx & oz) ^ (sz & ox)).count_ones();
+        count = add_word_count(count, (sx & oz) ^ (sz & ox));
     }
     count
 }
@@ -48,14 +48,27 @@ fn is_zero_words(words: &[u64]) -> bool {
     words.iter().all(|&w| w == 0)
 }
 
+/// A slice has at most `usize::MAX` words, each contributing at most 64 bits.
+/// Even on 64-bit targets the total therefore fits in u128.
+#[inline]
+fn add_word_count(count: u128, word: u64) -> u128 {
+    count + u128::from(word.count_ones())
+}
+
+fn narrow_count(count: u128) -> u32 {
+    u32::try_from(count).unwrap_or_else(|_| {
+        panic!("Pauli count {count} exceeds u32::MAX, use weight_wide() or the corresponding _wide storage method")
+    })
+}
+
 /// Population count of the bitwise OR across zero-padded `u64` words.
-fn or_count_ones_words(a: &[u64], b: &[u64]) -> u32 {
+fn or_count_ones_words(a: &[u64], b: &[u64]) -> u128 {
     let max = a.len().max(b.len());
-    let mut count = 0u32;
+    let mut count = 0u128;
     for i in 0..max {
         let a = a.get(i).copied().unwrap_or(0);
         let b = b.get(i).copied().unwrap_or(0);
-        count += (a | b).count_ones();
+        count = add_word_count(count, a | b);
     }
     count
 }
@@ -81,7 +94,15 @@ pub trait BitmaskStorage: Clone + PartialEq + Eq + std::hash::Hash + Default + f
     fn get_bit(&self, bit: usize) -> bool;
     fn xor_assign(&mut self, other: &Self);
     fn xor_bit(&mut self, bit: usize);
+    /// Population count of the symplectic product.
+    ///
+    /// # Panics
+    /// Panics if the count exceeds `u32::MAX`.
     fn and_count_ones_xor(&self, other_z: &Self, self_z: &Self, other_x: &Self) -> u32;
+    /// Full symplectic count. Backends that can exceed `u32::MAX` must override this.
+    fn and_count_ones_xor_wide(&self, other_z: &Self, self_z: &Self, other_x: &Self) -> u128 {
+        u128::from(self.and_count_ones_xor(other_z, self_z, other_x))
+    }
     /// Quarter-phase exponent of the Pauli product lhs * rhs, where
     /// lhs = (`self`, `self_z`) and rhs = (`other_x`, `other_z`) are X/Z bit planes.
     /// Returns k in 0..4 such that the full product is i^k times the
@@ -92,7 +113,15 @@ pub trait BitmaskStorage: Clone + PartialEq + Eq + std::hash::Hash + Default + f
     /// one. Returns k in 0..4 such that `P|state> = i^k |state XOR x_bits>`.
     fn basis_state_phase_exponent(&self, self_z: &Self, state: &Self) -> u8;
     fn is_zero(&self) -> bool;
+    /// Population count of the union of two bit planes.
+    ///
+    /// # Panics
+    /// Panics if the count exceeds `u32::MAX`.
     fn or_count_ones(&self, other: &Self) -> u32;
+    /// Full union count. Backends that can exceed `u32::MAX` must override this.
+    fn or_count_ones_wide(&self, other: &Self) -> u128 {
+        u128::from(self.or_count_ones(other))
+    }
     fn highest_set_bit(&self) -> Option<usize>;
 }
 
@@ -200,6 +229,9 @@ impl BitmaskStorage for Vec<u64> {
         self[word] ^= 1u64 << (bit % 64);
     }
     fn and_count_ones_xor(&self, other_z: &Self, self_z: &Self, other_x: &Self) -> u32 {
+        narrow_count(self.and_count_ones_xor_wide(other_z, self_z, other_x))
+    }
+    fn and_count_ones_xor_wide(&self, other_z: &Self, self_z: &Self, other_x: &Self) -> u128 {
         and_count_ones_xor_words(self, other_z, self_z, other_x)
     }
     fn mul_phase_exponent(&self, self_z: &Self, other_x: &Self, other_z: &Self) -> u8 {
@@ -212,6 +244,9 @@ impl BitmaskStorage for Vec<u64> {
         is_zero_words(self)
     }
     fn or_count_ones(&self, other: &Self) -> u32 {
+        narrow_count(self.or_count_ones_wide(other))
+    }
+    fn or_count_ones_wide(&self, other: &Self) -> u128 {
         or_count_ones_words(self, other)
     }
     fn highest_set_bit(&self) -> Option<usize> {
@@ -258,6 +293,9 @@ impl BitmaskStorage for SmallVec<[u64; 8]> {
         self[word] ^= 1u64 << (bit % 64);
     }
     fn and_count_ones_xor(&self, other_z: &Self, self_z: &Self, other_x: &Self) -> u32 {
+        narrow_count(self.and_count_ones_xor_wide(other_z, self_z, other_x))
+    }
+    fn and_count_ones_xor_wide(&self, other_z: &Self, self_z: &Self, other_x: &Self) -> u128 {
         and_count_ones_xor_words(self, other_z, self_z, other_x)
     }
     fn mul_phase_exponent(&self, self_z: &Self, other_x: &Self, other_z: &Self) -> u8 {
@@ -270,6 +308,9 @@ impl BitmaskStorage for SmallVec<[u64; 8]> {
         is_zero_words(self)
     }
     fn or_count_ones(&self, other: &Self) -> u32 {
+        narrow_count(self.or_count_ones_wide(other))
+    }
+    fn or_count_ones_wide(&self, other: &Self) -> u128 {
         or_count_ones_words(self, other)
     }
     fn highest_set_bit(&self) -> Option<usize> {
@@ -554,7 +595,7 @@ impl<B: BitmaskStorage> PauliBitmaskGeneric<B> {
     #[must_use]
     pub fn commutes_with(&self, other: &Self) -> bool {
         self.x_bits
-            .and_count_ones_xor(&other.z_bits, &self.z_bits, &other.x_bits)
+            .and_count_ones_xor_wide(&other.z_bits, &self.z_bits, &other.x_bits)
             .is_multiple_of(2)
     }
 
@@ -564,9 +605,19 @@ impl<B: BitmaskStorage> PauliBitmaskGeneric<B> {
     }
 
     /// Number of non-identity single-qubit factors.
+    ///
+    /// # Panics
+    /// Panics if the weight exceeds `u32::MAX`. Use [`Self::weight_wide`]
+    /// for operators that may have more non-identity factors.
     #[must_use]
     pub fn weight(&self) -> u32 {
         self.x_bits.or_count_ones(&self.z_bits)
+    }
+
+    /// Number of non-identity single-qubit factors, including weights above `u32::MAX`.
+    #[must_use]
+    pub fn weight_wide(&self) -> u128 {
+        self.x_bits.or_count_ones_wide(&self.z_bits)
     }
 
     #[must_use]
@@ -1883,6 +1934,63 @@ mod tests {
     // --- PauliBitmask basics ---
 
     #[test]
+    fn word_counts_cross_u32_boundary() {
+        // Start one full word below 2^32 instead of allocating 2^26 words.
+        let limit = 1u128 << 32;
+        let prefix = limit - 64;
+        assert_eq!(
+            narrow_count(add_word_count(prefix, u64::MAX >> 1)),
+            u32::MAX
+        );
+        assert_eq!(add_word_count(prefix, u64::MAX), limit);
+        assert_eq!(add_word_count(limit, 1), limit + 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "Pauli count 4294967296 exceeds u32::MAX")]
+    fn narrow_count_rejects_unrepresentable_weight() {
+        narrow_count(1u128 << 32);
+    }
+
+    // Exercise the actual Vec dispatch, including the commutation check in
+    // debug builds of multiply_with_phase. The Kani step checks the arithmetic
+    // without materializing the prefix in CI.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    #[ignore = "requires about 2 GiB for the operands and product"]
+    fn wide_vec_product_crosses_u32_boundary() {
+        let words = (1usize << 32) / 64;
+        let mut x = PauliBitmaskVec {
+            x_bits: vec![u64::MAX; words + 1],
+            z_bits: vec![],
+        };
+        let z = PauliBitmaskVec {
+            x_bits: vec![],
+            z_bits: vec![u64::MAX; words + 1],
+        };
+        for tail in [0, 1] {
+            x.x_bits[words] = tail;
+            assert_eq!(x.weight_wide(), (1u128 << 32) + u128::from(tail));
+            assert_eq!(x.commutes_with(&z), tail == 0);
+            let (product, phase) = x.multiply_with_phase(&z);
+            assert_eq!(phase, if tail == 0 { 0 } else { 3 });
+            assert!(product.x_bits == x.x_bits && product.z_bits == z.z_bits);
+        }
+    }
+
+    #[test]
+    fn wide_weight_counts_y_once_across_word_boundaries() {
+        let p = PauliBitmask::y(63).multiply(&PauliBitmask::x(64));
+        assert_eq!(p.weight_wide(), 2);
+        // Unequal plane lengths, with the X plane past SmallVec's inline capacity.
+        let p = PauliBitmaskSmall::y(63).multiply(&PauliBitmaskSmall::x(512));
+        assert_eq!(p.weight_wide(), 2);
+        assert_eq!(p.weight(), 2);
+        assert!(!p.commutes_with(&PauliBitmaskSmall::z(512)));
+        assert!(p.commutes_with(&PauliBitmaskSmall::z(63).multiply(&PauliBitmaskSmall::z(512))));
+    }
+
+    #[test]
     fn test_commutation() {
         assert!(!PauliBitmask::x(0).commutes_with(&PauliBitmask::z(0)));
         assert!(PauliBitmask::x(0).commutes_with(&PauliBitmask::x(1)));
@@ -2588,6 +2696,46 @@ mod verification {
     use super::product::{phase_masks, phase_terms_u64};
     use super::*;
 
+    /// Inductive step shared by weight and commutation. After i words the
+    /// total is at most 64*i, starting at zero. Check an arbitrary next word.
+    #[kani::proof]
+    fn wide_pauli_count_preserves_bound_and_parity() {
+        let i: usize = kani::any();
+        kani::assume(i < usize::MAX);
+        let count: u128 = kani::any();
+        kani::assume(count <= 64 * i as u128);
+        let word: u64 = kani::any();
+        let next = add_word_count(count, word);
+        assert_eq!(next - count, u128::from(word.count_ones()));
+        assert!(next <= 64 * (i + 1) as u128);
+        assert_eq!(next % 2, (count % 2) ^ u128::from(word.count_ones() % 2));
+    }
+
+    /// Extend a prefix of XZ overlaps by one arbitrary X mask against all Z.
+    /// Each overlap contributes three quarter turns. This includes totals on
+    /// both sides of 2^32 without allocating the prefix in the harness.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn wide_pauli_xz_product_phase() {
+        let prefix: u128 = kani::any();
+        kani::assume(prefix <= 64 * (usize::MAX - 1) as u128);
+        let word: u64 = kani::any();
+        let x = PauliBitmaskVec {
+            x_bits: vec![word],
+            z_bits: vec![],
+        };
+        let z = PauliBitmaskVec {
+            x_bits: vec![],
+            z_bits: vec![u64::MAX],
+        };
+        let (_, phase) = x.multiply_with_phase(&z);
+        let total = add_word_count(prefix, word);
+        // A u32 wrap would preserve parity and phase, so check the exact count too.
+        assert_eq!(total, prefix + x.weight_wide());
+        assert_eq!((3 * prefix + u128::from(phase)) % 4, (3 * total) % 4);
+        assert_eq!(x.commutes_with(&z), phase % 2 == 0);
+    }
+
     /// Product phase exponent from the Y = iXZ derivation, over 128 qubits.
     fn spec_mul_exponent(lx: u128, lz: u128, rx: u128, rz: u128) -> u8 {
         let xc = lx ^ rx;
@@ -2622,6 +2770,23 @@ mod verification {
             _ => u128::from(lo) | (u128::from(hi) << 64),
         };
         (words, value)
+    }
+
+    /// Compare the public Vec paths to a single zero-padded u128 per plane.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn wide_pauli_counts_match_two_word_planes() {
+        let (x_bits, x) = any_plane();
+        let (z_bits, z) = any_plane();
+        let lhs = PauliBitmaskVec { x_bits, z_bits };
+        let (x_bits, rx) = any_plane();
+        let (z_bits, rz) = any_plane();
+        let rhs = PauliBitmaskVec { x_bits, z_bits };
+        let weight = (x | z).count_ones();
+        assert_eq!(lhs.weight_wide(), u128::from(weight));
+        assert_eq!(lhs.weight(), weight);
+        let count = ((x & rz) ^ (z & rx)).count_ones();
+        assert_eq!(lhs.commutes_with(&rhs), count.is_multiple_of(2));
     }
 
     // Proving the product phase against the spec for all 64 or 128 qubits at

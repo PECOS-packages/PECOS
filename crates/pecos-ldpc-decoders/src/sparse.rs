@@ -140,10 +140,10 @@ impl SparseMatrix {
 
     fn validate_ffi_matrix(&self) -> Result<(u32, u32), crate::LdpcError> {
         let dimension = |name, value| {
-            u32::try_from(value).map_err(|_| {
+            i32::try_from(value).map(i32::cast_unsigned).map_err(|_| {
                 crate::LdpcError::InvalidInput(format!(
-                    "PCM {name} dimension {value} exceeds u32::MAX; use a dimension at most {}",
-                    u32::MAX
+                    "PCM {name} dimension {value} exceeds i32::MAX; use a dimension at most {}",
+                    i32::MAX
                 ))
             })
         };
@@ -161,8 +161,13 @@ impl SparseMatrix {
             ("column", &self.col_indices, cols),
         ] {
             if let Some(index) = indices.iter().find(|&&index| index >= bound) {
+                let fix = if bound == 0 {
+                    format!("remove coordinate entries or use a positive {name} dimension")
+                } else {
+                    format!("use {name} indices below {bound}")
+                };
                 return Err(crate::LdpcError::InvalidInput(format!(
-                    "PCM {name} {index} is outside dimension {bound}; use {name} indices below {bound}"
+                    "PCM {name} {index} is outside dimension {bound}; {fix}"
                 )));
             }
         }

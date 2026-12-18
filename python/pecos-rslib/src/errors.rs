@@ -8,6 +8,9 @@ use pyo3::{PyErr, Python};
 /// The Python exception a Python-implemented decoder raised, carried unchanged in
 /// [`DecoderError::Other`](pecos_decoder_core::DecoderError::Other).
 fn python_exception(error: &pecos_decoder_core::DecoderError) -> Option<PyErr> {
+    if let pecos_decoder_core::DecoderError::Shot { source, .. } = error {
+        return python_exception(source);
+    }
     let pecos_decoder_core::DecoderError::Other(source) = error else {
         return None;
     };
@@ -27,8 +30,12 @@ pub(crate) fn shot_decode_error(error: &ShotDecodeError) -> PyErr {
     let Some(exception) = python_exception(&error.source) else {
         return decoder_error(&error.source, error.to_string());
     };
+    exception_with_shot_note(exception, error.shot_index)
+}
+
+fn exception_with_shot_note(exception: PyErr, shot: usize) -> PyErr {
     Python::attach(|py| {
-        let note = format!("decoder failed on shot {}", error.shot_index);
+        let note = format!("decoder failed on shot {shot}");
         match exception.add_note(py, note) {
             Ok(()) => exception,
             Err(note_error) if note_error.is_instance_of::<PyException>(py) => exception,
@@ -46,7 +53,10 @@ pub(crate) fn shot_decode_error(error: &ShotDecodeError) -> PyErr {
 pub(crate) fn decoder_error(error: &pecos_decoder_core::DecoderError, message: String) -> PyErr {
     use pecos_decoder_core::DecoderError;
     if let Some(exception) = python_exception(error) {
-        return exception;
+        return match error {
+            DecoderError::Shot { shot, .. } => exception_with_shot_note(exception, *shot),
+            _ => exception,
+        };
     }
     match error {
         DecoderError::Shot { source, .. } => decoder_error(source, message),
@@ -110,6 +120,28 @@ pub(crate) fn result_reference_error(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_python_exception_has_shot_note() {
+        use pyo3::types::PyAnyMethods;
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let exception = PyValueError::new_err("original");
+            let error = pecos_decoder_core::DecoderError::Shot {
+                shot: 51,
+                source: Box::new(pecos_decoder_core::DecoderError::Other(exception.into())),
+            };
+            let mapped = decoder_error(&error, error.to_string());
+            assert!(mapped.is_instance_of::<PyValueError>(py));
+            let notes: Vec<String> = mapped
+                .value(py)
+                .getattr("__notes__")
+                .unwrap()
+                .extract()
+                .unwrap();
+            assert_eq!(notes, ["decoder failed on shot 51"]);
+        });
+    }
 
     #[test]
     fn simulation_errors_distinguish_input_from_runtime() {

@@ -3549,10 +3549,16 @@ pub(crate) fn decoder_parse_error_to_py(error: pecos_decoders::DecoderError) -> 
 
 /// Classify build and execution errors, keeping internal messages without a category prefix.
 fn decoder_build_error_to_py(error: pecos_decoders::DecoderError) -> PyErr {
-    let message = match &error {
-        pecos_decoders::DecoderError::InternalError(message) => message.clone(),
-        _ => error.to_string(),
-    };
+    fn message(error: &pecos_decoders::DecoderError) -> String {
+        match error {
+            pecos_decoders::DecoderError::InternalError(message) => message.clone(),
+            pecos_decoders::DecoderError::Shot { shot, source } => {
+                format!("shot {shot}: {}", message(source))
+            }
+            _ => error.to_string(),
+        }
+    }
+    let message = message(&error);
     crate::errors::decoder_error(&error, message)
 }
 
@@ -9000,6 +9006,23 @@ mod map_record_tests {
 #[cfg(test)]
 mod subdem_build_tests {
     use super::*;
+
+    #[test]
+    fn wrapped_internal_message_keeps_shot_without_category() {
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|_| {
+            let error = pecos_decoders::DecoderError::Shot {
+                shot: 51,
+                source: Box::new(pecos_decoders::DecoderError::InternalError(
+                    "original".into(),
+                )),
+            };
+            assert_eq!(
+                decoder_build_error_to_py(error).to_string(),
+                "RuntimeError: shot 51: original"
+            );
+        });
+    }
 
     // `LogicalSubgraphDecoder` and the windowed strategy derive each sub-DEM
     // from a caller DEM that already parsed, so no Python input reaches a

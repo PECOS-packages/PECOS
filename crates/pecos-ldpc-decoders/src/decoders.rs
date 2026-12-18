@@ -960,14 +960,13 @@ impl UnionFindDecoder {
     /// # Errors
     ///
     /// Returns `LdpcError::InvalidInput` for mismatched index lengths, an out-of-range
-    /// row/column, or dimensions above `u32::MAX`, or
+    /// row/column, or dimensions above `i32::MAX`, or
     /// `LdpcError::Ldpc` if the C++ decoder construction fails.
     pub fn new(pcm: &SparseMatrix, uf_method: UfMethod) -> Result<Self, LdpcError> {
         let pcm_repr = pcm.to_ffi_repr()?;
         let mut touched = vec![false; pcm.rows];
         for &row in &pcm.row_indices {
-            let entry = &mut touched[row as usize];
-            *entry = true;
+            touched[row as usize] = true;
         }
         let decoder = ffi::create_union_find_decoder(&pcm_repr, uf_method.to_ffi())
             .map_err(|e| LdpcError::Ldpc(e.what().to_string()))?;
@@ -1131,10 +1130,9 @@ impl pecos_decoder_core::ObservableDecoder for WeightedUnionFindDecoder {
             .decoder
             .decode(&syndrome.view(), &self.llrs, 1)
             .map_err(pecos_decoder_core::DecoderError::from)?;
-        let observables = self
+        Ok(self
             .dem
-            .observables_obsmask_from_correction(result.decoding.as_slice().unwrap_or(&[]));
-        Ok(observables)
+            .observables_obsmask_from_correction(result.decoding.as_slice().unwrap_or(&[])))
     }
 }
 

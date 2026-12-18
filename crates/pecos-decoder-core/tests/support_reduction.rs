@@ -291,3 +291,22 @@ fn dead_detector_count_grammar() {
         );
     }
 }
+
+#[test]
+fn shot_rebase_keeps_source_and_checks_overflow() {
+    let error = DecoderError::Shot {
+        shot: 2,
+        source: Box::new(DecoderError::InvalidSyndrome("bad".into())),
+    }
+    .rebase_shot(100);
+    assert!(error.to_string().contains("shot 102:"));
+    assert!(
+        matches!(error, DecoderError::Shot { shot: 102, source } if matches!(*source, DecoderError::InvalidSyndrome(_)))
+    );
+    let overflow = DecoderError::Shot {
+        shot: 1,
+        source: Box::new(DecoderError::InternalError("bad".into())),
+    }
+    .rebase_shot(usize::MAX);
+    assert!(matches!(overflow, DecoderError::InvalidConfiguration(_)));
+}

@@ -123,9 +123,17 @@ fn batches_name_shot_and_detector() {
                     return_weights: false,
                 },
             )
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("shot 1: detector 9 fired"), "{error}");
+            .unwrap_err();
+        let error = pecos_decoder_core::DecoderError::from(error);
+        assert!(
+            matches!(&error, DecoderError::Shot { shot: 1, source } if matches!(**source, DecoderError::InvalidSyndrome(_)))
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("shot 1: Invalid syndrome: detector 9 fired"),
+            "{error}"
+        );
         // Dense widths may omit the highest node when a lower node is boundary.
         let mut decoder = PyMatchingDecoder::from_dem("detector D1").unwrap();
         decoder.set_boundary(&[0]).unwrap();

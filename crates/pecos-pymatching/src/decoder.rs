@@ -1360,7 +1360,6 @@ impl PyMatchingDecoder {
     /// the matcher is first built, for example an edge weight above its maximum,
     /// or if the result, one entry per graph observable past 64 observables,
     /// cannot be allocated. Also returns an error if decoding fails.
-    ///
     #[must_use = "The decoding result should be used"]
     pub fn decode(&mut self, detection_events: &[u8]) -> Result<DecodingResult> {
         self.validate_syndrome(detection_events)?;
@@ -1368,6 +1367,8 @@ impl PyMatchingDecoder {
         self.decode_validated(detection_events)
     }
 
+    /// Decode a syndrome already checked by the public entry point.
+    ///
     /// # Panics
     ///
     /// This function will not panic. The internal `expect()` is safe because
@@ -1540,9 +1541,12 @@ impl PyMatchingDecoder {
                 );
                 if let Some(message) = message {
                     return Err(PyMatchingError::Dem(
-                        pecos_decoder_core::DecoderError::InvalidSyndrome(format!(
-                            "shot {shot}: {message}"
-                        )),
+                        pecos_decoder_core::DecoderError::Shot {
+                            shot,
+                            source: Box::new(pecos_decoder_core::DecoderError::InvalidSyndrome(
+                                message,
+                            )),
+                        },
                     ));
                 }
             }

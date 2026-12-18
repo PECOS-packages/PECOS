@@ -681,7 +681,7 @@ impl LogicalSubgraphDecoder {
     /// Returns [`DecoderError::Shot`] wrapping `InvalidDimensions` if any syndrome's length
     /// differs from the full-DEM detector count, before decoding any shot, and
     /// propagates inner decoder failures. Unflippable firings return
-    /// `InvalidSyndrome` naming the shot and a global detector before dispatch.
+    /// `Shot` wrapping `InvalidSyndrome`, naming a global detector before dispatch.
     pub fn decode_count_batched(
         &mut self,
         syndromes: &[Vec<u8>],
@@ -694,7 +694,8 @@ impl LogicalSubgraphDecoder {
     ///
     /// # Errors
     /// Same validation and decode errors as [`Self::decode_count_batched`], with
-    /// wrong-length errors wrapped in `DecoderError::Shot`.
+    /// wrong-length and unflippable errors wrapped in `DecoderError::Shot`.
+    /// Inner shot errors are rebased to `first_shot`.
     pub fn decode_count_batched_with_offset(
         &mut self,
         syndromes: &[Vec<u8>],
@@ -704,17 +705,19 @@ impl LogicalSubgraphDecoder {
         for (index, syn) in syndromes.iter().enumerate() {
             check_syndrome_length(self.num_detectors, syn.len()).map_err(|source| {
                 DecoderError::Shot {
-                    shot: first_shot + index,
+                    shot: index,
                     source: Box::new(source),
                 }
+                .rebase_shot(first_shot)
             })?;
             if let Some(message) =
                 crate::errors::unflippable_detector_message(&self.unflippable, |d| syn[d] != 0)
             {
-                return Err(DecoderError::InvalidSyndrome(format!(
-                    "shot {}: {message}",
-                    first_shot + index
-                )));
+                return Err(DecoderError::Shot {
+                    shot: index,
+                    source: Box::new(DecoderError::InvalidSyndrome(message)),
+                }
+                .rebase_shot(first_shot));
             }
         }
         let num_shots = syndromes.len();
@@ -742,7 +745,9 @@ impl LogicalSubgraphDecoder {
             }
 
             // Batch decode this subgraph.
-            let sub_masks = dec.decode_batch_to_observables(&flat, num_shots, n)?;
+            let sub_masks = dec
+                .decode_batch_to_observables(&flat, num_shots, n)
+                .map_err(|error| error.rebase_shot(first_shot))?;
 
             for (shot_idx, sub_obs) in sub_masks.iter().enumerate() {
                 if sub_obs.get(0) {

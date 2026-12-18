@@ -181,12 +181,18 @@ fn logical_batch_names_global_detector_and_shot() {
         .decode_count_batched(&[vec![0; 5], vec![0, 0, 0, 0, 1]], &[])
         .unwrap_err()
         .to_string();
-    assert!(error.contains("shot 1: detector 4 fired"), "{error}");
+    assert!(
+        error.contains("shot 1: Invalid syndrome: detector 4 fired"),
+        "{error}"
+    );
     let error = decoder
         .decode_count_batched_with_offset(&[vec![0, 0, 0, 0, 1]], &[], 7)
         .unwrap_err()
         .to_string();
-    assert!(error.contains("shot 7: detector 4 fired"), "{error}");
+    assert!(
+        error.contains("shot 7: Invalid syndrome: detector 4 fired"),
+        "{error}"
+    );
 }
 
 #[test]

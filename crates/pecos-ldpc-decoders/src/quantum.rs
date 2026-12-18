@@ -101,7 +101,7 @@ impl MbpDecoder {
     ///
     /// # Errors
     ///
-    /// Returns `LdpcError::InvalidInput` if the matrices have invalid dimensions or coordinates, or if parameters are out of range.
+    /// Returns `LdpcError::InvalidInput` if the matrices have invalid dimensions or coordinates, their combined row count exceeds `i32::MAX`, or if parameters are out of range.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         hx: &SparseMatrix,
@@ -118,6 +118,19 @@ impl MbpDecoder {
             return Err(LdpcError::InvalidInput(
                 "HX and HZ must have the same number of columns (qubits)".to_string(),
             ));
+        }
+
+        if hx
+            .rows
+            .checked_add(hz.rows)
+            .is_none_or(|rows| rows > i32::MAX as usize)
+        {
+            return Err(LdpcError::InvalidInput(format!(
+                "combined HX/HZ row count {} + {} exceeds i32::MAX; reduce the total row count to at most {}",
+                hx.rows,
+                hz.rows,
+                i32::MAX
+            )));
         }
 
         let (error_rate, normalized_bias) = mbp_channel(error_rate, xyz_bias)?;

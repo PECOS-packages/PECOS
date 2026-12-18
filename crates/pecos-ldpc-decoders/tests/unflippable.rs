@@ -166,23 +166,6 @@ fn flipdecoder_validates_coordinates() {
 }
 
 #[test]
-fn unionfinddecoder_validates_coordinates() {
-    let invalid = SparseMatrix {
-        rows: 1,
-        cols: 1,
-        row_indices: vec![0, 0],
-        col_indices: vec![0],
-    };
-    let result = pecos_ldpc_decoders::UnionFindDecoder::builder(&invalid)
-        .build()
-        .map(|_| ());
-    assert!(
-        matches!(result, Err(LdpcError::InvalidInput(ref message)) if message.contains("2 row indices but 1 column indices")),
-        "{result:?}"
-    );
-}
-
-#[test]
 fn belieffinddecoder_validates_coordinates() {
     let invalid = SparseMatrix {
         rows: 1,
@@ -203,8 +186,8 @@ fn belieffinddecoder_validates_coordinates() {
 #[test]
 fn dimensions_fit_ffi() {
     for (rows, cols, name) in [
-        (u32::MAX as usize + 1, 1, "row"),
-        (1, u32::MAX as usize + 1, "column"),
+        (i32::MAX as usize + 1, 1, "row"),
+        (1, i32::MAX as usize + 1, "column"),
     ] {
         let pcm = SparseMatrix {
             rows,
@@ -212,11 +195,11 @@ fn dimensions_fit_ffi() {
             row_indices: vec![],
             col_indices: vec![],
         };
-        let error = UnionFindDecoder::new(&pcm, UfMethod::Inversion)
+        let error = pecos_ldpc_decoders::FlipDecoder::new(&pcm, 1, 1, 0)
             .err()
             .unwrap();
         assert!(
-            matches!(error, LdpcError::InvalidInput(ref m) if m.contains(name) && m.contains("u32::MAX"))
+            matches!(error, LdpcError::InvalidInput(ref m) if m.contains(name) && m.contains("i32::MAX"))
         );
     }
 }
@@ -244,4 +227,56 @@ fn mbp_validates_coordinates() {
         matches!(result, Err(LdpcError::InvalidInput(ref m)) if m.contains("2 row indices but 1 column indices")),
         "{result:?}"
     );
+}
+
+#[test]
+fn zero_dimension_has_actionable_error() {
+    for (rows, cols) in [(0, 1), (1, 0)] {
+        let pcm = SparseMatrix {
+            rows,
+            cols,
+            row_indices: vec![0],
+            col_indices: vec![0],
+        };
+        let error = UnionFindDecoder::new(&pcm, UfMethod::Inversion)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("remove coordinate entries"), "{error}");
+        assert!(!error.contains("below 0"));
+    }
+}
+
+#[test]
+fn mbp_combined_rows_fit_signed_ffi() {
+    for rows in [usize::MAX, i32::MAX as usize] {
+        let hx = SparseMatrix {
+            rows,
+            cols: 1,
+            row_indices: vec![],
+            col_indices: vec![],
+        };
+        let hz = SparseMatrix {
+            rows: 1,
+            cols: 1,
+            row_indices: vec![],
+            col_indices: vec![],
+        };
+        let error = pecos_ldpc_decoders::MbpDecoder::new(
+            &hx,
+            &hz,
+            0.1,
+            [1.0; 3],
+            1,
+            pecos_ldpc_decoders::BpMethod::ProductSum,
+            1.0,
+            None,
+        )
+        .err()
+        .unwrap();
+        assert!(
+            matches!(error, LdpcError::InvalidInput(ref message) if message.contains("combined HX/HZ row count")),
+            "{error}"
+        );
+    }
 }

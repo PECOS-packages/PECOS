@@ -382,6 +382,7 @@ fn native_batch(
         ) {
             Ok(decoded) => decoded,
             Err(batch_source) => {
+                let batch_source = batch_source.rebase_shot(range.start);
                 // Reuse the already sampled, bounded rows: diagnostics must not
                 // resample because that would consume a different ABI stream.
                 let mut diagnostic = spec.build(model).map_err(BatchExecutionError::Build)?;

@@ -882,6 +882,7 @@ def test_logical_batch_routes_name_first_bad_shot():
 
 
 def test_logical_parallel_names_lowest_bad_shot():
+    """Pin the result, not the scheduling race in the old try_reduce implementation."""
     dem = "error(0.1) D3 L0\ndetector(1,0,0) D3\ndetector(1,0,0) D4"
     coords = [{"X": [(1.0, 0.0)], "Z": []}]
     decoder = LogicalSubgraphDecoder(dem, coords, "pecos_uf")
@@ -889,3 +890,14 @@ def test_logical_parallel_names_lowest_bad_shot():
     for _ in range(10):
         with pytest.raises(ValueError, match="shot 50:.*detector 4"):
             decoder.decode_count_parallel(batch, dem, coords, num_workers=4)
+
+
+def test_logical_parallel_inner_error_names_global_shot():
+    dem = "error(0.1) D0 L0\nerror(0.1) D1 D2 L1\ndetector(1,0,0) D0\n" "detector(2,0,0) D1\ndetector(2,0,0) D2"
+    coords = [{"X": [(1.0, 0.0)], "Z": []}, {"X": [(2.0, 0.0)], "Z": []}]
+    # A D1 boundary mechanism establishes the observing region but is impossible.
+    dem += "\nerror(0) D1 L1"
+    decoder = LogicalSubgraphDecoder(dem, coords, "fusion_blossom")
+    batch = SampleBatch([[0, 0, 0]] * 3 + [[0, 1, 0]], [0] * 4)
+    with pytest.raises(ValueError, match="shot 3:.*odd number"):
+        decoder.decode_count_parallel(batch, dem, coords, num_workers=2)

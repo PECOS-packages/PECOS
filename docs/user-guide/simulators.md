@@ -159,6 +159,31 @@ The default simulator, optimized for QEC workloads with sparse stabilizer tablea
 
 - Only Clifford gates (no T gates or arbitrary rotations)
 
+#### Reading signed stabilizers in Python
+
+Use `SparseStab.signed_stabilizers()` to snapshot the generators without constructing
+a dense tableau. Each tuple `(xs, zs, p)` represents $i^p X^{x} Z^{z}$, with all X
+operators before all Z operators. The two lists contain sorted, zero-based qubit
+indices. An empty list means that factor is the identity. The exponents 0, 1, 2,
+and 3 give the coefficients $1, i, -1, -i$, respectively.
+
+```python
+from pecos_rslib import SparseStab
+
+state = SparseStab(2)
+state.run_gate_internal("H", (0,))
+state.run_gate_internal("S", (0,))
+rows = state.signed_stabilizers()
+assert rows == [([0], [0], 1), ([], [1], 0)]  # +Y on 0, +Z on 1
+state.run_gate_internal("Z", (0,))
+assert state.signed_stabilizers()[0] == ([0], [0], 3)  # -Y on 0
+```
+
+Here $Y = iXZ$, so changing the sign adds two to the exponent modulo four.
+The snapshot stays unchanged as the state evolves. At the time of the call,
+its supports match `row_x` and `row_z` from
+`col_x, col_z, row_x, row_z = state.stabs.get_gens_data()` in the same order.
+
 ### SparseStabPy (Python only)
 
 Pure Python reference implementation—useful for learning and debugging but slower than `SparseStab`.

@@ -588,6 +588,11 @@ bench profile="release" features="" pattern="": _msvc-bootstrap (validate-bench-
 bench-smoke: _msvc-bootstrap
     cargo bench -p benchmarks --bench benchmarks -- --test
 
+# Verify the word-backed Pauli basis phase (Verus version in .github/workflows/verus.yml)
+[group('test')]
+verus:
+    verus --crate-type=lib --no-cheating crates/pecos-core/verification/basis_action.rs
+
 # Without -j/--jobs or --output-format, runs as many proofs in parallel as fit in
 # half the currently available memory at KANI_MEM_PER_JOB_GB (default 4) each,
 # capped at half the CPUs; at least one proof always runs. With -j and no

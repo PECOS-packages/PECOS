@@ -736,6 +736,47 @@ def test_fusion_size_and_indices_fail_as_value_errors(pytester, call, message):
     assert message in output
 
 
+@pytest.mark.parametrize("family", ["fusion_blossom", "k_mwpm"])
+@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize(
+    ("dem", "syndrome", "detectors"),
+    [
+        ("error(0.1) D0 D1 L0\nerror(0.1) D1 D2\n", [1, 0, 0], "[0]"),
+        ("error(0.1) D0 D1 L0\nerror(0.1) D1 D2\n", [1, 1, 1], "[0, 1, 2]"),
+        ("error(0.02) D0\nerror(0.03) D1\ndetector D2\n", [0, 0, 1], "[2]"),
+    ],
+)
+def test_fusion_boundaryless_odd_syndrome_is_value_error(family, workers, dem, syndrome, detectors):
+    from pecos_rslib.decoders import DecoderSpec
+
+    with pytest.raises(ValueError, match="decoder failed on shot 0:.*odd number of detection events") as error:
+        SampleBatch([syndrome], [0]).decode(dem, DecoderSpec.parse(family), workers=workers)
+    assert f"fired detectors: {detectors}" in str(error.value)
+    assert "no boundary edge, so no matching exists" in str(error.value)
+
+
+@pytest.mark.parametrize("defects", [[0, 2], [0, 2, 3, 6, 7, 10, 11]])
+@pytest.mark.parametrize("sparse", [False, True])
+def test_fusion_standard_code_virtual_defects_are_value_errors(pytester, defects, sparse):
+    setup = "d = FusionBlossomDecoder.from_standard_code('code_capacity_planar', 3, 0.1)\n"
+    if sparse:
+        call = f"d.decode_from_defects({defects!r})"
+    else:
+        call = f"d.decode_syndrome([int(i in {defects!r}) for i in range(d.num_nodes)])"
+    output = _value_error_in_subprocess(pytester, call, setup=setup)
+    assert "ValueError:" in output
+    assert f"virtual defect indices: {defects[1:]}" in output
+    assert "virtual (boundary) vertices cannot be detection events" in output
+
+
+def test_parallel_fusion_error_names_caller_detector():
+    from pecos_rslib.decoders import DecoderSpec
+
+    dem = "detector(0,0,0) D0\ndetector(0,0,1) D1\ndetector(0,0,1) D2\nerror(0.1) D0\nerror(0.1) D1 D2\n"
+    with pytest.raises(ValueError, match=r"decoder failed on shot 0:.*fired detectors: \[1\]"):
+        SampleBatch([[0, 1, 0]], [0]).decode(dem, DecoderSpec.parse("fusion_blossom_parallel"), workers=1)
+
+
 def test_fusion_constructor_does_not_allocate_unused_node_buffer(pytester):
     script = (
         "from pecos_rslib.decoders import FusionBlossomDecoder\n"

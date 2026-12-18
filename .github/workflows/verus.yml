@@ -1,0 +1,62 @@
+name: Verus
+
+permissions:
+  contents: read
+
+on:
+  push:
+    tags: ["py-*", "jl-*", "rs-*"]
+    branches: ["main", "master", "development", "dev"]
+    paths:
+      - 'crates/pecos-core/src/pauli/**'
+      - 'crates/pecos-core/verification/**'
+      - 'Cargo.toml'
+      - 'Justfile'
+      - '.github/workflows/verus.yml'
+  pull_request:
+    branches: ["main", "master", "development", "dev"]
+    paths:
+      - 'crates/pecos-core/src/pauli/**'
+      - 'crates/pecos-core/verification/**'
+      - 'Cargo.toml'
+      - 'Justfile'
+      - '.github/workflows/verus.yml'
+  schedule:
+    - cron: "23 5 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  verus:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Harden the runner (egress audit)
+        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - name: Install just
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: just@1.59.0
+          fallback: none
+      - name: Install Verus and its matching Rust toolchain
+        working-directory: ${{ runner.temp }}
+        env:
+          VERSION: 0.2026.12.13.c2ee748
+          SHA256: 89abcab3d7c28414c3f6b8a438e67a5d1f45d4432e67a6f565130be60d76e865
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          curl --fail --location --retry 3 --output verus.zip \
+            "https://github.com/verus-lang/verus/releases/download/release/$VERSION/verus-$VERSION-x86-linux.zip"
+          echo "$SHA256  verus.zip" | sha256sum --check
+          unzip -q verus.zip
+          echo "$RUNNER_TEMP/verus-x86-linux" >> "$GITHUB_PATH"
+      - name: Verify Pauli basis action
+        run: just verus

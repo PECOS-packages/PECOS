@@ -270,7 +270,9 @@ pub fn register(module: u64, bytes: &[u8]) -> Result<i32> {
 }
 
 /// Register module bytes with a per-start/init/call execution timeout in seconds.
-/// Compilation time is excluded. The epoch clock has approximately 10 ms resolution.
+/// Compilation time is excluded. The first epoch counts as 10 ms. Later
+/// checks use monotonic time since that first check. A delayed first check
+/// or a late wakeup at expiry can still delay interruption.
 ///
 /// # Errors
 /// Rejects nonpositive/nonfinite timeouts and duplicate module identifiers.

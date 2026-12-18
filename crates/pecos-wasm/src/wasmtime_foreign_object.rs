@@ -29,10 +29,10 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use wasmtime::{
-    Config, Engine, Func, Instance, Module, Store, StoreLimits, StoreLimitsBuilder, Trap, Val,
-    ValRaw,
+    Config, Engine, Func, Instance, Module, Store, StoreLimits, StoreLimitsBuilder, Trap,
+    UpdateDeadline, Val, ValRaw,
 };
 
 /// Scalar types supported by the strict Guppy WASM interface.
@@ -61,7 +61,7 @@ impl WasmScalarType {
 }
 
 /// Length of each tick in milliseconds (10ms per tick)
-const WASM_EXECUTION_TICK_LENGTH_MS: u64 = 10;
+const EPOCH_TICK: Duration = Duration::from_millis(10);
 // One engine per statically linked copy of this crate. Initialization failures
 // are retained so all callers receive the same error rather than a panic.
 static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
@@ -141,7 +141,7 @@ fn ensure_ticker() -> Result<(), PecosError> {
             .spawn(move || {
                 loop {
                     engine.increment_epoch();
-                    thread::sleep(Duration::from_millis(WASM_EXECUTION_TICK_LENGTH_MS));
+                    thread::sleep(EPOCH_TICK);
                 }
             }) {
             Ok(_) => {
@@ -241,10 +241,11 @@ struct Export {
     signature: Option<Signature>,
 }
 
-/// Store context holding resource limits
+/// Resource limits and per-execution timing for one store.
 #[derive(Debug)]
 struct StoreContext {
     limits: StoreLimits,
+    first_tick: Option<Instant>,
 }
 
 impl StoreContext {
@@ -255,6 +256,20 @@ impl StoreContext {
         }
         Self {
             limits: builder.build(),
+            first_tick: None,
+        }
+    }
+
+    // Count the first tick as before. Subsequent ticks can arrive late under
+    // load, so measure elapsed time from the first one. This keeps clock reads
+    // off the common path where the guest returns before the first tick.
+    fn on_epoch(&mut self, now: Instant, timeout_seconds: f64) -> UpdateDeadline {
+        let first = *self.first_tick.get_or_insert(now);
+        let elapsed = EPOCH_TICK + now.duration_since(first);
+        if elapsed.as_secs_f64() >= timeout_seconds.max(0.0) {
+            UpdateDeadline::Interrupt
+        } else {
+            UpdateDeadline::Continue(1)
         }
     }
 }
@@ -322,6 +337,9 @@ impl CompiledWasmModule {
     ) -> Result<WasmForeignObject, PecosError> {
         let mut store = Store::new(self.module.engine(), StoreContext::new(memory_size));
         store.limiter(|ctx| &mut ctx.limits);
+        store.epoch_deadline_callback(move |mut ctx| {
+            Ok(ctx.data_mut().on_epoch(Instant::now(), timeout_seconds))
+        });
         let mut object = WasmForeignObject {
             wasm_bytes: self.bytes.clone(),
             module: self.module.clone(),
@@ -401,32 +419,11 @@ impl WasmForeignObject {
         timeout_seconds: f64,
     ) -> Result<(), PecosError> {
         ensure_ticker()?;
-        store.set_epoch_deadline(Self::calculate_max_ticks(timeout_seconds));
+        store.data_mut().first_tick = None;
+        // Preserve immediate expiry for nonpositive limits. Every positive
+        // limit gets at least one tick, including sub-tick timeouts.
+        store.set_epoch_deadline(u64::from(timeout_seconds > 0.0));
         Ok(())
-    }
-
-    /// Calculate maximum ticks from timeout in seconds
-    ///
-    /// # Parameters
-    ///
-    /// * `timeout_seconds` - Timeout in seconds
-    ///
-    /// # Returns
-    ///
-    /// Number of ticks before timeout
-    fn calculate_max_ticks(timeout_seconds: f64) -> u64 {
-        // Ensure non-negative timeout (clamp to 0 for negative values)
-        // Round positive limits up so a sub-tick timeout never becomes an
-        // already-expired deadline. Leave headroom for Wasmtime's epoch + delta.
-        #[allow(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss
-        )]
-        let ticks = (timeout_seconds.max(0.0) * 1000.0 / WASM_EXECUTION_TICK_LENGTH_MS as f64)
-            .ceil()
-            .min((u64::MAX / 10) as f64) as u64;
-        ticks
     }
 
     /// Create a new WebAssembly foreign object from a file with default timeout
@@ -1007,7 +1004,7 @@ impl ForeignObject for WasmForeignObject {
 
 #[cfg(test)]
 mod tests {
-    use super::WasmForeignObject;
+    use super::{Duration, Instant, StoreContext, UpdateDeadline, WasmForeignObject};
 
     #[test]
     fn ticker_spawns_once() {
@@ -1076,18 +1073,51 @@ mod tests {
     }
 
     #[test]
-    fn positive_deadlines_round_up_and_leave_epoch_headroom() {
-        for (seconds, expected) in [
-            (f64::from_bits(1), 1),
-            (0.001, 1),
-            (0.01, 1),
-            (0.011, 2),
-            (1.0, 100),
-        ] {
-            assert_eq!(WasmForeignObject::calculate_max_ticks(seconds), expected);
+    fn late_epochs_count_elapsed_time() {
+        let mut ctx = StoreContext::new(None);
+        let first = Instant::now();
+        // A 3 s call normally takes 300 ticks. Only three wakeups arrive.
+        let mut tick = |ms| ctx.on_epoch(first + Duration::from_millis(ms), 3.0);
+        assert!(matches!(tick(0), UpdateDeadline::Continue(1)));
+        assert!(matches!(tick(2989), UpdateDeadline::Continue(1)));
+        assert!(matches!(tick(2990), UpdateDeadline::Interrupt));
+    }
+
+    #[test]
+    fn rearming_clears_the_previous_epoch_time() {
+        let mut wasm =
+            WasmForeignObject::from_bytes_with_timeout(br#"(module (func (export "work")))"#, 3.0)
+                .unwrap();
+        let store = wasm.store.get_mut();
+        let work = wasm
+            .instance
+            .get_mut()
+            .unwrap()
+            .get_typed_func::<(), ()>(&mut *store, "work")
+            .unwrap();
+        // Force a check on entry without sleeping or advancing the shared engine.
+        store.set_epoch_deadline(0);
+        work.call(&mut *store, ()).unwrap();
+        assert!(store.data().first_tick.is_some());
+        WasmForeignObject::arm_deadline(store, 3.0).unwrap();
+        assert!(store.data().first_tick.is_none());
+    }
+
+    #[test]
+    fn first_epoch_counts_as_one_tick() {
+        for seconds in [0.0, f64::from_bits(1), 0.001, 0.01] {
+            let mut ctx = StoreContext::new(None);
+            assert!(matches!(
+                ctx.on_epoch(Instant::now(), seconds),
+                UpdateDeadline::Interrupt
+            ));
         }
-        let largest = WasmForeignObject::calculate_max_ticks(f64::MAX);
-        assert!(largest > 0 && largest < u64::MAX / 2);
-        assert_eq!(WasmForeignObject::calculate_max_ticks(0.0), 0);
+        for seconds in [0.011, 1.0, f64::MAX] {
+            let mut ctx = StoreContext::new(None);
+            assert!(matches!(
+                ctx.on_epoch(Instant::now(), seconds),
+                UpdateDeadline::Continue(1)
+            ));
+        }
     }
 }

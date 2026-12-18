@@ -85,6 +85,54 @@ impl Default for GeneralNoiseModelBuilder {
 }
 
 impl GeneralNoiseModelBuilder {
+    /// Export resolved noise parameters, with scales applied exactly once.
+    /// RNG seeds are deliberately excluded; the simulation owns random seeding.
+    /// Unsupported coherent noise and noiseless gate overrides are rejected.
+    pub fn to_json(&self) -> Result<serde_json::Value, String> {
+        self.validate_configuration().map_err(|error| error.to_string())?;
+        if self.noiseless_gates.as_ref().is_some_and(|gates| !gates.is_empty())
+            || self.p_idle_coherent.is_some()
+        {
+            return Err("Noise configuration export does not support noiseless gates or coherent idle noise".into());
+        }
+        let model = self.clone().build();
+        let mut crosstalk = model.p_meas_crosstalk_model.get_weighted_map(0).clone();
+        crosstalk.extend(model.p_meas_crosstalk_model.get_weighted_map(1).clone());
+        Ok(serde_json::json!({
+            "class": "general",
+            "parameters": {
+                "leakage_scale": model.leakage_scale,
+                "p_prep": model.p_prep,
+                "p_prep_crosstalk": model.p_prep_crosstalk,
+                "p1": model.p1,
+                "p1_emission_ratio": model.p1_emission_ratio,
+                "p1_seepage_prob": model.p1_seepage_prob,
+                "p2": model.p2,
+                "p2_emission_ratio": model.p2_emission_ratio,
+                "p2_seepage_prob": model.p2_seepage_prob,
+                "idle_after_2q": model.idle_after_2q,
+                "p_meas_0": model.p_meas_0,
+                "p_meas_1": model.p_meas_1,
+                "p_meas_crosstalk_global": model.p_meas_crosstalk_global,
+                "p_meas_crosstalk_local": model.p_meas_crosstalk_local,
+                "p2_angle_power": model.p2_angle_power,
+                "prep_leak_ratio": model.p_prep_leak_ratio,
+                "p2_angle_params": {"a": model.p2_angle_a, "b": model.p2_angle_b,
+                    "c": model.p2_angle_c, "d": model.p2_angle_d},
+                "p_idle_linear": {"rate": model.p_idle_linear_rate,
+                    "model": model.p_idle_linear_model.get_weighted_map()},
+                "p_idle_sin_squared": {"rate": model.p_idle_sin_squared_rate,
+                    "model": model.p_idle_sin_squared_model},
+                "p_meas_crosstalk_model": crosstalk,
+                "p1_pauli_model": model.p1_pauli_model.get_weighted_map(),
+                "p2_pauli_model": model.p2_pauli_model.get_weighted_map(),
+                "p1_emission_model": model.p1_emission_model.get_weighted_map(),
+                "p2_emission_model": model.p2_emission_model.get_weighted_map(),
+            }
+        }))
+    }
+
+
     /// Create a new builder
     #[must_use]
     pub fn new() -> Self {

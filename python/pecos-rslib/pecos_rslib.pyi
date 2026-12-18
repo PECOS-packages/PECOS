@@ -986,10 +986,18 @@ class QisInterfaceBuilder:
 class GeneralNoiseModelBuilder:
     """Builder for general noise models."""
 
+    def to_json(self) -> str:
+        """Export resolved noise parameters, excluding the RNG seed."""
+        ...
+
     ...
 
 class DepolarizingNoiseModelBuilder:
     """Builder for depolarizing noise models."""
+
+    def to_json(self) -> str:
+        """Export resolved noise parameters, excluding the RNG seed."""
+        ...
 
     ...
 

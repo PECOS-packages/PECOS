@@ -891,6 +891,13 @@ impl PyGeneralNoiseModelBuilder {
 
 #[pymethods]
 impl PyGeneralNoiseModelBuilder {
+    /// Export resolved parameters as JSON, excluding the RNG seed.
+    fn to_json(&self) -> PyResult<String> {
+        self.inner.to_json()
+            .map(|config| config.to_string())
+            .map_err(pyo3::exceptions::PyValueError::new_err)
+    }
+
     #[new]
     fn new() -> Self {
         Self {
@@ -1366,6 +1373,14 @@ pub struct PyDepolarizingNoiseModelBuilder {
 
 #[pymethods]
 impl PyDepolarizingNoiseModelBuilder {
+    /// Export resolved parameters as JSON, excluding the RNG seed.
+    fn to_json(&self) -> String {
+        let (p_prep, p_meas, p1, p2) = self.inner.clone().build().probabilities();
+        serde_json::json!({"class": "depolarizing", "parameters": {
+            "p_prep": p_prep, "p_meas": p_meas, "p1": p1, "p2": p2
+        }}).to_string()
+    }
+
     #[new]
     fn new() -> Self {
         Self {

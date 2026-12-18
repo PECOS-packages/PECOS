@@ -98,10 +98,10 @@ def test_records_determinism_and_completeness(pair):
     # A miss makes a random parity look deterministic, allowing a false pass or false failure.
     num_shots = definitions["num_measurements"] + 65
     pecos_shots = [simulate_tick_circuit(circuit, seed)[0] for seed in range(17, 17 + num_shots)]
-    # PECOS replay is the oracle; the Stim export's samples must give the same parity space.
-    stim_shots = (
-        stim.Circuit(tick_circuit_to_stim(circuit)).compile_sampler(seed=17).sample(num_shots).astype(int).tolist()
-    )
+    # PECOS replay is the oracle; the Stim export must give the same records, parity space and values.
+    stim_circuit = stim.Circuit(tick_circuit_to_stim(circuit))
+    assert stim_circuit.num_measurements == definitions["num_measurements"]
+    stim_shots = stim_circuit.compile_sampler(seed=17).sample(num_shots).astype(int).tolist()
     entries = [*definitions["detectors"], *definitions["observables"]]
     emitted = [sum(1 << record for record in entry["measurements"]) for entry in entries]
 

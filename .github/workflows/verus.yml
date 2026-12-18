@@ -58,5 +58,5 @@ jobs:
           echo "$SHA256  verus.zip" | sha256sum --check
           unzip -q verus.zip
           echo "$RUNNER_TEMP/verus-x86-linux" >> "$GITHUB_PATH"
-      - name: Verify Pauli basis action
+      - name: Verify Pauli basis and product phases
         run: just verus

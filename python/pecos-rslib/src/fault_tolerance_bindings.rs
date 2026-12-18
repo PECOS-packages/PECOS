@@ -5834,7 +5834,8 @@ impl PyCssUfDecoder {
     /// Raises:
     ///     `ValueError`: If `x_num_detectors` differs from the decoder's X
     ///         width, if `syndromes` and `true_obs_masks` have different
-    ///         lengths, or if a shot has the wrong length.
+    ///         lengths, or if a shot has the wrong length or fires an unflippable
+    ///         detector. Shot errors name the shot and concatenated detector index.
     fn decode_count_batch(
         &mut self,
         syndromes: Vec<Vec<u8>>,
@@ -5856,11 +5857,10 @@ impl PyCssUfDecoder {
             )));
         }
         let mut errors = 0;
-        for (syn, &true_obs) in syndromes.iter().zip(true_obs_masks.iter()) {
-            let predicted = self
-                .inner
-                .decode_to_observables(syn)
-                .map_err(decoder_build_error_to_py)?;
+        for (shot, (syn, &true_obs)) in syndromes.iter().zip(true_obs_masks.iter()).enumerate() {
+            let predicted = self.inner.decode_to_observables(syn).map_err(|error| {
+                crate::errors::decoder_error(&error, format!("shot {shot}: {error}"))
+            })?;
             if predicted != true_obs {
                 errors += 1;
             }
@@ -6183,7 +6183,7 @@ impl PyLogicalSubgraphDecoder {
                         chunk.iter().map(|&i| events[i].clone()).collect();
                     let chunk_masks: Vec<pecos_decoder_core::obs_mask::ObsMask> =
                         chunk.iter().map(|&i| masks[i].clone()).collect();
-                    dec.decode_count_batched(&chunk_syns, &chunk_masks)
+                    dec.decode_count_batched_with_offset(&chunk_syns, &chunk_masks, chunk[0])
                 })
                 .try_reduce(|| 0, |a, b| Ok(a + b))
         });

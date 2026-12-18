@@ -72,3 +72,24 @@ fn nonbinary_and_invalid_rows_are_rejected() {
         );
     });
 }
+
+#[test]
+fn caller_matrix_is_validated() {
+    for (rows, cols, text) in [
+        (vec![0, 0], vec![0], "2 row indices but 1 column indices"),
+        (vec![1], vec![0], "row 1"),
+        (vec![0], vec![1], "column 1"),
+    ] {
+        let pcm = SparseMatrix {
+            rows: 1,
+            cols: 1,
+            row_indices: rows,
+            col_indices: cols,
+        };
+        let error = UnionFindDecoder::new(&pcm, UfMethod::Inversion)
+            .err()
+            .expect("invalid PCM must fail in Rust");
+        assert!(matches!(error, LdpcError::InvalidInput(_)));
+        assert!(error.to_string().contains(text), "{error}");
+    }
+}

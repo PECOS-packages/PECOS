@@ -146,3 +146,68 @@ fn css_rejects_both_sectors() {
     }
     assert_eq!(decoder.decode_css(&[1, 0, 0], &[0, 0, 0]).unwrap(), (1, 0));
 }
+
+#[test]
+fn css_indices_follow_input_layout() {
+    let mut decoder =
+        pecos_uf_decoder::CssUfDecoder::from_dems(DEM, DEM, UfDecoderConfig::default()).unwrap();
+    let error = decoder
+        .decode_obs(&[0, 0, 0, 0, 0, 1])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("detector 5 fired"), "{error}");
+    let error = decoder
+        .decode_css(&[0, 0, 0], &[0, 0, 1])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("Z sector: detector 2 fired"), "{error}");
+}
+
+#[test]
+fn logical_batch_names_global_detector_and_shot() {
+    let mut decoder =
+        pecos_decoder_core::logical_subgraph::LogicalSubgraphDecoder::from_membership(
+            "error(0.1) D3 L0\nerror(0.1) D0 L1\ndetector D4",
+            &[vec![3, 4], vec![0]],
+            |g| {
+                Ok(Box::new(UfDecoder::from_matching_graph(
+                    g,
+                    UfDecoderConfig::default(),
+                )?))
+            },
+        )
+        .unwrap();
+    let error = decoder
+        .decode_count_batched(&[vec![0; 5], vec![0, 0, 0, 0, 1]], &[])
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("shot 1: detector 4 fired"), "{error}");
+    let error = decoder
+        .decode_count_batched_with_offset(&[vec![0, 0, 0, 0, 1]], &[], 7)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("shot 7: detector 4 fired"), "{error}");
+}
+
+#[test]
+fn skipped_hyperedge_is_unflippable() {
+    let mut decoder =
+        pecos_decoder_core::logical_subgraph::LogicalSubgraphDecoder::from_membership(
+            "error(0.1) D0 D1 D2 L0\ndetector D3",
+            &[vec![0, 1, 2, 3]],
+            |g| {
+                Ok(Box::new(UfDecoder::from_matching_graph(
+                    g,
+                    UfDecoderConfig::default(),
+                )?))
+            },
+        )
+        .unwrap();
+    assert!(
+        decoder
+            .decode_obs(&[1, 1, 1, 0])
+            .unwrap_err()
+            .to_string()
+            .contains("detector 0 fired")
+    );
+}

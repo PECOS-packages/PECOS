@@ -965,15 +965,30 @@ impl UnionFindDecoder {
     ///
     /// # Errors
     ///
-    /// Returns `LdpcError::InvalidInput` for an out-of-range PCM row, or
+    /// Returns `LdpcError::InvalidInput` for mismatched index lengths or an out-of-range row/column, or
     /// `LdpcError::Ldpc` if the C++ decoder construction fails.
     pub fn new(pcm: &SparseMatrix, uf_method: UfMethod) -> Result<Self, LdpcError> {
+        if pcm.row_indices.len() != pcm.col_indices.len() {
+            return Err(LdpcError::InvalidInput(format!(
+                "PCM has {} row indices but {} column indices; supply one column index for each row index",
+                pcm.row_indices.len(),
+                pcm.col_indices.len()
+            )));
+        }
+        for &column in &pcm.col_indices {
+            if column as usize >= pcm.cols {
+                return Err(LdpcError::InvalidInput(format!(
+                    "PCM column {column} is outside {} columns; use column indices below {}",
+                    pcm.cols, pcm.cols
+                )));
+            }
+        }
         let mut touched = vec![false; pcm.rows];
         for &row in &pcm.row_indices {
             let Some(entry) = touched.get_mut(row as usize) else {
                 return Err(LdpcError::InvalidInput(format!(
-                    "PCM row {row} is outside {} rows",
-                    pcm.rows
+                    "PCM row {row} is outside {} rows; use row indices below {}",
+                    pcm.rows, pcm.rows
                 )));
             };
             *entry = true;
@@ -1053,10 +1068,11 @@ impl UnionFindDecoder {
             )));
         }
         let syndrome_vec: Vec<u8> = syndrome.to_vec();
-        if let Some(message) = pecos_decoder_core::errors::unflippable_detector_message(
-            &self.unflippable,
-            &syndrome_vec,
-        ) {
+        if let Some(message) =
+            pecos_decoder_core::errors::unflippable_detector_message(&self.unflippable, |d| {
+                syndrome_vec[d] != 0
+            })
+        {
             return Err(LdpcError::InvalidSyndrome(message));
         }
         let result = ffi::decode_union_find(
@@ -1095,10 +1111,18 @@ impl UnionFindDecoder {
 pub struct WeightedUnionFindDecoder {
     decoder: UnionFindDecoder,
     dem: pecos_decoder_core::DemCheckMatrix,
+    support: pecos_decoder_core::dem::DemSupport,
     llrs: Vec<f64>,
 }
 
 impl WeightedUnionFindDecoder {
+    /// Attach the deterministic bias and dead rows returned by DEM support reduction.
+    #[must_use]
+    pub fn with_support(mut self, support: pecos_decoder_core::dem::DemSupport) -> Self {
+        self.support = support;
+        self
+    }
+
     /// Wrap a Union-Find decoder with DEM priors and observable mappings.
     ///
     /// `llrs` is either empty (unweighted growth) or holds one weight per
@@ -1120,27 +1144,41 @@ impl WeightedUnionFindDecoder {
                 llrs.len()
             )));
         }
-        Ok(Self { decoder, dem, llrs })
+        Ok(Self {
+            decoder,
+            dem,
+            support: pecos_decoder_core::dem::DemSupport::default(),
+            llrs,
+        })
     }
 }
 
 impl pecos_decoder_core::ObservableDecoder for WeightedUnionFindDecoder {
     /// # Errors
-    /// Returns `DecoderError::InvalidSyndrome` if a fired check has an all-zero PCM row (called a detector in the message).
+    /// Returns `DecoderError::InvalidDimensions` for a wrong syndrome length and
+    /// `DecoderError::InvalidConfiguration` for mismatched support dimensions.
+    /// Returns `DecoderError::InvalidSyndrome` for non-binary bytes or a fired
+    /// check with an all-zero PCM row after applying the deterministic bias
+    /// (called a detector in the message). Propagates native decode failures.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, pecos_decoder_core::DecoderError> {
-        let syndrome = Array1::from_vec(syndrome.to_vec());
+        let mut biased = syndrome.to_vec();
+        self.support
+            .bias_syndrome(&mut biased, self.dem.num_detectors)?;
+        let syndrome = Array1::from_vec(biased);
         // With LLRs, grow one bit at a time in LLR order; with empty LLRs
         // (unweighted), the C++ growth adds all candidates per step.
         let result = self
             .decoder
             .decode(&syndrome.view(), &self.llrs, 1)
             .map_err(pecos_decoder_core::DecoderError::from)?;
-        Ok(self
+        let mut observables = self
             .dem
-            .observables_obsmask_from_correction(result.decoding.as_slice().unwrap_or(&[])))
+            .observables_obsmask_from_correction(result.decoding.as_slice().unwrap_or(&[]));
+        observables ^= self.support.observable_bias();
+        Ok(observables)
     }
 }
 

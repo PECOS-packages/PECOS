@@ -681,15 +681,35 @@ impl LogicalSubgraphDecoder {
     /// Returns [`DecoderError::InvalidDimensions`] if any syndrome's length
     /// differs from the full-DEM detector count, before decoding any shot, and
     /// propagates inner decoder failures. Unflippable firings return
-    /// `InvalidSyndrome` naming a global detector before dispatch.
+    /// `InvalidSyndrome` naming the shot and a global detector before dispatch.
     pub fn decode_count_batched(
         &mut self,
         syndromes: &[Vec<u8>],
         expected_masks: &[ObsMask],
     ) -> Result<usize, DecoderError> {
-        for syn in syndromes {
+        self.decode_count_batched_with_offset(syndromes, expected_masks, 0)
+    }
+
+    /// Decode a chunk of shots, numbering errors from `first_shot`.
+    ///
+    /// # Errors
+    /// Same validation and decode errors as [`Self::decode_count_batched`].
+    pub fn decode_count_batched_with_offset(
+        &mut self,
+        syndromes: &[Vec<u8>],
+        expected_masks: &[ObsMask],
+        first_shot: usize,
+    ) -> Result<usize, DecoderError> {
+        for (index, syn) in syndromes.iter().enumerate() {
             check_syndrome_length(self.num_detectors, syn.len())?;
-            crate::errors::check_unflippable_detectors(&self.unflippable, syn)?;
+            if let Some(message) =
+                crate::errors::unflippable_detector_message(&self.unflippable, |d| syn[d] != 0)
+            {
+                return Err(DecoderError::InvalidSyndrome(format!(
+                    "shot {}: {message}",
+                    first_shot + index
+                )));
+            }
         }
         let num_shots = syndromes.len();
         if num_shots == 0 {

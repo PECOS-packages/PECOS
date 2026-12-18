@@ -92,7 +92,7 @@ impl PyMatchingDecoder {
         self.validate_syndrome(syndrome)?;
         self.validate_buffer_size(observable_buffer, "Observable")?;
 
-        let result = self.decode(syndrome)?;
+        let result = self.decode_validated(syndrome)?;
         let observables = &mut observable_buffer[..self.num_decoded_observables()];
         observables.fill(0);
         let copy_len = result.observable.len().min(observables.len());
@@ -136,7 +136,9 @@ impl PyMatchingDecoder {
         buffer.clear();
         buffer.syndrome_buffer.extend_from_slice(syndrome);
 
-        let weight = self.decode_into(&buffer.syndrome_buffer, &mut buffer.observable_buffer)?;
+        let result = self.decode_validated(&buffer.syndrome_buffer)?;
+        buffer.observable_buffer[..width].copy_from_slice(&result.observable);
+        let weight = result.weight;
 
         Ok(DecodingResult {
             observable: buffer.observable_buffer[..width].to_vec(),

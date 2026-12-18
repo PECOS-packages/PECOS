@@ -831,6 +831,8 @@ def test_logical_projection_rejects_unflippable_detectors(family, membership):
     with pytest.raises(ValueError, match="detector 4 fired"):
         decoder.decode(bytes([0, 0, 0, 0, 1]))
     assert decoder.decode(bytes([0, 0, 0, 1, 0])) == (2 if len(membership) == 2 else 1)
+    with pytest.raises(ValueError, match="shot 1:.*detector 4 fired"):
+        decoder.decode_count(SampleBatch([[0] * 5, [0, 0, 0, 0, 1]], [0, 0]))
 
 
 @pytest.mark.parametrize("sector", [0, 1])
@@ -843,8 +845,8 @@ def test_css_unflippable_detector(sector):
     syndromes[sector] = bytes([0, 0, 1])
     with pytest.raises(ValueError, match="detector 2 fired"):
         decoder.decode_css(*syndromes)
-    with pytest.raises(ValueError, match="detector 2 fired"):
-        decoder.decode_count_batch([list(syndromes[0] + syndromes[1])], [0], 3)
+    with pytest.raises(ValueError, match=f"shot 1:.*detector {2 + sector * 3} fired"):
+        decoder.decode_count_batch([[0] * 6, list(syndromes[0] + syndromes[1])], [0, 0], 3)
     assert decoder.decode_css(bytes([1, 0, 0]), bytes([0, 0, 0])) == (1, 0)
 
 
@@ -855,3 +857,15 @@ def test_beam_unflippable_global_detector(spec):
     dem += "".join(f"detector(0,0,{d}) D{d}\n" for d in range(13))
     with pytest.raises(ValueError, match="detector 12 fired"):
         SampleBatch([[0] * 12 + [1]], [0]).decode(dem, spec, predictions=True)
+
+
+@pytest.mark.parametrize("workers", [1, 2])
+def test_logical_parallel_batch_names_shot(workers):
+    dem = "error(0.1) D3 L0\nerror(0.1) D0 L1\n"
+    dem += "detector(1,0,0) D3\ndetector(1,0,0) D4\ndetector(2,0,0) D0\n"
+    coords = [{"X": [(1.0, 0.0)], "Z": []}, {"X": [(2.0, 0.0)], "Z": []}]
+    decoder = LogicalSubgraphDecoder(dem, coords, "pecos_uf")
+    assert decoder.observing_regions() == [[3, 4], [0]]
+    batch = SampleBatch([[0] * 5] * 3 + [[0, 0, 0, 0, 1]], [0] * 4)
+    with pytest.raises(ValueError, match="shot 3:.*detector 4 fired"):
+        decoder.decode_count_parallel(batch, dem, coords, num_workers=workers)

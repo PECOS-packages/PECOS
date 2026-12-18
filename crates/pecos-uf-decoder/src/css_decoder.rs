@@ -94,6 +94,8 @@ pub struct CssUfDecoder {
     x_decoder: UfDecoder,
     /// UF decoder for Z-basis syndromes (decodes X errors).
     z_decoder: UfDecoder,
+    /// Unflippable indices in concatenated X/Z order.
+    concatenated_unflippable: Vec<usize>,
     /// Number of X detectors (split point for concatenated syndromes).
     x_num_detectors: usize,
     /// Number of Z detectors.
@@ -141,9 +143,16 @@ impl CssUfDecoder {
         let x_decoder = UfDecoder::from_matching_graph(&x_graph, config)?;
         let z_decoder = UfDecoder::from_matching_graph(&z_graph, config)?;
 
+        let concatenated_unflippable = x_decoder
+            .unflippable
+            .iter()
+            .copied()
+            .chain(z_decoder.unflippable.iter().map(|&d| x_num_detectors + d))
+            .collect();
         Ok(Self {
             x_decoder,
             z_decoder,
+            concatenated_unflippable,
             x_num_detectors,
             z_num_detectors,
             qubit_map,
@@ -242,21 +251,26 @@ impl CssUfDecoder {
     ///
     /// Returns [`DecoderError::InvalidDimensions`] if `x_syndrome` or
     /// `z_syndrome` does not have exactly one entry per detector of its DEM.
-    /// Returns `InvalidSyndrome` if either sector fires an unflippable detector.
+    /// Returns `InvalidSyndrome` naming the sector and its local detector index if
+    /// either sector fires an unflippable detector.
     pub fn decode_css(
         &mut self,
         x_syndrome: &[u8],
         z_syndrome: &[u8],
     ) -> Result<(u64, u64), DecoderError> {
-        self.validate_syndrome_lengths(x_syndrome, z_syndrome)?;
+        self.validate_sector_syndromes(x_syndrome, z_syndrome)?;
+        Ok(self.decode_validated_css(x_syndrome, z_syndrome))
+    }
+
+    fn decode_validated_css(&mut self, x_syndrome: &[u8], z_syndrome: &[u8]) -> (u64, u64) {
         if let Some(mapping) = &self.qubit_map {
             let pairs = mapping.pairs.clone();
-            Ok(self.decode_uiuf(x_syndrome, z_syndrome, &pairs))
+            self.decode_uiuf(x_syndrome, z_syndrome, &pairs)
         } else {
             // Fallback: independent decoding.
             let x_obs = self.x_decoder.decode_syndrome(x_syndrome);
             let z_obs = self.z_decoder.decode_syndrome(z_syndrome);
-            Ok((x_obs, z_obs))
+            (x_obs, z_obs)
         }
     }
 
@@ -266,13 +280,14 @@ impl CssUfDecoder {
     ///
     /// Returns [`DecoderError::InvalidDimensions`] if `x_syndrome` or
     /// `z_syndrome` does not have exactly one entry per detector of its DEM.
-    /// Returns `InvalidSyndrome` if either sector fires an unflippable detector.
+    /// Returns `InvalidSyndrome` naming the sector and its local detector index if
+    /// either sector fires an unflippable detector.
     pub fn count_intersection_erasures(
         &mut self,
         x_syndrome: &[u8],
         z_syndrome: &[u8],
     ) -> Result<usize, DecoderError> {
-        self.validate_syndrome_lengths(x_syndrome, z_syndrome)?;
+        self.validate_sector_syndromes(x_syndrome, z_syndrome)?;
         Ok(if let Some(mapping) = &self.qubit_map {
             self.x_decoder.syndrome_validate(x_syndrome);
             self.z_decoder.syndrome_validate(z_syndrome);
@@ -290,7 +305,7 @@ impl CssUfDecoder {
         })
     }
 
-    fn validate_syndrome_lengths(
+    fn validate_sector_syndromes(
         &self,
         x_syndrome: &[u8],
         z_syndrome: &[u8],
@@ -301,8 +316,19 @@ impl CssUfDecoder {
         ] {
             check_syndrome_length(expected, actual)?;
         }
-        self.x_decoder.check_unflippable(x_syndrome)?;
-        self.z_decoder.check_unflippable(z_syndrome)?;
+        for (sector, decoder, syndrome) in [
+            ("X", &self.x_decoder, x_syndrome),
+            ("Z", &self.z_decoder, z_syndrome),
+        ] {
+            if let Some(message) = pecos_decoder_core::errors::unflippable_detector_message(
+                &decoder.unflippable,
+                |d| syndrome[d] != 0,
+            ) {
+                return Err(DecoderError::InvalidSyndrome(format!(
+                    "{sector} sector: {message}"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -353,7 +379,8 @@ impl pecos_decoder_core::ObservableDecoder for CssUfDecoder {
     /// The syndrome is split at `x_num_detectors` into X and Z parts.
     /// Returns the XOR of both observable masks.
     /// # Errors
-    /// Rejects incorrect width or an unflippable firing in either sector.
+    /// Rejects incorrect width or an unflippable firing, naming its index in the
+    /// concatenated syndrome.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],
@@ -363,7 +390,11 @@ impl pecos_decoder_core::ObservableDecoder for CssUfDecoder {
         check_syndrome_length(expected, syndrome.len())?;
         let x_syn = &syndrome[..split];
         let z_syn = &syndrome[split..];
-        let (x_obs, z_obs) = self.decode_css(x_syn, z_syn)?;
+        pecos_decoder_core::errors::check_unflippable_detectors(
+            &self.concatenated_unflippable,
+            syndrome,
+        )?;
+        let (x_obs, z_obs) = self.decode_validated_css(x_syn, z_syn);
         Ok(pecos_decoder_core::obs_mask::ObsMask::from_u64(
             x_obs ^ z_obs,
         ))

@@ -230,7 +230,7 @@ impl<E: std::error::Error + Send + Sync + 'static> ErrorConvert for E {
 /// Returns [`DecoderError::InvalidSyndrome`] naming the first unflippable
 /// detector that fired and the total number of such fired detectors.
 pub fn check_unflippable_detectors(unflippable: &[usize], syndrome: &[u8]) -> Result<()> {
-    match unflippable_detector_message(unflippable, syndrome) {
+    match unflippable_detector_message(unflippable, |d| syndrome.get(d).is_some_and(|&v| v != 0)) {
         Some(message) => Err(DecoderError::InvalidSyndrome(message)),
         None => Ok(()),
     }
@@ -239,13 +239,16 @@ pub fn check_unflippable_detectors(unflippable: &[usize], syndrome: &[u8]) -> Re
 /// Describe fired detectors with no incident mechanism in the decoder's model.
 ///
 /// Returns `None` when none fired. `unflippable` must be sorted by detector
-/// index; missing syndrome bytes are ignored and nonzero bytes are fired.
+/// index; `is_fired` reads the caller's dense or packed syndrome at that index.
 #[must_use]
-pub fn unflippable_detector_message(unflippable: &[usize], syndrome: &[u8]) -> Option<String> {
+pub fn unflippable_detector_message(
+    unflippable: &[usize],
+    is_fired: impl Fn(usize) -> bool,
+) -> Option<String> {
     let mut fired = unflippable
         .iter()
         .copied()
-        .filter(|&detector| syndrome.get(detector).is_some_and(|&value| value != 0));
+        .filter(|&detector| is_fired(detector));
     if let Some(detector) = fired.next() {
         let count = 1 + fired.count();
         let noun = if count == 1 { "detector" } else { "detectors" };

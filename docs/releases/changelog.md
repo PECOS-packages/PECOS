@@ -33,19 +33,24 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   PyMatching (including correlated mode), and the decoder-spec / `ObservableDecoder` routes
   for Tesseract and Tesseract Trellis reject shots firing detectors that no
   mechanism in the decoder's model can flip, raising `ValueError` in Python
-  (#1266). Logical-subgraph and beam-search errors name global detector indices.
+  (#1266). Logical-subgraph and beam-search unflippable-detector errors name global
+  indices; other inner errors may still use local indices (#1868). CSS concatenated routes
+  name concatenated indices; separate-sector routes identify the sector.
+  PyMatching, logical-subgraph and CSS batch unflippable errors name the shot.
   This includes `irreducible=drop` shots whose fired detector's mechanisms were
-  all dropped. The `union_find` spec drops probability-zero columns; Union Find
-  rejects non-binary syndrome bytes before C++, so it no longer hangs on these shots. Native
-  Tesseract `decode_detections` and the Python `TesseractDecoder` and
-  `TesseractTrellisDecoder` classes continue reporting `low_confidence`.
+  all dropped. The `union_find` spec drops impossible mechanisms, applies
+  deterministic syndrome/observable biases for certain mechanisms, and, like
+  `belief_find`, refuses to build from a DEM with no uncertain mechanism. Union Find
+  rejects invalid caller-built PCM lengths and row/column indices with `InvalidInput`
+  before FFI. It rejects unflippable-detector and non-binary shots before C++, so it
+  no longer hangs on these shots. Native Tesseract `decode_detections` and the
+  Python `TesseractDecoder` and `TesseractTrellisDecoder` classes continue reporting
+  `low_confidence`.
 
 - **Breaking:** the Rust `LdpcError` enum has a new variant,
   `InvalidSyndrome(String)`, for invalid syndromes above. Exhaustive matches on
   `LdpcError` need a new arm; the error converts to `DecoderError::InvalidSyndrome`
-  and raises `ValueError` in Python. The shared `check_unflippable_detectors` and
-  `unflippable_detector_message` helpers no longer take a firing predicate;
-  they treat every nonzero byte as fired.
+  and raises `ValueError` in Python.
 
 - **Fixed:** Fusion Blossom (and k-MWPM, which uses it) now returns an error naming
   the fired detectors when a syndrome has an odd number of detection events in a

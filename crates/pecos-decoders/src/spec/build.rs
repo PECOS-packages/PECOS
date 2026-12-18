@@ -768,15 +768,6 @@ fn build_perturbed_fusion_blossom(
 }
 
 #[cfg(feature = "ldpc")]
-fn dem_matrix(
-    dem: &str,
-) -> Result<(pecos_decoder_core::DemCheckMatrix, crate::SparseMatrix), DecoderError> {
-    let matrix = pecos_decoder_core::DemCheckMatrix::from_dem_str(dem)?;
-    let sparse = crate::SparseMatrix::from_dense(&matrix.check_matrix.view());
-    Ok((matrix, sparse))
-}
-
-#[cfg(feature = "ldpc")]
 pub(super) fn ldpc_bp_schedule(schedule: SpecBpSchedule) -> LdpcBpSchedule {
     match schedule {
         SpecBpSchedule::Serial => LdpcBpSchedule::Serial,
@@ -915,37 +906,20 @@ fn build_belief_find(_dem: &str) -> Result<Box<dyn ObservableDecoder>, DecoderEr
 
 #[cfg(feature = "ldpc")]
 fn build_union_find(dem: &str) -> Result<Box<dyn ObservableDecoder>, DecoderError> {
-    let (mut matrix, _) = dem_matrix(dem)?;
-    let kept: Vec<_> = matrix
-        .error_priors
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &p)| (p > 0.0).then_some(i))
-        .collect();
-    matrix.check_matrix = matrix
-        .check_matrix
-        .select(pecos_decoder_core::ndarray::Axis(1), &kept);
-    matrix.observable_matrix = matrix
-        .observable_matrix
-        .select(pecos_decoder_core::ndarray::Axis(1), &kept);
-    matrix.error_priors = kept.iter().map(|&i| matrix.error_priors[i]).collect();
-    matrix.num_mechanisms = kept.len();
+    let (matrix, support) = pecos_decoder_core::DemCheckMatrix::from_dem_str(dem)?.reduce_support();
+    matrix.ensure_nonempty_support()?;
     let sparse = crate::SparseMatrix::from_dense(&matrix.check_matrix.view());
     let decoder = crate::UnionFindDecoder::new(&sparse, crate::UfMethod::Inversion)
         .map_err(DecoderError::from)?;
     let llrs = matrix
         .error_priors
         .iter()
-        .map(|&probability| {
-            if probability > 0.0 && probability < 1.0 {
-                ((1.0 - probability) / probability).ln()
-            } else {
-                0.0
-            }
-        })
+        .map(|&probability| ((1.0 - probability) / probability).ln())
         .collect();
     Ok(Box::new(
-        crate::WeightedUnionFindDecoder::new(decoder, matrix, llrs).map_err(internal)?,
+        crate::WeightedUnionFindDecoder::new(decoder, matrix, llrs)
+            .map_err(internal)?
+            .with_support(support),
     ))
 }
 
@@ -1510,7 +1484,10 @@ mod tests {
     #[cfg(feature = "ldpc")]
     #[test]
     fn weighted_union_find_llr_mismatch_is_rejected_at_construction() {
-        let (matrix, sparse) = dem_matrix("error(0.1) D0 L0\nerror(0.2) D1").unwrap();
+        let matrix =
+            pecos_decoder_core::DemCheckMatrix::from_dem_str("error(0.1) D0 L0\nerror(0.2) D1")
+                .unwrap();
+        let sparse = crate::SparseMatrix::from_dense(&matrix.check_matrix.view());
         let inner = crate::UnionFindDecoder::new(&sparse, crate::UfMethod::Inversion).unwrap();
         assert!(matches!(
             crate::WeightedUnionFindDecoder::new(inner, matrix, vec![1.0]),
@@ -3568,5 +3545,26 @@ mod unflippable_tests {
                     .contains("detector 12 fired")
             );
         }
+    }
+
+    #[test]
+    fn union_find_applies_certain_bias() {
+        with_timeout(|| {
+            let mut decoder = DecoderSpec::parse("union_find")
+                .unwrap()
+                .build(&DecodeModel::SingleDem(
+                    "error(1) D0\nerror(0.1) D0 D1 L0".into(),
+                ))
+                .unwrap();
+            assert_eq!(decoder.decode_obs(&[1, 0]).unwrap().to_u64(), Some(0));
+            assert_eq!(decoder.decode_obs(&[0, 1]).unwrap().to_u64(), Some(1));
+            let mut decoder = DecoderSpec::parse("union_find")
+                .unwrap()
+                .build(&DecodeModel::SingleDem(
+                    "error(1) D0 L0\nerror(0.1) D0 D1 L0".into(),
+                ))
+                .unwrap();
+            assert_eq!(decoder.decode_obs(&[1, 0]).unwrap().to_u64(), Some(1));
+        });
     }
 }

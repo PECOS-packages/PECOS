@@ -4,6 +4,16 @@ use pecos_core::{bitvec, errors::PecosError};
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// A native gate's printable parameters: its angles in radians, then the rest,
+/// which is the order `split_parameters` consumes them in when parsing.
+fn native_gate_parameters(gate: &Gate) -> Vec<f64> {
+    gate.angles
+        .iter()
+        .map(pecos_core::Angle64::to_radians_signed)
+        .chain(gate.params.iter().copied())
+        .collect()
+}
+
 // Helper function for formatting parameters
 fn format_params<T: fmt::Display>(f: &mut fmt::Formatter<'_>, params: &[T]) -> fmt::Result {
     if !params.is_empty() {
@@ -84,7 +94,7 @@ pub enum Operation {
     /// Classical assignment operation
     ClassicalAssignment {
         target: String,
-        is_indexed: bool,
+        /// `None` assigns the whole register; `Some(index)` assigns one bit.
         index: Option<usize>,
         expression: Expression,
     },
@@ -123,7 +133,7 @@ impl fmt::Display for Operation {
             }
             Operation::NativeGate(gate) => {
                 write!(f, "{}", gate.gate_type)?;
-                format_params(f, &gate.params)?;
+                format_params(f, &native_gate_parameters(gate))?;
                 for (i, qubit) in gate.qubits.iter().enumerate() {
                     write!(f, "{} gid[{}]", if i == 0 { " " } else { ", " }, qubit.0)?;
                 }
@@ -156,12 +166,11 @@ impl fmt::Display for Operation {
             }
             Operation::ClassicalAssignment {
                 target,
-                is_indexed,
                 index,
                 expression,
-            } => match (*is_indexed, index) {
-                (true, Some(idx)) => write!(f, "{target}[{idx}] = {expression}"),
-                _ => write!(f, "{target} = {expression}"),
+            } => match index {
+                Some(idx) => write!(f, "{target}[{idx}] = {expression}"),
+                None => write!(f, "{target} = {expression}"),
             },
             Operation::OpaqueGate {
                 name,
@@ -215,16 +224,16 @@ impl fmt::Display for OperationDisplay<'_> {
                 Ok(())
             }
             Operation::NativeGate(gate) => {
-                // Display gate type in QASM format
-                let gate_name = if gate.gate_type == GateType::PZ {
-                    "reset".to_string() // PECOS Prep -> QASM reset
+                // Emit the canonical native name, which the parser accepts without
+                // any include, so expanded QASM stays executable. Angles print in
+                // radians ahead of the remaining parameters, the order the parser
+                // splits them in.
+                if gate.gate_type == GateType::PZ {
+                    write!(f, "reset")?;
                 } else {
-                    // Use lowercase for QASM display
-                    let name = format!("{}", gate.gate_type);
-                    name.to_lowercase()
-                };
-                write!(f, "{gate_name}")?;
-                format_params(f, &gate.params)?;
+                    write!(f, "{}", gate.gate_type)?;
+                }
+                format_params(f, &native_gate_parameters(gate))?;
 
                 for (i, qubit) in gate.qubits.iter().enumerate() {
                     if i == 0 {
@@ -274,6 +283,17 @@ impl fmt::Display for OperationDisplay<'_> {
                 }
                 Ok(())
             }
+            Operation::If {
+                condition,
+                operation,
+            } => write!(
+                f,
+                "if ({condition}) {}",
+                OperationDisplay {
+                    operation,
+                    qubit_map: self.qubit_map,
+                }
+            ),
             _ => self.operation.fmt(f),
         }
     }
@@ -394,7 +414,7 @@ impl Expression {
                     }
                 } else {
                     Err(PecosError::ParseInvalidExpression(format!(
-                        "Cannot evaluate variable '{name}' without context"
+                        "Cannot evaluate variable '{name}' without context; gate arguments must be constant expressions"
                     )))
                 }
             }
@@ -406,6 +426,7 @@ impl Expression {
                     "-" => Ok(left_val - right_val),
                     "*" => Ok(left_val * right_val),
                     "/" => Ok(left_val / right_val),
+                    "%" => Ok(left_val % right_val),
                     "**" => Ok(left_val.powf(right_val)),
                     "&" | "|" | "^" | "<<" | ">>" => {
                         Err(PecosError::ParseInvalidExpression(format!(
@@ -413,7 +434,7 @@ impl Expression {
                         )))
                     }
                     _ => Err(PecosError::ParseInvalidExpression(format!(
-                        "Operation '{op}' is not supported in gate parameter expressions. Only +, -, *, /, ** are allowed."
+                        "Operation '{op}' is not supported in gate parameter expressions. Only +, -, *, /, %, ** are allowed."
                     ))),
                 }
             }

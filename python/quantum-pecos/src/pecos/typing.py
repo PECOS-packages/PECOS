@@ -17,7 +17,7 @@ This module provides:
 - JSON-like types for gate parameters
 - Protocol definitions for PECOS interfaces
 - Generic Array type for dtype-parameterized arrays
-- Compiled program types (CompiledHugr, CompiledQasm, etc.) for type annotations
+- Compiled program types (CompiledQis, CompiledQasm, etc.) for type annotations
 - PhirModel re-export for PHIR program handling
 """
 
@@ -28,6 +28,9 @@ from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeAlias, TypedDi
 import pecos_rslib as prs
 from phir.model import (
     Barrier as _Barrier,
+)
+from phir.model import (
+    Bit as _Bit,
 )
 from phir.model import (
     Comment as _Comment,
@@ -68,24 +71,38 @@ from phir.model import (
 from phir.model import (
     SeqBlock as _SeqBlock,
 )
+from phir.model import (
+    TQOp as _TQOp,
+)
 from pydantic import model_validator
+
+from pecos._phir_declarations import validate_classical_inputs, validate_declaration_names
+from pecos._phir_exports import validate_declaration_placement, validate_measure_returns
+from pecos._phir_normalization import canonicalize_measurement_qops
 
 
 class _PecosCVarDefine(_CVarDefine):
-    """CVarDefine extended with 8-bit and 16-bit integer data types.
+    """CVarDefine extended with small integers and one-bit bool storage.
 
     The upstream PHIR spec's ``CVarDefine`` only accepts ``i32``, ``i64``,
     ``u32``, ``u64``. PECOS additionally supports ``i8``, ``u8``, ``i16``,
-    ``u16`` for classical registers. The parent class's ``check_size``
+    ``u16`` and ``bool`` for classical registers. The parent class's ``check_size``
     validator covers 32 and 64-bit cases; this subclass adds the matching
     check for 8-bit and 16-bit sizes.
     """
 
-    data_type: Literal["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64"]  # type: ignore[assignment]
+    data_type: Literal["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "bool"]  # type: ignore[assignment]
 
     @model_validator(mode="after")
     def _check_size_small(self) -> _PecosCVarDefine:
-        """Check that ``size`` fits within 8-bit and 16-bit data types."""
+        """Reject explicit null sizes and check bool, 8-bit and 16-bit widths."""
+        # PECOS deliberately rejects explicit null sizes, which upstream PHIR allows.
+        if "size" in self.model_fields_set and self.size is None:
+            validate_classical_inputs({"ops": [{"data": "cvar_define", "variable": self.variable, "size": None}]})
+            msg = "Internal invariant violated: shared size check accepted an explicit null"
+            raise RuntimeError(msg)
+        if self.data_type == "bool":
+            prs.validate_phir_classical_declaration(self.variable, "bool", self.size if self.size is not None else 1)
         msg = "`size` is greater than what `data_type` can handle"
         if self.size:
             match self.data_type:
@@ -117,36 +134,84 @@ class ResultCOp(_Op):
     """
 
     cop: Literal["Result"]
-    args: list[str]
-    returns: list[str]
+    args: list[str | tuple[str, int]]
+    returns: list[str | tuple[str, int]]
 
 
-_PecosOpType: TypeAlias = _FFCall | _COp | ResultCOp | _QOp | _MOpType | _Barrier
+class RXYXY2QOp(_TQOp):
+    """PECOS-specific two-qubit XY-plane rotation with angles theta and phi.
+
+    This operation is a PECOS extension, not part of the upstream PHIR
+    specification. Qubit pairs and angle units follow the upstream TQOp model.
+    """
+
+    qop: Literal["RXYXY2Q"]
+
+    @model_validator(mode="after")
+    def check_angles(self) -> RXYXY2QOp:
+        """Require exactly two angles and at least one qubit pair."""
+        match self.angles:
+            case ([_, _], _):
+                if self.args:
+                    return self
+                msg = "RXYXY2Q requires at least one qubit pair."
+            case _:
+                msg = "RXYXY2Q requires exactly two angles (theta, phi)."
+        raise ValueError(msg)
+
+
+_PecosMeasureArgs: TypeAlias = list[_Bit | list[_Bit]]
+
+
+class _PecosMeasOp(_Op):
+    """Measure accepts grouped qubits with one return per flattened qubit."""
+
+    qop: Literal["Measure"]
+    args: _PecosMeasureArgs
+    returns: list[_Bit]
+
+    @model_validator(mode="before")
+    @classmethod
+    def check_measure(cls, value: dict) -> dict:
+        """Keep malformed fields and flattened counts in the shared diagnostic."""
+        if isinstance(value, dict) and value.get("qop") == "Measure":
+            validate_measure_returns("Measure", value.get("args"), value.get("returns"))
+        return value
+
+
+_PecosOpType: TypeAlias = _FFCall | _COp | ResultCOp | RXYXY2QOp | _PecosMeasOp | _QOp | _MOpType | _Barrier
 
 
 class _PecosSeqBlock(_SeqBlock):
-    """SeqBlock extended with PECOS-specific classical operations."""
+    """SeqBlock with PECOS operations and program-wide data directives."""
 
-    ops: list[_PecosOpType | _PecosBlockType]  # type: ignore[assignment]
+    ops: list[_PecosOpType | _PecosBlockType | _PecosDataMgmt]  # type: ignore[assignment]
 
 
 class _PecosIfBlock(_IfBlock):
-    """IfBlock extended with PECOS-specific classical operations."""
+    """IfBlock with PECOS operations and program-wide data directives."""
 
-    true_branch: list[_PecosOpType | _PecosBlockType]  # type: ignore[assignment]
-    false_branch: list[_PecosOpType | _PecosBlockType] | None = None  # type: ignore[assignment]
+    true_branch: list[_PecosOpType | _PecosBlockType | _PecosDataMgmt]  # type: ignore[assignment]
+    false_branch: list[_PecosOpType | _PecosBlockType | _PecosDataMgmt] | None = None  # type: ignore[assignment]
 
 
-_PecosBlockType: TypeAlias = _PecosSeqBlock | _QParBlock | _PecosIfBlock
+class _PecosQParBlock(_QParBlock):
+    """QParBlock with PECOS quantum operations and static export directives."""
+
+    ops: list[_QOp | RXYXY2QOp | _PecosMeasOp | _ExportVar]
+
+
+_PecosBlockType: TypeAlias = _PecosSeqBlock | _PecosQParBlock | _PecosIfBlock
 _PecosCmd: TypeAlias = _PecosDataMgmt | _PecosOpType | _PecosBlockType | _Comment
 
 
 class PhirModel(_PHIRModel):
-    """PHIR model extended with PECOS-specific classical operations.
+    """PHIR model extended with PECOS-specific classical and quantum operations.
 
     Adds support for the ``Result`` cop used by PECOS ``HybridEngine`` to
-    map internal measurement registers to external result variables. Fully
-    backwards-compatible with upstream PHIR programs.
+    map internal measurement registers to external result variables. Enforces
+    PHIR-JSON's program-wide uniqueness of declared names. Also supports the
+    two-angle, two-qubit ``RXYXY2Q`` quantum operation.
 
     The upstream ``phir.model.PHIRModel`` rejects programs containing
     ``Result`` cops because ``Result`` is not in the PHIR specification.
@@ -155,6 +220,22 @@ class PhirModel(_PHIRModel):
     """
 
     ops: list[_PecosCmd]  # type: ignore[assignment]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _canonicalize_qops(cls, value: dict) -> dict:
+        """Normalize names before union selection, preserving serialized field order."""
+        if isinstance(value, dict):
+            return canonicalize_measurement_qops(value)
+        return value
+
+    @model_validator(mode="after")
+    def _check_declaration_names(self) -> PhirModel:
+        """Enforce PHIR-JSON v0.1's unique-name rule for both declaration kinds."""
+        operations = self.model_dump()["ops"]
+        validate_declaration_names(operations)
+        validate_declaration_placement(operations)
+        return self
 
 
 _PecosSeqBlock.model_rebuild()
@@ -178,7 +259,7 @@ DType = TypeVar("DType")
 #
 #     Inexact
 #     ├── Float (f32, f64)
-#     └── Complex (complex64, complex128)
+#     └── Complex (complex128)
 
 # Runtime Type Tuples (for isinstance checks)
 # These are tuples of actual types that can be used with isinstance()
@@ -196,7 +277,7 @@ INTEGER_TYPES: tuple[type, ...] = SIGNED_INTEGER_TYPES + UNSIGNED_INTEGER_TYPES
 FLOAT_TYPES: tuple[type, ...] = (prs.f32, prs.f64)
 
 #: Tuple of all complex scalar types
-COMPLEX_TYPES: tuple[type, ...] = (prs.complex64, prs.complex128)
+COMPLEX_TYPES: tuple[type, ...] = (prs.complex128,)
 
 #: Tuple of all numeric scalar types (integer and float, excludes complex)
 NUMERIC_TYPES: tuple[type, ...] = INTEGER_TYPES + FLOAT_TYPES
@@ -220,8 +301,8 @@ if TYPE_CHECKING:
     #: Type alias for floating-point scalar types (f32, f64)
     Float: TypeAlias = type[prs.f32 | prs.f64]
 
-    #: Type alias for complex scalar types (complex64, complex128)
-    Complex: TypeAlias = type[prs.complex64 | prs.complex128]
+    #: Type alias for complex scalar types (complex128)
+    Complex: TypeAlias = type[prs.complex128]
 
     #: Type alias for numeric types (integer or float)
     Numeric: TypeAlias = Integer | Float
@@ -413,8 +494,6 @@ class GraphProtocol(Protocol):
 if TYPE_CHECKING:
     import pecos_rslib.programs as programs_rs
 
-    #: Compiled HUGR program type from pecos_rslib
-    CompiledHugr: TypeAlias = programs_rs.Hugr
     #: Compiled PHIR JSON program type from pecos_rslib
     CompiledPhirJson: TypeAlias = programs_rs.PhirJson
     #: Compiled QASM program type from pecos_rslib
@@ -427,9 +506,7 @@ if TYPE_CHECKING:
     CompiledWat: TypeAlias = programs_rs.Wat
 
     #: Union type for any compiled program that can be passed to the simulator
-    CompiledProgram: TypeAlias = (
-        CompiledHugr | CompiledQasm | CompiledQis | CompiledPhirJson | CompiledWasm | CompiledWat
-    )
+    CompiledProgram: TypeAlias = CompiledQasm | CompiledQis | CompiledPhirJson | CompiledWasm | CompiledWat
 
 
 # =============================================================================
@@ -498,7 +575,6 @@ __all__ = [
     "SIGNED_INTEGER_TYPES",
     "UNSIGNED_INTEGER_TYPES",
     "Array",
-    "CompiledHugr",
     "CompiledPhirJson",
     "CompiledProgram",
     "CompiledQasm",

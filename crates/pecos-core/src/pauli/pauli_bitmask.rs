@@ -10,6 +10,7 @@
 //! The default `PauliBitmask` uses `u128` (up to 128 qubits). For
 //! larger qubit counts, use `PauliBitmaskVec` which heap-allocates.
 
+use crate::qubit_support::assert_distinct_qubits;
 use smallvec::SmallVec;
 use std::fmt;
 
@@ -24,16 +25,6 @@ fn phase_terms_u64(lx: u64, lz: u64, rx: u64, rz: u64) -> u64 {
         + u64::from((!lx & lz & rx & !rz).count_ones()) // Z*X = iY   (+1)
         + u64::from((lx & lz & !rx & rz).count_ones()) // Y*Z = iX   (+1)
         + 3 * u64::from((!lx & lz & rx & rz).count_ones()) // Z*Y = -iX  (+3)
-}
-
-/// Per-word quarter-phase contribution of a Pauli acting on a computational
-/// basis state, for the `u64`-word backends. `x`/`z` are the Pauli X/Z plane
-/// words, `r` the basis-state word (set bit = that qubit is in state one).
-#[inline]
-fn basis_state_phase_terms_u64(x: u64, z: u64, r: u64) -> u64 {
-    u64::from((x & z & !r).count_ones()) // Y|0> = i|1>   (+1)
-        + 3 * u64::from((x & z & r).count_ones()) // Y|1> = -i|0>  (+3)
-        + 2 * u64::from((!x & z & r).count_ones()) // Z|1> = -|1>   (+2)
 }
 
 /// Symplectic inner-product population count across zero-padded `u64` words.
@@ -85,23 +76,17 @@ fn mul_phase_exponent_words(lx: &[u64], lz: &[u64], rx: &[u64], rz: &[u64]) -> u
     (total % 4) as u8
 }
 
-/// Quarter-phase exponent of a Pauli acting on a basis state across `u64` words.
+/// With Y = iXZ, each Y contributes i, and each Z or Y acting on a set
+/// input bit contributes a minus sign. Each intersection ends at the shorter
+/// slice because missing words are zero.
 fn basis_state_phase_exponent_words(x: &[u64], z: &[u64], state: &[u64]) -> u8 {
-    // Every term needs a Z bit, and each needs either an X bit or a set
-    // state bit, so words past those lengths cannot contribute. Padding
-    // within the bound is meaningful: an absent state word means those
-    // qubits are in state zero, and an absent X word means Z rather than Y.
-    let contributing_len = z.len().min(x.len().max(state.len()));
-    let mut total = 0u64;
-    for i in 0..contributing_len {
-        let x = x.get(i).copied().unwrap_or(0);
-        let z = z.get(i).copied().unwrap_or(0);
-        let r = state.get(i).copied().unwrap_or(0);
-        // Reduce mod 4 each word so the accumulator stays small
-        // regardless of input length.
-        total = (total + basis_state_phase_terms_u64(x, z, r)) % 4;
-    }
-    (total % 4) as u8
+    let y_phase = x
+        .iter()
+        .zip(z)
+        .fold(0, |n, (x, z)| (n + (x & z).count_ones()) % 4);
+    // Only the parity matters for the sign. XOR preserves it across words.
+    let sign = state.iter().zip(z).fold(0, |acc, (r, z)| acc ^ (r & z));
+    ((y_phase + 2 * sign.count_ones()) % 4) as u8
 }
 
 /// Whether every `u64` word is zero.
@@ -157,24 +142,46 @@ pub trait BitmaskStorage: Clone + PartialEq + Eq + std::hash::Hash + Default + f
     fn highest_set_bit(&self) -> Option<usize>;
 }
 
+/// Single-bit mask for qubit `bit` of the `u128` backend.
+///
+/// A plain shift would wrap to qubit `bit % 128` in release builds, so an
+/// index past the backend's width fails here instead of touching another qubit.
+/// The panic lives in a separate cold function so the hot path is one compare.
+#[inline]
+fn u128_qubit_mask(bit: usize) -> u128 {
+    if bit >= 128 {
+        u128_qubit_out_of_range(bit);
+    }
+    1u128 << bit
+}
+
+#[cold]
+#[inline(never)]
+fn u128_qubit_out_of_range(bit: usize) -> ! {
+    panic!(
+        "qubit {bit} is out of range for the 128-qubit PauliBitmask; \
+         use PauliBitmaskSmall or PauliBitmaskVec for more qubits"
+    );
+}
+
 impl BitmaskStorage for u128 {
     fn zero() -> Self {
         0
     }
     fn set_bit(&mut self, bit: usize) {
-        *self |= 1u128 << bit;
+        *self |= u128_qubit_mask(bit);
     }
     fn clear_bit(&mut self, bit: usize) {
-        *self &= !(1u128 << bit);
+        *self &= !u128_qubit_mask(bit);
     }
     fn get_bit(&self, bit: usize) -> bool {
-        *self & (1u128 << bit) != 0
+        *self & u128_qubit_mask(bit) != 0
     }
     fn xor_assign(&mut self, other: &Self) {
         *self ^= other;
     }
     fn xor_bit(&mut self, bit: usize) {
-        *self ^= 1u128 << bit;
+        *self ^= u128_qubit_mask(bit);
     }
     fn and_count_ones_xor(&self, other_z: &Self, self_z: &Self, other_x: &Self) -> u32 {
         ((*self & other_z) ^ (self_z & other_x)).count_ones()
@@ -195,15 +202,9 @@ impl BitmaskStorage for u128 {
         (total % 4) as u8
     }
     fn basis_state_phase_exponent(&self, self_z: &Self, state: &Self) -> u8 {
-        // Same three terms as `basis_state_phase_terms_u64`, on the full u128 width.
-        let x = *self;
-        let z = *self_z;
-        let r = *state;
-        let mut total = 0u64;
-        total += u64::from((x & z & !r).count_ones());
-        total += 3 * u64::from((x & z & r).count_ones());
-        total += 2 * u64::from((!x & z & r).count_ones());
-        (total % 4) as u8
+        let ys = (self & self_z).count_ones();
+        let signs = (state & self_z).count_ones();
+        ((ys + 2 * signs) % 4) as u8
     }
     fn is_zero(&self) -> bool {
         *self == 0
@@ -408,6 +409,10 @@ fn hash_vec_ignoring_trailing_zeros<H: std::hash::Hasher>(v: &[u64], state: &mut
 }
 
 /// Fixed-size Pauli bitmask for up to 128 qubits (stack-allocated, Copy).
+///
+/// Qubit indices must be below 128: any operation given a larger index panics
+/// with a message naming it. Use [`PauliBitmaskSmall`] or [`PauliBitmaskVec`]
+/// for more qubits.
 pub type PauliBitmask = PauliBitmaskGeneric<u128>;
 
 /// Dynamically-sized Pauli bitmask for unlimited qubits (heap-allocated).
@@ -592,7 +597,9 @@ impl<B: BitmaskStorage> PauliBitmaskGeneric<B> {
     /// Phase exponent is in 0..4.
     ///
     /// A Pauli maps a basis state to a single basis state, so the image is
-    /// exact: `X` and `Y` flip their qubits, `Z` and `Y` contribute phase.
+    /// exact. X and Y flip their qubits. Y contributes a factor of i, and
+    /// both Z and Y contribute a minus sign for each corresponding one in
+    /// the input. Missing words in either the Pauli or the state count as zero.
     #[must_use]
     pub fn apply_to_basis_state(&self, state: &B) -> (B, u8) {
         let mut image = state.clone();
@@ -730,14 +737,14 @@ impl<B: BitmaskStorage> fmt::Debug for PauliBitmaskGeneric<B> {
 }
 
 // ============================================================
-// Clifford conjugation: U†PU = sign * P'
+// Clifford conjugation: U P U† = sign * P'
 // ============================================================
 
-/// Result of Clifford conjugation U†PU.
+/// Result of Clifford conjugation U P U†.
 #[derive(Clone, Debug)]
 pub struct Conjugated<B: BitmaskStorage = u128> {
     pub label: PauliBitmaskGeneric<B>,
-    /// True if the sign is negative (U†PU = -P').
+    /// True if the sign is negative (U P U† = -P').
     pub sign_negative: bool,
 }
 
@@ -827,6 +834,10 @@ pub fn conjugate_szdg_in_place<B: BitmaskStorage>(
 ///   `phase_c` = phase(Pc · Z)  if target has Z, else 0
 ///   `phase_t` = phase(X · Pt)  if control has X, else 0
 ///   `sign_negative` = (`phase_c` + `phase_t`) % 4 == 2
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_cx<B: BitmaskStorage>(
     p: &PauliBitmaskGeneric<B>,
@@ -844,12 +855,23 @@ pub fn conjugate_cx<B: BitmaskStorage>(
 /// In-place CX conjugation with control c and target t.
 ///
 /// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_cx_in_place<B: BitmaskStorage>(
     p: &mut PauliBitmaskGeneric<B>,
     c: usize,
     t: usize,
 ) -> bool {
+    assert_distinct_qubits("conjugate_cx", [c, t]);
+    cx_unchecked(p, c, t)
+}
+
+/// CX conjugation for a control and target the caller has already checked
+/// are distinct. Composite gates use it to avoid validating the same pair again.
+fn cx_unchecked<B: BitmaskStorage>(p: &mut PauliBitmaskGeneric<B>, c: usize, t: usize) -> bool {
     const PHASE: [[u8; 4]; 4] = [
         [0, 0, 0, 0], // I·{I,X,Z,Y}
         [0, 0, 3, 1], // X·{I,X,Z,Y}
@@ -878,6 +900,10 @@ pub fn conjugate_cx_in_place<B: BitmaskStorage>(
 }
 
 /// CZ on qubits a, b: XI→XZ, IX→ZX, ZI→ZI, IZ→IZ.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_cz<B: BitmaskStorage>(
     p: &PauliBitmaskGeneric<B>,
@@ -895,12 +921,17 @@ pub fn conjugate_cz<B: BitmaskStorage>(
 /// In-place CZ conjugation on qubits a and b.
 ///
 /// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_cz_in_place<B: BitmaskStorage>(
     p: &mut PauliBitmaskGeneric<B>,
     a: usize,
     b: usize,
 ) -> bool {
+    assert_distinct_qubits("conjugate_cz", [a, b]);
     let ax = p.x_bits.get_bit(a);
     let az = p.z_bits.get_bit(a);
     let bx = p.x_bits.get_bit(b);
@@ -972,6 +1003,10 @@ pub fn conjugate_z_in_place<B: BitmaskStorage>(p: &mut PauliBitmaskGeneric<B>, q
 }
 
 /// SWAP on qubits a, b: exchanges the Pauli at both sites.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_swap<B: BitmaskStorage>(
     p: &PauliBitmaskGeneric<B>,
@@ -989,12 +1024,17 @@ pub fn conjugate_swap<B: BitmaskStorage>(
 /// In-place SWAP conjugation on qubits a and b.
 ///
 /// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_swap_in_place<B: BitmaskStorage>(
     p: &mut PauliBitmaskGeneric<B>,
     a: usize,
     b: usize,
 ) -> bool {
+    assert_distinct_qubits("conjugate_swap", [a, b]);
     let ax = p.x_bits.get_bit(a);
     let az = p.z_bits.get_bit(a);
     let bx = p.x_bits.get_bit(b);
@@ -1134,6 +1174,10 @@ pub fn conjugate_sydg_in_place<B: BitmaskStorage>(
 /// 1. conjugate by `SZdg` on target
 /// 2. conjugate by CX
 /// 3. conjugate by SZ on target
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_cy<B: BitmaskStorage>(
     p: &PauliBitmaskGeneric<B>,
@@ -1151,13 +1195,276 @@ pub fn conjugate_cy<B: BitmaskStorage>(
 /// In-place CY conjugation with control c and target t.
 ///
 /// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
 #[must_use]
 pub fn conjugate_cy_in_place<B: BitmaskStorage>(
     p: &mut PauliBitmaskGeneric<B>,
     c: usize,
     t: usize,
 ) -> bool {
-    conjugate_szdg_in_place(p, t) ^ conjugate_cx_in_place(p, c, t) ^ conjugate_sz_in_place(p, t)
+    assert_distinct_qubits("conjugate_cy", [c, t]);
+    conjugate_szdg_in_place(p, t) ^ cx_unchecked(p, c, t) ^ conjugate_sz_in_place(p, t)
+}
+
+/// Forward SZZ conjugation: P -> U P U†.
+///
+/// CX, SZ on q1, then CX.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
+#[must_use]
+pub fn conjugate_szz<B: BitmaskStorage>(
+    p: &PauliBitmaskGeneric<B>,
+    q0: usize,
+    q1: usize,
+) -> Conjugated<B> {
+    let mut label = p.clone();
+    let sign_negative = conjugate_szz_in_place(&mut label, q0, q1);
+    Conjugated {
+        label,
+        sign_negative,
+    }
+}
+
+/// In-place forward SZZ conjugation on q0 and q1.
+///
+/// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
+#[must_use]
+pub fn conjugate_szz_in_place<B: BitmaskStorage>(
+    p: &mut PauliBitmaskGeneric<B>,
+    q0: usize,
+    q1: usize,
+) -> bool {
+    assert_distinct_qubits("conjugate_szz", [q0, q1]);
+    szz_unchecked(p, q0, q1)
+}
+
+/// `conjugate_szz_in_place` for qubits the caller has already checked are distinct.
+fn szz_unchecked<B: BitmaskStorage>(p: &mut PauliBitmaskGeneric<B>, q0: usize, q1: usize) -> bool {
+    cx_unchecked(p, q0, q1) ^ conjugate_sz_in_place(p, q1) ^ cx_unchecked(p, q0, q1)
+}
+
+/// Forward `SZZdg` conjugation: P -> U P U†.
+///
+/// CX, `SZdg` on q1, then CX.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
+#[must_use]
+pub fn conjugate_szzdg<B: BitmaskStorage>(
+    p: &PauliBitmaskGeneric<B>,
+    q0: usize,
+    q1: usize,
+) -> Conjugated<B> {
+    let mut label = p.clone();
+    let sign_negative = conjugate_szzdg_in_place(&mut label, q0, q1);
+    Conjugated {
+        label,
+        sign_negative,
+    }
+}
+
+/// In-place forward `SZZdg` conjugation on q0 and q1.
+///
+/// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
+#[must_use]
+pub fn conjugate_szzdg_in_place<B: BitmaskStorage>(
+    p: &mut PauliBitmaskGeneric<B>,
+    q0: usize,
+    q1: usize,
+) -> bool {
+    assert_distinct_qubits("conjugate_szzdg", [q0, q1]);
+    szzdg_unchecked(p, q0, q1)
+}
+
+/// `conjugate_szzdg_in_place` for qubits the caller has already checked are distinct.
+fn szzdg_unchecked<B: BitmaskStorage>(
+    p: &mut PauliBitmaskGeneric<B>,
+    q0: usize,
+    q1: usize,
+) -> bool {
+    cx_unchecked(p, q0, q1) ^ conjugate_szdg_in_place(p, q1) ^ cx_unchecked(p, q0, q1)
+}
+
+/// Forward SXX conjugation: P -> U P U†.
+///
+/// Change basis with H on both qubits, conjugate by SZZ, then undo with H.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
+#[must_use]
+pub fn conjugate_sxx<B: BitmaskStorage>(
+    p: &PauliBitmaskGeneric<B>,
+    q0: usize,
+    q1: usize,
+) -> Conjugated<B> {
+    let mut label = p.clone();
+    let sign_negative = conjugate_sxx_in_place(&mut label, q0, q1);
+    Conjugated {
+        label,
+        sign_negative,
+    }
+}
+
+/// In-place forward SXX conjugation on q0 and q1.
+///
+/// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
+#[must_use]
+pub fn conjugate_sxx_in_place<B: BitmaskStorage>(
+    p: &mut PauliBitmaskGeneric<B>,
+    q0: usize,
+    q1: usize,
+) -> bool {
+    assert_distinct_qubits("conjugate_sxx", [q0, q1]);
+    conjugate_h_in_place(p, q0)
+        ^ conjugate_h_in_place(p, q1)
+        ^ szz_unchecked(p, q0, q1)
+        ^ conjugate_h_in_place(p, q0)
+        ^ conjugate_h_in_place(p, q1)
+}
+
+/// Forward `SXXdg` conjugation: P -> U P U†.
+///
+/// Change basis with H on both qubits, conjugate by `SZZdg`, then undo with H.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
+#[must_use]
+pub fn conjugate_sxxdg<B: BitmaskStorage>(
+    p: &PauliBitmaskGeneric<B>,
+    q0: usize,
+    q1: usize,
+) -> Conjugated<B> {
+    let mut label = p.clone();
+    let sign_negative = conjugate_sxxdg_in_place(&mut label, q0, q1);
+    Conjugated {
+        label,
+        sign_negative,
+    }
+}
+
+/// In-place forward `SXXdg` conjugation on q0 and q1.
+///
+/// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
+#[must_use]
+pub fn conjugate_sxxdg_in_place<B: BitmaskStorage>(
+    p: &mut PauliBitmaskGeneric<B>,
+    q0: usize,
+    q1: usize,
+) -> bool {
+    assert_distinct_qubits("conjugate_sxxdg", [q0, q1]);
+    conjugate_h_in_place(p, q0)
+        ^ conjugate_h_in_place(p, q1)
+        ^ szzdg_unchecked(p, q0, q1)
+        ^ conjugate_h_in_place(p, q0)
+        ^ conjugate_h_in_place(p, q1)
+}
+
+/// Forward SYY conjugation: P -> U P U†.
+///
+/// Change basis with SX on both qubits, conjugate by SZZ, then undo with `SXdg`.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
+#[must_use]
+pub fn conjugate_syy<B: BitmaskStorage>(
+    p: &PauliBitmaskGeneric<B>,
+    q0: usize,
+    q1: usize,
+) -> Conjugated<B> {
+    let mut label = p.clone();
+    let sign_negative = conjugate_syy_in_place(&mut label, q0, q1);
+    Conjugated {
+        label,
+        sign_negative,
+    }
+}
+
+/// In-place forward SYY conjugation on q0 and q1.
+///
+/// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
+#[must_use]
+pub fn conjugate_syy_in_place<B: BitmaskStorage>(
+    p: &mut PauliBitmaskGeneric<B>,
+    q0: usize,
+    q1: usize,
+) -> bool {
+    assert_distinct_qubits("conjugate_syy", [q0, q1]);
+    conjugate_sx_in_place(p, q0)
+        ^ conjugate_sx_in_place(p, q1)
+        ^ szz_unchecked(p, q0, q1)
+        ^ conjugate_sxdg_in_place(p, q0)
+        ^ conjugate_sxdg_in_place(p, q1)
+}
+
+/// Forward `SYYdg` conjugation: P -> U P U†.
+///
+/// Change basis with SX on both qubits, conjugate by `SZZdg`, then undo with `SXdg`.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
+#[must_use]
+pub fn conjugate_syydg<B: BitmaskStorage>(
+    p: &PauliBitmaskGeneric<B>,
+    q0: usize,
+    q1: usize,
+) -> Conjugated<B> {
+    let mut label = p.clone();
+    let sign_negative = conjugate_syydg_in_place(&mut label, q0, q1);
+    Conjugated {
+        label,
+        sign_negative,
+    }
+}
+
+/// In-place forward `SYYdg` conjugation on q0 and q1.
+///
+/// Returns `true` when the conjugation contributes a negative sign.
+///
+/// # Panics
+///
+/// If the two qubits are equal.
+#[must_use]
+pub fn conjugate_syydg_in_place<B: BitmaskStorage>(
+    p: &mut PauliBitmaskGeneric<B>,
+    q0: usize,
+    q1: usize,
+) -> bool {
+    assert_distinct_qubits("conjugate_syydg", [q0, q1]);
+    conjugate_sx_in_place(p, q0)
+        ^ conjugate_sx_in_place(p, q1)
+        ^ szzdg_unchecked(p, q0, q1)
+        ^ conjugate_sxdg_in_place(p, q0)
+        ^ conjugate_sxdg_in_place(p, q1)
 }
 
 #[cfg(test)]
@@ -1165,6 +1472,280 @@ mod tests {
     use super::*;
     use rand::rngs::StdRng;
     use rand::{RngExt, SeedableRng};
+
+    /// Entry `(row, col)` of the 2x2 Pauli matrix on qubit `q` of `p`, with
+    /// `Y = [[0, -i], [i, 0]]`. Uses explicit complex arithmetic,
+    /// independently of the conjugation decompositions.
+    fn local_pauli_entry(
+        p: &PauliBitmask,
+        q: usize,
+        row: usize,
+        col: usize,
+    ) -> num_complex::Complex64 {
+        use num_complex::Complex64;
+        match (p.x_bits.get_bit(q), p.z_bits.get_bit(q)) {
+            (false, false) => Complex64::new(f64::from(row == col), 0.0),
+            (true, false) => Complex64::new(f64::from(row != col), 0.0),
+            (false, true) => Complex64::new(
+                if row == col {
+                    if row == 0 { 1.0 } else { -1.0 }
+                } else {
+                    0.0
+                },
+                0.0,
+            ),
+            (true, true) => Complex64::new(
+                0.0,
+                if row == col {
+                    0.0
+                } else if row == 0 {
+                    -1.0
+                } else {
+                    1.0
+                },
+            ),
+        }
+    }
+
+    /// The 4x4 matrix of `p` restricted to `qubits`, in `|q0 q1>` order.
+    fn two_qubit_pauli_matrix(
+        p: &PauliBitmask,
+        qubits: [usize; 2],
+    ) -> [[num_complex::Complex64; 4]; 4] {
+        std::array::from_fn(|r| {
+            std::array::from_fn(|c| {
+                local_pauli_entry(p, qubits[0], r / 2, c / 2)
+                    * local_pauli_entry(p, qubits[1], r % 2, c % 2)
+            })
+        })
+    }
+
+    /// Complex matrix from the interleaved real/imaginary canonical layout.
+    fn complex_matrix<const N: usize>(flat: &[f64]) -> [[num_complex::Complex64; N]; N] {
+        std::array::from_fn(|r| {
+            std::array::from_fn(|c| {
+                num_complex::Complex64::new(flat[2 * (N * r + c)], flat[2 * (N * r + c) + 1])
+            })
+        })
+    }
+
+    /// `u m u^dagger` for square complex matrices.
+    fn conjugate_matrix<const N: usize>(
+        u: &[[num_complex::Complex64; N]; N],
+        m: &[[num_complex::Complex64; N]; N],
+    ) -> [[num_complex::Complex64; N]; N] {
+        std::array::from_fn(|r| {
+            std::array::from_fn(|c| {
+                (0..N)
+                    .flat_map(|i| (0..N).map(move |j| u[r][i] * m[i][j] * u[c][j].conj()))
+                    .sum()
+            })
+        })
+    }
+
+    /// The unique `(candidate, negative)` with `image == +-matrix_of(candidate)`.
+    fn unique_signed_match<'a, const N: usize>(
+        image: &[[num_complex::Complex64; N]; N],
+        candidates: &'a [PauliBitmask],
+        matrix_of: impl Fn(&PauliBitmask) -> [[num_complex::Complex64; N]; N],
+    ) -> (&'a PauliBitmask, bool) {
+        let matches: Vec<_> = candidates
+            .iter()
+            .flat_map(|candidate| [false, true].map(move |negative| (candidate, negative)))
+            .filter(|(candidate, negative)| {
+                let expected = matrix_of(candidate);
+                let sign = if *negative { -1.0 } else { 1.0 };
+                image
+                    .iter()
+                    .flatten()
+                    .zip(expected.iter().flatten())
+                    .all(|(a, b)| (*a - sign * b).norm() < 1e-12)
+            })
+            .collect();
+        assert_eq!(matches.len(), 1, "image must be exactly one signed Pauli");
+        matches[0]
+    }
+
+    #[test]
+    fn single_qubit_conjugations_match_canonical_matrices() {
+        use crate::Clifford;
+        type Forward = fn(&PauliBitmask, usize) -> Conjugated;
+        type InPlace = fn(&mut PauliBitmask, usize) -> bool;
+        let cases: [(Clifford, Forward, InPlace); 10] = [
+            (
+                Clifford::X,
+                conjugate_x::<u128>,
+                conjugate_x_in_place::<u128>,
+            ),
+            (
+                Clifford::Y,
+                conjugate_y::<u128>,
+                conjugate_y_in_place::<u128>,
+            ),
+            (
+                Clifford::Z,
+                conjugate_z::<u128>,
+                conjugate_z_in_place::<u128>,
+            ),
+            (
+                Clifford::H,
+                conjugate_h::<u128>,
+                conjugate_h_in_place::<u128>,
+            ),
+            (
+                Clifford::SX,
+                conjugate_sx::<u128>,
+                conjugate_sx_in_place::<u128>,
+            ),
+            (
+                Clifford::SXdg,
+                conjugate_sxdg::<u128>,
+                conjugate_sxdg_in_place::<u128>,
+            ),
+            (
+                Clifford::SY,
+                conjugate_sy::<u128>,
+                conjugate_sy_in_place::<u128>,
+            ),
+            (
+                Clifford::SYdg,
+                conjugate_sydg::<u128>,
+                conjugate_sydg_in_place::<u128>,
+            ),
+            (
+                Clifford::SZ,
+                conjugate_sz::<u128>,
+                conjugate_sz_in_place::<u128>,
+            ),
+            (
+                Clifford::SZdg,
+                conjugate_szdg::<u128>,
+                conjugate_szdg_in_place::<u128>,
+            ),
+        ];
+        for (gate, conjugate, in_place) in cases {
+            let u = complex_matrix::<2>(&gate.canonical_1q_matrix().unwrap());
+            for q in [0, 65, 127] {
+                let paulis = [
+                    PauliBitmask::default(),
+                    PauliBitmask::x(q),
+                    PauliBitmask::y(q),
+                    PauliBitmask::z(q),
+                ];
+                let matrix_of = |p: &PauliBitmask| -> [[num_complex::Complex64; 2]; 2] {
+                    std::array::from_fn(|r| std::array::from_fn(|c| local_pauli_entry(p, q, r, c)))
+                };
+                for p in &paulis {
+                    let image = conjugate_matrix(&u, &matrix_of(p));
+                    let expected = unique_signed_match(&image, &paulis, matrix_of);
+                    let result = conjugate(p, q);
+                    assert_eq!(
+                        (&result.label, result.sign_negative),
+                        expected,
+                        "{gate:?} q={q} {p:?}"
+                    );
+                    let mut label = *p;
+                    let sign = in_place(&mut label, q);
+                    assert_eq!((&label, sign), expected, "in-place {gate:?} q={q} {p:?}");
+                }
+            }
+        }
+    }
+
+    type TwoQubitForward = fn(&PauliBitmask, usize, usize) -> Conjugated;
+    type TwoQubitInPlace = fn(&mut PauliBitmask, usize, usize) -> bool;
+
+    /// Every two-qubit conjugation on the u128 backend, with its gate.
+    fn two_qubit_conjugations() -> [(crate::Clifford, TwoQubitForward, TwoQubitInPlace); 10] {
+        use crate::Clifford;
+        [
+            (
+                Clifford::CX,
+                conjugate_cx::<u128>,
+                conjugate_cx_in_place::<u128>,
+            ),
+            (
+                Clifford::CY,
+                conjugate_cy::<u128>,
+                conjugate_cy_in_place::<u128>,
+            ),
+            (
+                Clifford::CZ,
+                conjugate_cz::<u128>,
+                conjugate_cz_in_place::<u128>,
+            ),
+            (
+                Clifford::SWAP,
+                conjugate_swap::<u128>,
+                conjugate_swap_in_place::<u128>,
+            ),
+            (
+                Clifford::SZZ,
+                conjugate_szz::<u128>,
+                conjugate_szz_in_place::<u128>,
+            ),
+            (
+                Clifford::SZZdg,
+                conjugate_szzdg::<u128>,
+                conjugate_szzdg_in_place::<u128>,
+            ),
+            (
+                Clifford::SXX,
+                conjugate_sxx::<u128>,
+                conjugate_sxx_in_place::<u128>,
+            ),
+            (
+                Clifford::SXXdg,
+                conjugate_sxxdg::<u128>,
+                conjugate_sxxdg_in_place::<u128>,
+            ),
+            (
+                Clifford::SYY,
+                conjugate_syy::<u128>,
+                conjugate_syy_in_place::<u128>,
+            ),
+            (
+                Clifford::SYYdg,
+                conjugate_syydg::<u128>,
+                conjugate_syydg_in_place::<u128>,
+            ),
+        ]
+    }
+
+    #[test]
+    fn two_qubit_conjugations_match_canonical_matrices() {
+        for (gate, conjugate, in_place) in two_qubit_conjugations() {
+            let u = complex_matrix::<4>(&gate.canonical_2q_matrix().unwrap());
+            for qubits in [[0, 1], [2, 65], [65, 2], [127, 0]] {
+                let local = |q| {
+                    [
+                        PauliBitmask::default(),
+                        PauliBitmask::x(q),
+                        PauliBitmask::y(q),
+                        PauliBitmask::z(q),
+                    ]
+                };
+                let paulis: Vec<_> = local(qubits[0])
+                    .into_iter()
+                    .flat_map(|a| local(qubits[1]).map(|b| a.multiply(&b)))
+                    .collect();
+                let matrix_of = |p: &PauliBitmask| two_qubit_pauli_matrix(p, qubits);
+                for p in &paulis {
+                    let image = conjugate_matrix(&u, &matrix_of(p));
+                    let expected = unique_signed_match(&image, &paulis, matrix_of);
+                    let result = conjugate(p, qubits[0], qubits[1]);
+                    assert_eq!(
+                        (&result.label, result.sign_negative),
+                        expected,
+                        "{gate:?} {qubits:?} {p:?}"
+                    );
+                    let mut label = *p;
+                    let sign = in_place(&mut label, qubits[0], qubits[1]);
+                    assert_eq!((&label, sign), expected, "in-place {gate:?} {p:?}");
+                }
+            }
+        }
+    }
 
     fn reference_phase_exponent<B: BitmaskStorage>(
         a: &PauliBitmaskGeneric<B>,
@@ -1753,6 +2334,126 @@ mod tests {
         );
     }
 
+    /// Bits covered by `assert_bit_primitives_match_model`: every word the
+    /// starting lengths and qubits below can reach, plus one more.
+    const MODEL_BITS: usize = 11 * 64;
+
+    /// Asserts `storage` holds exactly the bits of `model`, reading every
+    /// position in range and checking that no bit is set beyond it.
+    fn assert_storage_matches<S: BitmaskStorage>(storage: &S, model: &[bool], context: &str) {
+        for (q, &expected) in model.iter().enumerate() {
+            assert_eq!(storage.get_bit(q), expected, "{context}: bit {q}");
+        }
+        assert!(
+            storage.highest_set_bit().is_none_or(|q| q < MODEL_BITS),
+            "{context}: bit set beyond the model"
+        );
+    }
+
+    /// Each bit primitive against a `Vec<bool>` model, from every starting
+    /// length up to past the `SmallVec` inline capacity of 8 words, at qubits
+    /// on word edges and past the spill point. Every bit is compared, so a
+    /// write to the wrong position anywhere in the storage fails.
+    fn assert_bit_primitives_match_model<S: BitmaskStorage + From<Vec<u64>>>() {
+        const QUBITS: [usize; 10] = [0, 1, 63, 64, 127, 128, 511, 512, 520, 600];
+        for len in 0..=9 {
+            let words: Vec<u64> = (0..len)
+                .map(|i| 0x9e37_79b9_7f4a_7c15_u64.rotate_left(u32::try_from(i).unwrap()))
+                .collect();
+            let model: Vec<bool> = (0..MODEL_BITS)
+                .map(|q| words.get(q / 64).is_some_and(|w| (w >> (q % 64)) & 1 == 1))
+                .collect();
+            assert_storage_matches(&S::from(words.clone()), &model, &format!("len={len}"));
+            for q in QUBITS {
+                let mut storage = S::from(words.clone());
+                let mut expected = model.clone();
+                storage.xor_bit(q);
+                expected[q] = !expected[q];
+                assert_storage_matches(&storage, &expected, &format!("xor_bit len={len} q={q}"));
+
+                let mut storage = S::from(words.clone());
+                let mut expected = model.clone();
+                storage.set_bit(q);
+                expected[q] = true;
+                assert_storage_matches(&storage, &expected, &format!("set_bit len={len} q={q}"));
+
+                let mut storage = S::from(words.clone());
+                let mut expected = model.clone();
+                storage.clear_bit(q);
+                expected[q] = false;
+                assert_storage_matches(&storage, &expected, &format!("clear_bit len={len} q={q}"));
+            }
+        }
+    }
+
+    #[test]
+    fn bit_primitives_match_model_across_growth() {
+        assert_bit_primitives_match_model::<Vec<u64>>();
+        assert_bit_primitives_match_model::<SmallVec<[u64; 8]>>();
+    }
+
+    /// The panic message of `operation`, which must panic.
+    fn panic_message(operation: impl FnOnce() + std::panic::UnwindSafe) -> String {
+        let payload = std::panic::catch_unwind(operation).expect_err("operation must panic");
+        payload
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn u128_backend_rejects_qubits_from_128() {
+        for q in [128, 200, usize::MAX] {
+            let expected = format!("qubit {q} is out of range for the 128-qubit PauliBitmask");
+            let messages = [
+                panic_message(|| {
+                    let _ = 0_u128.get_bit(q);
+                }),
+                panic_message(|| 0_u128.set_bit(q)),
+                panic_message(|| 0_u128.clear_bit(q)),
+                panic_message(|| 0_u128.xor_bit(q)),
+                panic_message(|| {
+                    let _ = PauliBitmask::x(q);
+                }),
+                panic_message(|| {
+                    let _ = conjugate_h(&PauliBitmask::identity(), q);
+                }),
+            ];
+            for message in messages {
+                assert!(message.contains(&expected), "q={q}: {message}");
+            }
+        }
+    }
+
+    #[test]
+    fn two_qubit_conjugations_reject_coinciding_qubits() {
+        for (gate, conjugate, in_place) in two_qubit_conjugations() {
+            let expected = format!(
+                "conjugate_{} requires distinct qubits; duplicated qubits: [3]",
+                format!("{gate:?}").to_lowercase()
+            );
+            let p = PauliBitmask::x(3);
+            let forward = panic_message(|| {
+                let _ = conjugate(&p, 3, 3);
+            });
+            let in_place = panic_message(|| {
+                let mut label = p;
+                let _ = in_place(&mut label, 3, 3);
+            });
+            assert_eq!(forward, expected, "{gate:?}");
+            assert_eq!(in_place, expected, "in-place {gate:?}");
+        }
+        // The check is generic over the backend.
+        let small = PauliBitmaskSmall::x(3);
+        assert!(
+            panic_message(|| {
+                let _ = conjugate_cx(&small, 3, 3);
+            })
+            .contains("conjugate_cx requires distinct qubits")
+        );
+    }
+
     #[test]
     fn multiply_with_phase_handles_unequal_vec_lengths() {
         assert_unequal_length_phase_matches_reference::<Vec<u64>>();
@@ -1927,5 +2628,492 @@ mod tests {
             assert_eq!(r2.label, p);
             assert!(!(r1.sign_negative ^ r2.sign_negative));
         }
+    }
+}
+
+/// Kani proofs for the bit-parallel phase arithmetic.
+///
+/// The arithmetic oracle follows from the Y = iXZ convention. Writing a Pauli as
+/// `P(x, z) = i^(x z) X^x Z^z` and commuting `Z^za` past `X^xb` gives, per
+/// qubit, `P(a) P(b) = i^e P(a xor b)` with
+/// `e = xa za + xb zb + 2 za xb - xc zc` (mod 4), where `xc = xa xor xb`
+/// and `zc = za xor zb`. For basis states, use the single-qubit action
+/// table as an independent check of the optimized Y = iXZ formula.
+///
+/// Run with `cargo kani -p pecos-core`.
+#[cfg(kani)]
+mod verification {
+    use super::*;
+
+    /// Product phase exponent from the Y = iXZ derivation, over 128 qubits.
+    fn spec_mul_exponent(lx: u128, lz: u128, rx: u128, rz: u128) -> u8 {
+        let xc = lx ^ rx;
+        let zc = lz ^ rz;
+        // Subtracting the xc zc term is adding 3 copies of it mod 4.
+        let e = (lx & lz).count_ones()
+            + (rx & rz).count_ones()
+            + 2 * (lz & rx).count_ones()
+            + 3 * (xc & zc).count_ones();
+        (e % 4) as u8
+    }
+
+    /// Count the three nonzero entries of the one-qubit action table.
+    fn spec_basis_exponent(x: u128, z: u128, r: u128) -> u8 {
+        let y_on_zero = (x & z & !r).count_ones(); // Y|0> = i|1>
+        let y_on_one = (x & z & r).count_ones(); // Y|1> = -i|0>
+        let z_on_one = (!x & z & r).count_ones(); // Z|1> = -|1>
+        ((y_on_zero + 3 * y_on_one + 2 * z_on_one) % 4) as u8
+    }
+
+    /// A word plane of symbolic length 0..=2, plus its zero-padded u128 value.
+    fn any_plane() -> (Vec<u64>, u128) {
+        let lo: u64 = kani::any();
+        let hi: u64 = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= 2);
+        let mut words = vec![lo, hi];
+        words.truncate(len);
+        let value = match len {
+            0 => 0,
+            1 => u128::from(lo),
+            _ => u128::from(lo) | (u128::from(hi) << 64),
+        };
+        (words, value)
+    }
+
+    // Proving the product phase against the spec for all 64 or 128 qubits at
+    // once does not finish: the solver must show two different popcount
+    // circuits agree, and the cost grows from 30 s at 8 bits to over 5 minutes
+    // at 16. The proofs below check every single-qubit product at every bit
+    // position. Full width then follows from the code's shape, which is not
+    // machine-checked: each term is a popcount of a bitwise (same-position)
+    // mask, so qubits contribute independently and the sums cannot overflow.
+    // The 8-qubit window proofs are a bounded check of that shape; they would
+    // miss a term that mixes positions further apart, such as a shifted mask.
+
+    /// One symbolic qubit `(x, z)` at symbolic position `pos`, other bits clear.
+    fn one_qubit_u128(pos: u32, x: bool, z: bool) -> (u128, u128) {
+        (u128::from(x) << pos, u128::from(z) << pos)
+    }
+
+    #[kani::proof]
+    fn phase_terms_u64_matches_spec_on_each_qubit() {
+        let pos: u32 = kani::any();
+        kani::assume(pos < 64);
+        let (lx, lz) = one_qubit_u128(pos, kani::any(), kani::any());
+        let (rx, rz) = one_qubit_u128(pos, kani::any(), kani::any());
+        let word = |v: u128| u64::try_from(v).expect("pos < 64 keeps the qubit in the low word");
+        let got = (phase_terms_u64(word(lx), word(lz), word(rx), word(rz)) % 4) as u8;
+        assert_eq!(got, spec_mul_exponent(lx, lz, rx, rz));
+    }
+
+    #[kani::proof]
+    fn phase_terms_u64_matches_spec_on_8_qubits() {
+        let (lx, lz, rx, rz): (u8, u8, u8, u8) = kani::any();
+        let (lx, lz, rx, rz) = (u64::from(lx), u64::from(lz), u64::from(rx), u64::from(rz));
+        let got = (phase_terms_u64(lx, lz, rx, rz) % 4) as u8;
+        assert_eq!(
+            got,
+            spec_mul_exponent(lx.into(), lz.into(), rx.into(), rz.into())
+        );
+    }
+
+    #[kani::proof]
+    fn u128_mul_phase_exponent_matches_spec_on_each_qubit() {
+        let pos: u32 = kani::any();
+        kani::assume(pos < 128);
+        let (lx, lz) = one_qubit_u128(pos, kani::any(), kani::any());
+        let (rx, rz) = one_qubit_u128(pos, kani::any(), kani::any());
+        assert_eq!(
+            lx.mul_phase_exponent(&lz, &rx, &rz),
+            spec_mul_exponent(lx, lz, rx, rz)
+        );
+    }
+
+    /// The window straddles the two 64-bit halves. A symbolic window position
+    /// did not finish in 20 minutes.
+    #[kani::proof]
+    fn u128_mul_phase_exponent_matches_spec_on_8_qubits() {
+        let (lx, lz, rx, rz): (u8, u8, u8, u8) = kani::any();
+        let place = |v: u8| u128::from(v) << 60;
+        let (lx, lz, rx, rz) = (place(lx), place(lz), place(rx), place(rz));
+        assert_eq!(
+            lx.mul_phase_exponent(&lz, &rx, &rz),
+            spec_mul_exponent(lx, lz, rx, rz)
+        );
+    }
+
+    /// The word backend is the mod-4 sum of `phase_terms_u64` over zero-padded
+    /// words, for planes of up to two words. With the `phase_terms_u64` proofs
+    /// this checks the backend against the spec on each qubit; checking it
+    /// directly did not finish in 30 minutes. Longer planes rely on the loop
+    /// treating every word alike, which is not machine-checked.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn vec_mul_phase_exponent_is_the_padded_word_sum() {
+        let (lx, _) = any_plane();
+        let (lz, _) = any_plane();
+        let (rx, _) = any_plane();
+        let (rz, _) = any_plane();
+        let word = |plane: &Vec<u64>, i: usize| plane.get(i).copied().unwrap_or(0);
+        let mut expected = 0;
+        for i in 0..2 {
+            expected += phase_terms_u64(word(&lx, i), word(&lz, i), word(&rx, i), word(&rz, i));
+        }
+        assert_eq!(
+            u64::from(lx.mul_phase_exponent(&lz, &rx, &rz)),
+            expected % 4
+        );
+    }
+
+    #[kani::proof]
+    fn u128_basis_action_matches_spec() {
+        let (x_bits, z_bits, state): (u128, u128, u128) = kani::any();
+        let op = PauliBitmask { x_bits, z_bits };
+        let (image, phase) = op.apply_to_basis_state(&state);
+        assert_eq!(image, state ^ x_bits);
+        assert_eq!(phase, spec_basis_exponent(x_bits, z_bits, state));
+    }
+
+    // Keep the lengths involved in cloning and resizing concrete for Kani.
+    // Each state length is checked with all three X lengths and a symbolic
+    // Z length. Every stored word is arbitrary, including trailing zeros.
+    fn check_vec_basis_action(x_bits: Vec<u64>, state: &Vec<u64>) {
+        let (z_bits, z) = any_plane();
+        let x = plane_value(&x_bits);
+        let op = PauliBitmaskVec { x_bits, z_bits };
+        let r = plane_value(state);
+        let (image, phase) = op.apply_to_basis_state(state);
+        assert_eq!(image.len(), state.len().max(op.x_bits.len()));
+        assert_eq!(plane_value(&image), r ^ x);
+        assert_eq!(phase, spec_basis_exponent(x, z, r));
+    }
+
+    fn check_vec_basis_state(state: Vec<u64>) {
+        check_vec_basis_action(Vec::new(), &state);
+        check_vec_basis_action(vec![kani::any()], &state);
+        check_vec_basis_action(vec![kani::any(), kani::any()], &state);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn vec_basis_action_empty() {
+        check_vec_basis_state(Vec::new());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn vec_basis_action_one_word() {
+        check_vec_basis_state(vec![kani::any()]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn vec_basis_action_two_words() {
+        check_vec_basis_state(vec![kani::any(), kani::any()]);
+    }
+
+    // Clifford conjugation. The unit tests `*_conjugations_match_canonical_matrices`
+    // pin each gate's local rule against its canonical matrix at fixed
+    // positions. The `*_is_local` proofs extend that to every u128 Pauli and
+    // every valid position (qubits below 128, and distinct for two-qubit
+    // gates): only the target qubits change, they change exactly as at the
+    // canonical positions, and the forward and in-place forms agree. Qubits
+    // at or above 128 and coinciding two-qubit operands panic instead; the unit
+    // tests `u128_backend_rejects_qubits_from_128` and
+    // `two_qubit_conjugations_reject_coinciding_qubits` check that.
+    //
+    // The conjugation functions are generic over the storage backend and touch
+    // it only through `get_bit`, `xor_bit`, `set_bit` and `clear_bit`. The
+    // `*_bit_refines_u128` proofs show those four behave on `Vec<u64>` as on
+    // u128 for planes of up to two words and qubits below 128, so within those
+    // bounds the u128 proofs carry over (see below for `SmallVec`). Beyond them
+    // the unit test `bit_primitives_match_model_across_growth` covers longer
+    // storage. Proving each gate on `Vec<u64>` directly took 99 s and 10 GB for
+    // X and ran out of memory at 76 GB for H.
+
+    fn bit(v: u128, q: usize) -> u128 {
+        (v >> q) & 1
+    }
+
+    /// Value of a word plane as u128 (planes here hold at most two words).
+    fn plane_value(words: &[u64]) -> u128 {
+        let word = |i: usize| u128::from(words.get(i).copied().unwrap_or(0));
+        word(0) | (word(1) << 64)
+    }
+
+    /// Checks one single-qubit conjugation on `(x, z)` at `q` against the
+    /// same conjugation of the local Pauli at qubit 0.
+    fn check_1q(
+        x: u128,
+        z: u128,
+        out_x: u128,
+        out_z: u128,
+        sign: bool,
+        q: usize,
+        in_place: fn(&mut PauliBitmask, usize) -> bool,
+    ) {
+        let others = !(1_u128 << q);
+        assert_eq!(out_x & others, x & others);
+        assert_eq!(out_z & others, z & others);
+        let mut local = PauliBitmask {
+            x_bits: bit(x, q),
+            z_bits: bit(z, q),
+        };
+        let local_sign = in_place(&mut local, 0);
+        assert_eq!(
+            (bit(out_x, q), bit(out_z, q), sign),
+            (local.x_bits, local.z_bits, local_sign)
+        );
+    }
+
+    /// Two-qubit counterpart of `check_1q`, against qubits 0 and 1.
+    #[allow(clippy::too_many_arguments)]
+    fn check_2q(
+        x: u128,
+        z: u128,
+        out_x: u128,
+        out_z: u128,
+        sign: bool,
+        a: usize,
+        b: usize,
+        in_place: fn(&mut PauliBitmask, usize, usize) -> bool,
+    ) {
+        let others = !((1_u128 << a) | (1_u128 << b));
+        assert_eq!(out_x & others, x & others);
+        assert_eq!(out_z & others, z & others);
+        let mut local = PauliBitmask {
+            x_bits: bit(x, a) | (bit(x, b) << 1),
+            z_bits: bit(z, a) | (bit(z, b) << 1),
+        };
+        let local_sign = in_place(&mut local, 0, 1);
+        assert_eq!(
+            (
+                bit(out_x, a),
+                bit(out_z, a),
+                bit(out_x, b),
+                bit(out_z, b),
+                sign
+            ),
+            (
+                bit(local.x_bits, 0),
+                bit(local.z_bits, 0),
+                bit(local.x_bits, 1),
+                bit(local.z_bits, 1),
+                local_sign
+            )
+        );
+    }
+
+    fn any_qubit() -> usize {
+        let q: usize = kani::any();
+        kani::assume(q < 128);
+        q
+    }
+
+    macro_rules! conjugation_1q_proofs {
+        ($name:ident, $forward:ident, $in_place:ident) => {
+            #[kani::proof]
+            fn $name() {
+                let p = PauliBitmask {
+                    x_bits: kani::any(),
+                    z_bits: kani::any(),
+                };
+                let q = any_qubit();
+                let forward = $forward(&p, q);
+                let mut out = p;
+                let sign = $in_place(&mut out, q);
+                assert_eq!((&forward.label, forward.sign_negative), (&out, sign));
+                check_1q(
+                    p.x_bits,
+                    p.z_bits,
+                    out.x_bits,
+                    out.z_bits,
+                    sign,
+                    q,
+                    $in_place::<u128>,
+                );
+            }
+        };
+    }
+
+    macro_rules! conjugation_2q_proofs {
+        ($name:ident, $forward:ident, $in_place:ident) => {
+            #[kani::proof]
+            fn $name() {
+                let p = PauliBitmask {
+                    x_bits: kani::any(),
+                    z_bits: kani::any(),
+                };
+                let (a, b) = (any_qubit(), any_qubit());
+                kani::assume(a != b);
+                let forward = $forward(&p, a, b);
+                let mut out = p;
+                let sign = $in_place(&mut out, a, b);
+                assert_eq!((&forward.label, forward.sign_negative), (&out, sign));
+                check_2q(
+                    p.x_bits,
+                    p.z_bits,
+                    out.x_bits,
+                    out.z_bits,
+                    sign,
+                    a,
+                    b,
+                    $in_place::<u128>,
+                );
+            }
+        };
+    }
+
+    conjugation_1q_proofs!(conjugate_x_is_local, conjugate_x, conjugate_x_in_place);
+    conjugation_1q_proofs!(conjugate_y_is_local, conjugate_y, conjugate_y_in_place);
+    conjugation_1q_proofs!(conjugate_z_is_local, conjugate_z, conjugate_z_in_place);
+    conjugation_1q_proofs!(conjugate_h_is_local, conjugate_h, conjugate_h_in_place);
+    conjugation_1q_proofs!(conjugate_sx_is_local, conjugate_sx, conjugate_sx_in_place);
+    conjugation_1q_proofs!(
+        conjugate_sxdg_is_local,
+        conjugate_sxdg,
+        conjugate_sxdg_in_place
+    );
+    conjugation_1q_proofs!(conjugate_sy_is_local, conjugate_sy, conjugate_sy_in_place);
+    conjugation_1q_proofs!(
+        conjugate_sydg_is_local,
+        conjugate_sydg,
+        conjugate_sydg_in_place
+    );
+    conjugation_1q_proofs!(conjugate_sz_is_local, conjugate_sz, conjugate_sz_in_place);
+    conjugation_1q_proofs!(
+        conjugate_szdg_is_local,
+        conjugate_szdg,
+        conjugate_szdg_in_place
+    );
+    conjugation_2q_proofs!(conjugate_cx_is_local, conjugate_cx, conjugate_cx_in_place);
+    conjugation_2q_proofs!(conjugate_cy_is_local, conjugate_cy, conjugate_cy_in_place);
+    conjugation_2q_proofs!(conjugate_cz_is_local, conjugate_cz, conjugate_cz_in_place);
+    conjugation_2q_proofs!(
+        conjugate_swap_is_local,
+        conjugate_swap,
+        conjugate_swap_in_place
+    );
+    conjugation_2q_proofs!(
+        conjugate_szz_is_local,
+        conjugate_szz,
+        conjugate_szz_in_place
+    );
+    conjugation_2q_proofs!(
+        conjugate_szzdg_is_local,
+        conjugate_szzdg,
+        conjugate_szzdg_in_place
+    );
+    conjugation_2q_proofs!(
+        conjugate_sxx_is_local,
+        conjugate_sxx,
+        conjugate_sxx_in_place
+    );
+    conjugation_2q_proofs!(
+        conjugate_sxxdg_is_local,
+        conjugate_sxxdg,
+        conjugate_sxxdg_in_place
+    );
+    conjugation_2q_proofs!(
+        conjugate_syy_is_local,
+        conjugate_syy,
+        conjugate_syy_in_place
+    );
+    conjugation_2q_proofs!(
+        conjugate_syydg_is_local,
+        conjugate_syydg,
+        conjugate_syydg_in_place
+    );
+
+    /// A word storage built from `words`.
+    trait FromWords: BitmaskStorage {
+        fn from_words(words: Vec<u64>) -> Self;
+        fn word_len(&self) -> usize;
+        fn plane(&self) -> u128;
+    }
+
+    impl FromWords for Vec<u64> {
+        fn from_words(words: Vec<u64>) -> Self {
+            words
+        }
+        fn word_len(&self) -> usize {
+            self.len()
+        }
+        fn plane(&self) -> u128 {
+            plane_value(self)
+        }
+    }
+
+    impl FromWords for SmallVec<[u64; 8]> {
+        fn from_words(words: Vec<u64>) -> Self {
+            SmallVec::from_vec(words)
+        }
+        fn word_len(&self) -> usize {
+            self.len()
+        }
+        fn plane(&self) -> u128 {
+            plane_value(self)
+        }
+    }
+
+    /// A storage of symbolic length 0..=2 and a symbolic qubit in its range.
+    fn any_storage<S: FromWords>() -> (S, u128, usize) {
+        let (words, value) = any_plane();
+        (S::from_words(words), value, any_qubit())
+    }
+
+    /// Applies `update` and checks the result against `expected`, and that the
+    /// storage did not grow past the two words that `plane` reads.
+    fn check_update<S: FromWords>(update: fn(&mut S, usize), expected: fn(u128, u128) -> u128) {
+        let (mut storage, value, q) = any_storage::<S>();
+        update(&mut storage, q);
+        assert!(storage.word_len() <= 2);
+        assert_eq!(storage.plane(), expected(value, 1_u128 << q));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn vec_get_bit_refines_u128() {
+        let (storage, value, q) = any_storage::<Vec<u64>>();
+        assert_eq!(storage.get_bit(q), bit(value, q) == 1);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn vec_xor_bit_refines_u128() {
+        check_update::<Vec<u64>>(|s, q| s.xor_bit(q), |v, m| v ^ m);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn vec_set_bit_refines_u128() {
+        check_update::<Vec<u64>>(|s, q| s.set_bit(q), |v, m| v | m);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn vec_clear_bit_refines_u128() {
+        check_update::<Vec<u64>>(|s, q| s.clear_bit(q), |v, m| v & !m);
+    }
+
+    // `SmallVec` has the same `get_bit`, `xor_bit`, `set_bit` and `clear_bit`
+    // source as `Vec<u64>`. Only the two that never grow the storage are proven
+    // here: CBMC runs out of memory (76 GB) encoding `SmallVec::resize`, even
+    // when an assumption makes it unreachable. The unit test
+    // `bit_primitives_match_model_across_growth` covers growth for both
+    // backends, including the spill past the inline capacity.
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn smallvec_get_bit_refines_u128() {
+        let (storage, value, q) = any_storage::<SmallVec<[u64; 8]>>();
+        assert_eq!(storage.get_bit(q), bit(value, q) == 1);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn smallvec_clear_bit_refines_u128() {
+        check_update::<SmallVec<[u64; 8]>>(|s, q| s.clear_bit(q), |v, m| v & !m);
     }
 }

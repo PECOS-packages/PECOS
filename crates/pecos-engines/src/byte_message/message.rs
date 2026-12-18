@@ -12,6 +12,17 @@ use pecos_core::{Angle64, QubitId};
 use std::fmt::Write as _;
 use std::mem::size_of;
 
+// Thread-local construction counts let source-admission tests distinguish real
+// serialization from validation without timing or process-wide allocator noise.
+#[cfg(test)]
+std::thread_local! {
+    static CREATED_MESSAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn created_message_count() -> usize {
+    CREATED_MESSAGES.get()
+}
+
 /// A message encoded using the PECOS byte protocol
 ///
 /// Uses Vec<u32> for guaranteed 4-byte alignment matching our protocol design
@@ -25,6 +36,8 @@ impl ByteMessage {
     /// Create a new `ByteMessage` from raw bytes
     #[must_use]
     pub fn new(bytes: &[u8]) -> Self {
+        #[cfg(test)]
+        CREATED_MESSAGES.set(CREATED_MESSAGES.get() + 1);
         let byte_len = bytes.len();
 
         if byte_len == 0 {
@@ -163,12 +176,6 @@ impl ByteMessage {
 
     // Private helper methods
 
-    // Helper function to check if the message has no data.
-    // Returns true if either the byte length is 0 or the data vector is empty.
-    fn has_no_data(&self) -> bool {
-        self.byte_len == 0 || self.data.is_empty()
-    }
-
     /// Parse and validate the batch header
     fn parse_batch_header(&self) -> Result<BatchHeader, PecosError> {
         if self.byte_len < size_of::<BatchHeader>() {
@@ -181,8 +188,32 @@ impl ByteMessage {
         let batch_header =
             *bytemuck::from_bytes::<BatchHeader>(&self.as_bytes()[0..size_of::<BatchHeader>()]);
 
-        if !batch_header.is_valid() {
-            return Err(PecosError::Input("Invalid batch header".to_string()));
+        if batch_header.magic != super::protocol::BATCH_MAGIC {
+            return Err(PecosError::Input(format!(
+                "Invalid batch magic {:#x}; use a ByteMessage builder with magic {:#x}",
+                batch_header.magic,
+                super::protocol::BATCH_MAGIC
+            )));
+        }
+        if batch_header.version != super::protocol::PROTOCOL_VERSION {
+            let remedy = match batch_header.version {
+                super::protocol::SCHEDULED_FRAME_VERSION
+                | super::protocol::SCHEDULED_EVENT_VERSION => {
+                    "scheduled versions 6 and 7 need the scheduled-idle path, not an ordinary batch consumer"
+                }
+                5 => {
+                    "version 5 batches used a one-byte qubit count; rebuild them with the current encoder (changing only the version byte is incorrect)"
+                }
+                1 | 3 | 4 => {
+                    "rebuild legacy f64-angle batches with the current encoder for the ordinary or scheduled path"
+                }
+                _ => "encode an ordinary batch with the current ByteMessage builder",
+            };
+            return Err(PecosError::Input(format!(
+                "Invalid ordinary batch version {}; expected version {}; {remedy}",
+                batch_header.version,
+                super::protocol::PROTOCOL_VERSION
+            )));
         }
 
         Ok(batch_header)
@@ -205,71 +236,60 @@ impl ByteMessage {
         Ok((msg_header, offset + size_of::<MessageHeader>()))
     }
 
-    /// Process a single message from the buffer, returning a gate
+    /// Check whether this message has zero bytes or a structurally valid zero-message batch.
     ///
-    /// This is a helper method used by `quantum_ops` to process gate messages.
-    ///
-    /// # Arguments
-    ///
-    /// * `offset` - The offset in the buffer to start processing from
-    ///
-    /// # Returns
-    ///
-    /// Returns a tuple of:
-    /// - The new offset after processing this message
-    /// - An Option containing a Gate operation if one was found
+    /// Payload contents and types do not determine emptiness.
     ///
     /// # Errors
     ///
-    /// Returns an error if the message is malformed.
-    fn process_gate_message(&self, offset: usize) -> Result<(usize, Option<Gate>), PecosError> {
-        let trace_enabled = log::log_enabled!(Level::Trace);
-        // Parse message header
-        let Ok((msg_header, new_offset)) = self.parse_message_header(offset) else {
-            // If we can't parse the header, just return the current offset with no gate
-            return Ok((offset, None));
-        };
-        let offset = new_offset;
-
-        // Get message type
-        let Ok(msg_type) = msg_header.get_type() else {
-            // Skip invalid message types
-            if trace_enabled {
-                trace!("Skipping message with invalid type");
-            }
-
-            // Calculate the new offset after this message
-            let payload_size = msg_header.payload_size as usize;
-            let payload_end = offset + payload_size;
-            let padding = calc_padding(payload_size, 4);
-            let new_offset = payload_end + (if padding > 0 { padding } else { 0 });
-
-            return Ok((new_offset, None));
-        };
-
-        // Check payload bounds
-        let payload_size = msg_header.payload_size as usize;
-        let payload_end = offset + payload_size;
-
-        // Make sure the payload fits within the buffer
-        if payload_end > self.byte_len {
-            return Err(PecosError::Input(format!(
-                "Message payload extends beyond message bounds: offset={}, size={}, total_len={}",
-                offset, payload_size, self.byte_len
-            )));
+    /// Returns an error for invalid batch framing, without decoding payloads.
+    pub fn is_empty(&self) -> Result<bool, PecosError> {
+        if self.byte_len == 0 {
+            return Ok(true);
         }
+        let walker = MessageWalker::new(self)?;
+        let empty = walker.msg_count() == 0;
+        for message in walker {
+            message?;
+        }
+        Ok(empty)
+    }
 
-        // Extract the payload
-        let payload = &self.as_bytes()[offset..payload_end];
+    /// Parse every message as a quantum operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed batches, non-Gate messages, or invalid gates.
+    pub fn quantum_ops(&self) -> Result<Vec<Gate>, PecosError> {
+        let mut commands = Vec::new();
+        self.quantum_ops_into(&mut commands)?;
+        Ok(commands)
+    }
 
-        // Process based on message type - we only care about Gate messages here
-        let result = if msg_type == MessageType::Gate {
+    /// Parse every message as a quantum operation into an existing vector.
+    ///
+    /// This lets hot callers reuse vector capacity across repeated parses.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed batches, non-Gate messages, or invalid gates.
+    pub fn quantum_ops_into(&self, commands: &mut Vec<Gate>) -> Result<(), PecosError> {
+        let walker = MessageWalker::new(self)?;
+        let trace_enabled = log::log_enabled!(Level::Trace);
+        if trace_enabled {
+            trace!("quantum_ops: Processing {} messages", walker.msg_count());
+        }
+        commands.clear();
+        commands.reserve(walker.msg_count() as usize);
+        for message in walker {
+            let (index, msg_type, payload) = message?;
+            Self::require_type(index, msg_type, MessageType::Gate)?;
             // Debug: dump payload bytes for RZ gates
             if trace_enabled && payload.len() >= size_of::<GateHeader>() {
                 let header =
                     *bytemuck::from_bytes::<GateHeader>(&payload[0..size_of::<GateHeader>()]);
                 if header.gate_type == GateType::RZ as u8 {
-                    trace!("process_gate_message: RZ gate payload dump:");
+                    trace!("quantum_ops: RZ gate payload dump:");
                     trace!("  Total payload size: {} bytes", payload.len());
                     trace!(
                         "  Header: gate_type={}, num_qubits={}, has_params={}",
@@ -288,303 +308,84 @@ impl ByteMessage {
                 }
             }
 
-            Some(Self::parse_gate_command(payload)?)
-        } else {
-            None
-        };
-
-        // Calculate the new offset after this message
-        let padding = calc_padding(payload_size, 4);
-        let new_offset = payload_end + (if padding > 0 { padding } else { 0 });
-
-        Ok((new_offset, result))
-    }
-
-    /// Process a single message from the buffer, returning an outcome value
-    ///
-    /// This is a helper method used by outcomes to process outcome messages.
-    ///
-    /// # Arguments
-    ///
-    /// * `offset` - The offset in the buffer to start processing from
-    ///
-    /// # Returns
-    ///
-    /// Returns a tuple of:
-    /// - The new offset after processing this message
-    /// - An Option containing a measurement outcome if one was found
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the message is malformed.
-    fn process_outcome_message(&self, offset: usize) -> Result<(usize, Option<u32>), PecosError> {
-        let trace_enabled = log::log_enabled!(Level::Trace);
-        // Parse message header
-        let Ok((msg_header, new_offset)) = self.parse_message_header(offset) else {
-            // If we can't parse the header, just return the current offset with no outcome
-            return Ok((offset, None));
-        };
-        let offset = new_offset;
-
-        // Get message type
-        let Ok(msg_type) = msg_header.get_type() else {
-            // Skip invalid message types
+            let gate = Self::parse_gate_command(payload)?;
             if trace_enabled {
-                trace!("Skipping message with invalid type");
+                trace!("quantum_ops: Message {index} parsed as gate: {gate:?}");
             }
-
-            // Calculate the new offset after this message
-            let payload_size = msg_header.payload_size as usize;
-            let payload_end = offset + payload_size;
-            let padding = calc_padding(payload_size, 4);
-            let new_offset = payload_end + (if padding > 0 { padding } else { 0 });
-
-            return Ok((new_offset, None));
-        };
-
-        // Check payload bounds
-        let payload_size = msg_header.payload_size as usize;
-        let payload_end = offset + payload_size;
-
-        // Make sure the payload fits within the buffer
-        if payload_end > self.byte_len {
-            return Err(PecosError::Input(format!(
-                "Message payload extends beyond message bounds: offset={}, size={}, total_len={}",
-                offset, payload_size, self.byte_len
-            )));
+            commands.push(gate);
         }
-
-        // Extract the payload
-        let payload = &self.as_bytes()[offset..payload_end];
-
-        // Process based on message type - we only care about Outcome messages here
-        let result = if msg_type == MessageType::Outcome {
-            if payload.len() >= size_of::<OutcomeHeader>() {
-                // OutcomeHeader at aligned payload start
-                let result_header =
-                    *bytemuck::from_bytes::<OutcomeHeader>(&payload[0..size_of::<OutcomeHeader>()]);
-                Some(result_header.outcome)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // Calculate the new offset after this message
-        let padding = calc_padding(payload_size, 4);
-        let new_offset = payload_end + (if padding > 0 { padding } else { 0 });
-
-        Ok((new_offset, result))
-    }
-
-    /// Check if this message is empty (contains no operations).
-    ///
-    /// # Returns
-    ///
-    /// Returns `Ok(true)` if the message is empty, `Ok(false)` if it contains operations.
-    ///
-    /// # Errors
-    ///
-    /// Returns a `PecosError` if there was an error parsing the message structure.
-    pub fn is_empty(&self) -> Result<bool, PecosError> {
-        // First check if this is an empty message with no data
-        if self.has_no_data() {
-            return Ok(true);
-        }
-
-        // Parse and validate the batch header
-        let batch_header = self.parse_batch_header()?;
-
-        // Message is empty if it has no messages
-        if batch_header.msg_count == 0 {
-            return Ok(true);
-        }
-
-        // Otherwise, check if there are any actual operations
-        let commands = self.quantum_ops()?;
-        Ok(commands.is_empty())
-    }
-
-    /// Parse quantum operations from this message
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the message is malformed or contains invalid quantum operations.
-    pub fn quantum_ops(&self) -> Result<Vec<Gate>, PecosError> {
-        let mut commands = Vec::new();
-        self.quantum_ops_into(&mut commands)?;
-        Ok(commands)
-    }
-
-    /// Parse quantum operations from this message into an existing vector.
-    ///
-    /// This lets hot callers reuse vector capacity across repeated parses.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the message is malformed or contains invalid quantum operations.
-    pub fn quantum_ops_into(&self, commands: &mut Vec<Gate>) -> Result<(), PecosError> {
-        // Parse and validate the batch header
-        let batch_header = self.parse_batch_header()?;
-        let trace_enabled = log::log_enabled!(Level::Trace);
-
-        if trace_enabled {
-            trace!(
-                "quantum_ops: Processing {} messages",
-                batch_header.msg_count
-            );
-        }
-
-        commands.clear();
-        commands.reserve(batch_header.msg_count as usize);
-        let mut offset = size_of::<BatchHeader>();
-
-        // Process each message
-        for msg_idx in 0..batch_header.msg_count {
-            // Try to process this message
-            let (new_offset, maybe_gate) = self.process_gate_message(offset)?;
-            offset = new_offset;
-
-            // Add any gate we found to our commands list
-            if let Some(gate) = maybe_gate {
-                if trace_enabled {
-                    trace!("quantum_ops: Message {msg_idx} parsed as gate: {gate:?}");
-                }
-                commands.push(gate);
-            } else if trace_enabled {
-                trace!("quantum_ops: Message {msg_idx} did not yield a gate");
-            }
-        }
-
         if trace_enabled {
             trace!("quantum_ops: Total gates parsed: {}", commands.len());
         }
-
         Ok(())
     }
 
-    /// Parse measurement outcomes from this message
+    /// Parse every message as a measurement outcome.
     ///
     /// # Errors
     ///
-    /// Returns an error if the message is malformed or contains invalid outcome data.
+    /// Returns an error for malformed batches, non-Outcome messages, or invalid payload sizes.
     pub fn outcomes(&self) -> Result<Vec<u32>, PecosError> {
-        // Parse and validate the batch header
-        let batch_header = self.parse_batch_header()?;
-
+        let walker = MessageWalker::new(self)?;
         let mut measurements = Vec::new();
-        let mut offset = size_of::<BatchHeader>();
-
-        // Process each message
-        for _ in 0..batch_header.msg_count {
-            // Try to process this message directly for outcomes
-            let (new_offset, maybe_outcome) = self.process_outcome_message(offset)?;
-            offset = new_offset;
-
-            // Add any outcome we found to our measurements list
-            if let Some(outcome) = maybe_outcome {
-                measurements.push(outcome);
-            }
+        for message in walker {
+            let (index, msg_type, payload) = message?;
+            Self::require_type(index, msg_type, MessageType::Outcome)?;
+            let header = Self::read_payload_header::<OutcomeHeader>(index, payload, msg_type)?;
+            measurements.push(header.outcome);
         }
-
         Ok(measurements)
     }
 
-    /// Extract return value from the message.
-    ///
-    /// # Returns
-    ///
-    /// Returns the return value if found, or None if no return value is present.
+    /// Read a return value, or `None` for a zero-message batch.
     ///
     /// # Errors
     ///
-    /// Returns an error if the message is malformed.
+    /// Returns an error for malformed batches, non-ReturnValue messages, invalid payload
+    /// sizes, or more than one return value.
     pub fn return_value(&self) -> Result<Option<i64>, PecosError> {
-        // Parse and validate the batch header
-        let batch_header = self.parse_batch_header()?;
-
-        let mut offset = size_of::<BatchHeader>();
-
-        // Process each message
-        for _ in 0..batch_header.msg_count {
-            // Try to process this message for return value
-            let (new_offset, maybe_value) = self.process_return_value_message(offset)?;
-            offset = new_offset;
-
-            // If we found a return value, return it immediately
-            if let Some(value) = maybe_value {
-                return Ok(Some(value));
+        let walker = MessageWalker::new(self)?;
+        let mut value = None;
+        for message in walker {
+            let (index, msg_type, payload) = message?;
+            Self::require_type(index, msg_type, MessageType::ReturnValue)?;
+            let header = Self::read_payload_header::<ReturnValueHeader>(index, payload, msg_type)?;
+            if value.is_some() {
+                return Err(PecosError::Input(format!(
+                    "Message {index}: expected at most one ReturnValue message"
+                )));
             }
+            value = Some(header.value);
         }
-
-        Ok(None)
+        Ok(value)
     }
 
-    /// Process a single message to extract return value if it's a `ReturnValue` message
-    fn process_return_value_message(
-        &self,
-        offset: usize,
-    ) -> Result<(usize, Option<i64>), PecosError> {
-        let trace_enabled = log::log_enabled!(Level::Trace);
-        // Parse message header
-        let Ok((msg_header, new_offset)) = self.parse_message_header(offset) else {
-            // If we can't parse the header, just return the current offset with no value
-            return Ok((offset, None));
-        };
-        let offset = new_offset;
-
-        // Get message type
-        let Ok(msg_type) = msg_header.get_type() else {
-            // Skip invalid message types
-            if trace_enabled {
-                trace!("Skipping message with invalid type");
-            }
-
-            // Calculate the new offset after this message
-            let payload_size = msg_header.payload_size as usize;
-            let payload_end = offset + payload_size;
-            let padding = calc_padding(payload_size, 4);
-            let new_offset = payload_end + (if padding > 0 { padding } else { 0 });
-
-            return Ok((new_offset, None));
-        };
-
-        // Check payload bounds
-        let payload_size = msg_header.payload_size as usize;
-        let payload_end = offset + payload_size;
-
-        // Make sure the payload fits within the buffer
-        if payload_end > self.byte_len {
+    fn require_type(
+        index: u32,
+        found: MessageType,
+        expected: MessageType,
+    ) -> Result<(), PecosError> {
+        if found != expected {
             return Err(PecosError::Input(format!(
-                "Message payload extends beyond message bounds: offset={}, size={}, total_len={}",
-                offset, payload_size, self.byte_len
+                "Message {index}: expected {expected:?}, found {found:?}"
             )));
         }
+        Ok(())
+    }
 
-        // Extract the payload
-        let payload = &self.as_bytes()[offset..payload_end];
-
-        // Process based on message type - we only care about ReturnValue messages here
-        let result = if msg_type == MessageType::ReturnValue {
-            if payload.len() >= size_of::<ReturnValueHeader>() {
-                // ReturnValueHeader at aligned payload start
-                let return_header = *bytemuck::from_bytes::<ReturnValueHeader>(
-                    &payload[0..size_of::<ReturnValueHeader>()],
-                );
-                Some(return_header.value)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        // Calculate the new offset after this message
-        let padding = calc_padding(payload_size, 4);
-        let new_offset = payload_end + (if padding > 0 { padding } else { 0 });
-
-        Ok((new_offset, result))
+    fn read_payload_header<T: bytemuck::Pod>(
+        index: u32,
+        payload: &[u8],
+        msg_type: MessageType,
+    ) -> Result<T, PecosError> {
+        let expected = size_of::<T>();
+        if payload.len() != expected {
+            return Err(PecosError::Input(format!(
+                "Message {index}: {msg_type:?} payload size must be {expected}, found {}",
+                payload.len()
+            )));
+        }
+        Ok(bytemuck::pod_read_unaligned::<T>(payload))
     }
 
     /// Validate if the payload has enough bytes for the gate header
@@ -601,15 +402,17 @@ impl ByteMessage {
     fn validate_qubit_indices_size(
         payload: &[u8],
         qubits_offset: usize,
-        qubits_size: usize,
-    ) -> Result<(), PecosError> {
-        let minimum_size = qubits_offset + qubits_size;
-        if payload.len() < minimum_size {
-            return Err(PecosError::Input(
-                "Quantum gate message payload too small for qubit indices".to_string(),
-            ));
-        }
-        Ok(())
+        num_qubits: usize,
+    ) -> Result<usize, PecosError> {
+        num_qubits
+            .checked_mul(size_of::<u32>())
+            .and_then(|size| qubits_offset.checked_add(size))
+            .filter(|&end| end <= payload.len())
+            .ok_or_else(|| {
+                PecosError::Input(
+                    "Quantum gate message payload too small for qubit indices".to_string(),
+                )
+            })
     }
 
     /// Parse qubit indices from the payload and convert to `QubitIds` directly
@@ -633,35 +436,40 @@ impl ByteMessage {
         payload: &[u8],
         params_offset: usize,
         gate_type: GateType,
-    ) -> Result<(GateAngles, GateParams), PecosError> {
+        param_count: usize,
+    ) -> (GateAngles, GateParams) {
         let trace_enabled = log::log_enabled!(Level::Trace);
-        // Get the number of parameters this gate type requires
-        let param_count = gate_type.classical_arity();
         if param_count == 0 {
-            return Ok((GateAngles::new(), GateParams::new()));
+            return (GateAngles::new(), GateParams::new());
         }
 
         if trace_enabled {
             trace!("parse_gate_parameters: Gate {gate_type:?} requires {param_count} parameters");
         }
 
-        // Validate the parameter size
-        let required_size = param_count * size_of::<f64>();
-        Self::validate_params_size(payload, params_offset, required_size, gate_type)?;
-
-        let angle_count = gate_type.angle_arity();
+        let angle_count = if gate_type == GateType::Custom {
+            param_count
+        } else {
+            gate_type.angle_arity()
+        };
         let mut angles = GateAngles::with_capacity(angle_count);
         let mut params = GateParams::with_capacity(param_count.saturating_sub(angle_count));
         for i in 0..param_count {
             let param_offset = params_offset + i * size_of::<f64>();
-            let param = Self::parse_f64_param(payload, param_offset);
-            if trace_enabled {
-                trace!("parse_gate_parameters: Parameter {i} at offset {param_offset}: {param}");
-            }
             if i < angle_count {
-                angles.push(Angle64::from_radians(param));
+                let fraction =
+                    u64::from_le_bytes(Self::parse_parameter_bytes(payload, param_offset));
+                angles.push(Angle64::new(fraction));
+                if trace_enabled {
+                    trace!(
+                        "parse_gate_parameters: Angle {i} at offset {param_offset}: fraction {fraction}"
+                    );
+                }
             } else {
-                params.push(param);
+                params.push(f64::from_le_bytes(Self::parse_parameter_bytes(
+                    payload,
+                    param_offset,
+                )));
             }
         }
 
@@ -674,34 +482,40 @@ impl ByteMessage {
             );
         }
 
-        Ok((angles, params))
+        (angles, params)
     }
 
-    /// Validate if the payload has enough bytes for parameters
+    /// Validate that the payload has exactly the parameter bytes required by the gate.
     fn validate_params_size(
         payload: &[u8],
         params_offset: usize,
         required_size: usize,
         gate_type: GateType,
-    ) -> Result<(), PecosError> {
-        if payload.len() < params_offset + required_size {
+    ) -> Result<usize, PecosError> {
+        let received_size = payload.len().saturating_sub(params_offset);
+        if gate_type == GateType::Custom {
+            if !received_size.is_multiple_of(size_of::<f64>()) {
+                return Err(PecosError::Input(format!(
+                    "Gate Custom received {received_size} parameter bytes, which is not a whole number of u64 angle fractions"
+                )));
+            }
+            return Ok(received_size / size_of::<f64>());
+        }
+
+        if received_size != required_size {
+            let expected_params = gate_type.classical_arity();
             return Err(PecosError::Input(format!(
-                "Quantum gate message payload too small for {gate_type:?} parameters"
+                "Gate {gate_type:?} expected {expected_params} parameters ({required_size} bytes), received {received_size} parameter bytes"
             )));
         }
-        Ok(())
+        Ok(gate_type.classical_arity())
     }
 
-    /// Parse an f64 parameter from the payload
-    fn parse_f64_param(payload: &[u8], offset: usize) -> f64 {
-        let param_bytes = &payload[offset..offset + size_of::<f64>()];
-        // Performance critical path during simulation - slice to array conversion should never fail
-        // when we already verified the buffer size (8 bytes for f64)
-        f64::from_le_bytes(
-            param_bytes[..8]
-                .try_into()
-                .expect("Byte buffer has incorrect length for f64 conversion"),
-        )
+    /// Read one validated eight-byte angle or classical parameter word
+    fn parse_parameter_bytes(payload: &[u8], offset: usize) -> [u8; 8] {
+        payload[offset..offset + 8]
+            .try_into()
+            .expect("validate_params_size checked the complete eight-byte parameter word")
     }
 
     /// Parse a quantum gate message payload to `Gate`
@@ -713,7 +527,7 @@ impl ByteMessage {
         let header = *bytemuck::from_bytes::<GateHeader>(&payload[0..size_of::<GateHeader>()]);
         let num_qubits = header.num_qubits as usize;
         let has_params = header.has_params != 0;
-        let gate_type = GateType::from(header.gate_type);
+        let gate_type = GateType::try_from(header.gate_type).map_err(PecosError::Input)?;
         if gate_type == GateType::Channel {
             return Err(PecosError::Input(
                 "Channel gates carry typed payloads and cannot be encoded in ByteMessage gate commands"
@@ -728,23 +542,26 @@ impl ByteMessage {
         }
 
         // Calculate sizes
-        let qubits_byte_size = num_qubits * size_of::<u32>();
         let qubits_offset = size_of::<GateHeader>();
-
-        Self::validate_qubit_indices_size(payload, qubits_offset, qubits_byte_size)?;
+        let params_offset = Self::validate_qubit_indices_size(payload, qubits_offset, num_qubits)?;
 
         // Parse qubit indices directly to QubitId
         let qubits = Self::parse_qubit_indices(payload, qubits_offset, num_qubits);
+
+        let required_params_size = gate_type.classical_arity() * size_of::<f64>();
+        let param_count =
+            Self::validate_params_size(payload, params_offset, required_params_size, gate_type)?;
 
         if trace_enabled {
             trace!("parse_gate_command: Parsed qubits: {qubits:?}");
         }
 
         // Parse parameters if present
-        // The wire format stores all classical parameters as f64, with angles first (in radians)
-        let (angles, params) = if has_params {
-            let params_offset = qubits_offset + qubits_byte_size;
-            let parsed = Self::parse_gate_parameters(payload, params_offset, gate_type)?;
+        // Leading angle words are exact little-endian u64 fractions; remaining
+        // classical parameter words are little-endian f64 values.
+        let (angles, params) = if has_params || (gate_type == GateType::Custom && param_count > 0) {
+            let parsed =
+                Self::parse_gate_parameters(payload, params_offset, gate_type, param_count);
             if trace_enabled {
                 trace!(
                     "parse_gate_command: Parsed parameters: angles={:?}, params={:?}",
@@ -765,7 +582,8 @@ impl ByteMessage {
             );
         }
 
-        let gate = Gate::new(gate_type, angles, params, qubits);
+        let gate = Gate::try_new(gate_type, angles, params, qubits)
+            .map_err(|err| PecosError::Input(format!("Invalid gate command payload: {err}")))?;
         gate.validate().map_err(|err| {
             PecosError::Input(format!(
                 "Invalid gate command payload for {gate_type:?}: {err}"
@@ -778,12 +596,556 @@ impl ByteMessage {
     // All measurements are now handled as regular gates through parse_gate_command.
 }
 
+/// Walk batch framing without interpreting message payloads.
+struct MessageWalker<'a> {
+    bytes: &'a [u8],
+    msg_count: u32,
+    index: u32,
+    offset: usize,
+}
+
+impl<'a> MessageWalker<'a> {
+    fn new(message: &'a ByteMessage) -> Result<Self, PecosError> {
+        let header = message.parse_batch_header()?;
+        let bytes = message.as_bytes();
+        if header.total_size as usize != bytes.len() {
+            return Err(PecosError::Input(format!(
+                "Batch: total_size {} does not match byte length {}",
+                header.total_size,
+                bytes.len()
+            )));
+        }
+        let max_count = (bytes.len() - size_of::<BatchHeader>()) / size_of::<MessageHeader>();
+        if header.msg_count as usize > max_count {
+            return Err(PecosError::Input(format!(
+                "Batch: msg_count {} exceeds capacity {max_count}",
+                header.msg_count
+            )));
+        }
+        if header.msg_count == 0 && bytes.len() != size_of::<BatchHeader>() {
+            return Err(PecosError::Input(
+                "Batch: trailing bytes after zero-count batch".into(),
+            ));
+        }
+        Ok(Self {
+            bytes,
+            msg_count: header.msg_count,
+            index: 0,
+            offset: size_of::<BatchHeader>(),
+        })
+    }
+
+    fn msg_count(&self) -> u32 {
+        self.msg_count
+    }
+
+    fn read_message(&mut self) -> Result<(u32, MessageType, &'a [u8]), PecosError> {
+        let index = self.index;
+        let error = |condition| PecosError::Input(format!("Message {index}: {condition}"));
+        let payload_start = self
+            .offset
+            .checked_add(size_of::<MessageHeader>())
+            .ok_or_else(|| error("message header offset overflow"))?;
+        if payload_start > self.bytes.len() {
+            return Err(error("message header extends beyond buffer"));
+        }
+        let header =
+            bytemuck::pod_read_unaligned::<MessageHeader>(&self.bytes[self.offset..payload_start]);
+        let msg_type = header.get_type().map_err(error)?;
+        let payload_end = payload_start
+            .checked_add(header.payload_size as usize)
+            .ok_or_else(|| error("payload offset overflow"))?;
+        if payload_end > self.bytes.len() {
+            return Err(error("payload extends beyond buffer"));
+        }
+        let next_offset = payload_end
+            .checked_add(calc_padding(payload_end, 4))
+            .ok_or_else(|| error("padded offset overflow"))?;
+        if index == self.msg_count - 1 && self.bytes.len() > next_offset {
+            return Err(error("trailing bytes after final payload padding"));
+        }
+        self.offset = next_offset;
+        Ok((index, msg_type, &self.bytes[payload_start..payload_end]))
+    }
+}
+
+impl<'a> Iterator for MessageWalker<'a> {
+    type Item = Result<(u32, MessageType, &'a [u8]), PecosError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.index == self.msg_count {
+            return None;
+        }
+        let result = self.read_message();
+        if result.is_err() {
+            self.index = self.msg_count;
+        } else {
+            self.index += 1;
+        }
+        Some(result)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Engine;
+    use crate::byte_message::protocol::MessageFlags;
     use crate::quantum::StateVecEngine;
     use pecos_core::QubitId;
+
+    fn patch_word(bytes: &mut [u8], offset: usize, value: u32) {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn patched_message(mut bytes: Vec<u8>) -> ByteMessage {
+        let len = u32::try_from(bytes.len()).unwrap();
+        patch_word(&mut bytes, 12, len);
+        ByteMessage::new(&bytes)
+    }
+
+    fn assert_input<T: std::fmt::Debug>(result: Result<T, PecosError>, expected: &str) {
+        match result {
+            Err(PecosError::Input(message)) => assert_eq!(message, expected),
+            other => panic!("expected Input({expected:?}), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn angle_words_precede_unchanged_classical_parameters() {
+        // No native gate currently mixes angles and non-angle parameters. Test
+        // the shared word decoder directly so future mixed gates keep the layout.
+        for fraction in [0, 1, u64::MAX] {
+            for param in [0.0_f64, -0.0, 1.25, f64::MAX, f64::INFINITY, f64::NAN] {
+                let mut payload = Vec::from(fraction.to_le_bytes());
+                payload.extend_from_slice(&param.to_le_bytes());
+                let (angles, params) =
+                    ByteMessage::parse_gate_parameters(&payload, 0, GateType::RZ, 2);
+                assert_eq!(angles.as_slice(), &[Angle64::new(fraction)]);
+                assert_eq!(params[0].to_bits(), param.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn strict_unaligned_payload_headers() {
+        let mut storage = [0_u64; 2];
+        let bytes = bytemuck::cast_slice_mut::<u64, u8>(&mut storage);
+        bytes[4..12].copy_from_slice(&(-42_i64).to_le_bytes());
+        let value = ByteMessage::read_payload_header::<ReturnValueHeader>(
+            0,
+            &bytes[4..12],
+            MessageType::ReturnValue,
+        )
+        .unwrap();
+        assert_eq!(value.value, -42);
+        bytes[1..5].copy_from_slice(&1_u32.to_le_bytes());
+        let outcome = ByteMessage::read_payload_header::<OutcomeHeader>(
+            0,
+            &bytes[1..5],
+            MessageType::Outcome,
+        )
+        .unwrap();
+        assert_eq!(outcome.outcome, 1);
+    }
+
+    #[test]
+    fn strict_batch_header() {
+        let mut short = ByteMessage::create_empty().into_bytes();
+        patch_word(&mut short, 12, 15);
+        short.truncate(15);
+        assert_input(
+            ByteMessage::new(&short).quantum_ops(),
+            "Message too small for batch header",
+        );
+        let mut bytes = ByteMessage::create_empty().into_bytes();
+        bytes[0] = 0;
+        assert_input(
+            ByteMessage::new(&bytes).quantum_ops(),
+            "Invalid batch magic 0x50454300; use a ByteMessage builder with magic 0x50454353",
+        );
+        bytes = ByteMessage::create_empty().into_bytes();
+        bytes[4] = 255;
+        assert_input(
+            ByteMessage::new(&bytes).quantum_ops(),
+            "Invalid ordinary batch version 255; expected version 8; encode an ordinary batch with the current ByteMessage builder",
+        );
+    }
+
+    #[test]
+    fn version_five_requires_reencoding() {
+        // Version 5 H on qubit 0: four-byte gate header and one qubit index.
+        let mut bytes = vec![
+            83, 67, 69, 80, 5, 0, 0, 0, 1, 0, 0, 0, 32, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0,
+        ];
+        bytes.extend_from_slice(&[GateType::H as u8, 1, 0, 0]);
+        bytes.extend_from_slice(&0_u32.to_le_bytes());
+        assert_input(
+            ByteMessage::new(&bytes).quantum_ops(),
+            "Invalid ordinary batch version 5; expected version 8; version 5 batches used a one-byte qubit count; rebuild them with the current encoder (changing only the version byte is incorrect)",
+        );
+        let dump = crate::byte_message::debug::dump_batch_raw(&bytes);
+        assert!(dump.contains("one-byte qubit count"));
+        assert!(dump.contains("rebuild them with the current encoder"));
+        assert!(dump.contains("changing only the version byte is incorrect"));
+    }
+
+    #[test]
+    fn truncated_qubit_lists_return_input_errors() {
+        for count in [2, 300, u32::MAX / 4, u32::MAX] {
+            let mut bytes = ByteMessage::builder().h(&[0]).build().into_bytes();
+            let count_offset = size_of::<BatchHeader>()
+                + size_of::<MessageHeader>()
+                + std::mem::offset_of!(GateHeader, num_qubits);
+            patch_word(&mut bytes, count_offset, count);
+            assert_input(
+                ByteMessage::new(&bytes).quantum_ops(),
+                "Quantum gate message payload too small for qubit indices",
+            );
+            let dump = crate::byte_message::debug::dump_batch_raw(&bytes);
+            assert!(dump.contains(&format!("declares {count} qubits")));
+        }
+    }
+
+    #[test]
+    fn strict_total_size() {
+        let mut bytes = ByteMessage::create_empty().into_bytes();
+        patch_word(&mut bytes, 12, 17);
+        assert_input(
+            ByteMessage::new(&bytes).quantum_ops(),
+            "Batch: total_size 17 does not match byte length 16",
+        );
+    }
+
+    #[test]
+    fn strict_count_before_reserve() {
+        let mut bytes = ByteMessage::create_empty().into_bytes();
+        patch_word(&mut bytes, 8, u32::MAX);
+        assert_input(
+            ByteMessage::new(&bytes).quantum_ops(),
+            "Batch: msg_count 4294967295 exceeds capacity 0",
+        );
+    }
+
+    #[test]
+    fn strict_later_header() {
+        let mut bytes = ByteMessage::builder().h(&[0]).x(&[1]).build().into_bytes();
+        let second_header = size_of::<BatchHeader>()
+            + size_of::<MessageHeader>()
+            + size_of::<GateHeader>()
+            + size_of::<u32>();
+        bytes.truncate(second_header + size_of::<MessageHeader>() - 1);
+        let message = patched_message(bytes);
+        assert_input(
+            message.quantum_ops(),
+            "Message 1: message header extends beyond buffer",
+        );
+    }
+
+    #[test]
+    fn strict_unknown_type() {
+        let mut bytes = ByteMessage::builder().h(&[0]).build().into_bytes();
+        bytes[16] = 255;
+        assert_input(
+            ByteMessage::new(&bytes).quantum_ops(),
+            "Message 0: Unknown message type",
+        );
+    }
+
+    #[test]
+    fn strict_payload_bounds() {
+        let mut bytes = ByteMessage::builder().h(&[0]).build().into_bytes();
+        let payload_size_offset =
+            size_of::<BatchHeader>() + std::mem::offset_of!(MessageHeader, payload_size);
+        let oversized_payload = size_of::<GateHeader>() + size_of::<u32>() + 1;
+        patch_word(
+            &mut bytes,
+            payload_size_offset,
+            u32::try_from(oversized_payload).unwrap(),
+        );
+        assert_input(
+            ByteMessage::new(&bytes).quantum_ops(),
+            "Message 0: payload extends beyond buffer",
+        );
+    }
+
+    #[test]
+    fn strict_final_trailing_bytes() {
+        let mut bytes = ByteMessage::builder()
+            .add_return_value(42)
+            .build()
+            .into_bytes();
+        bytes.push(0);
+        let message = patched_message(bytes);
+        let mut walker = MessageWalker::new(&message).unwrap();
+        assert_input(
+            walker.next().unwrap(),
+            "Message 0: trailing bytes after final payload padding",
+        );
+        assert_input(
+            message.return_value(),
+            "Message 0: trailing bytes after final payload padding",
+        );
+    }
+
+    #[test]
+    fn strict_zero_count_trailing_bytes() {
+        let mut bytes = ByteMessage::create_empty().into_bytes();
+        bytes.push(0);
+        let message = patched_message(bytes);
+        assert_input(
+            MessageWalker::new(&message).map(|walker| walker.msg_count()),
+            "Batch: trailing bytes after zero-count batch",
+        );
+        assert_input(
+            message.is_empty(),
+            "Batch: trailing bytes after zero-count batch",
+        );
+    }
+
+    #[test]
+    fn strict_fixed_payload_sizes() {
+        for (kind, expected) in [(MessageType::Outcome, 4), (MessageType::ReturnValue, 8)] {
+            for size in [expected - 1, expected + 1] {
+                let mut builder = ByteMessage::builder();
+                match kind {
+                    MessageType::Outcome => {
+                        builder.add_outcomes(&[1]);
+                    }
+                    MessageType::ReturnValue => {
+                        builder.add_return_value(42);
+                    }
+                    MessageType::Gate => unreachable!(),
+                }
+                let mut bytes = builder.build().into_bytes();
+                bytes.resize(24 + size, 0);
+                patch_word(&mut bytes, 20, u32::try_from(size).unwrap());
+                let message = patched_message(bytes);
+                let error =
+                    format!("Message 0: {kind:?} payload size must be {expected}, found {size}");
+                match kind {
+                    MessageType::Outcome => assert_input(message.outcomes(), &error),
+                    MessageType::ReturnValue => assert_input(message.return_value(), &error),
+                    MessageType::Gate => unreachable!(),
+                }
+                assert!(!message.is_empty().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn strict_wrong_types() {
+        let gate = ByteMessage::builder().h(&[0]).build();
+        let outcome = ByteMessage::builder().add_outcomes(&[1]).build();
+        let value = ByteMessage::builder().add_return_value(42).build();
+        assert_input(
+            outcome.quantum_ops(),
+            "Message 0: expected Gate, found Outcome",
+        );
+        assert_input(
+            value.quantum_ops(),
+            "Message 0: expected Gate, found ReturnValue",
+        );
+        assert_input(gate.outcomes(), "Message 0: expected Outcome, found Gate");
+        assert_input(
+            value.outcomes(),
+            "Message 0: expected Outcome, found ReturnValue",
+        );
+        assert_input(
+            gate.return_value(),
+            "Message 0: expected ReturnValue, found Gate",
+        );
+        assert_input(
+            outcome.return_value(),
+            "Message 0: expected ReturnValue, found Outcome",
+        );
+    }
+
+    fn mixed_batch(first: &ByteMessage, second: &ByteMessage) -> ByteMessage {
+        let mut bytes = first.as_bytes().to_vec();
+        bytes.extend_from_slice(&second.as_bytes()[16..]);
+        patch_word(&mut bytes, 8, 2);
+        patched_message(bytes)
+    }
+
+    #[test]
+    fn strict_mixed_types() {
+        let gate = ByteMessage::builder().h(&[0]).build();
+        let outcome = ByteMessage::builder().add_outcomes(&[1]).build();
+        let value = ByteMessage::builder().add_return_value(42).build();
+        assert_input(
+            mixed_batch(&gate, &outcome).quantum_ops(),
+            "Message 1: expected Gate, found Outcome",
+        );
+        assert_input(
+            mixed_batch(&outcome, &gate).outcomes(),
+            "Message 1: expected Outcome, found Gate",
+        );
+        assert_input(
+            mixed_batch(&value, &gate).return_value(),
+            "Message 1: expected ReturnValue, found Gate",
+        );
+        assert!(!mixed_batch(&gate, &outcome).is_empty().unwrap());
+    }
+
+    #[test]
+    fn strict_return_value_count_and_whole_batch() {
+        assert_eq!(ByteMessage::create_empty().return_value().unwrap(), None);
+        let value = ByteMessage::builder().add_return_value(-42).build();
+        assert_eq!(value.return_value().unwrap(), Some(-42));
+        let two = mixed_batch(&value, &value);
+        assert_input(
+            two.return_value(),
+            "Message 1: expected at most one ReturnValue message",
+        );
+        let mut bytes = two.into_bytes();
+        bytes[32] = 255;
+        assert_input(
+            ByteMessage::new(&bytes).return_value(),
+            "Message 1: Unknown message type",
+        );
+    }
+
+    #[test]
+    fn strict_is_empty_checks_only_framing() {
+        assert!(ByteMessage::new(&[]).is_empty().unwrap());
+        let empty = ByteMessage::create_empty();
+        assert!(empty.is_empty().unwrap());
+        assert_eq!(empty.quantum_ops().unwrap(), [] as [Gate; 0]);
+        assert_eq!(empty.outcomes().unwrap(), [] as [u32; 0]);
+        let gate = ByteMessage::builder().h(&[0]).build();
+        assert!(!gate.is_empty().unwrap());
+        assert!(
+            !ByteMessage::builder()
+                .add_outcomes(&[1])
+                .build()
+                .is_empty()
+                .unwrap()
+        );
+        let mut bytes = gate.into_bytes();
+        bytes[24] = 255; // Gate decoding is deliberately outside is_empty's contract.
+        assert!(!ByteMessage::new(&bytes).is_empty().unwrap());
+        bytes[16] = 255;
+        assert_input(
+            ByteMessage::new(&bytes).is_empty(),
+            "Message 0: Unknown message type",
+        );
+    }
+
+    #[test]
+    fn strict_padding_boundaries() {
+        let outcome = ByteMessage::builder().add_outcomes(&[1, 0]).build();
+        let mut bytes = outcome.into_bytes();
+        patch_word(&mut bytes, 20, 3); // Next header remains at the rounded-up offset, 28.
+        let message = ByteMessage::new(&bytes);
+        let records = MessageWalker::new(&message)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].2.len(), 3);
+        assert_eq!(records[1].2, [0, 0, 0, 0]);
+        bytes.truncate(27);
+        patch_word(&mut bytes, 8, 1);
+        for padding in 0..=1 {
+            let mut padded = bytes.clone();
+            padded.resize(27 + padding, 0);
+            assert!(!patched_message(padded).is_empty().unwrap());
+        }
+        bytes.resize(29, 0);
+        assert_input(
+            patched_message(bytes).is_empty(),
+            "Message 0: trailing bytes after final payload padding",
+        );
+    }
+
+    #[test]
+    fn strict_quantum_ops_reuses_capacity() {
+        let message = ByteMessage::builder().h(&[0]).build();
+        let mut commands = Vec::with_capacity(8);
+        commands.push(Gate::x(&[1]));
+        let capacity = commands.capacity();
+        message.quantum_ops_into(&mut commands).unwrap();
+        assert_eq!(commands, [Gate::h(&[0])]);
+        assert_eq!(commands.capacity(), capacity);
+        ByteMessage::create_empty()
+            .quantum_ops_into(&mut commands)
+            .unwrap();
+        assert_eq!(commands, [] as [Gate; 0]);
+        assert_eq!(commands.capacity(), capacity);
+    }
+
+    #[test]
+    fn quantum_ops_rejects_surplus_gate_parameter_bytes() {
+        let header = GateHeader {
+            gate_type: GateType::RZ as u8,
+            num_qubits: 1,
+            has_params: 1,
+            reserved: 0,
+        };
+        let mut payload = Vec::new();
+        payload.extend_from_slice(bytemuck::bytes_of(&header));
+        payload.extend_from_slice(&0_u32.to_le_bytes());
+        payload.extend_from_slice(&pecos_core::radians!(0.5).fraction().to_le_bytes());
+        payload.extend_from_slice(&pecos_core::radians!(0.25).fraction().to_le_bytes());
+
+        let mut builder = ByteMessageBuilder::new();
+        builder.add_message(MessageType::Gate, &payload, MessageFlags::NONE);
+        let err = builder
+            .build()
+            .quantum_ops()
+            .expect_err("surplus angle bytes must be rejected");
+
+        assert!(err.to_string().contains("Gate RZ expected 1 parameters"));
+        assert!(err.to_string().contains("received 16 parameter bytes"));
+    }
+
+    #[test]
+    fn quantum_ops_rejects_retired_and_unknown_gate_ids_without_panicking() {
+        for gate_type in [70_u8, 254_u8] {
+            let header = GateHeader {
+                gate_type,
+                num_qubits: 2,
+                has_params: 0,
+                reserved: 0,
+            };
+            let mut payload = Vec::new();
+            payload.extend_from_slice(bytemuck::bytes_of(&header));
+            payload.extend_from_slice(&0_u32.to_le_bytes());
+            payload.extend_from_slice(&1_u32.to_le_bytes());
+            let mut builder = ByteMessageBuilder::new();
+            builder.add_message(MessageType::Gate, &payload, MessageFlags::NONE);
+
+            let error = builder
+                .build()
+                .quantum_ops()
+                .expect_err("unknown gate id must return a structured error");
+            assert!(
+                matches!(error, PecosError::Input(_)),
+                "unexpected error: {error}"
+            );
+            assert!(error.to_string().contains(&gate_type.to_string()));
+        }
+    }
+
+    #[test]
+    fn quantum_ops_round_trips_custom_gate_angles() {
+        let original = Gate::new(
+            GateType::Custom,
+            vec![pecos_core::radians!(0.5), pecos_core::radians!(0.25)],
+            Vec::<f64>::new(),
+            vec![QubitId(0), QubitId(1)],
+        );
+        let mut builder = ByteMessageBuilder::new();
+        builder.add_gate_command(&original);
+
+        let decoded = builder
+            .build()
+            .quantum_ops()
+            .expect("custom gate angles should decode");
+
+        assert_eq!(decoded, [original]);
+    }
 
     #[test]
     fn test_bytemap_builder() {

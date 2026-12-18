@@ -25,6 +25,7 @@
 //! - Asymmetric measurement errors
 //! - Angle-dependent error rates for certain gates (e.g., RZZ)
 //! - Parameter scaling to convert between average and total error rates
+//! - Ordered stochastic-channel stacks before and after one- and two-qubit gate sites
 //!
 //! ## Physical Processes Modeled
 //!
@@ -75,7 +76,19 @@
 #![allow(clippy::too_many_lines)]
 
 mod builder;
+mod config;
+pub use self::config::GeneralNoiseConfig;
 mod default;
+mod description;
+pub use description::{GeneralNoiseDescription, HookDescription, HookProbabilities};
+mod loss;
+mod readout;
+mod unique_json;
+use self::loss::MeasurementState;
+pub use self::loss::{
+    LossChannelDescription, LossChannelKind, LossDescription, LossSite, QubitLoss, QubitLossBuilder,
+};
+pub use self::readout::ReadoutMatrix;
 
 pub use self::builder::{GeneralNoiseModelBuilder, PauliWithAngleScaling};
 
@@ -86,7 +99,9 @@ use crate::noise::noise_rng::NoiseRng;
 use crate::noise::utils::NoiseUtils;
 use crate::noise::utils::ProbabilityValidator;
 use crate::noise::weighted_sampler::{
-    CrosstalkWeightedSampler, SingleQubitWeightedSampler, TwoQubitWeightedSampler,
+    CrosstalkWeightedSampler, P2PauliLeakageWeightedStep, P2TransitionWeightedStep,
+    PauliLeakageWeightedSampler, QubitTransitionState, QubitTransitionWeightedSampler,
+    SelectedP2TransitionStep, SingleQubitWeightedSampler, TwoQubitWeightedSampler,
 };
 use crate::noise::{NoiseModel, RngManageable};
 use log::trace;
@@ -96,6 +111,69 @@ use pecos_random::PecosRng;
 use std::any::Any;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+
+#[derive(Clone, Copy)]
+struct IdleRates {
+    linear: f64,
+    sine: f64,
+    coherent: f64,
+    loss: Option<f64>,
+}
+
+fn is_tracked_measurement(gate: GateType) -> bool {
+    matches!(
+        gate,
+        GateType::MZ
+            | GateType::MPZ
+            | GateType::MeasureZLeaked
+            | GateType::MeasureZLost
+            | GateType::MeasureZLeakedLost
+    )
+}
+
+// Indices refer to the existing compiled family samplers; one order spans both families.
+#[derive(Clone, Copy, Debug)]
+enum HookChannel {
+    Transition(usize),
+    PauliLeakage(usize),
+    Loss(usize),
+}
+
+#[derive(Clone, Debug)]
+struct PendingHook {
+    gate: Gate,
+    site: TransitionSite,
+    next: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum TransitionSite {
+    BeforeP1,
+    AfterP1,
+    BeforeP2,
+    AfterP2,
+}
+
+#[derive(Clone, Debug)]
+enum PendingTransitionKind {
+    P1(Vec<QubitTransitionWeightedSampler>),
+    P2(Vec<SelectedP2TransitionStep>),
+}
+
+#[derive(Clone, Debug)]
+struct PendingTransitionBatch {
+    qubits: Vec<usize>,
+    states: Vec<Option<QubitTransitionState>>,
+    kind: PendingTransitionKind,
+}
+
+#[derive(Clone, Debug)]
+enum PendingGateContinuation {
+    P1AfterBefore(Gate),
+    P1Complete,
+    P2AfterBefore { gate: Gate, probability: f64 },
+    P2AfterTransitions(Gate),
+}
 
 /// General noise model with parameterized error channels.
 ///
@@ -114,6 +192,12 @@ pub struct GeneralNoiseModel {
     /// Gates in this set may be those that are implemented in software rather than
     /// with physical operations, so no noise should be applied to them.
     noiseless_gates: BTreeSet<GateType>,
+
+    /// Explicit conditional readout rows, indexed by measurement flavor.
+    readout: BTreeMap<GateType, ReadoutMatrix>,
+
+    /// Independent loss configuration and shot-local state.
+    loss: Option<QubitLoss>,
 
     /// Scale leakage events to be completely depolarizing events instead.
     ///
@@ -208,6 +292,18 @@ pub struct GeneralNoiseModel {
     /// the input.
     p1_pauli_model: SingleQubitWeightedSampler,
 
+    /// Ordered conditional population-transition channels before every single-qubit gate.
+    p1_transition_channels_before_gate: Vec<QubitTransitionWeightedSampler>,
+
+    /// Ordered conditional population-transition channels after every single-qubit noise site.
+    p1_transition_channels_after_gate: Vec<QubitTransitionWeightedSampler>,
+
+    /// Ordered stochastic Pauli-plus-leakage channels before every single-qubit gate.
+    p1_pauli_leakage_channels_before_gate: Vec<PauliLeakageWeightedSampler>,
+
+    /// Ordered stochastic Pauli-plus-leakage channels after every single-qubit noise site.
+    p1_pauli_leakage_channels_after_gate: Vec<PauliLeakageWeightedSampler>,
+
     /// Probability of applying a fault after two-qubit gates
     ///
     /// Models depolarizing channel + leakage noise for two-qubit gates.
@@ -267,6 +363,18 @@ pub struct GeneralNoiseModel {
     ///
     /// The distribution is stored as pre-computed, cached sampler instead of the `HashMap` that is the input.
     p2_pauli_model: TwoQubitWeightedSampler,
+
+    /// Ordered independent-leg or joint population-transition steps before two-qubit gates.
+    p2_transition_steps_before_gate: Vec<P2TransitionWeightedStep>,
+
+    /// Ordered independent-leg or joint population-transition steps after two-qubit sites.
+    p2_transition_steps_after_gate: Vec<P2TransitionWeightedStep>,
+
+    /// Ordered independent-leg or joint Pauli-plus-leakage steps before two-qubit gates.
+    p2_pauli_leakage_steps_before_gate: Vec<P2PauliLeakageWeightedStep>,
+
+    /// Ordered independent-leg or joint Pauli-plus-leakage steps after two-qubit sites.
+    p2_pauli_leakage_steps_after_gate: Vec<P2PauliLeakageWeightedStep>,
 
     /// Duration of the idle-noise site applied to each qubit after a two-qubit gate.
     ///
@@ -340,10 +448,36 @@ pub struct GeneralNoiseModel {
     /// Using a `BTreeSet` because we will iterate over the qubits and we want determinism.
     prepared_qubits: BTreeSet<usize>,
 
-    /// Track which qubits are being measured in the current batch and their gate types
-    /// This is needed to properly handle leakage during measurements as well
-    /// as crosstalk.
-    measured_qubits: Vec<(usize, GateType)>,
+    /// Qubit, gate kind and physical state at each emitted measurement's position.
+    /// Keep these together for both user and injected crosstalk measurements:
+    /// later resets, faults and continuation effects cannot rewrite past readout.
+    measured_qubits: Vec<(usize, GateType, MeasurementState)>,
+
+    // Preserve scheduled admission/recovery even for a gate-only batch.
+    scheduled_batch_active: bool,
+
+    // Original gates after an outcome-dependent crosstalk site. Some(empty)
+    // still means its injected measurements must complete before a new start.
+    pending_crosstalk: Option<std::vec::IntoIter<Gate>>,
+    continuation_failed: bool,
+    crosstalk_active: bool,
+
+    /// Transition batches waiting for internal computational-basis measurements.
+    pending_transition_batches: Vec<PendingTransitionBatch>,
+
+    /// Map an internal measurement index to `(transition_batch, leg)`.
+    transition_measurements: BTreeMap<usize, (usize, usize)>,
+
+    /// Work on the current gate that resumes after transition measurements resolve.
+    pending_gate_continuation: Option<PendingGateContinuation>,
+    pending_hook: Option<PendingHook>,
+    p1_hook_order_before_gate: Vec<HookChannel>,
+    p1_hook_order_after_gate: Vec<HookChannel>,
+    p2_hook_order_before_gate: Vec<HookChannel>,
+    p2_hook_order_after_gate: Vec<HookChannel>,
+
+    /// Original input gates deferred behind a transition-measurement barrier.
+    pending_input: Option<Vec<Gate>>,
 
     /// Pending readout sites, keyed by position in the measurement batch.
     /// Keep repeated measurements of the same qubit distinct.
@@ -375,6 +509,12 @@ pub struct GeneralNoiseModel {
     next_gate_index: usize,
 }
 
+pub(crate) struct FrameContinuation {
+    pub(crate) stage: EngineStage<ByteMessage, ByteMessage>,
+    pub(crate) ends: Vec<u32>,
+    pub(crate) prefix: usize,
+}
+
 impl ControlEngine for GeneralNoiseModel {
     type Input = ByteMessage;
     type Output = ByteMessage;
@@ -386,24 +526,7 @@ impl ControlEngine for GeneralNoiseModel {
         &mut self,
         input: Self::Input,
     ) -> Result<EngineStage<Self::EngineInput, Self::Output>, PecosError> {
-        if self.results_builder.message_count() > 0 {
-            return Err(PecosError::Processing(
-                "Results builder not empty at start of processing".to_string(),
-            ));
-        }
-
-        // Apply noise to the gates
-        let noisy_gates = match self.apply_noise_on_start(&input) {
-            Ok(gates) => gates,
-            Err(e) => {
-                return Err(PecosError::Processing(format!(
-                    "Noise application error: {e}"
-                )));
-            }
-        };
-
-        // Return the noisy operations to QuantumEngine for processing/simulation
-        Ok(EngineStage::NeedsProcessing(noisy_gates))
+        self.start_with_boundaries(&input, None)
     }
 
     /// Method called when the `NoiseModel` has sent a message to its `QuantumEngine` and is
@@ -414,16 +537,7 @@ impl ControlEngine for GeneralNoiseModel {
     ) -> Result<EngineStage<Self::EngineInput, Self::Output>, PecosError> {
         trace!("GeneralNoise::continue_processing");
         let next_operations = self.apply_noise_on_continue_processing(msg)?;
-        if next_operations.is_empty()? {
-            // No more quantum operations to process, return results
-            // collected along the way and reset the results builder.
-            let results = self.results_builder.build();
-            self.results_builder.reset();
-            Ok(EngineStage::Complete(results))
-        } else {
-            // if there are new quantum operations to process.
-            Ok(EngineStage::NeedsProcessing(next_operations))
-        }
+        self.finish_stage(next_operations, false)
     }
 
     fn reset(&mut self) -> Result<(), PecosError> {
@@ -435,6 +549,7 @@ impl ControlEngine for GeneralNoiseModel {
 
 impl NoiseModel for GeneralNoiseModel {
     fn set_sampled_fault_history_enabled(&mut self, enabled: bool) -> Result<(), PecosError> {
+        self.reject_unsupported_fault_tracking(enabled)?;
         self.set_sampled_fault_history_enabled(enabled);
         Ok(())
     }
@@ -465,6 +580,7 @@ impl NoiseModel for GeneralNoiseModel {
     }
 
     fn validate_replay_completion(&self) -> Result<(), PecosError> {
+        self.validate_fault_tracking_configuration()?;
         // IDs are contiguous across messages. Check only after the entire shot finishes.
         if let Some(history) = &self.replay_fault_history {
             for fault in history {
@@ -517,6 +633,7 @@ impl GeneralNoiseModel {
         &self,
         input: &ByteMessage,
     ) -> Result<GeneralFaultCatalog, PecosError> {
+        self.reject_unsupported_fault_tracking(true)?;
         // Validate before entering the noise-processing path, which expects operations.
         input.quantum_ops()?;
 
@@ -546,6 +663,7 @@ impl GeneralNoiseModel {
         &mut self,
         history: Option<GeneralFaultHistory>,
     ) -> Result<(), PecosError> {
+        self.reject_unsupported_fault_tracking(history.is_some())?;
         if let Some(history) = &history {
             let mut seen = BTreeSet::new();
             for fault in history {
@@ -583,6 +701,222 @@ impl GeneralNoiseModel {
     /// Preparation outcomes collected since the last reset.
     pub fn sampled_fault_history(&self) -> Option<&GeneralFaultHistory> {
         self.sampled_fault_history.as_ref()
+    }
+
+    fn finish_stage(
+        &mut self,
+        commands: ByteMessage,
+        force_dispatch: bool,
+    ) -> Result<EngineStage<ByteMessage, ByteMessage>, PecosError> {
+        if commands.is_empty()? && !force_dispatch {
+            let results = self.results_builder.build();
+            self.results_builder.reset();
+            self.scheduled_batch_active = false;
+            Ok(EngineStage::Complete(results))
+        } else {
+            Ok(EngineStage::NeedsProcessing(commands))
+        }
+    }
+
+    // Prefix commands complete a paused gate, preceding any resumed source gates.
+    pub(crate) fn continue_runtime_frame(
+        &mut self,
+        reply: ByteMessage,
+    ) -> Result<FrameContinuation, PecosError> {
+        let was_pending = self.barrier_pending();
+        let mut ends = Vec::new();
+        let mut prefix = 0;
+        let commands = self.continue_with_boundaries(reply, Some(&mut ends), &mut prefix)?;
+        // Let the owner consume trailing frame records before completion even
+        // when the last gate or payload's completion prefix is empty.
+        let stage = self.finish_stage(commands, was_pending)?;
+        Ok(FrameContinuation {
+            stage,
+            ends,
+            prefix,
+        })
+    }
+
+    fn start_with_boundaries(
+        &mut self,
+        input: &ByteMessage,
+        boundaries: Option<&mut Vec<u32>>,
+    ) -> Result<EngineStage<ByteMessage, ByteMessage>, PecosError> {
+        if self.results_builder.message_count() > 0 {
+            return Err(PecosError::Processing(
+                "Results builder not empty at start of processing".to_string(),
+            ));
+        }
+        // Apply noise to the gates
+        let noisy_gates = self.apply_noise_on_start_with_boundaries(input, boundaries)?;
+
+        // Return the noisy operations to QuantumEngine for processing/simulation
+        Ok(EngineStage::NeedsProcessing(noisy_gates))
+    }
+
+    /// Only for checked scheduled profiles, including explicit measurement exposures.
+    /// Transition hooks remain excluded. Internal replies use the ordinary controller.
+    /// Keeps one batch lifecycle and the existing gate-fault/readout RNG order.
+    pub(crate) fn start_scheduled(
+        &mut self,
+        input: &ByteMessage,
+    ) -> Result<EngineStage<ByteMessage, ByteMessage>, PecosError> {
+        self.validate_fault_tracking_configuration()?;
+        if self.scheduled_batch_active || !self.measured_qubits.is_empty() {
+            return Err(PecosError::Processing(
+                "unfinished scheduled measurements".into(),
+            ));
+        }
+        self.scheduled_batch_active = true;
+        self.start_with_boundaries(input, None)
+    }
+
+    pub(crate) fn start_runtime_frame(
+        &mut self,
+        input: &ByteMessage,
+        count: usize,
+    ) -> Result<(ByteMessage, Vec<u32>), PecosError> {
+        let mut boundaries = Vec::new();
+        boundaries
+            .try_reserve_exact(count)
+            .map_err(|_| PecosError::Processing("boundary allocation failed".into()))?;
+        match self.start_with_boundaries(input, Some(&mut boundaries))? {
+            EngineStage::NeedsProcessing(commands) => Ok((commands, boundaries)),
+            EngineStage::Complete(_) => {
+                Err(PecosError::Processing("unexpected start completion".into()))
+            }
+        }
+    }
+
+    // Runtime wire gates are singletons; only P1 hooks are reachable. Each
+    // hook shares one barrier across its gate's targets, so it yields at most
+    // once. Include nonmeasuring hooks too for a conservative configured bound.
+    pub(crate) fn runtime_frame_hook_count(&self) -> Result<usize, PecosError> {
+        self.p1_hook_order_before_gate
+            .len()
+            .checked_add(self.p1_hook_order_after_gate.len())
+            .ok_or_else(|| PecosError::Input("hook count overflow".into()))
+    }
+
+    pub(crate) fn validate_runtime_configuration(&self) -> Result<(), PecosError> {
+        self.validate_fault_tracking_configuration()?;
+        let probabilities = [
+            self.p_prep,
+            self.p_prep_leak_ratio,
+            self.p1,
+            self.p1_emission_ratio,
+            self.p1_seepage_prob,
+            self.p2,
+            self.p2_emission_ratio,
+            self.p2_seepage_prob,
+            self.p_meas_0,
+            self.p_meas_1,
+            self.p_prep_crosstalk,
+            self.p_meas_crosstalk_local,
+            self.p_meas_crosstalk_global,
+        ];
+        let rates = [
+            self.leakage_scale,
+            self.p_idle_linear_rate,
+            self.p_idle_sin_squared_rate,
+            self.p_idle_coherent_rate,
+        ];
+        if !probabilities
+            .into_iter()
+            .all(|p| p.is_finite() && (0.0..=1.0).contains(&p))
+            || !rates.into_iter().all(|p| p.is_finite() && p >= 0.0)
+        {
+            return Err(PecosError::Input(
+                "resolved general-noise configuration exceeds runtime profile".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    // Reject durations whose scaled idle calculations could become non-finite.
+    pub(crate) fn validate_frame_idle(&self, duration: f64) -> Result<(), PecosError> {
+        Self::validate_idle_products(
+            duration,
+            "idle gate duration",
+            IdleRates {
+                linear: self.p_idle_linear_rate,
+                sine: self.p_idle_sin_squared_rate,
+                coherent: self.p_idle_coherent_rate,
+                loss: self.loss.as_ref().map(|loss| loss.idle_rate),
+            },
+            &self.p_idle_sin_squared_model,
+            &self.p_idle_coherent_model,
+        )
+        .map_err(PecosError::Input)
+    }
+
+    // Shared by fixed-duration builder validation and variable-duration execution.
+    fn validate_idle_products(
+        duration: f64,
+        duration_source: &str,
+        rates: IdleRates,
+        sine_model: &BTreeMap<String, f64>,
+        coherent_model: &BTreeMap<String, f64>,
+    ) -> Result<(), String> {
+        let check = |family: &str, rate: f64, axis: &str, multiplier: f64| {
+            let product = rate * multiplier * duration;
+            if !product.is_finite() {
+                return Err(format!(
+                    "{family} scaled rate {rate} * {axis} multiplier {multiplier} * {duration_source} {duration} produces {product}; reduce the rate, multiplier, idle duration, or scale factors to keep the product finite"
+                ));
+            }
+            Ok(())
+        };
+        if let Some(rate) = rates.loss {
+            check("loss.idle_rate", rate, "total", 1.0)?;
+        }
+        check("p_idle_linear", rates.linear, "total", 1.0)?;
+        for (axis, multiplier) in sine_model {
+            check("p_idle_sin_squared", rates.sine, axis, *multiplier)?;
+        }
+        for (axis, multiplier) in coherent_model {
+            check("p_idle_coherent", rates.coherent, axis, *multiplier)?;
+        }
+        Ok(())
+    }
+
+    /// Loss, configured readout matrices, and additional gate channels are not
+    /// represented in fault histories yet.
+    /// Reject these combinations rather than silently resampling unrecorded outcomes.
+    fn validate_fault_tracking_configuration(&self) -> Result<(), PecosError> {
+        let tracking = self.catalog_faults_enabled
+            || self.sampled_fault_history_enabled
+            || self.replay_fault_history.is_some();
+        self.reject_unsupported_fault_tracking(tracking)
+    }
+
+    // Also used before an explicit catalog/replay request changes model state.
+    fn reject_unsupported_fault_tracking(&self, requested: bool) -> Result<(), PecosError> {
+        if self.has_loss() && requested {
+            return Err(PecosError::Input(
+                "Qubit loss is not supported with fault catalogs, fault-history recording, or replay"
+                    .into(),
+            ));
+        }
+        if !self.readout.is_empty() && requested {
+            return Err(PecosError::Input(
+                "Configured readout matrices are not supported with fault catalogs, fault-history recording, or replay"
+                    .into(),
+            ));
+        }
+        // These lists include all additional before/after P1 and P2 channels.
+        // Legacy p1/p2 noise does not add entries and remains replayable.
+        let has_gate_channels = !self.p1_hook_order_before_gate.is_empty()
+            || !self.p1_hook_order_after_gate.is_empty()
+            || !self.p2_hook_order_before_gate.is_empty()
+            || !self.p2_hook_order_after_gate.is_empty();
+        if has_gate_channels && requested {
+            return Err(PecosError::Input(
+                "Additional before/after-gate channels are not supported with fault catalogs, fault-history recording, or replay"
+                    .into(),
+            ));
+        }
+        Ok(())
     }
 
     fn channel_gate_error() -> String {
@@ -679,42 +1013,38 @@ impl GeneralNoiseModel {
 
     /// Apply noise at the start of `QuantumSystem` processing (typically a collection of gates)
     ///
-    /// # Panics
-    ///
-    /// Panics if the input `ByteMessage` cannot be parsed as quantum operations.
-    ///
     /// # Errors
     ///
     /// Returns an error if noise application fails or the message cannot be processed.
     pub fn apply_noise_on_start(&mut self, input: &ByteMessage) -> Result<ByteMessage, String> {
+        self.apply_noise_on_start_with_boundaries(input, None)
+            .map_err(|error| match error {
+                PecosError::Input(message) | PecosError::Processing(message) => message,
+                other => other.to_string(),
+            })
+    }
+
+    fn apply_noise_on_start_with_boundaries(
+        &mut self,
+        input: &ByteMessage,
+        boundaries: Option<&mut Vec<u32>>,
+    ) -> Result<ByteMessage, PecosError> {
+        self.validate_fault_tracking_configuration()?;
+        if self.continuation_pending() || self.continuation_failed {
+            return Err(PecosError::Processing(
+                "unfinished noise continuation; reset required".into(),
+            ));
+        }
         let mut builder = NoiseUtils::create_quantum_builder();
-        let first_site_uid = self.next_fault_site_uid;
-        let mut err = None;
-        
-        // Prepare a mapping from site uids to the fault outcomes for replaying faults
-        let replay_outcomes_by_site = match &self.replay_fault_history {
-            None => None,
-            Some(history) => {
-                let mut outcomes = BTreeMap::new();
-                for fault in history {
-                    // Add all site uids and throw an error if a duplicate is found
-                    if outcomes.insert(fault.site_uid, fault.outcome).is_some() {
-                        return Err(format!(
-                            "Duplicate replay fault site UID: {}",
-                            fault.site_uid
-                        ));
-                    }
-                }
-                Some(outcomes)
-            }
-        };
 
         // Parse the input as quantum operations
-        let gates = input
-            .quantum_ops()
-            .expect("Failed to parse input as quantum operations");
+        let gates = input.quantum_ops().map_err(|err| {
+            PecosError::Input(format!(
+                "Failed to parse input as quantum operations: {err}"
+            ))
+        })?;
         if gates.iter().any(Gate::is_channel) {
-            return Err(Self::channel_gate_error());
+            return Err(PecosError::Input(Self::channel_gate_error()));
         }
 
         // Also support the first message when no explicit reset preceded it.
@@ -726,31 +1056,64 @@ impl GeneralNoiseModel {
             self.catalog.get_or_insert_with(GeneralFaultCatalog::default);
         }
 
-        for gate in gates {
+        self.apply_gate_sequence(gates.into_iter(), &mut builder, boundaries)?;
+        Ok(builder.build())
+    }
+
+    fn apply_gate_sequence(
+        &mut self,
+        mut gates: std::vec::IntoIter<Gate>,
+        builder: &mut ByteMessageBuilder,
+        mut boundaries: Option<&mut Vec<u32>>,
+    ) -> Result<(), PecosError> {
+        let mut err = None;
+        
+        // Prepare a mapping from site uids to the fault outcomes for replaying faults
+        let replay_outcomes_by_site = match &self.replay_fault_history {
+            None => None,
+            Some(history) => {
+                let mut outcomes = BTreeMap::new();
+                for fault in history {
+                    // Add all site uids and throw an error if a duplicate is found
+                    if outcomes.insert(fault.site_uid, fault.outcome).is_some() {
+                        return Err(PecosError::Input(format!(
+                            "Duplicate replay fault site UID: {}",
+                            fault.site_uid
+                        )));
+                    }
+                }
+                Some(outcomes)
+            }
+        };
+        while let Some(gate) = gates.next() {
             // Count circuit operations, including noiseless gates, across messages.
+            // Resumed sequences continue these counters rather than starting over.
             let gate_index = self.next_gate_index;
             self.next_gate_index += 1;
+            let first_site_uid = self.next_fault_site_uid;
+            let measurements_before = self.measured_qubits.len();
             // Track which qubits are being measured for leakage handling
-            if matches!(
-                gate.gate_type,
-                GateType::MZ | GateType::MeasureLeaked | GateType::MPZ
-            ) {
-
+            // Capture physical state before measurement loss or preparation.
+            if is_tracked_measurement(gate.gate_type) || gate.gate_type.is_detection() {
                 // Figure out what the first qubit is being measured here
                 let first_measurement = self.measured_qubits.len();
 
-                // Perform the measurements
-                self.measured_qubits.extend(
-                    gate.qubits
-                        .iter()
-                        .map(|q| (usize::from(*q), gate.gate_type)),
-                );
+                // Track the measurements that will be emitted below.
+                for &qubit in &gate.qubits {
+                    let qubit = usize::from(qubit);
+                    let state = self.measurement_state(qubit);
+                    self.measured_qubits.push((qubit, gate.gate_type, state));
+                }
 
                 // Figure out what kinds of noise to add to the history and catalog
-                if (matches!(gate.gate_type, GateType::MZ | GateType::MPZ)
-                    && !self.noiseless_gates.contains(&GateType::MZ))
-                    || (gate.gate_type == GateType::MeasureLeaked
-                        && !self.noiseless_gates.contains(&GateType::MeasureLeaked))
+                // Detection has no legacy bit-flip site; MPZ shares MZ readout.
+                let readout_gate = if gate.gate_type == GateType::MPZ {
+                    GateType::MZ
+                } else {
+                    gate.gate_type
+                };
+                if is_tracked_measurement(gate.gate_type)
+                    && !self.noiseless_gates.contains(&readout_gate)
                 {
                     for (offset, qubit) in gate.qubits.iter().enumerate() {
                         // Determine the fault site uid
@@ -761,7 +1124,7 @@ impl GeneralNoiseModel {
                             None => None,
                             Some(replay) => Some(match replay.get(&site_uid) {
                                 Some(GeneralSampledOutcome::Meas(outcome)) => *outcome,
-                                Some(_) => return Err(format!("Wrong replay outcome kind at measurement site {site_uid}")),
+                                Some(_) => return Err(PecosError::Input(format!("Wrong replay outcome kind at measurement site {site_uid}"))),
                                 None => MeasurementFaultOutcome::NoFault,
                             }),
                         };
@@ -780,8 +1143,8 @@ impl GeneralNoiseModel {
                                 let probability_one = possible.probability(self.p_meas_1);
                                 possible_outcomes.push(GeneralFaultOutcome {
                                     label: possible.label(),
-                                    // MeasureLeaked returns two without readout noise when leaked.
-                                    log_probability_if_leaked: if gate.gate_type == GateType::MeasureLeaked {
+                                    // Leakage-aware measurements return two without legacy readout noise when leaked.
+                                    log_probability_if_leaked: if matches!(gate.gate_type, GateType::MeasureZLeaked | GateType::MeasureZLeakedLost) {
                                         possible.probability(0.0).ln()
                                     } else {
                                         probability_one.ln()
@@ -806,32 +1169,58 @@ impl GeneralNoiseModel {
                 }
             }
 
-            // Skip noise application for noiseless gates
-            if self.is_noiseless_gate(&gate.gate_type) {
-                // Just add the gate as-is, without any noise
-                // TODO: Still apply leakage rules
-                builder.add_gate_command(&gate);
+            // Skip noise application for noiseless gates.
+            if self.is_noiseless_operation(&gate) {
+                // Declaring a gate noiseless suppresses its FAULTS, not the physics it
+                // performs. Preparation returns a leaked qubit to the computational
+                // subspace whether or not it is noisy, and consumers lower a
+                // preparation to a real reset on the simulator, so skipping this
+                // bookkeeping would leave the leakage record disagreeing with the
+                // state the simulator actually holds.
+                if matches!(gate.gate_type, GateType::PZ | GateType::MPZ) {
+                    for &qubit in &gate.qubits {
+                        let qubit = usize::from(qubit);
+                        self.reload(qubit);
+                        if self.is_leaked(qubit) {
+                            self.mark_as_unleaked(qubit);
+                            trace!("Qubit {qubit} unleaked due to noiseless preparation");
+                        }
+                    }
+                }
+                if let Some(filtered) = self.filter_lost_gate(&gate) {
+                    builder.add_gate_command(&filtered);
+                }
                 trace!("Skipping noise for noiseless gate: {:?}", gate.gate_type);
+                self.append_gate_catalog_events(first_site_uid);
+                if let Some(ends) = boundaries.as_deref_mut() {
+                    ends.push(builder.message_count());
+                }
                 continue;
             }
 
             // For non-noiseless gates with qubits, we'll let the specific handlers
             // decide whether to add the original gate based on error models
             match gate.gate_type {
+                kind if kind.is_detection() => {
+                    builder.add_gate_command(&gate);
+                }
                 GateType::Idle => {
                     let forced_outcomes = Self::forced_idle_outcomes(
-                        &gate, self.next_fault_site_uid, &replay_outcomes_by_site,
-                    )?;
+                        &gate,
+                        self.next_fault_site_uid,
+                        &replay_outcomes_by_site,
+                    )
+                    .map_err(PecosError::Input)?;
                     let outcomes = self.apply_idle_faults(
-                        &gate, self.p_idle_linear_rate, &mut builder, forced_outcomes,
-                    );
+                        &gate,
+                        self.p_idle_linear_rate,
+                        builder,
+                        forced_outcomes,
+                    )?;
+                    // Record only after idle validation and noise application succeed.
                     self.record_idle_outcomes(&gate, gate_index, gate.idle_duration(), outcomes);
                 }
                 GateType::PZ => {
-                    for &q in &gate.qubits {
-                        self.prepared_qubits.insert(usize::from(q));
-                    }
-
                     // Figure out what outcomes need to be applied (if supplied)
                     let forced_outcomes = match &replay_outcomes_by_site {
                         None => None,
@@ -841,7 +1230,7 @@ impl GeneralNoiseModel {
                                 let site_uid = self.next_fault_site_uid + offset;
                                 let outcome = match replay.get(&site_uid) {
                                     Some(GeneralSampledOutcome::Prep(outcome)) => *outcome,
-                                    Some(_) => return Err(format!("Wrong replay outcome kind at preparation site {site_uid}")),
+                                    Some(_) => return Err(PecosError::Input(format!("Wrong replay outcome kind at preparation site {site_uid}"))),
                                     None => PrepFaultOutcome::NoFault,
                                 };
                                 outcomes.push(outcome);
@@ -850,147 +1239,167 @@ impl GeneralNoiseModel {
                         }
                     };
 
-                    let outcomes = self.apply_prep_faults(&gate, &mut builder, forced_outcomes);
-
-                    // Allocate a site for every prepared qubit, including no-fault outcomes.
-                    for (outcome, qubit) in outcomes.into_iter().zip(&gate.qubits) {
-                        let site_uid = self.next_fault_site_uid;
-                        self.next_fault_site_uid += 1;
-
-                        if self.sampled_fault_history_enabled && outcome != PrepFaultOutcome::NoFault {
-                            let history = self.sampled_fault_history.get_or_insert_with(Vec::new);
-                            history.push(GeneralSampledFault {
-                                site_uid,
-                                outcome: GeneralSampledOutcome::Prep(outcome),
-                            });
+                    // Apply preparation once and use only its retained operands below.
+                    if let Some((gate, outcomes)) =
+                        self.apply_prep_faults_and_filter(&gate, builder, forced_outcomes)
+                    {
+                        for &qubit in &gate.qubits {
+                            self.prepared_qubits.insert(usize::from(qubit));
                         }
 
-                        if self.catalog_faults_enabled {
-                            // Compute probabilities of various things
-                            let probabilities = [
-                                1.0 - self.p_prep, // No fault probability
-                                self.p_prep * (1.0 - self.p_prep_leak_ratio), // bit flip probability
-                                self.p_prep * self.p_prep_leak_ratio * self.leakage_scale, // leakage probability
-                            ];
-                            let replacement_probability = self.p_prep * self.p_prep_leak_ratio
-                                * (1.0 - self.leakage_scale) / 4.0; // Depolarizing leakage probabilities
-                            let mut possible_outcomes = Vec::new();
-                            for index in 0..7 {
-                                let possible = PrepFaultOutcome::from_index(index)
-                                    .expect("Preparation outcome index is valid");
-                                let probability = if index < 3 {
-                                    probabilities[index]
-                                } else {
-                                    replacement_probability
-                                };
-                                possible_outcomes.push(GeneralFaultOutcome {
-                                    log_probability_if_not_leaked_measured_one: None,
-                                    label: possible.label(),
-                                    log_probability_if_one_leaked: None,
-                                    // Preparation clears leakage before applying preparation faults.
-                                    log_probability_if_leaked: probability.ln(),
-                                    log_probability_if_not_leaked: probability.ln(),
-                                    nqubit: 1,
+                        // Allocate a site for every prepared qubit, including no-fault outcomes.
+                        for (outcome, qubit) in outcomes.into_iter().zip(&gate.qubits) {
+                            let site_uid = self.next_fault_site_uid;
+                            self.next_fault_site_uid += 1;
+
+                            if self.sampled_fault_history_enabled && outcome != PrepFaultOutcome::NoFault {
+                                let history = self.sampled_fault_history.get_or_insert_with(Vec::new);
+                                history.push(GeneralSampledFault {
+                                    site_uid,
+                                    outcome: GeneralSampledOutcome::Prep(outcome),
                                 });
                             }
-                            let catalog = self.catalog.get_or_insert_with(GeneralFaultCatalog::default);
-                            Arc::make_mut(&mut catalog.sites).push(GeneralFaultSite {
-                                uid: site_uid,
-                                gate_index,
-                                kind: GeneralFaultSiteKind::Prep,
-                                gate_type: gate.gate_type,
-                                qubits: vec![usize::from(*qubit)],
-                                outcomes: possible_outcomes.into(),
-                            });
-                        }
-                    }
 
-                    // Figure out what spectator qubits will get hit by cross-talk
-                    let mut spectators = Vec::new();
-                    for &qubit in &self.prepared_qubits {
-                        if !gate.qubits.iter().any(|q| usize::from(*q) == qubit) {
-                            spectators.push(qubit);
-                        }
-                    }
-
-                    // Extract the outcomes for the cross talk from the replay
-                    let forced_crosstalk = match &replay_outcomes_by_site {
-                        None => None,
-                        Some(replay) => {
-                            let mut outcomes = Vec::new();
-                            for offset in 0..spectators.len() {
-                                let site_uid = self.next_fault_site_uid + offset;
-                                let outcome = match replay.get(&site_uid) {
-                                    Some(GeneralSampledOutcome::PrepCrosstalk(outcome)) => *outcome,
-                                    Some(_) => return Err(format!("Wrong replay outcome kind at preparation crosstalk site {site_uid}")),
-                                    None => PrepCrosstalkFaultOutcome::NoFault,
-                                };
-                                outcomes.push(outcome);
-                            }
-                            Some(outcomes)
-                        }
-                    };
-
-                    // Apply the crosstalk faults to the spectators
-                    let outcomes = self.apply_simple_crosstalk_faults(
-                        &gate, self.p_prep_crosstalk, &mut builder, forced_crosstalk,
-                    );
-
-                    // Do post-processing from the cross-talk
-                    for (qubit, outcome) in spectators.into_iter().zip(outcomes) {
-                        // Increment the fault site uid
-                        let site_uid = self.next_fault_site_uid;
-                        self.next_fault_site_uid += 1;
-
-                        // Record the fault into the history (if enabled and a fault ocurred)
-                        if self.sampled_fault_history_enabled && outcome != PrepCrosstalkFaultOutcome::NoFault {
-                            self.sampled_fault_history.get_or_insert_with(Vec::new).push(GeneralSampledFault {
-                                site_uid,
-                                outcome: GeneralSampledOutcome::PrepCrosstalk(outcome),
-                            });
-                        }
-
-                        // Catalog the cross-talk faults (if enabled)
-                        if self.catalog_faults_enabled {
-                            let mut possible_outcomes = Vec::new();
-                            for possible in [PrepCrosstalkFaultOutcome::NoFault, PrepCrosstalkFaultOutcome::Measure] {
-                                let probability = possible.probability(self.p_prep_crosstalk);
-                                possible_outcomes.push(GeneralFaultOutcome {
-                                    log_probability_if_not_leaked_measured_one: None,
-                                    label: possible.label(),
-                                    // Preparation crosstalk selects leaked spectators too.
-                                    log_probability_if_leaked: probability.ln(),
-                                    log_probability_if_not_leaked: probability.ln(),
-                                    log_probability_if_one_leaked: None,
-                                    nqubit: 1,
+                            if self.catalog_faults_enabled {
+                                // Compute probabilities of various things
+                                let probabilities = [
+                                    1.0 - self.p_prep, // No fault probability
+                                    self.p_prep * (1.0 - self.p_prep_leak_ratio), // bit flip probability
+                                    self.p_prep * self.p_prep_leak_ratio * self.leakage_scale, // leakage probability
+                                ];
+                                let replacement_probability = self.p_prep * self.p_prep_leak_ratio
+                                    * (1.0 - self.leakage_scale) / 4.0; // Depolarizing leakage probabilities
+                                let mut possible_outcomes = Vec::new();
+                                for index in 0..7 {
+                                    let possible = PrepFaultOutcome::from_index(index)
+                                        .expect("Preparation outcome index is valid");
+                                    let probability = if index < 3 {
+                                        probabilities[index]
+                                    } else {
+                                        replacement_probability
+                                    };
+                                    possible_outcomes.push(GeneralFaultOutcome {
+                                        log_probability_if_not_leaked_measured_one: None,
+                                        label: possible.label(),
+                                        log_probability_if_one_leaked: None,
+                                        // Preparation clears leakage before applying preparation faults.
+                                        log_probability_if_leaked: probability.ln(),
+                                        log_probability_if_not_leaked: probability.ln(),
+                                        nqubit: 1,
+                                    });
+                                }
+                                let catalog = self.catalog.get_or_insert_with(GeneralFaultCatalog::default);
+                                Arc::make_mut(&mut catalog.sites).push(GeneralFaultSite {
+                                    uid: site_uid,
+                                    gate_index,
+                                    kind: GeneralFaultSiteKind::Prep,
+                                    gate_type: gate.gate_type,
+                                    qubits: vec![usize::from(*qubit)],
+                                    outcomes: possible_outcomes.into(),
                                 });
                             }
-                            let catalog = self.catalog.get_or_insert_with(GeneralFaultCatalog::default);
-                            Arc::make_mut(&mut catalog.sites).push(GeneralFaultSite {
-                                uid: site_uid,
-                                gate_index,
-                                kind: GeneralFaultSiteKind::PrepCrosstalk,
-                                gate_type: gate.gate_type,
-                                qubits: vec![qubit],
-                                outcomes: possible_outcomes.into(),
-                            });
+                        }
+
+                        // Figure out what spectator qubits will get hit by cross-talk
+                        let mut spectators = Vec::new();
+                        for &qubit in &self.prepared_qubits {
+                            if !gate.qubits.iter().any(|q| usize::from(*q) == qubit) {
+                                spectators.push(qubit);
+                            }
+                        }
+
+                        // Extract the outcomes for the cross talk from the replay
+                        let forced_crosstalk = match &replay_outcomes_by_site {
+                            None => None,
+                            Some(replay) => {
+                                let mut outcomes = Vec::new();
+                                for offset in 0..spectators.len() {
+                                    let site_uid = self.next_fault_site_uid + offset;
+                                    let outcome = match replay.get(&site_uid) {
+                                        Some(GeneralSampledOutcome::PrepCrosstalk(outcome)) => *outcome,
+                                        Some(_) => return Err(PecosError::Input(format!("Wrong replay outcome kind at preparation crosstalk site {site_uid}"))),
+                                        None => PrepCrosstalkFaultOutcome::NoFault,
+                                    };
+                                    outcomes.push(outcome);
+                                }
+                                Some(outcomes)
+                            }
+                        };
+
+                        // Apply the crosstalk faults to the spectators
+                        let outcomes = self.apply_simple_crosstalk_faults(
+                            &gate, self.p_prep_crosstalk, builder, forced_crosstalk,
+                        );
+
+                        // Do post-processing from the cross-talk
+                        for (qubit, outcome) in spectators.into_iter().zip(outcomes) {
+                            // Increment the fault site uid
+                            let site_uid = self.next_fault_site_uid;
+                            self.next_fault_site_uid += 1;
+
+                            // Record the fault into the history (if enabled and a fault ocurred)
+                            if self.sampled_fault_history_enabled && outcome != PrepCrosstalkFaultOutcome::NoFault {
+                                self.sampled_fault_history.get_or_insert_with(Vec::new).push(GeneralSampledFault {
+                                    site_uid,
+                                    outcome: GeneralSampledOutcome::PrepCrosstalk(outcome),
+                                });
+                            }
+
+                            // Catalog the cross-talk faults (if enabled)
+                            if self.catalog_faults_enabled {
+                                let mut possible_outcomes = Vec::new();
+                                for possible in [PrepCrosstalkFaultOutcome::NoFault, PrepCrosstalkFaultOutcome::Measure] {
+                                    let probability = possible.probability(self.p_prep_crosstalk);
+                                    possible_outcomes.push(GeneralFaultOutcome {
+                                        log_probability_if_not_leaked_measured_one: None,
+                                        label: possible.label(),
+                                        // Preparation crosstalk selects leaked spectators too.
+                                        log_probability_if_leaked: probability.ln(),
+                                        log_probability_if_not_leaked: probability.ln(),
+                                        log_probability_if_one_leaked: None,
+                                        nqubit: 1,
+                                    });
+                                }
+                                let catalog = self.catalog.get_or_insert_with(GeneralFaultCatalog::default);
+                                Arc::make_mut(&mut catalog.sites).push(GeneralFaultSite {
+                                    uid: site_uid,
+                                    gate_index,
+                                    kind: GeneralFaultSiteKind::PrepCrosstalk,
+                                    gate_type: gate.gate_type,
+                                    qubits: vec![qubit],
+                                    outcomes: possible_outcomes.into(),
+                                });
+                            }
                         }
                     }
                 }
-                GateType::MZ | GateType::MeasureLeaked => {
+                GateType::MZ
+                | GateType::MeasureZLeaked
+                | GateType::MeasureZLost
+                | GateType::MeasureZLeakedLost => {
                     // Measurement noise is handled in apply_noise_on_continue_processing
                     // We still need to add the original gate here
                     builder.add_gate_command(&gate);
+                    if let Some(loss) = &self.loss {
+                        self.loss_source(&gate.qubits, loss.measurement, builder);
+                    }
                 }
                 GateType::MPZ => {
-                    // Measurement noise is applied post-engine like MZ; the
-                    // built-in preparation marks the qubits prepared but draws
-                    // no preparation fault (measurement-half only, like every
-                    // other noise path).
-                    for &q in &gate.qubits {
-                        self.prepared_qubits.insert(usize::from(q));
-                    }
                     builder.add_gate_command(&gate);
+                    if let Some(loss) = &self.loss {
+                        self.loss_source(&gate.qubits, loss.measurement, builder);
+                    }
+                    for &q in &gate.qubits {
+                        let q = usize::from(q);
+                        self.reload(q);
+                        if !self.is_lost(q) {
+                            self.prepared_qubits.insert(q);
+                            self.mark_as_unleaked(q);
+                        }
+                    }
+                    if let Some(loss) = &self.loss {
+                        self.loss_source(&gate.qubits, loss.prep, builder);
+                    }
                 }
                 GateType::MeasCrosstalkGlobalPayload => {
                     // Global crosstalk applies to all qubits that are *not* in the payload
@@ -1008,10 +1417,11 @@ impl GeneralNoiseModel {
                     self.apply_crosstalk_faults_from_payload(
                         gate.gate_type,
                         potential_victims,
-                        &mut builder,
+                        builder,
                         gate_index,
                         &replay_outcomes_by_site,
-                    )?;
+                    )
+                    .map_err(PecosError::Input)?;
                 }
                 GateType::MeasCrosstalkLocalPayload => {
                     let potential_victims = gate.qubits.iter().map(|q| usize::from(*q)).collect();
@@ -1020,10 +1430,11 @@ impl GeneralNoiseModel {
                     self.apply_crosstalk_faults_from_payload(
                         gate.gate_type,
                         potential_victims,
-                        &mut builder,
+                        builder,
                         gate_index,
                         &replay_outcomes_by_site,
-                    )?;
+                    )
+                    .map_err(PecosError::Input)?;
                 }
                 GateType::I => {
                     let err_msg = format!(
@@ -1043,7 +1454,11 @@ impl GeneralNoiseModel {
                                 let site_uid = self.next_fault_site_uid + offset;
                                 let outcome = match replay.get(&site_uid) {
                                     Some(GeneralSampledOutcome::SingleQubit(outcome)) => *outcome,
-                                    Some(_) => return Err(format!("Wrong replay outcome kind at single-qubit site {site_uid}")),
+                                    Some(_) => {
+                                        return Err(PecosError::Input(format!(
+                                            "Wrong replay outcome kind at single-qubit site {site_uid}"
+                                        )));
+                                    }
                                     None => SingleQubitFaultOutcome::NoFault,
                                 };
                                 outcomes.push(outcome);
@@ -1053,9 +1468,12 @@ impl GeneralNoiseModel {
                     };
 
                     // Apply the faults
-                    let outcomes = self.apply_sq_faults(&gate, &mut builder, forced_outcomes);
+                    let outcomes = self.apply_sq_faults(&gate, builder, forced_outcomes);
 
                     // Do some post processing to track what has been applied
+                    // A before-gate channel may return no base outcomes while paused.
+                    // Such channels cannot run with tracking/replay enabled; the shared
+                    // continuation handling below resumes them in ordinary simulations.
                     for (outcome, qubit) in outcomes.into_iter().zip(&gate.qubits) {
                         // Increment the fault site counter
                         let site_uid = self.next_fault_site_uid;
@@ -1126,7 +1544,11 @@ impl GeneralNoiseModel {
                                 let site_uid = self.next_fault_site_uid + offset;
                                 let outcome = match replay.get(&site_uid) {
                                     Some(GeneralSampledOutcome::TwoQubit(outcome)) => *outcome,
-                                    Some(_) => return Err(format!("Wrong replay outcome kind at two-qubit site {site_uid}")),
+                                    Some(_) => {
+                                        return Err(PecosError::Input(format!(
+                                            "Wrong replay outcome kind at two-qubit site {site_uid}"
+                                        )));
+                                    }
                                     None => TwoQubitFaultOutcome::NoFault,
                                 };
                                 outcomes.push(outcome);
@@ -1140,17 +1562,20 @@ impl GeneralNoiseModel {
                         Self::forced_idle_outcomes(
                             &gate, self.next_fault_site_uid + gate.qubits.len() / 2,
                             &replay_outcomes_by_site,
-                        )?
+                        ).map_err(PecosError::Input)?
                     } else {
                         None
                     };
 
                     // Actually apply the two qubit faults (with the idle outcomes)
                     let (outcomes, idle_outcomes) = self.apply_tq_faults(
-                        &gate, p2, &mut builder, forced_outcomes, forced_idle,
+                        &gate, p2, builder, forced_outcomes, forced_idle,
                     );
 
                     // Do post-processing to track what has been applied
+                    // Additional channels may defer base or idle outcomes in ordinary
+                    // simulations. Tracking/replay rejects those channels, so tracked
+                    // runs receive all outcomes here before recording their sites.
                     for (outcome, qubits) in outcomes.into_iter().zip(gate.qubits.as_chunks::<2>().0) {
                         // Increment the fault counter
                         let site_uid = self.next_fault_site_uid;
@@ -1204,38 +1629,59 @@ impl GeneralNoiseModel {
                     err = Some(err_msg);
                 }
             }
+            self.append_gate_catalog_events(first_site_uid);
+            if let Some(ends) = boundaries.as_deref_mut() {
+                ends.push(builder.message_count());
+            }
+            if self.pending_gate_continuation.is_some() {
+                self.pending_input = Some(gates.collect());
+                break;
+            }
+            if gate.gate_type.is_crosstalk_payload()
+                && self.measured_qubits.len() > measurements_before
+            {
+                // The injected measurement must execute and its transition must
+                // be resolved before we sample or emit any later source gate.
+                self.pending_crosstalk = Some(gates);
+                self.crosstalk_active = true;
+                break;
+            }
         }
 
         if let Some(e) = err {
-            return Err(e);
+            return Err(PecosError::Processing(e));
         }
 
         if let Some(catalog) = self.catalog.as_mut().filter(|_| self.catalog_faults_enabled) {
-            let events = Arc::make_mut(&mut catalog.leakage_events);
-            // Start phase: readout is deferred; crosstalk only selects a victim.
-            for site in catalog.sites.iter().filter(|site| site.uid >= first_site_uid) {
-                if site.kind != GeneralFaultSiteKind::Meas {
-                    events.push(LeakageEvent::Observe(site.uid));
-                    if site.kind != GeneralFaultSiteKind::Crosstalk {
-                        events.push(LeakageEvent::Apply(site.uid));
-                    }
-                }
-            }
-            // Continuation follows measurement order, which preserves site order.
-            // Include unselected crosstalk sites: their Apply event is a no-op.
-            for site in catalog.sites.iter().filter(|site| site.uid >= first_site_uid) {
-                match site.kind {
-                    GeneralFaultSiteKind::Crosstalk => events.push(LeakageEvent::Apply(site.uid)),
-                    GeneralFaultSiteKind::Meas => events.push(LeakageEvent::Observe(site.uid)),
-                    _ => {},
-                }
-            }
-
-            // If the catalog is cached, 
+            // If the catalog is cached, update its per-qubit event histories.
             catalog.rebuild_qubit_leakage_histories();
         }
+        Ok(())
+    }
 
-        Ok(builder.build())
+    /// Append events for this gate before processing the next source gate.
+    fn append_gate_catalog_events(&mut self, first_site_uid: usize) {
+        if let Some(catalog) = self.catalog.as_mut().filter(|_| self.catalog_faults_enabled) {
+            let events = Arc::make_mut(&mut catalog.leakage_events);
+            // Readout observes the state captured at emission, even though its
+            // result arrives later. Crosstalk initially only selects a victim.
+            for site in catalog.sites.iter().filter(|site| site.uid >= first_site_uid) {
+                events.push(LeakageEvent::Observe(site.uid));
+                if site.kind != GeneralFaultSiteKind::Meas
+                    && site.kind != GeneralFaultSiteKind::Crosstalk
+                {
+                    events.push(LeakageEvent::Apply(site.uid));
+                }
+            }
+            // Crosstalk continuation follows measurement order. The measurement barrier
+            // resolves these transitions before any later source gate executes.
+            // Include unselected crosstalk sites: their Apply event is a no-op.
+            for site in catalog.sites.iter().filter(|site| site.uid >= first_site_uid) {
+                if site.kind == GeneralFaultSiteKind::Crosstalk {
+                    events.push(LeakageEvent::Apply(site.uid));
+                }
+            }
+        }
     }
 
     /// Read the same linear-then-sine site order for explicit and post-gate idle.
@@ -1325,8 +1771,8 @@ impl GeneralNoiseModel {
                         let mut channel_probabilities = [0.0; 4];
 
                         if family == 0 && self.p_idle_linear_rate > 0.0 {
-                            // Update linear idle fault probabilities
-                            let probability = self.p_idle_linear_rate * duration;
+                            // Match the saturated probability used during sampling.
+                            let probability = (self.p_idle_linear_rate * duration).clamp(0.0, 1.0);
                             for (axis, key) in axes.iter().enumerate() {
                                 let weight = self.p_idle_linear_model.get_weighted_map()
                                     .get(*key).copied().unwrap_or(0.0);
@@ -1391,9 +1837,8 @@ impl GeneralNoiseModel {
     /// In physical systems, this represents detection errors, crosstalk, and special
     /// handling of qubit states outside the computational basis.
     ///
-    /// Note: Measurements do NOT unleak qubits. Only preparation operations unleak qubits.
-    /// If a leaked qubit is measured, it remains leaked and will continue to measure as 1
-    /// until a preparation operation is performed.
+    /// Measurements do not unleak qubits. A leaked qubit continues to measure as 1 until
+    /// preparation, seepage, or a recovery channel returns it to the computational subspace.
     ///
     /// Returns a `ByteMessage` destined for quantum simulation. Any results from measurements
     /// that are destined for the user are appended to `self.results_builder`.
@@ -1405,13 +1850,74 @@ impl GeneralNoiseModel {
         &mut self,
         message: ByteMessage,
     ) -> Result<ByteMessage, PecosError> {
+        self.continue_with_boundaries(message, None, &mut 0)
+    }
+
+    fn continuation_pending(&self) -> bool {
+        self.crosstalk_active || self.pending_input.is_some() || self.barrier_pending()
+    }
+
+    // A crosstalk payload or gate hook is waiting for its simulator reply
+    // before any later source record can be emitted.
+    pub(crate) fn barrier_pending(&self) -> bool {
+        self.pending_crosstalk.is_some()
+            || self.pending_gate_continuation.is_some()
+            || self.pending_hook.is_some()
+            || !self.pending_transition_batches.is_empty()
+    }
+
+    fn continue_with_boundaries(
+        &mut self,
+        message: ByteMessage,
+        mut boundaries: Option<&mut Vec<u32>>,
+        prefix: &mut usize,
+    ) -> Result<ByteMessage, PecosError> {
+        self.validate_fault_tracking_configuration()?;
+        if self.continuation_failed {
+            return Err(PecosError::Processing(
+                "noise continuation failed; reset required".into(),
+            ));
+        }
+        // Latch before any result handling/RNG mutation, including unwinding.
+        self.continuation_failed = self.continuation_pending();
+        let transitions = self.apply_measurement_reply(message)?;
+        let transition_gates = transitions.quantum_ops()?;
+        let mut builder = NoiseUtils::create_quantum_builder();
+        builder.add_gate_commands(&transition_gates);
+        // Only resume the crosstalk barrier whose reply we just consumed. Resuming a
+        // channel can encounter a new crosstalk site that needs its own simulator reply.
+        let remaining_crosstalk = self.pending_crosstalk.take();
+        self.resume_pending_gate(&mut builder);
+        // All commands completing the paused source gate belong ahead of frame
+        // events following that gate, including another hook's internal MZ.
+        *prefix = builder.message_count() as usize;
+        if self.pending_gate_continuation.is_none()
+            && let Some(gates) = self.pending_input.take()
+        {
+            self.apply_gate_sequence(gates.into_iter(), &mut builder, boundaries.as_deref_mut())?;
+        }
+        if let Some(remaining) = remaining_crosstalk {
+            self.apply_gate_sequence(remaining, &mut builder, boundaries)?;
+        }
+        let commands = builder.build();
+        if commands.is_empty()? && self.pending_crosstalk.is_none() {
+            self.crosstalk_active = false;
+        }
+        self.continuation_failed = false;
+        Ok(commands)
+    }
+
+    fn apply_measurement_reply(&mut self, message: ByteMessage) -> Result<ByteMessage, PecosError> {
+        let measurement_outcomes = message.outcomes()?;
         // If there are no measurement results, return the message unchanged
-        if !NoiseUtils::has_measurements(&message) {
+        if measurement_outcomes.is_empty() {
+            if !self.measured_qubits.is_empty() {
+                return Err(PecosError::Processing(
+                    "missing pending measurement outcomes".into(),
+                ));
+            }
             return Ok(message);
         }
-        // Parse the measurements from the message
-        let measurement_outcomes = message.outcomes()?;
-
         // Create a new message builder where the gates necessary for the
         // transitions will be introduced
         let mut ops_builder = ByteMessage::quantum_operations_builder();
@@ -1426,12 +1932,51 @@ impl GeneralNoiseModel {
         }
 
         for (idx, outcome) in measurement_outcomes.into_iter().enumerate() {
-            let (qubit, gate_type) = self.measured_qubits[idx];
+            let (qubit, gate_type, state) = self.measured_qubits[idx];
+            let leaked_at_measurement = state == MeasurementState::Leaked;
+            if let Some(&(batch, leg)) = self.transition_measurements.get(&idx) {
+                self.pending_transition_batches[batch].states[leg] = Some(if outcome == 0 {
+                    QubitTransitionState::Zero
+                } else {
+                    QubitTransitionState::One
+                });
+                continue;
+            }
+            if gate_type.is_detection() {
+                let nominal = match (gate_type, state) {
+                    (GateType::DetectLost | GateType::DetectLeakedLost, MeasurementState::Lost) => {
+                        3
+                    }
+                    (
+                        GateType::DetectLeaked | GateType::DetectLeakedLost,
+                        MeasurementState::Leaked,
+                    ) => 2,
+                    _ => 0,
+                };
+                let value = if self.noiseless_gates.contains(&gate_type) {
+                    nominal
+                } else {
+                    self.configured_readout(gate_type, outcome, state)
+                        .unwrap_or(nominal)
+                };
+                outcomes.push(value);
+                continue;
+            }
+            if state == MeasurementState::Lost && is_tracked_measurement(gate_type) {
+                let flavor = if gate_type == GateType::MPZ {
+                    GateType::MZ
+                } else {
+                    gate_type
+                };
+                outcomes.push(self.lost_readout(flavor, outcome));
+                continue;
+            }
             match gate_type {
                 GateType::MeasCrosstalkGlobalPayload | GateType::MeasCrosstalkLocalPayload => {
-                    // We already selected qubits for crosstalk, here we apply the fault after unintended measurement
+                    // This is an injected measurement, not a user readout. Use its raw
+                    // result to select or replay the crosstalk transition, then discard it.
                     let (site_uid, forced) = self.crosstalk_fault_sites.get(&idx).copied()
-                        .expect("Crosstalk site must be queued befowre its measurement result");
+                        .expect("Crosstalk site must be queued before its measurement result");
                     let mut sampled = if let Some(forced) = forced {
                         assert!(forced.probability(self, 1.0, outcome) > 0.0,
                             "Forced crosstalk transition has zero probability for this measurement");
@@ -1474,26 +2019,66 @@ impl GeneralNoiseModel {
                         });
                     }
                 }
-                GateType::MZ | GateType::MPZ | GateType::MeasureLeaked => {
+                GateType::MZ
+                | GateType::MPZ
+                | GateType::MeasureZLost
+                | GateType::MeasureZLeaked
+                | GateType::MeasureZLeakedLost => {
+                    // MPZ shares MZ's readout configuration and noiseless setting.
+                    let readout_gate = if gate_type == GateType::MPZ {
+                        GateType::MZ
+                    } else {
+                        gate_type
+                    };
+                    let noisy = !self.noiseless_gates.contains(&readout_gate);
+                    if noisy
+                        && let Some(value) = self.configured_readout(readout_gate, outcome, state)
+                    {
+                        // Configured matrices are supported only in ordinary simulations.
+                        outcomes.push(value);
+                        continue;
+                    }
+
                     // Apply biased measurement noise to each outcome
                     // Check if we have leaked qubits that were measured
+                    // Use the state captured when this measurement was emitted. Later
+                    // preparation or leakage changes must not rewrite an earlier readout.
+                    let reports_leakage = matches!(
+                        gate_type,
+                        GateType::MeasureZLeaked | GateType::MeasureZLeakedLost
+                    );
                     let mut val = outcome as usize;
-                    if self.is_leaked(qubit) {
+                    if leaked_at_measurement {
                         // Leak-aware measurement returns two; ordinary measurement returns one.
-                        val = if gate_type == GateType::MeasureLeaked { 2 } else { 1 };
+                        if reports_leakage {
+                            // Heralds whose alphabet includes leakage return 2 for leaked qubits.
+                            val = 2;
+                        } else {
+                            // For regular Measure, force the measurement outcome to be 1
+                            val = 1;
+                        }
                     }
+
                     // NOTE: we still apply bit-flip noise to the outcome 1 of leaked
                     // qubits that measure as 1. This has been the approach since H1/H2.
-                    let noise_gate = if gate_type == GateType::MeasureLeaked { gate_type } else { GateType::MZ };
-                    if !self.noiseless_gates.contains(&noise_gate) {
-
+                    if noisy {
                         // Pull out the measurement fault site and its forced outcome (if any)
                         let (site_uid, forced) = self.measurement_fault_sites.get(&idx).copied()
                             .expect("Readout site must be queued before processing its result");
 
                         // Figure out the probability of a bit-flip happening
-                        let probability = if val == 2 { 0.0 } else if val == 1 { self.p_meas_1 } else { self.p_meas_0 };
+                        // Leakage heralds stay at 2. Ordinary leaked readout remains
+                        // subject to the legacy asymmetric bit-flip probability for 1.
+                        let probability = if val == 2 {
+                            0.0
+                        } else if val == 1 {
+                            self.p_meas_1
+                        } else {
+                            self.p_meas_0
+                        };
 
+                        // Apply asymmetric measurement noise to each outcome
+                        // For leakage-aware measurements, only non-leaked qubits can flip.
                         // Grab the replay outcome or decide whether to do a flip at the set probability
                         let sampled = if let Some(forced) = forced {
                             assert!(forced.probability(probability) > 0.0,
@@ -1511,10 +2096,12 @@ impl GeneralNoiseModel {
 
                             // Insert the flip into the fault history
                             if self.sampled_fault_history_enabled {
-                                self.sampled_fault_history.get_or_insert_with(Vec::new).push(GeneralSampledFault {
-                                    site_uid,
-                                    outcome: GeneralSampledOutcome::Meas(sampled),
-                                });
+                                self.sampled_fault_history.get_or_insert_with(Vec::new).push(
+                                    GeneralSampledFault {
+                                        site_uid,
+                                        outcome: GeneralSampledOutcome::Meas(sampled),
+                                    },
+                                );
                             }
                         }
                     }
@@ -1538,20 +2125,40 @@ impl GeneralNoiseModel {
         self.measured_qubits.clear();
         self.measurement_fault_sites.clear();
         self.crosstalk_fault_sites.clear();
+        self.transition_measurements.clear();
+        // Resolve queued transitions using the measurement results collected above.
+        for batch in std::mem::take(&mut self.pending_transition_batches) {
+            self.resolve_transition_batch(batch, &mut ops_builder);
+        }
         self.results_builder.add_outcomes(&outcomes);
         Ok(ops_builder.build())
     }
 
+    /// Apply idle faults after validating the duration and computed angles.
+    ///
+    /// # Errors
+    /// Returns an input error if idle arithmetic is not finite.
     pub fn apply_idle_faults(
         &mut self,
         gate: &Gate,
         linear_rate: f64,
         builder: &mut ByteMessageBuilder,
         outcomes: Option<Vec<Vec<IdleFaultOutcome>>>,
-    ) -> Vec<Vec<IdleFaultOutcome>> {
+    ) -> Result<Vec<Vec<IdleFaultOutcome>>, PecosError> {
+        self.reject_unsupported_fault_tracking(outcomes.is_some())?;
+        self.validate_fault_tracking_configuration()?;
+        // Validate before sampling faults or changing the output commands.
+        self.validate_frame_idle(gate.idle_duration())?;
         let qubits: Vec<usize> = gate.qubits.iter().map(|q| usize::from(*q)).collect();
-        let applied_outcomes = self.apply_idle_faults_for_duration(linear_rate, gate.idle_duration(), &qubits, builder, outcomes);
-        applied_outcomes
+        let applied_outcomes = self.apply_idle_faults_for_duration(
+            linear_rate,
+            gate.idle_duration(),
+            &qubits,
+            builder,
+            outcomes,
+        );
+        // Preserve the resolved outcomes for fault recording and replay.
+        Ok(applied_outcomes)
     }
 
     fn apply_idle_faults_for_duration(
@@ -1562,6 +2169,13 @@ impl GeneralNoiseModel {
         builder: &mut ByteMessageBuilder,
         outcomes: Option<Vec<Vec<IdleFaultOutcome>>>,
     ) -> Vec<Vec<IdleFaultOutcome>> {
+        // Apply independent loss before the remaining idle-noise channels.
+        // Tracking/replay with loss is rejected at the execution entry points.
+        if let Some(loss) = &self.loss {
+            let probability = (loss.idle_rate * duration).clamp(0.0, 1.0);
+            let ids: Vec<_> = qubits.iter().copied().map(QubitId).collect();
+            self.loss_source(&ids, probability, builder);
+        }
 
         if let Some(forced) = &outcomes {
             assert_eq!(forced.len(), 2, "Expected linear and sine idle outcomes");
@@ -1610,18 +2224,24 @@ impl GeneralNoiseModel {
             return applied_outcomes;
         }
 
-        let prob = rate * duration;
+        // Clamp the linear approximation to a valid probability for long idle durations.
+        let prob = (rate * duration).clamp(0.0, 1.0);
 
         // Track the applied outcomes for each qubit
         let mut applied_outcomes = Vec::with_capacity(qubits.len());
         for (qubit_idx, &qubit) in qubits.iter().enumerate() {
 
-            if self.is_leaked(qubit) {
-                // Assert that any fault applied to a leaked qubit is NoFault
-                assert!(forced_outcomes.is_none() || matches!(forced_outcomes.as_ref().unwrap()[qubit_idx], IdleFaultOutcome::NoFault));
+            if self.is_lost(qubit) || self.is_leaked(qubit) {
+                // Preserve the outcome slot without sampling noise on absent qubits.
+                if let Some(forced) = &forced_outcomes {
+                    assert!(
+                        matches!(forced[qubit_idx], IdleFaultOutcome::NoFault),
+                        "Cannot force a linear idle fault on a lost or leaked qubit"
+                    );
+                }
                 applied_outcomes.push(IdleFaultOutcome::NoFault);
             } else {
-                // Determine if a fault should be applied to this qub it
+                // Determine if a fault should be applied to this qubit
                 let apply_error = if let Some(forced) = &forced_outcomes {
                     match forced[qubit_idx] {
                         IdleFaultOutcome::NoFault => false,
@@ -1736,8 +2356,11 @@ impl GeneralNoiseModel {
                     for qubit_idx in 0..qubits.len() {
                         // Grab any qubits whose forced outcome is not NoFault
                         if !matches!(forced[axis_idx * qubits.len() + qubit_idx], IdleFaultOutcome::NoFault) {
-                            assert!(!self.is_leaked(qubits[qubit_idx]),
-                                "Cannot force a sine idle fault on an already-leaked qubit");
+                            assert!(
+                                !self.is_lost(qubits[qubit_idx])
+                                    && !self.is_leaked(qubits[qubit_idx]),
+                                "Cannot force a sine idle fault on a lost or leaked qubit"
+                            );
                             affected.push(qubit_idx);
                             // Check that the forced outcome is consistent with the current axis
                             let effect_str = match forced[axis_idx * qubits.len() + qubit_idx] {
@@ -1757,7 +2380,11 @@ impl GeneralNoiseModel {
                 None =>{
                     let mut affected = Vec::new();
                     for (qubit_idx, &qubit) in qubits.iter().enumerate() {
-                        if !self.is_leaked(qubit) && self.rng.occurs(probability) {
+                        // Skip lost/leaked qubits before drawing any randomness.
+                        if !self.is_lost(qubit)
+                            && !self.is_leaked(qubit)
+                            && self.rng.occurs(probability)
+                        {
                             affected.push(qubit_idx);
                         }
                     }
@@ -1834,7 +2461,7 @@ impl GeneralNoiseModel {
         let affected = qubits
             .iter()
             .copied()
-            .filter(|qubit| !self.is_leaked(*qubit))
+            .filter(|qubit| !self.is_lost(*qubit) && !self.is_leaked(*qubit))
             .collect::<Vec<_>>();
         if affected.is_empty() {
             return;
@@ -1852,13 +2479,13 @@ impl GeneralNoiseModel {
 
             match axis {
                 "RX" => {
-                    builder.rx(Angle64::from_radians(angle), &affected);
+                    builder.rx(Angle64::try_from_radians(angle).expect("build-time validation checks fixed idle_after_2q products; validate_frame_idle checks variable durations"), &affected);
                 }
                 "RY" => {
-                    builder.ry(Angle64::from_radians(angle), &affected);
+                    builder.ry(Angle64::try_from_radians(angle).expect("build-time validation checks fixed idle_after_2q products; validate_frame_idle checks variable durations"), &affected);
                 }
                 "RZ" => {
-                    builder.rz(Angle64::from_radians(angle), &affected);
+                    builder.rz(Angle64::try_from_radians(angle).expect("build-time validation checks fixed idle_after_2q products; validate_frame_idle checks variable durations"), &affected);
                 }
                 _ => unreachable!("coherent-family model was validated by the builder"),
             }
@@ -1871,21 +2498,41 @@ impl GeneralNoiseModel {
 
     /// Apply preparation (initialization) noise
     ///
-    /// State prep noise model:
-    /// 1. Reset all states including leaked qubits to |0⟩
-    /// 2. With probability `p_prep` per qubit, the initialization fails
-    /// 3. If failure occurs, with probability `p_prep_leak_ratio` the qubit leaks out of
-    ///    computational space.
-    /// 4. Otherwise, the qubit is prepared in the wrong state (|1⟩ instead of |0⟩)
+    /// State prep noise model, in order:
+    /// 1. Reload lost operands if configured; drop operands that remain lost before any draws.
+    /// 2. Clear leakage and emit preparation for the retained operands, resetting them to |0⟩.
+    /// 3. With probability `p_prep` per retained operand, initialization fails: leak with
+    ///    probability `p_prep_leak_ratio`, otherwise apply X to prepare |1⟩.
+    /// 4. Draw independent prep loss for each retained operand, emitting PZ on loss.
     ///
     /// In ion trap systems, this models imperfect optical pumping or errors in the initial
     /// state preparation process that fails to correctly initialize the qubit.
+    /// Returns outcomes for the operands actually prepared. With loss enabled,
+    /// operands that remain lost are omitted, matching the emitted preparation gate.
     pub fn apply_prep_faults(
         &mut self,
         gate: &Gate,
         builder: &mut ByteMessageBuilder,
-        forced_outcomes: Option<Vec<PrepFaultOutcome>>
+        forced_outcomes: Option<Vec<PrepFaultOutcome>>,
     ) -> Vec<PrepFaultOutcome> {
+        match self.apply_prep_faults_and_filter(gate, builder, forced_outcomes) {
+            Some((_, outcomes)) => outcomes,
+            None => Vec::new(),
+        }
+    }
+
+    // Return the actual preparation operands for tracking and subsequent crosstalk.
+    fn apply_prep_faults_and_filter<'a>(
+        &mut self,
+        gate: &'a Gate,
+        builder: &mut ByteMessageBuilder,
+        forced_outcomes: Option<Vec<PrepFaultOutcome>>,
+    ) -> Option<(std::borrow::Cow<'a, Gate>, Vec<PrepFaultOutcome>)> {
+        // Validate direct calls before reloading atoms or emitting preparation commands.
+        self.validate_fault_tracking_configuration()
+            .expect("Unsupported configuration for fault tracking");
+        self.reject_unsupported_fault_tracking(forced_outcomes.is_some())
+            .expect("Unsupported configuration for forced preparation outcomes");
 
         // Validate the entire replay request before changing qubits or emitting commands.
         if let Some(ref outcomes) = forced_outcomes {
@@ -1912,6 +2559,7 @@ impl GeneralNoiseModel {
             }
         }
 
+        let gate = self.loss_preparation(gate)?;
         // unleaking qubits - preparation resets leaked qubits to the zero state
         for &qubit in &gate.qubits {
             let qubit_usize = usize::from(qubit);
@@ -1922,19 +2570,21 @@ impl GeneralNoiseModel {
         }
 
         // Unlike SQ and TQ gates, state prep always occurs even if the qubit leaked
-        builder.add_gate_command(gate);
-
-        // Skip if probability is zero
-        if self.p_prep <= 0.0 {
-            // Return a vector of NoFault PrepFaultOutcomes
-            return vec![PrepFaultOutcome::NoFault; gate.qubits.len()];
-        }
+        builder.add_gate_command(&gate);
 
         // Apply state prep faults
+        // Apply state prep faults before the independent prep-loss source.
         let mut applied_outcomes = Vec::with_capacity(gate.qubits.len());
         for (qubit_idx, &qubit) in gate.qubits.iter().enumerate() {
+            // Skip if probability is zero
+            if self.p_prep <= 0.0 {
+                // Keep a NoFault outcome, but still apply independent prep loss below.
+                applied_outcomes.push(PrepFaultOutcome::NoFault);
+                continue;
+            }
 
             // Decide whether to apply any fault
+            // Apply bit-flip error with probability p_prep
             let apply_fault = match forced_outcomes {
                 None => self.rng.occurs(self.p_prep),
                 Some(ref outcomes) => outcomes.get(qubit_idx) != Some(&PrepFaultOutcome::NoFault),
@@ -1943,6 +2593,7 @@ impl GeneralNoiseModel {
             if apply_fault {
                 
                 // Determine if the fault was a bit-flip or leakage
+                // Determine if this error should cause leakage
                 let apply_leakage = match forced_outcomes {
                     None => self.rng.occurs(self.p_prep_leak_ratio),
                     Some(ref outcomes) => matches!(outcomes[qubit_idx], PrepFaultOutcome::Leak(_)),
@@ -1976,7 +2627,10 @@ impl GeneralNoiseModel {
                 applied_outcomes.push(PrepFaultOutcome::NoFault);
             }
         }
-        applied_outcomes
+        if let Some(loss) = &self.loss {
+            self.loss_source(&gate.qubits, loss.prep, builder);
+        }
+        Some((gate, applied_outcomes))
     }
 
     /// Apply simple crosstalk noise
@@ -2012,7 +2666,10 @@ impl GeneralNoiseModel {
         let mut affected_qubits = Vec::new();
         let mut applied_outcomes = Vec::new();
         for (index, qubit) in spectators.into_iter().enumerate() {
-            let outcome = if let Some(forced) = &forced_outcomes {
+            // Keep a slot for every spectator, but never sample or measure lost qubits.
+            let outcome = if self.is_lost(qubit) {
+                PrepCrosstalkFaultOutcome::NoFault
+            } else if let Some(forced) = &forced_outcomes {
                 forced[index]
             } else if self.rng.occurs(probability) {
                 PrepCrosstalkFaultOutcome::Measure
@@ -2027,8 +2684,12 @@ impl GeneralNoiseModel {
 
         // The injected measurement collapses the spectator; its result is discarded.
         builder.mz(&affected_qubits);
-        self.measured_qubits
-            .extend(affected_qubits.iter().map(|&q| (q, gate.gate_type)));
+        // Capture the state when each injected measurement is emitted. Its result
+        // is discarded as crosstalk rather than returned as a program measurement.
+        for qubit in affected_qubits {
+            let state = self.measurement_state(qubit);
+            self.measured_qubits.push((qubit, gate.gate_type, state));
+        }
         applied_outcomes
     }
 
@@ -2051,7 +2712,9 @@ impl GeneralNoiseModel {
         };
         let mut affected_qubits = Vec::new();
         for qubit in qubits {
-            if !self.prepared_qubits.contains(&qubit) {
+            // Lost and never-prepared qubits cannot be crosstalk victims.
+            // Skip them before sampling or allocating fault-site metadata.
+            if self.is_lost(qubit) || !self.prepared_qubits.contains(&qubit) {
                 continue;
             }
 
@@ -2114,33 +2777,64 @@ impl GeneralNoiseModel {
             if selected {
                 let measurement_index = self.measured_qubits.len();
                 self.crosstalk_fault_sites.insert(measurement_index, (site_uid, forced));
-                self.measured_qubits.push((qubit, gate_type));
+                // Keep this measurement's state and replay association at the same index.
+                let state = self.measurement_state(qubit);
+                self.measured_qubits.push((qubit, gate_type, state));
                 affected_qubits.push(qubit);
             }
         }
         builder.mz(&affected_qubits);
+        // Resolve and record the selected transitions when measurement results arrive.
         Ok(())
     }
 
     /// Apply single-qubit gate noise faults
     ///
-    /// Models errors that occur during single-qubit gate operations:
-    /// 1. With probability p1, there is an error
-    /// 2. If error occurs, with probability `p1_emission_ratio` it's a spontaneous emission error
-    /// 3. Otherwise, it's a standard Pauli error (X, Y, Z)
+    /// Models errors that occur during single-qubit gate operations in this order:
+    ///
+    /// 1. Apply before-site recovery, non-loss hooks, then loss events, preserving listed
+    ///    order within each kind.
+    /// 2. Finish any internal MZ continuations before deciding ideal-gate eligibility.
+    /// 3. Suppress lost operands, skipping their base, emission and seepage draws. A
+    ///    measurement keeps a lost operand so its outcome count still reaches the record
+    ///    check; any other gate drops it (`Custom` drops every operand if any is lost).
+    /// 4. For remaining qubits, suppress the ideal gate if leaked. With probability `p1`,
+    ///    select emission with `p1_emission_ratio` (which can replace the gate or seep a
+    ///    leaked qubit), otherwise sample a standard Pauli error (X, Y, Z) if not leaked.
+    /// 5. Apply after-site loss entries in listed order, then non-loss hooks, which skip
+    ///    operands suppressed for loss or currently lost.
+    /// 6. Consume internal measurements without returning them as program results.
     ///
     /// In physical systems, spontaneous emission errors can cause leakage out of the computational
     /// subspace, while Pauli errors represent standard decoherence and control errors.
     ///
+    /// This low-level method does not check for an in-flight noise continuation. When a hook
+    /// needs an internal MZ, it emits the measurement, records the rest of the gate as deferred
+    /// work, and returns. The caller must dispatch the builder's message and pass the reply to
+    /// [`Self::apply_noise_on_continue_processing`] before applying further gates. The
+    /// `apply_noise_on_start` / `ControlEngine` entry points follow this protocol and refuse to
+    /// start a new message while a continuation is pending.
+    ///
     /// # Panics
     ///
     /// Panics if sampling from the Pauli model fails or if an invalid Pauli operator is encountered.
+    /// Also panics if tracking or forced outcomes are requested with unsupported channels.
+    ///
+    /// Returns resolved base-noise outcomes. If a before-gate channel pauses execution,
+    /// returns an empty vector; the caller must complete the pending continuation.
+    /// Such channels are rejected with recording/replay, so tracked runs never defer here.
     pub fn apply_sq_faults(
         &mut self,
         gate: &Gate,
         builder: &mut ByteMessageBuilder,
         forced_outcomes: Option<Vec<SingleQubitFaultOutcome>>,
     ) -> Vec<SingleQubitFaultOutcome> {
+        // Direct low-level calls must obey the same tracking restrictions as execution.
+        self.validate_fault_tracking_configuration()
+            .expect("Unsupported configuration for fault tracking");
+        self.reject_unsupported_fault_tracking(forced_outcomes.is_some())
+            .expect("Unsupported configuration for forced gate outcomes");
+
         // Validate forced outcomes before changing leakage state or emitting gates.
         if let Some(forced) = &forced_outcomes {
             assert_eq!(forced.len(), gate.qubits.len(), "Expected one single-qubit outcome per qubit");
@@ -2150,13 +2844,48 @@ impl GeneralNoiseModel {
             }
         }
 
+        if self.apply_hook(gate, TransitionSite::BeforeP1, 0, builder) {
+            self.pending_gate_continuation =
+                Some(PendingGateContinuation::P1AfterBefore(gate.clone()));
+            // Additional channels are allowed only without tracking/replay. No base
+            // outcomes exist yet; ordinary callers resume via continue_processing.
+            return Vec::new();
+        }
+        self.apply_sq_faults_after_before(gate, builder, forced_outcomes)
+    }
+
+    fn apply_sq_faults_after_before(
+        &mut self,
+        gate: &Gate,
+        builder: &mut ByteMessageBuilder,
+        forced_outcomes: Option<Vec<SingleQubitFaultOutcome>>,
+    ) -> Vec<SingleQubitFaultOutcome> {
         let mut noise = Vec::new();
         let mut removed_gates = false;
         let mut original_gate_qubits: Vec<usize> = Vec::new();
         let mut applied_outcomes = Vec::with_capacity(gate.qubits.len());
 
+        let custom_lost = gate.gate_type == GateType::Custom
+            && gate.qubits.iter().any(|q| self.is_lost(usize::from(*q)));
         // Loop over qubits and apply single-qubit faults
         for (qubit_idx, &qubit) in gate.qubits.iter().enumerate() {
+            if custom_lost || self.is_lost(usize::from(qubit)) {
+                // A lost atom skips the base, emission and leakage paths, and after-gate
+                // hooks skip it even if after-site recovery restores it. A measurement
+                // keeps the operand so its outcome count still reaches the record check.
+                self.suppress_for_loss(&[qubit]);
+                if gate.gate_type.consumes_measurement_record()
+                    || gate.gate_type.is_recordless_z_measurement()
+                {
+                    original_gate_qubits.push(usize::from(qubit));
+                } else {
+                    removed_gates = true;
+                }
+                // Keep the returned outcomes aligned with the original operand list.
+                applied_outcomes.push(SingleQubitFaultOutcome::NoFault);
+                continue;
+            }
+            // Track whether to add the original gate
             let qubit = usize::from(qubit);
             let has_leakage = self.is_leaked(qubit);
             let mut add_original_gate = !has_leakage;
@@ -2238,9 +2967,7 @@ impl GeneralNoiseModel {
                 | SingleQubitFaultOutcome::SeepY
                 | SingleQubitFaultOutcome::SeepZ => {
                     // As before, recovery does not restore the suppressed original gate.
-                    if let Some(gate) = self.unleak(qubit) {
-                        noise.push(gate);
-                    }
+                    noise.push(self.unleak(qubit));
                     match outcome {
                         SingleQubitFaultOutcome::SeepX => noise.push(Gate::x(&[qubit])),
                         SingleQubitFaultOutcome::SeepY => noise.push(Gate::y(&[qubit])),
@@ -2278,22 +3005,48 @@ impl GeneralNoiseModel {
         if !noise.is_empty() {
             builder.add_gate_commands(&noise);
         }
+
+        if self.apply_hook(gate, TransitionSite::AfterP1, 0, builder) {
+            self.pending_gate_continuation = Some(PendingGateContinuation::P1Complete);
+        } else {
+            self.clear_loss_command();
+        }
         applied_outcomes
     }
 
     /// Apply two-qubit gate noise faults
     ///
-    /// Models errors that occur during two-qubit gate operations:
-    /// 1. With probability p2, there is an error
-    /// 2. If error occurs, with probability `p2_emission_ratio` it's an spontaneous emission error
-    /// 3. Otherwise, it's a standard two-qubit Pauli error (IX, IY, IZ, XI, ...)
+    /// Models errors that occur during two-qubit gate operations in this order:
+    ///
+    /// 1. Apply before-site recovery, non-loss hooks, then loss events, preserving listed
+    ///    order within each kind; finish internal measurements before evaluating pairs.
+    /// 2. Suppress pairs with a lost operand, skipping base, emission and seepage draws.
+    ///    Apply partner spreading or its survivor Pauli unless this pair's own before-site
+    ///    loss event already decided the partner effect.
+    /// 3. For remaining pairs, suppress the ideal gate if leaked. With probability `p`,
+    ///    select emission with `p2_emission_ratio` (which can replace the gate or seep a
+    ///    leaked operand), otherwise sample the standard two-qubit Pauli error if neither
+    ///    operand is leaked.
+    /// 4. Emit retained ideal gates, then accumulated spreading and ordinary noise.
+    /// 5. Apply after-site loss entries in listed order, even for suppressed pairs, then
+    ///    non-loss hooks, which skip pairs suppressed for loss or currently lost.
+    /// 6. Consume internal measurements without returning them as program results.
+    /// 7. Apply configured after-2Q idle noise, then clear per-command loss bookkeeping.
     ///
     /// In physical systems, emission errors can cause leakage, while Pauli errors
     /// represent standard decoherence, cross-talk, and control errors.
     ///
+    /// Like [`Self::apply_sq_faults`], this low-level method does not check for an in-flight
+    /// noise continuation; a hook that needs an internal MZ defers the rest of the gate until the
+    /// caller passes the simulator reply to [`Self::apply_noise_on_continue_processing`].
+    ///
     /// # Panics
     ///
     /// Panics if sampling from the Pauli model fails or if an invalid Pauli operator is encountered.
+    /// Returns resolved base and post-gate idle outcomes. A paused before-gate channel
+    /// returns no outcomes yet; a paused after-gate channel defers the idle outcomes.
+    /// These channels are only allowed without tracking/replay.
+    /// Panics if tracking or forced outcomes are requested with unsupported channels.
     pub fn apply_tq_faults(
         &mut self,
         gate: &Gate,
@@ -2302,6 +3055,12 @@ impl GeneralNoiseModel {
         forced_outcomes: Option<Vec<TwoQubitFaultOutcome>>,
         forced_idle_outcomes: Option<Vec<Vec<IdleFaultOutcome>>>,
     ) -> (Vec<TwoQubitFaultOutcome>, Option<Vec<Vec<IdleFaultOutcome>>>) {
+        // Validate direct calls before any channel changes state or samples noise.
+        self.validate_fault_tracking_configuration()
+            .expect("Unsupported configuration for fault tracking");
+        self.reject_unsupported_fault_tracking(
+            forced_outcomes.is_some() || forced_idle_outcomes.is_some(),
+        ).expect("Unsupported configuration for forced gate outcomes");
         assert_eq!(gate.qubits.len() % 2, 0, "Expected complete two-qubit pairs");
         if let Some(forced) = &forced_outcomes {
             assert_eq!(forced.len(), gate.qubits.len() / 2, "Expected one outcome per pair");
@@ -2327,6 +3086,26 @@ impl GeneralNoiseModel {
                 }
             }
         }
+        if self.apply_hook(gate, TransitionSite::BeforeP2, 0, builder) {
+            self.pending_gate_continuation = Some(PendingGateContinuation::P2AfterBefore {
+                gate: gate.clone(),
+                probability: p,
+            });
+            // Base outcomes are not available until the ordinary simulation resumes.
+            // Tracking/replay with these channels is rejected above.
+            return (Vec::new(), None);
+        }
+        self.apply_tq_faults_after_before(gate, p, builder, forced_outcomes, forced_idle_outcomes)
+    }
+
+    fn apply_tq_faults_after_before(
+        &mut self,
+        gate: &Gate,
+        p: f64,
+        builder: &mut ByteMessageBuilder,
+        forced_outcomes: Option<Vec<TwoQubitFaultOutcome>>,
+        forced_idle_outcomes: Option<Vec<Vec<IdleFaultOutcome>>>,
+    ) -> (Vec<TwoQubitFaultOutcome>, Option<Vec<Vec<IdleFaultOutcome>>>) {
         let mut noise = Vec::new();
         let mut removed_gates = false;
         let mut original_gate_qubits: Vec<usize> = Vec::new();
@@ -2334,7 +3113,15 @@ impl GeneralNoiseModel {
 
         // Loop through pairs of qubits
         for (pair_index, pair) in gate.qubits.as_chunks::<2>().0.iter().enumerate() {
+            if pair.iter().any(|q| self.is_lost(usize::from(*q))) {
+                removed_gates = true;
+                self.spread_loss(pair, &mut noise);
+                // Preserve one outcome slot per pair without sampling base gate noise.
+                applied_outcomes.push(TwoQubitFaultOutcome::NoFault);
+                continue;
+            }
             let qubits = [usize::from(pair[0]), usize::from(pair[1])];
+            // Check whether this pair acts on a leaked qubit.
             // A batched gate's other pairs must not change this pair's leakage condition.
             let leaked = [self.is_leaked(qubits[0]), self.is_leaked(qubits[1])];
             let has_leakage = leaked[0] || leaked[1];
@@ -2349,6 +3136,7 @@ impl GeneralNoiseModel {
             } else if self.rng.occurs(self.p2_emission_ratio) {
                 // Emission fault occurs now at rate of p*p2_emission_ratio
                 if has_leakage {
+                    // potentially seep qubits
                     let mut recovered = [None; 2];
                     for index in 0..2 {
                         if leaked[index] && self.rng.occurs(self.p2_seepage_prob) {
@@ -2369,12 +3157,14 @@ impl GeneralNoiseModel {
                         TwoQubitFaultOutcome::Seep(recovered)
                     }
                 } else {
+                    // Spontaneous emission noise
                     let key = self.p2_emission_model.sample_keys(&mut self.rng);
                     TwoQubitFaultOutcome::Emission(TwoQubitFaultOutcome::effects_from_key(&key))
                 }
             } else if has_leakage {
                 TwoQubitFaultOutcome::NoFault
             } else {
+                // Pauli noise
                 let key = self.p2_pauli_model.sample_keys(&mut self.rng);
                 TwoQubitFaultOutcome::Pauli(TwoQubitFaultOutcome::effects_from_key(&key))
             };
@@ -2416,9 +3206,7 @@ impl GeneralNoiseModel {
                 TwoQubitFaultOutcome::Seep(recovered) => {
                     for index in 0..2 {
                         if let Some(effect) = recovered[index] {
-                            if let Some(gate) = self.unleak(qubits[index]) {
-                                noise.push(gate);
-                            }
+                            noise.push(self.unleak(qubits[index]));
                             match effect {
                                 IdleFaultOutcome::NoFault => {},
                                 IdleFaultOutcome::X => noise.push(Gate::x(&[qubits[index]])),
@@ -2458,6 +3246,24 @@ impl GeneralNoiseModel {
         builder.add_gate_commands(&noise);
 
         // Return the resolved idle outcomes so the caller can record their sites.
+        let idle_outcomes = if self.apply_hook(gate, TransitionSite::AfterP2, 0, builder) {
+            self.pending_gate_continuation =
+                Some(PendingGateContinuation::P2AfterTransitions(gate.clone()));
+            // Idle must wait until the after-gate channel's measurement is resolved.
+            None
+        } else {
+            self.apply_after_2q_idle(gate, builder, forced_idle_outcomes)
+        };
+        (applied_outcomes, idle_outcomes)
+    }
+
+    fn apply_after_2q_idle(
+        &mut self,
+        gate: &Gate,
+        builder: &mut ByteMessageBuilder,
+        forced_idle_outcomes: Option<Vec<Vec<IdleFaultOutcome>>>,
+    ) -> Option<Vec<Vec<IdleFaultOutcome>>> {
+        // Every positive idle duration contributes noise, including durations below f64::EPSILON.
         let idle_outcomes = if self.idle_after_2q > 0.0 {
             let gate_qubits = gate.qubits.iter().map(|q| usize::from(*q)).collect::<Vec<_>>();
             Some(self.apply_idle_faults_for_duration(
@@ -2470,7 +3276,361 @@ impl GeneralNoiseModel {
         } else {
             None
         };
-        (applied_outcomes, idle_outcomes)
+        self.clear_loss_command();
+        idle_outcomes
+    }
+
+    fn hook_order(&self, site: TransitionSite) -> &[HookChannel] {
+        match site {
+            TransitionSite::BeforeP1 => &self.p1_hook_order_before_gate,
+            TransitionSite::AfterP1 => &self.p1_hook_order_after_gate,
+            TransitionSite::BeforeP2 => &self.p2_hook_order_before_gate,
+            TransitionSite::AfterP2 => &self.p2_hook_order_after_gate,
+        }
+    }
+
+    fn apply_hook(
+        &mut self,
+        gate: &Gate,
+        site: TransitionSite,
+        start: usize,
+        builder: &mut ByteMessageBuilder,
+    ) -> bool {
+        for position in start..self.hook_order(site).len() {
+            let entry = self.hook_order(site)[position];
+            let deferred = match (site, entry) {
+                (_, HookChannel::Loss(index)) => {
+                    self.loss_hook(index, gate, builder);
+                    false
+                }
+                (
+                    TransitionSite::BeforeP1 | TransitionSite::AfterP1,
+                    HookChannel::Transition(index),
+                ) => self.apply_p1_transition_channel(gate, site, index, builder),
+                (
+                    TransitionSite::BeforeP1 | TransitionSite::AfterP1,
+                    HookChannel::PauliLeakage(index),
+                ) => {
+                    self.apply_p1_pauli_leakage_channel(gate, site, index, builder);
+                    false
+                }
+                (
+                    TransitionSite::BeforeP2 | TransitionSite::AfterP2,
+                    HookChannel::Transition(index),
+                ) => self.apply_p2_transition_step(gate, site, index, builder),
+                (
+                    TransitionSite::BeforeP2 | TransitionSite::AfterP2,
+                    HookChannel::PauliLeakage(index),
+                ) => {
+                    self.apply_p2_pauli_leakage_step(gate, site, index, builder);
+                    false
+                }
+            };
+            if deferred {
+                self.pending_hook = Some(PendingHook {
+                    gate: gate.clone(),
+                    site,
+                    next: position + 1,
+                });
+                return true;
+            }
+        }
+        false
+    }
+
+    fn apply_p1_pauli_leakage_channel(
+        &mut self,
+        gate: &Gate,
+        site: TransitionSite,
+        index: usize,
+        builder: &mut ByteMessageBuilder,
+    ) {
+        for &qubit in &gate.qubits {
+            let qubit = usize::from(qubit);
+            if self.skip_loss_hook(gate, &[qubit], site) {
+                continue;
+            }
+            let channel = match site {
+                TransitionSite::BeforeP1 => &self.p1_pauli_leakage_channels_before_gate[index],
+                TransitionSite::AfterP1 => &self.p1_pauli_leakage_channels_after_gate[index],
+                _ => unreachable!("matching hook arity"),
+            };
+            if let Some(event) = channel.sample_event(&mut self.rng) {
+                self.apply_pauli_leakage_event(qubit, event, builder);
+            }
+        }
+    }
+
+    fn apply_p2_pauli_leakage_step(
+        &mut self,
+        gate: &Gate,
+        site: TransitionSite,
+        index: usize,
+        builder: &mut ByteMessageBuilder,
+    ) {
+        for pair in gate.qubits.as_chunks::<2>().0 {
+            let qubits = [usize::from(pair[0]), usize::from(pair[1])];
+            if self.skip_loss_hook(gate, &qubits, site) {
+                continue;
+            }
+            let step = match site {
+                TransitionSite::BeforeP2 => &self.p2_pauli_leakage_steps_before_gate[index],
+                TransitionSite::AfterP2 => &self.p2_pauli_leakage_steps_after_gate[index],
+                _ => unreachable!("matching hook arity"),
+            };
+            let events = step.sample_events(&mut self.rng);
+            for (qubit, event) in qubits.into_iter().zip(events) {
+                if let Some(event) = event {
+                    self.apply_pauli_leakage_event(qubit, event, builder);
+                }
+            }
+        }
+    }
+
+    fn apply_pauli_leakage_event(
+        &mut self,
+        qubit: usize,
+        event: char,
+        builder: &mut ByteMessageBuilder,
+    ) {
+        if event == 'L' {
+            self.apply_channel_leakage(qubit, builder);
+            return;
+        }
+        if self.is_leaked(qubit) {
+            return;
+        }
+        let gate = match event {
+            'I' => None,
+            'X' => Some(Gate::x(&[qubit])),
+            'Y' => Some(Gate::y(&[qubit])),
+            'Z' => Some(Gate::z(&[qubit])),
+            _ => unreachable!("validated Pauli-plus-leakage event"),
+        };
+        if let Some(gate) = gate {
+            builder.add_gate_command(&gate);
+        }
+    }
+
+    fn apply_p1_transition_channel(
+        &mut self,
+        gate: &Gate,
+        site: TransitionSite,
+        index: usize,
+        builder: &mut ByteMessageBuilder,
+    ) -> bool {
+        let mut deferred = false;
+
+        for &qubit in &gate.qubits {
+            let qubit = usize::from(qubit);
+            if self.skip_loss_hook(gate, &[qubit], site) {
+                continue;
+            }
+            let channel = match site {
+                TransitionSite::BeforeP1 => &self.p1_transition_channels_before_gate[index],
+                TransitionSite::AfterP1 => &self.p1_transition_channels_after_gate[index],
+                _ => unreachable!("matching hook arity"),
+            };
+            if !channel.is_selected(&mut self.rng) {
+                continue;
+            }
+            let measure = channel.has_computational_row();
+            let selected = channel.clone();
+
+            let state = self
+                .is_leaked(qubit)
+                .then_some(QubitTransitionState::Leakage);
+            let batch = PendingTransitionBatch {
+                qubits: vec![qubit],
+                states: vec![state],
+                kind: PendingTransitionKind::P1(vec![selected]),
+            };
+            if state.is_none() && measure {
+                self.schedule_transition_batch(batch, &[true], builder);
+                deferred = true;
+            } else {
+                self.resolve_transition_batch(batch, builder);
+            }
+        }
+        deferred
+    }
+
+    fn apply_p2_transition_step(
+        &mut self,
+        gate: &Gate,
+        site: TransitionSite,
+        index: usize,
+        builder: &mut ByteMessageBuilder,
+    ) -> bool {
+        let mut deferred = false;
+
+        for pair in gate.qubits.as_chunks::<2>().0 {
+            let qubits = [usize::from(pair[0]), usize::from(pair[1])];
+            if self.skip_loss_hook(gate, &qubits, site) {
+                continue;
+            }
+            let step = match site {
+                TransitionSite::BeforeP2 => &self.p2_transition_steps_before_gate[index],
+                TransitionSite::AfterP2 => &self.p2_transition_steps_after_gate[index],
+                _ => unreachable!("matching hook arity"),
+            };
+            let Some(selected) = step.select(&mut self.rng) else {
+                continue;
+            };
+
+            let states = qubits.map(|qubit| {
+                self.is_leaked(qubit)
+                    .then_some(QubitTransitionState::Leakage)
+            });
+            let mut measure = [false; 2];
+            let required = selected.requires_computational_source(states);
+            for leg in 0..2 {
+                measure[leg] = states[leg].is_none() && required[leg];
+            }
+            let batch = PendingTransitionBatch {
+                qubits: qubits.to_vec(),
+                states: states.to_vec(),
+                kind: PendingTransitionKind::P2(vec![selected]),
+            };
+            if measure.iter().any(|needed| *needed) {
+                self.schedule_transition_batch(batch, &measure, builder);
+                deferred = true;
+            } else {
+                self.resolve_transition_batch(batch, builder);
+            }
+        }
+        deferred
+    }
+
+    fn schedule_transition_batch(
+        &mut self,
+        batch: PendingTransitionBatch,
+        measure: &[bool],
+        builder: &mut ByteMessageBuilder,
+    ) {
+        let batch_index = self.pending_transition_batches.len();
+        for (leg, (&qubit, &needed)) in batch.qubits.iter().zip(measure).enumerate() {
+            if needed {
+                let measurement_index = self.measured_qubits.len();
+                builder.mz(&[qubit]);
+                self.measured_qubits
+                    .push((qubit, GateType::MZ, self.measurement_state(qubit)));
+                self.transition_measurements
+                    .insert(measurement_index, (batch_index, leg));
+            }
+        }
+        self.pending_transition_batches.push(batch);
+    }
+
+    fn resolve_transition_batch(
+        &mut self,
+        batch: PendingTransitionBatch,
+        builder: &mut ByteMessageBuilder,
+    ) {
+        match batch.kind {
+            PendingTransitionKind::P1(channels) => {
+                for (qubit, mut state) in batch.qubits.into_iter().zip(batch.states) {
+                    for channel in &channels {
+                        if let Some(source) = state {
+                            let destination = channel.sample_destination(&mut self.rng, source);
+                            state = Some(self.apply_population_transition(
+                                qubit,
+                                source,
+                                destination,
+                                builder,
+                            ));
+                        }
+                    }
+                }
+            }
+            PendingTransitionKind::P2(steps) => {
+                let qubits = [batch.qubits[0], batch.qubits[1]];
+                let mut states = [batch.states[0], batch.states[1]];
+                for step in &steps {
+                    let destinations = step.sample_known_destinations(&mut self.rng, states);
+                    for leg in 0..2 {
+                        if let (Some(source), Some(destination)) = (states[leg], destinations[leg])
+                        {
+                            states[leg] = Some(self.apply_population_transition(
+                                qubits[leg],
+                                source,
+                                destination,
+                                builder,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // An explicit L destination always enters the tracked leakage sector. The legacy
+    // leak() helper separately retains its leakage-to-depolarization approximation.
+    fn apply_channel_leakage(&mut self, qubit: usize, builder: &mut ByteMessageBuilder) {
+        if self.is_lost(qubit) {
+            return;
+        }
+        if !self.is_leaked(qubit) {
+            self.mark_as_leaked(qubit);
+            builder.add_gate_command(&Gate::pz(&[qubit]));
+        }
+    }
+
+    fn apply_population_transition(
+        &mut self,
+        qubit: usize,
+        source: QubitTransitionState,
+        destination: QubitTransitionState,
+        builder: &mut ByteMessageBuilder,
+    ) -> QubitTransitionState {
+        use QubitTransitionState::{Leakage, One, Zero};
+
+        if source == destination {
+            return source;
+        }
+        match (source, destination) {
+            (Zero, One) | (One, Zero) => {
+                builder.add_gate_command(&Gate::x(&[qubit]));
+                destination
+            }
+            (Leakage, Zero | One) => {
+                self.mark_as_unleaked(qubit);
+                builder.add_gate_command(&Gate::pz(&[qubit]));
+                if destination == One {
+                    builder.add_gate_command(&Gate::x(&[qubit]));
+                }
+                destination
+            }
+            (Zero | One, Leakage) => {
+                self.apply_channel_leakage(qubit, builder);
+                Leakage
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn resume_pending_gate(&mut self, builder: &mut ByteMessageBuilder) {
+        if let Some(hook) = self.pending_hook.take()
+            && self.apply_hook(&hook.gate, hook.site, hook.next, builder)
+        {
+            return;
+        }
+        if let Some(continuation) = self.pending_gate_continuation.take() {
+            match continuation {
+                PendingGateContinuation::P1AfterBefore(gate) => {
+                    // Deferred hooks cannot coexist with recording or replay.
+                    self.apply_sq_faults_after_before(&gate, builder, None);
+                }
+                PendingGateContinuation::P1Complete => self.clear_loss_command(),
+                PendingGateContinuation::P2AfterBefore { gate, probability } => {
+                    // Deferred channels cannot coexist with tracking or forced outcomes.
+                    self.apply_tq_faults_after_before(&gate, probability, builder, None, None);
+                }
+                PendingGateContinuation::P2AfterTransitions(gate) => {
+                    self.apply_after_2q_idle(&gate, builder, None);
+                }
+            }
+        }
     }
 
     /// Leak a qubit (or replace it with completely depolarizing noise)
@@ -2480,7 +3640,16 @@ impl GeneralNoiseModel {
     /// Here we have the chance to replace the leakage event with completely depolarizing noise...
     /// `self.leakage_scale` acts like the probability to apply leakage instead of completely
     /// depolarizing noise.
-    fn leak(&mut self, qubit: usize, outcome: Option<&LeakageFaultOutcome>) -> Option<(Gate, LeakageFaultOutcome)> {
+    fn leak(
+        &mut self,
+        qubit: usize,
+        outcome: Option<&LeakageFaultOutcome>,
+    ) -> Option<(Gate, LeakageFaultOutcome)> {
+        // Lost qubits cannot leak or receive replacement Pauli noise.
+        // Return before sampling so skipped qubits do not advance the RNG.
+        if self.is_lost(qubit) {
+            return None;
+        }
 
         // Determine if the qubit should leak or depolarizing noise should be applied
         let mark_as_leaked = match outcome {
@@ -2534,9 +3703,11 @@ impl GeneralNoiseModel {
     ///
     /// # Behavior of Leaked Qubits
     ///
-    /// - Regular `Measure` operations on leaked qubits always return 1
-    /// - `MeasureLeaked` operations on leaked qubits return 2
-    /// - Leaked qubits remain leaked until a `Prep` operation is applied
+    /// - Without configured readout or measurement flips, `MZ`, `MPZ`, and
+    ///   `MeasureZLost` operations on leaked qubits return 1
+    /// - Without configured readout, `MeasureZLeaked` and `MeasureZLeakedLost`
+    ///   operations on leaked qubits return 2
+    /// - Preparation, seepage, and recovery channels can return leaked qubits to the computational subspace
     /// - Gates applied to leaked qubits have no effect on the quantum state
     ///
     /// # Use Cases
@@ -2565,6 +3736,9 @@ impl GeneralNoiseModel {
     /// // This affects how noise operations are applied during simulation
     /// ```
     pub fn mark_as_leaked(&mut self, qubit: usize) {
+        if self.is_lost(qubit) {
+            return;
+        }
         // TODO: see if some of the mark_as_leaked needs to move to self.leak()
         trace!("Marking qubit {qubit} as leaked");
         self.leaked_qubits.insert(qubit);
@@ -2582,77 +3756,78 @@ impl GeneralNoiseModel {
         self.leaked_qubits.remove(&qubit);
     }
 
-    fn unleak(&mut self, qubit: usize) -> Option<Gate> {
-        trace!("Replaced leakage with Pauli error on qubit {qubit}");
-        if self.leakage_scale == 0.0 {
-            // No leakage is being applied in the system
-            None
-        } else {
-            trace!("Marking qubit {qubit} as unleaked");
-            self.mark_as_unleaked(qubit);
-            Option::from(Gate::pz(&[qubit]))
-        }
-    }
-
-    fn unleak_random_bit(&mut self, qubit: usize) -> Vec<Gate> {
-        let mut noise = vec![];
-
-        if let Some(gate) = self.unleak(qubit) {
-            noise.push(gate);
-        }
-
-        if let Some(gate) = self.rng.random_pauli_or_none(qubit) {
-            noise.push(gate);
-        }
-
-        noise
-    }
-
-    fn seep(&mut self, qubit: usize, seepage_prob: f64) -> Option<Vec<Gate>> {
-        if self.rng.occurs(seepage_prob) {
-            Option::from(self.unleak_random_bit(qubit))
-        } else {
-            None
-        }
+    fn unleak(&mut self, qubit: usize) -> Gate {
+        trace!("Marking qubit {qubit} as unleaked");
+        self.mark_as_unleaked(qubit);
+        Gate::pz(&[qubit])
     }
 
     /// Reset the noise model for a new shot
     fn reset_noise_model(&mut self) {
+        // A failed/abandoned simulator continuation may leave user outcomes
+        // buffered. They belong to the previous shot, just like pending qubits.
+        self.results_builder.reset();
         // Clear leaked qubits
         self.leaked_qubits.clear();
-        self.prepared_qubits.clear();
-
+        if let Some(loss) = &mut self.loss {
+            loss.reset();
+        }
         // Clear measured qubits
         self.measured_qubits.clear();
+        self.pending_transition_batches.clear();
+        self.transition_measurements.clear();
+        self.pending_gate_continuation = None;
+        self.pending_hook = None;
+        self.pending_input = None;
+        self.scheduled_batch_active = false;
+        self.pending_crosstalk = None;
+        self.continuation_failed = false;
+        self.crosstalk_active = false;
+        // Clear prepared qubits. This set is the crosstalk victim pool and is scoped
+        // to one program run; carrying it across resets would let a qubit prepared in
+        // an earlier shot be a crosstalk victim in a later shot that never prepared it,
+        // which makes shots depend on their ordering.
+        self.prepared_qubits.clear();
+
+        // Drop pending replay associations from the previous shot.
         self.measurement_fault_sites.clear();
         self.crosstalk_fault_sites.clear();
 
-        // reset fault trackers
+        // Restart site and gate numbering for the new shot.
         self.next_fault_site_uid = 0;
         self.next_gate_index = 0;
 
-        // clear the fault history
+        // Clear collected output while retaining the configured tracking modes.
         self.sampled_fault_history = if self.sampled_fault_history_enabled {
-            // Create an empty GeneralFaultHistory
             Some(GeneralFaultHistory::default())
         } else {
             None
         };
-
-        // clear the fault catalog
         self.catalog = if self.catalog_faults_enabled {
             Some(GeneralFaultCatalog::default())
         } else {
             None
         };
-
         // RNG state is intentionally not reset to maintain natural randomness
     }
     /// Calculate the two-qubit gate error rate based on the rotation angle
     ///
     /// with additional support for asymmetric scaling and power-law scaling
+    ///
+    /// Angles are reduced modulo a full turn into `(-pi, pi]` before selecting
+    /// the signed coefficients. Thus an unsigned angle such as `7*pi/4` uses
+    /// the negative branch at `-pi/4`; both half-turn endpoints use `+pi`.
     #[must_use]
     pub fn p2_angle_error_rate(&self, angle: f64) -> f64 {
+        let angle = angle % std::f64::consts::TAU;
+        let angle = if angle > std::f64::consts::PI {
+            angle - std::f64::consts::TAU
+        } else if angle <= -std::f64::consts::PI {
+            angle + std::f64::consts::TAU
+        } else {
+            angle
+        };
+
         // Normalize angle by π - convert to a value in [0, 1] range
         let theta = angle.abs() / std::f64::consts::PI;
 
@@ -2707,6 +3882,13 @@ impl GeneralNoiseModel {
     #[must_use]
     pub fn is_noiseless_gate(&self, gate_type: &GateType) -> bool {
         self.noiseless_gates.contains(gate_type)
+    }
+
+    /// Whether this scheduled operation is noiseless. Phase-shaped U gates
+    /// inherit the RZ exemption in addition to explicit U exemptions.
+    #[must_use]
+    pub fn is_noiseless_operation(&self, gate: &Gate) -> bool {
+        description::is_noiseless_operation(&self.noiseless_gates, gate)
     }
 
     /// Accessor for the p1 Pauli distribution
@@ -3799,6 +4981,182 @@ mod tests {
     use pecos_core::Angle64;
 
     #[test]
+    fn linear_idle_saturation_matches_catalog_and_replay() {
+        let mut model = GeneralNoiseModel::builder()
+            .with_p_idle_linear(0.75, &BTreeMap::from([("X".into(), 1.0)]))
+            .build();
+        model.set_catalog_faults_enabled(true);
+        let gate = Gate::idle(2.0, vec![QubitId(7)]);
+        let mut builder = ByteMessage::quantum_operations_builder();
+        let outcomes = model.apply_idle_faults(&gate, 0.75, &mut builder, None).unwrap();
+        assert_eq!(outcomes[0], vec![IdleFaultOutcome::X]);
+        let sampled_commands = builder.build();
+        model.record_idle_outcomes(&gate, 0, 2.0, outcomes.clone());
+        let site = &model.fault_catalog().unwrap().sites[0];
+        assert_eq!(site.outcomes[0].log_probability_if_not_leaked, f64::NEG_INFINITY);
+        assert_eq!(site.outcomes[1].log_probability_if_not_leaked, 0.0);
+
+        // Forced outcomes reproduce commands without advancing the random stream.
+        let rng = model.rng.clone();
+        let mut replay_builder = ByteMessage::quantum_operations_builder();
+        let replayed = model.apply_idle_faults(
+            &gate, 0.75, &mut replay_builder, Some(outcomes.clone()),
+        ).unwrap();
+        assert_eq!(replayed, outcomes);
+        assert_eq!(replay_builder.build().quantum_ops().unwrap(), sampled_commands.quantum_ops().unwrap());
+        assert_eq!(model.rng.inner(), rng.inner());
+    }
+
+    #[test]
+    fn linear_idle_skips_lost_qubits_without_sampling() {
+        let mut model = GeneralNoiseModel::builder()
+            .with_loss(QubitLoss::builder().build().unwrap())
+            .with_p_idle_linear(1.0, &BTreeMap::from([("X".into(), 1.0)]))
+            .build();
+        let mut loss_commands = ByteMessage::quantum_operations_builder();
+        model.loss_source(&[QubitId(7)], 1.0, &mut loss_commands);
+        assert!(model.is_lost(7));
+        let rng = model.rng.clone();
+        let mut builder = ByteMessage::quantum_operations_builder();
+        let outcomes = model.apply_idle_linear_stochastic_noise(
+            1.0, 2.0, &[7], &mut builder, None,
+        );
+        assert_eq!(outcomes, vec![IdleFaultOutcome::NoFault]);
+        assert_eq!(builder.message_count(), 0);
+        assert_eq!(model.rng.inner(), rng.inner());
+    }
+
+    #[test]
+    fn zero_prep_fault_probability_still_applies_independent_loss() {
+        let mut model = GeneralNoiseModel::builder()
+            .with_p_prep(0.0)
+            .with_loss(QubitLoss::builder().with_default_recovery(false)
+                .with_prep(1.0).build().unwrap())
+            .build();
+        let gate = Gate::pz(&[7]);
+        let mut builder = ByteMessage::quantum_operations_builder();
+        let outcomes = model.apply_prep_faults(&gate, &mut builder, None);
+        assert_eq!(outcomes, vec![PrepFaultOutcome::NoFault]);
+        assert!(model.is_lost(7));
+        assert_eq!(builder.build().quantum_ops().unwrap(), vec![Gate::pz(&[7]), Gate::pz(&[7])]);
+    }
+
+    #[test]
+    fn additional_gate_channels_reject_fault_tracking() {
+        let channel = crate::noise::StateTransitionChannel::leak_recovery(1.0, 1.0).unwrap();
+        let models = [
+            GeneralNoiseModel::builder().add_p1_transition_channel_before_gate(&channel).build(),
+            GeneralNoiseModel::builder().add_p1_transition_channel_after_gate(&channel).build(),
+            GeneralNoiseModel::builder().add_p2_transition_channel_before_gate(&channel).build(),
+            GeneralNoiseModel::builder().add_p2_transition_channel_after_gate(&channel).build(),
+        ];
+        let input = ByteMessage::quantum_operations_builder().pz(&[0]).build();
+        for base in models {
+            // Additional channels are allowed when tracking is not requested.
+            assert!(base.validate_fault_tracking_configuration().is_ok());
+            assert!(base.build_fault_catalog_from_message(&input).is_err());
+            let mut replay = base.clone();
+            assert!(replay.set_replay_fault_history(Some(Vec::new())).is_err());
+            assert!(replay.replay_fault_history.is_none());
+            replay.set_replay_fault_history(None).unwrap();
+
+            for cataloging in [false, true] {
+                let mut model = base.clone();
+                model.set_catalog_faults_enabled(cataloging);
+                model.set_sampled_fault_history_enabled(!cataloging);
+                let rng = model.rng.clone();
+                let error = model.apply_noise_on_start(&input).err()
+                    .expect("unsupported fault tracking must be rejected");
+                assert!(error.contains("Additional before/after-gate channels"));
+                assert_eq!(model.rng.inner(), rng.inner());
+                assert!(model.prepared_qubits.is_empty());
+                assert_eq!(model.next_fault_site_uid, 0);
+                assert!(model.validate_replay_completion().is_err());
+            }
+        }
+
+        // The legacy gate-noise parameters do not configure additional channels.
+        let mut legacy = GeneralNoiseModel::builder()
+            .with_p1(0.1).with_p2(0.2)
+            .with_p1_emission_ratio(0.3).with_p2_emission_ratio(0.4)
+            .with_p1_seepage_prob(0.5).with_p2_seepage_prob(0.6)
+            .with_leakage_scale(0.7).build();
+        legacy.set_catalog_faults_enabled(true);
+        legacy.set_sampled_fault_history_enabled(true);
+        legacy.set_replay_fault_history(Some(Vec::new())).unwrap();
+        assert!(legacy.validate_fault_tracking_configuration().is_ok());
+    }
+
+    #[test]
+    fn loss_rejects_fault_tracking_before_execution() {
+        let base = GeneralNoiseModel::builder()
+            .with_loss(QubitLoss::builder().build().unwrap())
+            .build();
+        let input = ByteMessage::quantum_operations_builder().pz(&[0]).build();
+        assert!(base.build_fault_catalog_from_message(&input).is_err());
+
+        // Even an empty history requests replay, so it must be rejected.
+        let mut replay = base.clone();
+        assert!(replay.set_replay_fault_history(Some(Vec::new())).is_err());
+        assert!(replay.replay_fault_history.is_none());
+
+        for cataloging in [false, true] {
+            let mut model = base.clone();
+            model.set_catalog_faults_enabled(cataloging);
+            model.set_sampled_fault_history_enabled(!cataloging);
+            let rng = model.rng.clone();
+            let error = model.apply_noise_on_start(&input).err()
+                .expect("unsupported fault tracking must be rejected");
+            assert!(error.contains("Qubit loss is not supported"));
+            assert_eq!(model.rng.inner(), rng.inner());
+            assert!(model.prepared_qubits.is_empty());
+            assert_eq!(model.next_fault_site_uid, 0);
+            assert!(model.validate_replay_completion().is_err());
+        }
+
+        // Ordinary execution and clearing replay remain supported.
+        let mut ordinary = base;
+        ordinary.set_replay_fault_history(None).unwrap();
+        assert!(ordinary.apply_noise_on_start(&input).is_ok());
+    }
+
+    #[test]
+    fn configured_readout_rejects_fault_tracking_before_execution() {
+        let mut base = GeneralNoiseModel::default();
+        let rows = BTreeMap::from([(
+            "0".to_string(),
+            BTreeMap::from([("1".to_string(), 1.0)]),
+        )]);
+        base.readout.insert(GateType::MZ, ReadoutMatrix::new(GateType::MZ, &rows).unwrap());
+        let input = ByteMessage::quantum_operations_builder().pz(&[0]).build();
+        assert!(base.build_fault_catalog_from_message(&input).is_err());
+
+        // Even an empty history requests replay, so it must be rejected.
+        let mut replay = base.clone();
+        assert!(replay.set_replay_fault_history(Some(Vec::new())).is_err());
+        assert!(replay.replay_fault_history.is_none());
+
+        for cataloging in [false, true] {
+            let mut model = base.clone();
+            model.set_catalog_faults_enabled(cataloging);
+            model.set_sampled_fault_history_enabled(!cataloging);
+            let rng = model.rng.clone();
+            let error = model.apply_noise_on_start(&input).err()
+                .expect("unsupported fault tracking must be rejected");
+            assert!(error.contains("Configured readout matrices are not supported"));
+            assert_eq!(model.rng.inner(), rng.inner());
+            assert!(model.prepared_qubits.is_empty());
+            assert_eq!(model.next_fault_site_uid, 0);
+            assert!(model.validate_replay_completion().is_err());
+        }
+
+        // Ordinary execution and clearing replay remain supported.
+        let mut ordinary = base;
+        ordinary.set_replay_fault_history(None).unwrap();
+        assert!(ordinary.apply_noise_on_start(&input).is_ok());
+    }
+
+    #[test]
     fn qubit_leakage_histories_preserve_event_order_and_indices() {
         use QubitLeakageEvent::{Apply, Observe, Reset};
 
@@ -3811,16 +5169,19 @@ mod tests {
                 vec![], vec![], vec![QubitId(17)]))
             .cx(&[(17, 42)]).build();
         noise.apply_noise_on_start(&first).unwrap();
+        // Resolve injected crosstalk before emitting the later two-qubit gate.
+        noise.apply_noise_on_continue_processing(
+            ByteMessage::outcomes_builder().add_outcomes(&[0]).build()).unwrap();
         let snapshot = noise.fault_catalog().unwrap().clone();
         assert_eq!(snapshot.qubit_leakage_histories[&17].events, vec![
             Reset { site_index: 0 },
             Observe { site_index: 0, qubit_index: 0 },
             Apply { site_index: 0, qubit_index: 0 },
             Observe { site_index: 2, qubit_index: 0 },
+            // Crosstalk applies before the later same-message two-qubit gate.
+            Apply { site_index: 2, qubit_index: 0 },
             Observe { site_index: 3, qubit_index: 0 },
             Apply { site_index: 3, qubit_index: 0 },
-            // Crosstalk applies after the same-message two-qubit gate.
-            Apply { site_index: 2, qubit_index: 0 },
         ]);
         assert_eq!(snapshot.qubit_leakage_histories[&42].events, vec![
             Reset { site_index: 1 },
@@ -3838,11 +5199,12 @@ mod tests {
         assert_eq!(snapshot.qubit_leakage_histories[&17].site_to_leakage_event.len(), 3);
         assert_eq!(snapshot.qubit_leakage_histories[&42].site_to_leakage_event.len(), 2);
 
+        // Finish the resumed two-qubit operations before starting another batch.
+        noise.apply_noise_on_continue_processing(ByteMessage::create_empty()).unwrap();
+
         // Catalog clones share fixed metadata until new events are appended.
         let cloned = snapshot.clone();
         assert!(Arc::ptr_eq(&snapshot.qubit_leakage_histories, &cloned.qubit_leakage_histories));
-        noise.apply_noise_on_continue_processing(
-            ByteMessage::outcomes_builder().add_outcomes(&[0]).build()).unwrap();
         noise.apply_noise_on_start(&ByteMessage::quantum_operations_builder()
             .pz(&[17]).mz(&[17]).build()).unwrap();
         let extended = noise.fault_catalog().unwrap();
@@ -3869,11 +5231,238 @@ mod tests {
         assert_eq!(renumbered.qubit_leakage_histories, snapshot.qubit_leakage_histories);
     }
 
+    #[test]
+    fn build_rejects_overflowing_linear_after_two_qubit_idle() {
+        let error = GeneralNoiseModel::builder()
+            .with_p_idle_linear(1e300, &BTreeMap::from([("X".to_string(), 1.0)]))
+            .with_idle_after_2q(1e10)
+            .try_build()
+            .unwrap_err();
+        let variable_model = GeneralNoiseModel::builder()
+            .with_p_idle_linear(1e300, &BTreeMap::from([("X".to_string(), 1.0)]))
+            .try_build()
+            .unwrap();
+        let runtime_message = variable_model
+            .validate_frame_idle(1e10)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            runtime_message.contains("idle gate duration"),
+            "{runtime_message}"
+        );
+        assert!(
+            !runtime_message.contains("idle_after_2q"),
+            "{runtime_message}"
+        );
+        assert_eq!(
+            error
+                .to_string()
+                .replace("idle_after_2q", "idle gate duration"),
+            runtime_message
+        );
+        let message = error.to_string();
+        assert!(message.contains("p_idle_linear"), "{message}");
+        assert!(message.contains("idle_after_2q"), "{message}");
+        assert!(message.contains("inf"), "{message}");
+        assert!(message.contains("reduce"), "{message}");
+    }
+
+    #[test]
+    fn build_rejects_overflowing_sine_after_two_qubit_idle() {
+        let multipliers = BTreeMap::from([("X".to_string(), 1.0)]);
+        let error = GeneralNoiseModel::builder()
+            .with_p_idle_sin_squared(1e300, &multipliers)
+            .with_idle_after_2q(1e10)
+            .try_build()
+            .unwrap_err();
+        let variable_model = GeneralNoiseModel::builder()
+            .with_p_idle_sin_squared(1e300, &BTreeMap::from([("X".to_string(), 1.0)]))
+            .try_build()
+            .unwrap();
+        let runtime_message = variable_model
+            .validate_frame_idle(1e10)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            runtime_message.contains("idle gate duration"),
+            "{runtime_message}"
+        );
+        assert!(
+            !runtime_message.contains("idle_after_2q"),
+            "{runtime_message}"
+        );
+        assert_eq!(
+            error
+                .to_string()
+                .replace("idle_after_2q", "idle gate duration"),
+            runtime_message
+        );
+        let message = error.to_string();
+        assert!(message.contains("p_idle_sin_squared"), "{message}");
+        assert!(message.contains("idle_after_2q"), "{message}");
+        assert!(message.contains("inf"), "{message}");
+        assert!(message.contains("reduce"), "{message}");
+    }
+
+    #[test]
+    fn build_rejects_overflowing_after_two_qubit_idle() {
+        let coherent = BTreeMap::from([("RZ".to_string(), 1.0)]);
+        let error = GeneralNoiseModel::builder()
+            .with_p_idle_coherent(1e300, &coherent)
+            .with_idle_after_2q(1e10)
+            .try_build()
+            .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("idle_after_2q"), "{message}");
+        assert!(message.contains("inf"), "{message}");
+        assert!(message.contains("reduce"), "{message}");
+    }
+
     fn assert_float_eq(actual: f64, expected: f64) {
         assert!(
             (actual - expected).abs() < f64::EPSILON,
             "expected {expected}, got {actual}"
         );
+    }
+
+    #[test]
+    fn diagonal_gates_follow_general_noise_arity_policy() {
+        for seed in 0..16 {
+            for gt in [GateType::CS, GateType::CSdg] {
+                let mut model = GeneralNoiseModel::new(0.0, 0.0, 0.0, 0.0, 1.0);
+                model.set_seed(seed);
+                let mut reference = model.clone();
+                let mut input = ByteMessage::quantum_operations_builder();
+                input.add_gate_command(&Gate::simple(gt, vec![0.into(), 1.into()]));
+                let mut expected = ByteMessage::quantum_operations_builder();
+                expected.cz(&[(0, 1)]);
+                let actual = model
+                    .apply_noise_on_start(&input.build())
+                    .unwrap()
+                    .quantum_ops()
+                    .unwrap();
+                let expected = reference
+                    .apply_noise_on_start(&expected.build())
+                    .unwrap()
+                    .quantum_ops()
+                    .unwrap();
+                assert_eq!(actual[1..], expected[1..]);
+            }
+        }
+        for gt in [GateType::CCX, GateType::CCZ] {
+            let mut input = ByteMessage::quantum_operations_builder();
+            input.add_gate_command(&Gate::simple(gt, vec![0.into(), 1.into(), 2.into()]));
+            assert!(
+                GeneralNoiseModel::default()
+                    .apply_noise_on_start(&input.build())
+                    .err()
+                    .expect("three-qubit gates are rejected")
+                    .contains("Unhandled gate type")
+            );
+        }
+    }
+
+    #[test]
+    fn scheduled_measurement_snapshots_clear_on_completion_and_reset() {
+        let mut noise = GeneralNoiseModel::builder().build();
+        let gates = ByteMessage::quantum_operations_builder()
+            .add_gate_commands(&[Gate::measure_z_leaked(&[0]), Gate::pz(&[0]), Gate::mz(&[0])])
+            .build();
+        noise.mark_as_leaked(0);
+        noise.start_scheduled(&gates).unwrap();
+        // Wrong result count leaves an abandoned continuation; cloning must not
+        // accidentally permit another batch to overwrite its snapshots.
+        let wrong = ByteMessage::outcomes_builder().add_outcomes(&[0]).build();
+        assert!(noise.continue_processing(wrong).is_err());
+        let mut cloned = noise.clone();
+        for model in [&mut noise, &mut cloned] {
+            assert!(model.start_scheduled(&gates).is_err());
+            model.reset().unwrap();
+            assert!(!model.scheduled_batch_active);
+            // Exercise a fresh leaked readout after recovery, not just cleanup.
+            model.mark_as_leaked(0);
+            model.start_scheduled(&gates).unwrap();
+            let reply = ByteMessage::outcomes_builder()
+                .add_outcomes(&[0, 0])
+                .build();
+            let EngineStage::Complete(outcomes) = model.continue_processing(reply).unwrap() else {
+                panic!("scheduled readout must complete without another simulator call");
+            };
+            assert_eq!(outcomes.outcomes().unwrap(), vec![2, 0]);
+            assert!(!model.scheduled_batch_active);
+            // A gate-only batch must also close snapshot mode.
+            let prep = ByteMessage::quantum_operations_builder().pz(&[0]).build();
+            model.start_scheduled(&prep).unwrap();
+            assert!(matches!(
+                model
+                    .continue_processing(ByteMessage::create_empty())
+                    .unwrap(),
+                EngineStage::Complete(_)
+            ));
+            assert!(!model.scheduled_batch_active);
+        }
+    }
+
+    #[test]
+    fn test_batched_two_qubit_seepage_is_pair_local() {
+        for seed in 0..16 {
+            let mut noise = GeneralNoiseModel::builder()
+                .with_p2(1.0)
+                .with_p2_emission_ratio(1.0)
+                .with_p2_seepage_prob(0.5)
+                .build();
+            noise.set_seed(seed);
+            noise.mark_as_leaked(0);
+            noise.mark_as_leaked(2);
+            let mut separate = noise.clone();
+            let mut batched_output = ByteMessage::quantum_operations_builder();
+            noise.apply_tq_faults(&Gate::cx(&[(0, 1), (2, 3)]), 1.0, &mut batched_output, None, None);
+            let mut separate_output = ByteMessage::quantum_operations_builder();
+            for pair in [(0, 1), (2, 3)] {
+                separate.apply_tq_faults(&Gate::cx(&[pair]), 1.0, &mut separate_output, None, None);
+            }
+            assert_eq!(
+                batched_output.build().as_bytes(),
+                separate_output.build().as_bytes()
+            );
+            assert_eq!(noise.leaked_qubits, separate.leaked_qubits);
+        }
+    }
+
+    #[test]
+    fn test_batched_two_qubit_leakage_is_pair_local() {
+        for p2 in [0.0, 1.0] {
+            let mut noise = GeneralNoiseModel::builder()
+                .with_p_prep(1.0)
+                .with_prep_leak_ratio(1.0)
+                .with_p2(p2)
+                .build();
+            noise.set_seed(42);
+            let mut prep = ByteMessage::quantum_operations_builder();
+            prep.pz(&[0]);
+            noise.start(prep.build()).unwrap();
+            assert!(noise.is_leaked(0));
+
+            let mut builder = ByteMessage::quantum_operations_builder();
+            builder.cx(&[(0, 1), (2, 3)]);
+            let EngineStage::NeedsProcessing(output) = noise.start(builder.build()).unwrap() else {
+                panic!("Expected NeedsProcessing stage");
+            };
+            let gates = output.quantum_ops().unwrap();
+            assert_eq!(gates[0], Gate::cx(&[(2, 3)]));
+            assert!(
+                gates
+                    .iter()
+                    .all(|gate| gate.qubits.iter().all(|q| **q >= 2))
+            );
+            if p2 == 0.0 {
+                assert_eq!(gates.len(), 1);
+            } else {
+                assert!(gates[1..].iter().any(|gate| {
+                    matches!(gate.gate_type, GateType::X | GateType::Y | GateType::Z)
+                }));
+            }
+        }
     }
 
     #[test]
@@ -4202,7 +5791,7 @@ mod tests {
         assert_eq!(outcomes[0], 1, "Leaked qubit should always measure as 1");
 
         // Verify that the qubit is still leaked after measurement
-        // Measurements do not unleak qubits - only prep operations do
+        // Measurement alone leaves qubits leaked.
         assert!(
             model.is_leaked(0),
             "Qubit should remain leaked after measurement"
@@ -4645,11 +6234,11 @@ mod tests {
         assert!(!noise.is_leaked(0));
         assert!(!noise.is_leaked(1));
 
-        // Create measurement gates with both Measure and MeasureLeaked
+        // Create measurement gates with both Measure and MeasureZLeaked
         let mut builder = ByteMessageBuilder::new();
         let _ = builder.for_quantum_operations();
         builder.mz(&[0]); // Regular measure
-        builder.measure_leakages(&[1]); // MeasureLeaked
+        builder.measure_z_leaked(&[1]); // MeasureZLeaked
 
         let measurement_command = builder.build();
         let _noisy_command = noise.start(measurement_command.clone()).unwrap();
@@ -4712,11 +6301,11 @@ mod tests {
         noise.mark_as_leaked(0);
         noise.mark_as_leaked(1);
 
-        // Create measurement gates with both Measure and MeasureLeaked
+        // Create measurement gates with both Measure and MeasureZLeaked
         let mut builder = ByteMessageBuilder::new();
         let _ = builder.for_quantum_operations();
         builder.mz(&[0]); // Regular measure on leaked qubit
-        builder.measure_leakages(&[1]); // MeasureLeaked on leaked qubit
+        builder.measure_z_leaked(&[1]); // MeasureZLeaked on leaked qubit
 
         let measurement_command = builder.build();
         let _noisy_command = noise.start(measurement_command).unwrap();
@@ -4769,8 +6358,8 @@ mod tests {
         let mut builder = ByteMessageBuilder::new();
         let _ = builder.for_quantum_operations();
         builder.mz(&[0]); // Regular measure on leaked qubit 0
-        builder.measure_leakages(&[1]); // MeasureLeaked on non-leaked qubit 1
-        builder.measure_leakages(&[2]); // MeasureLeaked on leaked qubit 2
+        builder.measure_z_leaked(&[1]); // MeasureZLeaked on non-leaked qubit 1
+        builder.measure_z_leaked(&[2]); // MeasureZLeaked on leaked qubit 2
         builder.mz(&[3]); // Regular measure on non-leaked qubit 3
 
         let measurement_command = builder.build();
@@ -4914,14 +6503,14 @@ mod tests {
             noise.measured_qubits
         );
 
-        let (q, gate_type) = noise.measured_qubits[0];
+        let (q, gate_type, _) = noise.measured_qubits[0];
         assert_eq!(q, 2, "The first measurement should be the MCMR on qubit 2");
         assert!(
             gate_type == GateType::MZ,
             "The first measurement should come from MCMR"
         );
 
-        for (_, gate_type) in &noise.measured_qubits[1..] {
+        for (_, gate_type, _) in &noise.measured_qubits[1..] {
             assert!(
                 *gate_type == GateType::PZ,
                 "The other measurements should come from crosstalk"
@@ -4983,14 +6572,14 @@ mod tests {
             noise.measured_qubits
         );
 
-        let (q, gate_type) = noise.measured_qubits[0];
+        let (q, gate_type, _) = noise.measured_qubits[0];
         assert_eq!(q, 2, "The first measurement should be the MCMR on qubit 2");
         assert!(
             !gate_type.is_crosstalk_payload(),
             "The first measurement should come from MCMR"
         );
 
-        for (_, gate_type) in &noise.measured_qubits[1..] {
+        for (_, gate_type, _) in &noise.measured_qubits[1..] {
             assert!(
                 gate_type.is_crosstalk_payload(),
                 "The other measurements should come from crosstalk"
@@ -5002,7 +6591,14 @@ mod tests {
         let _ = outcome_builder.for_outcomes();
         outcome_builder.add_outcomes(&[0, 0, 0, 0, 0]);
 
-        let mcmr = noise.continue_processing(outcome_builder.build()).unwrap();
+        let stage = noise.continue_processing(outcome_builder.build()).unwrap();
+        let EngineStage::NeedsProcessing(tail) = stage else {
+            panic!("reset after crosstalk must resume after its injected outcomes");
+        };
+        assert_eq!(tail.quantum_ops().unwrap(), vec![Gate::pz(&[2])]);
+        let mcmr = noise
+            .continue_processing(ByteMessage::create_empty())
+            .unwrap();
 
         let EngineStage::Complete(mcmr) = mcmr else {
             panic!("Expected Complete stage after processing outcomes");
@@ -5344,8 +6940,11 @@ mod tests {
         );
     }
 
+    // Captured gate order and randomness retained; bytes migrated to version 8.
+    // RZ fractions use exact significand-ratio rounding, independently checked
+    // with Python Fraction (f64 radians / f64 TAU * 2^64).
     #[test]
-    fn quadratic_migration_r_times_pi_keeps_captured_legacy_bytes() {
+    fn quadratic_migration_r_times_pi_keeps_captured_gate_sequence() {
         let legacy_rate = 0.2;
         let z_model = BTreeMap::from([("Z".to_string(), 1.0)]);
         let mut model = GeneralNoiseModel::builder()
@@ -5362,10 +6961,127 @@ mod tests {
             .unwrap()
             .into_bytes();
         let captured_legacy_bytes = vec![
-            83, 67, 69, 80, 1, 0, 0, 0, 5, 0, 0, 0, 100, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0, 2, 1, 0,
-            0, 1, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 2, 2, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0,
-            0, 8, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0, 2, 1, 0, 0, 2, 0, 0, 0,
-            10, 0, 0, 0, 8, 0, 0, 0, 2, 1, 0, 0, 0, 0, 0, 0,
+            83, 67, 69, 80, 8, 0, 0, 0, 5, 0, 0, 0, 120, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 2, 0,
+            0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0, 16, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0, 0,
+            0, 0, 1, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 10, 0,
+            0, 0, 12, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 2, 0,
+            0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+        ];
+
+        assert_eq!(output, captured_legacy_bytes);
+    }
+
+    #[test]
+    fn tq_leakage_only_removes_the_affected_pair() {
+        let mut model = GeneralNoiseModel::default();
+        model.mark_as_leaked(0);
+
+        let mut builder = ByteMessage::quantum_operations_builder();
+        model.apply_tq_faults(&Gate::cz(&[(0, 1), (2, 3)]), 0.0, &mut builder, None, None);
+        let operations = builder.build().quantum_ops().unwrap();
+
+        assert_eq!(
+            operations,
+            vec![Gate::cz(&[(2, 3)])],
+            "leakage in pair [0, 1] must not suppress pair [2, 3]",
+        );
+    }
+
+    #[test]
+    fn tq_emission_and_seepage_are_pair_local() {
+        let emission_model = BTreeMap::from([("LX".to_string(), 1.0)]);
+        let mut batched_model = GeneralNoiseModel::builder()
+            .with_seed(42)
+            .with_leakage_scale(0.5)
+            .with_p2_emission_ratio(1.0)
+            .with_p2_emission_model(&emission_model)
+            .with_p2_seepage_prob(0.0)
+            .build();
+        batched_model.mark_as_leaked(0);
+        let mut pairwise_model = batched_model.clone();
+
+        // Processing the same sites as individual gates is the pair-local control: qubit 0 is
+        // considered for seepage once, then pair [2, 3] samples the emission model. The seeded
+        // leakage replacement also makes the latter path consume a distinct RNG sequence.
+        let mut pairwise_builder = ByteMessage::quantum_operations_builder();
+        pairwise_model.apply_tq_faults(&Gate::cz(&[(0, 1)]), 1.0, &mut pairwise_builder, None, None);
+        pairwise_model.apply_tq_faults(&Gate::cz(&[(2, 3)]), 1.0, &mut pairwise_builder, None, None);
+        let pairwise_operations = pairwise_builder.build().quantum_ops().unwrap();
+        assert_eq!(pairwise_operations, vec![Gate::z(&[2]), Gate::x(&[3])]);
+
+        let mut batched_builder = ByteMessage::quantum_operations_builder();
+        batched_model.apply_tq_faults(&Gate::cz(&[(0, 1), (2, 3)]), 1.0, &mut batched_builder, None, None);
+        let batched_operations = batched_builder.build().quantum_ops().unwrap();
+
+        assert!(batched_model.is_leaked(0));
+        assert_eq!(
+            batched_operations, pairwise_operations,
+            "pair [2, 3] must sample its emission model like an unleaked single pair",
+        );
+
+        let batched_next_draws: [u64; 16] =
+            std::array::from_fn(|_| batched_model.rng.inner_mut().next_u64());
+        let pairwise_next_draws: [u64; 16] =
+            std::array::from_fn(|_| pairwise_model.rng.inner_mut().next_u64());
+        assert_eq!(
+            batched_next_draws, pairwise_next_draws,
+            "batched pair processing must consume the same RNG stream as pairwise processing",
+        );
+    }
+
+    #[test]
+    fn tq_seepage_scan_is_pair_local() {
+        let emission_model = BTreeMap::from([("LX".to_string(), 1.0)]);
+        let mut batched_model = GeneralNoiseModel::builder()
+            .with_seed(42)
+            .with_leakage_scale(0.5)
+            .with_p2_emission_ratio(1.0)
+            .with_p2_emission_model(&emission_model)
+            .with_p2_seepage_prob(0.0)
+            .build();
+        batched_model.mark_as_leaked(0);
+        batched_model.mark_as_leaked(2);
+        let mut pairwise_model = batched_model.clone();
+
+        let mut pairwise_builder = ByteMessage::quantum_operations_builder();
+        pairwise_model.apply_tq_faults(&Gate::cz(&[(0, 1)]), 1.0, &mut pairwise_builder, None, None);
+        pairwise_model.apply_tq_faults(&Gate::cz(&[(2, 3)]), 1.0, &mut pairwise_builder, None, None);
+        let pairwise_operations = pairwise_builder.build().quantum_ops().unwrap();
+
+        let mut batched_builder = ByteMessage::quantum_operations_builder();
+        batched_model.apply_tq_faults(&Gate::cz(&[(0, 1), (2, 3)]), 1.0, &mut batched_builder, None, None);
+        let batched_operations = batched_builder.build().quantum_ops().unwrap();
+
+        assert_eq!(batched_operations, pairwise_operations);
+
+        let batched_next_draws: [u64; 16] =
+            std::array::from_fn(|_| batched_model.rng.inner_mut().next_u64());
+        let pairwise_next_draws: [u64; 16] =
+            std::array::from_fn(|_| pairwise_model.rng.inner_mut().next_u64());
+        assert_eq!(
+            batched_next_draws, pairwise_next_draws,
+            "each leaked qubit must receive exactly one seepage attempt at its own pair site",
+        );
+    }
+
+    // Captured gate order and randomness retained; bytes migrated to version 8.
+    // RZ fractions use exact significand-ratio rounding, independently checked
+    // with Python Fraction (f64 radians / f64 TAU * 2^64).
+    #[test]
+    fn single_pair_tq_leakage_keeps_captured_gate_sequence() {
+        let mut model = GeneralNoiseModel::builder()
+            .with_seed(4242)
+            .with_p2_emission_ratio(1.0)
+            .with_p2_seepage_prob(1.0)
+            .build();
+        model.mark_as_leaked(0);
+
+        let mut builder = ByteMessage::quantum_operations_builder();
+        model.apply_tq_faults(&Gate::cz(&[(0, 1)]), 1.0, &mut builder, None, None);
+        let output = builder.build().into_bytes();
+        let captured_legacy_bytes = vec![
+            83, 67, 69, 80, 8, 0, 0, 0, 1, 0, 0, 0, 36, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 134, 0,
+            0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
         ];
 
         assert_eq!(output, captured_legacy_bytes);
@@ -5459,6 +7175,20 @@ mod tests {
     }
 
     #[test]
+    fn overflowing_coherent_idle_angle_is_an_error() {
+        let mut model = GeneralNoiseModel::builder()
+            .with_p_idle_coherent(f64::MAX, &BTreeMap::from([("RZ".to_string(), 1.0)]))
+            .build();
+        let mut input = ByteMessage::quantum_operations_builder();
+        input.idle(2.0, &[0]);
+        let error = model
+            .apply_noise_on_start(&input.build())
+            .err()
+            .expect("overflow must fail");
+        assert!(error.contains("inf"), "{error}");
+    }
+
+    #[test]
     fn coherent_idle_angle_is_rate_times_multiplier_times_duration() {
         let rate = 0.25;
         let multiplier = 1.4;
@@ -5477,7 +7207,7 @@ mod tests {
         assert_eq!(gates[0].gate_type, GateType::RY);
         assert_eq!(
             gates[0].angles,
-            [Angle64::from_radians(expected_angle)].into()
+            [Angle64::try_from_radians(expected_angle).unwrap()].into()
         );
     }
 
@@ -5499,13 +7229,16 @@ mod tests {
             gates.iter().map(|gate| gate.gate_type).collect::<Vec<_>>(),
             [GateType::RX, GateType::RY, GateType::RZ]
         );
-        assert_eq!(gates[0].angles, [Angle64::from_radians(0.1)].into());
-        assert_eq!(gates[1].angles, [Angle64::from_radians(0.2)].into());
+        assert_eq!(gates[0].angles, [pecos_core::radians!(0.1)].into());
+        assert_eq!(gates[1].angles, [pecos_core::radians!(0.2)].into());
         assert_eq!(
             gates[2].angles,
-            [Angle64::from_radians(
-                GeneralNoiseModel::coherent_rotation_angle(0.2, 3.0, 0.5),
-            )]
+            [
+                Angle64::try_from_radians(GeneralNoiseModel::coherent_rotation_angle(
+                    0.2, 3.0, 0.5
+                ),)
+                .unwrap()
+            ]
             .into()
         );
     }
@@ -5516,8 +7249,8 @@ mod tests {
         let gates = coherent_idle_gates(0.2, &model, 0.5, 424);
 
         assert_eq!(gates.len(), 2);
-        assert_eq!(gates[0].angles, [Angle64::from_radians(0.1)].into());
-        assert_eq!(gates[1].angles, [Angle64::from_radians(0.1)].into());
+        assert_eq!(gates[0].angles, [pecos_core::radians!(0.1)].into());
+        assert_eq!(gates[1].angles, [pecos_core::radians!(0.1)].into());
     }
 
     #[test]
@@ -5582,7 +7315,7 @@ mod tests {
         assert_eq!(gates[0].gate_type, GateType::CX);
         assert_eq!(gates[1].gate_type, GateType::RZ);
         assert_eq!(gates[1].qubits, [QubitId(0), QubitId(1)].into());
-        assert_eq!(gates[1].angles, [Angle64::from_radians(0.3)].into());
+        assert_eq!(gates[1].angles, [pecos_core::radians!(0.3)].into());
     }
 
     #[test]
@@ -5607,11 +7340,34 @@ mod tests {
             gates.iter().map(|gate| gate.gate_type).collect::<Vec<_>>(),
             [GateType::X, GateType::Z, GateType::RY]
         );
-        assert_eq!(gates[2].angles, [Angle64::from_radians(0.25)].into());
+        assert_eq!(gates[2].angles, [pecos_core::radians!(0.25)].into());
     }
 
     #[test]
-    fn family_only_configuration_keeps_captured_pre_removal_bytes() {
+    fn linear_idle_probability_saturates_for_long_durations() {
+        let linear_model = BTreeMap::from([("X".to_string(), 1.0)]);
+        let mut model = GeneralNoiseModel::builder()
+            .with_seed(424)
+            .with_p_idle_linear(0.75, &linear_model)
+            .build();
+        let mut input_builder = ByteMessage::quantum_operations_builder();
+        input_builder.idle(2.0, &[0]);
+
+        let gates = model
+            .apply_noise_on_start(&input_builder.build())
+            .unwrap()
+            .quantum_ops()
+            .unwrap();
+        assert_eq!(gates.len(), 1);
+        assert_eq!(gates[0].gate_type, GateType::X);
+        assert_eq!(gates[0].qubits, [QubitId(0)].into());
+    }
+
+    // Captured gate order and randomness retained; bytes migrated to version 8.
+    // RZ fractions use exact significand-ratio rounding, independently checked
+    // with Python Fraction (f64 radians / f64 TAU * 2^64).
+    #[test]
+    fn family_only_configuration_keeps_captured_gate_sequence() {
         let linear_model = BTreeMap::from([("Z".to_string(), 1.0)]);
         let sine_model = BTreeMap::from([("X".to_string(), 1.0)]);
         let coherent_model = BTreeMap::from([("RZ".to_string(), 2.0)]);
@@ -5628,14 +7384,15 @@ mod tests {
             .apply_noise_on_start(&input_builder.build())
             .unwrap()
             .into_bytes();
-        let captured_pre_removal_bytes = vec![
-            83, 67, 69, 80, 1, 0, 0, 0, 4, 0, 0, 0, 96, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0, 2, 1, 0,
-            0, 0, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0, 2, 1, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0,
-            0, 1, 2, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0, 20, 0, 0, 0, 32, 2, 1, 0, 0, 0, 0,
-            0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 224, 63,
+        let captured_v8_bytes = vec![
+            83, 67, 69, 80, 8, 0, 0, 0, 4, 0, 0, 0, 112, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 2, 0,
+            0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0,
+            0, 0, 10, 0, 0, 0, 16, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 10, 0,
+            0, 0, 24, 0, 0, 0, 32, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 222, 130, 200, 201,
+            109, 48, 95, 20,
         ];
 
-        assert_eq!(output, captured_pre_removal_bytes);
+        assert_eq!(output, captured_v8_bytes);
     }
 
     #[test]
@@ -5693,11 +7450,11 @@ mod tests {
     #[test]
     fn linear_family_rejects_unnormalized_model() {
         let model = BTreeMap::from([("X".to_string(), 1.0), ("Z".to_string(), 1.0)]);
-        let panic = std::panic::catch_unwind(|| {
-            let _ = GeneralNoiseModel::builder().with_p_idle_linear(0.1, &model);
-        });
+        let result = GeneralNoiseModel::builder()
+            .with_p_idle_linear(0.1, &model)
+            .try_build();
         assert!(
-            panic.is_err(),
+            result.is_err(),
             "an unnormalized linear model must be rejected"
         );
     }
@@ -5711,10 +7468,10 @@ mod tests {
         ];
         for (rate, model) in cases {
             assert!(
-                std::panic::catch_unwind(|| {
-                    let _ = GeneralNoiseModel::builder().with_p_idle_sin_squared(rate, &model);
-                })
-                .is_err(),
+                GeneralNoiseModel::builder()
+                    .with_p_idle_sin_squared(rate, &model)
+                    .try_build()
+                    .is_err(),
                 "invalid sine rate/model must be rejected: rate={rate}, model={model:?}"
             );
         }
@@ -5730,10 +7487,10 @@ mod tests {
         ];
         for (rate, model) in cases {
             assert!(
-                std::panic::catch_unwind(|| {
-                    let _ = GeneralNoiseModel::builder().with_p_idle_coherent(rate, &model);
-                })
-                .is_err(),
+                GeneralNoiseModel::builder()
+                    .with_p_idle_coherent(rate, &model)
+                    .try_build()
+                    .is_err(),
                 "invalid coherent rate/model must be rejected: rate={rate}, model={model:?}"
             );
         }
@@ -5758,21 +7515,21 @@ mod tests {
         let mut duration_zero = ByteMessage::quantum_operations_builder();
         duration_zero.idle(0.0, &[0]);
 
-        assert!(
+        assert_eq!(
             zero_rate
                 .apply_noise_on_start(&duration_one.build())
                 .unwrap()
                 .quantum_ops()
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            []
         );
-        assert!(
+        assert_eq!(
             nonzero_rate
                 .apply_noise_on_start(&duration_zero.build())
                 .unwrap()
                 .quantum_ops()
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            []
         );
     }
 
@@ -5790,21 +7547,21 @@ mod tests {
         let mut duration_zero = ByteMessage::quantum_operations_builder();
         duration_zero.idle(0.0, &[0]);
 
-        assert!(
+        assert_eq!(
             zero_rate
                 .apply_noise_on_start(&duration_one.build())
                 .unwrap()
                 .quantum_ops()
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            []
         );
-        assert!(
+        assert_eq!(
             nonzero_rate
                 .apply_noise_on_start(&duration_zero.build())
                 .unwrap()
                 .quantum_ops()
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            []
         );
     }
 
@@ -5837,8 +7594,11 @@ mod tests {
         assert!(first_outputs.iter().any(|output| output.len() > 16));
     }
 
+    // Captured gate order and randomness retained; bytes migrated to version 8.
+    // RZ fractions use exact significand-ratio rounding, independently checked
+    // with Python Fraction (f64 radians / f64 TAU * 2^64).
     #[test]
-    fn linear_and_sine_families_keep_their_pre_removal_bytes() {
+    fn linear_and_sine_families_keep_their_captured_gate_sequences() {
         let mut input_builder = ByteMessage::quantum_operations_builder();
         for _ in 0..8 {
             input_builder.idle(0.75, &[0, 1, 2, 3]);
@@ -5858,19 +7618,23 @@ mod tests {
 
         let output = model.apply_noise_on_start(&input).unwrap().into_bytes();
         let expected = vec![
-            83, 67, 69, 80, 1, 0, 0, 0, 10, 0, 0, 0, 176, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0, 3, 1,
-            0, 0, 1, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0, 1, 1, 0, 0, 3, 0, 0, 0, 10, 0, 0, 0, 8, 0,
-            0, 0, 2, 1, 0, 0, 2, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0, 2, 1, 0, 0, 3, 0, 0, 0, 10, 0,
-            0, 0, 8, 0, 0, 0, 2, 1, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0, 2, 1, 0, 0, 1, 0, 0,
-            0, 10, 0, 0, 0, 8, 0, 0, 0, 2, 1, 0, 0, 3, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0, 1, 1, 0,
-            0, 0, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0, 1, 1, 0, 0, 2, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0,
-            0, 2, 1, 0, 0, 1, 0, 0, 0,
+            83, 67, 69, 80, 8, 0, 0, 0, 10, 0, 0, 0, 216, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 3, 0,
+            0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 3, 0,
+            0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 10, 0, 0, 0, 12, 0,
+            0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 2, 0, 0, 0, 1, 0,
+            0, 0, 1, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 10, 0,
+            0, 0, 12, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 1, 0,
+            0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0,
+            0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
         ];
         assert_eq!(output, expected);
     }
 
+    // Captured gate order and randomness retained; bytes migrated to version 8.
+    // RZ fractions use exact significand-ratio rounding, independently checked
+    // with Python Fraction (f64 radians / f64 TAU * 2^64).
     #[test]
-    fn linear_and_coherent_families_keep_their_pre_removal_bytes() {
+    fn linear_and_coherent_families_keep_their_captured_gate_sequences() {
         let mut input_builder = ByteMessage::quantum_operations_builder();
         for _ in 0..8 {
             input_builder.idle(0.75, &[0, 1, 2, 3]);
@@ -5890,23 +7654,25 @@ mod tests {
 
         let output = model.apply_noise_on_start(&input).unwrap().into_bytes();
         let expected = vec![
-            83, 67, 69, 80, 1, 0, 0, 0, 16, 0, 0, 0, 176, 1, 0, 0, 10, 0, 0, 0, 28, 0, 0, 0, 32, 4,
-            1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 82, 99, 190, 111, 139, 28, 213,
-            63, 10, 0, 0, 0, 28, 0, 0, 0, 32, 4, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0,
-            0, 82, 99, 190, 111, 139, 28, 213, 63, 10, 0, 0, 0, 8, 0, 0, 0, 3, 1, 0, 0, 1, 0, 0, 0,
-            10, 0, 0, 0, 8, 0, 0, 0, 1, 1, 0, 0, 3, 0, 0, 0, 10, 0, 0, 0, 28, 0, 0, 0, 32, 4, 1, 0,
-            0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 82, 99, 190, 111, 139, 28, 213, 63, 10,
-            0, 0, 0, 8, 0, 0, 0, 1, 1, 0, 0, 2, 0, 0, 0, 10, 0, 0, 0, 28, 0, 0, 0, 32, 4, 1, 0, 0,
-            0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 82, 99, 190, 111, 139, 28, 213, 63, 10, 0,
-            0, 0, 8, 0, 0, 0, 2, 1, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0, 28, 0, 0, 0, 32, 4, 1, 0, 0, 0,
-            0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 82, 99, 190, 111, 139, 28, 213, 63, 10, 0, 0,
-            0, 8, 0, 0, 0, 1, 1, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0, 2, 1, 0, 0, 3, 0, 0, 0,
-            10, 0, 0, 0, 28, 0, 0, 0, 32, 4, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0,
-            82, 99, 190, 111, 139, 28, 213, 63, 10, 0, 0, 0, 8, 0, 0, 0, 3, 1, 0, 0, 3, 0, 0, 0,
-            10, 0, 0, 0, 28, 0, 0, 0, 32, 4, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0,
-            82, 99, 190, 111, 139, 28, 213, 63, 10, 0, 0, 0, 8, 0, 0, 0, 2, 1, 0, 0, 2, 0, 0, 0,
-            10, 0, 0, 0, 28, 0, 0, 0, 32, 4, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0,
-            82, 99, 190, 111, 139, 28, 213, 63,
+            83, 67, 69, 80, 8, 0, 0, 0, 16, 0, 0, 0, 240, 1, 0, 0, 10, 0, 0, 0, 32, 0, 0, 0, 32, 1,
+            0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 229, 112, 61, 10,
+            215, 163, 112, 13, 10, 0, 0, 0, 32, 0, 0, 0, 32, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0,
+            0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 229, 112, 61, 10, 215, 163, 112, 13, 10, 0, 0, 0, 12, 0,
+            0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 1, 0, 0, 0, 1, 0,
+            0, 0, 3, 0, 0, 0, 10, 0, 0, 0, 32, 0, 0, 0, 32, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0,
+            0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 229, 112, 61, 10, 215, 163, 112, 13, 10, 0, 0, 0, 12, 0,
+            0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 10, 0, 0, 0, 32, 0, 0, 0, 32, 1, 0, 0, 4, 0,
+            0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 229, 112, 61, 10, 215, 163, 112,
+            13, 10, 0, 0, 0, 12, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0, 32, 0,
+            0, 0, 32, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 229,
+            112, 61, 10, 215, 163, 112, 13, 10, 0, 0, 0, 12, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0,
+            0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 10, 0, 0, 0, 32, 0,
+            0, 0, 32, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 229,
+            112, 61, 10, 215, 163, 112, 13, 10, 0, 0, 0, 12, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 3, 0,
+            0, 0, 10, 0, 0, 0, 32, 0, 0, 0, 32, 1, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0,
+            0, 0, 3, 0, 0, 0, 229, 112, 61, 10, 215, 163, 112, 13, 10, 0, 0, 0, 12, 0, 0, 0, 2, 0,
+            0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 10, 0, 0, 0, 32, 0, 0, 0, 32, 1, 0, 0, 4, 0, 0, 0, 0, 0,
+            0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 229, 112, 61, 10, 215, 163, 112, 13,
         ];
         assert_eq!(output, expected);
     }
@@ -5933,7 +7699,9 @@ mod tests {
         };
 
         // Apply idle faults - should use coherent dephasing (RZ gates)
-        model.apply_idle_faults(&gate, 0.0, &mut builder, None);
+        model
+            .apply_idle_faults(&gate, 0.0, &mut builder, None)
+            .unwrap();
 
         // Get the message and verify it contains RZ gates
         let message = builder.build();
@@ -5957,7 +7725,9 @@ mod tests {
             channel: None,
         };
 
-        model.apply_idle_faults(&multi_qubit_gate, 0.0, &mut builder, None);
+        model
+            .apply_idle_faults(&multi_qubit_gate, 0.0, &mut builder, None)
+            .unwrap();
 
         let message = builder.build();
         let gates = message.quantum_ops().unwrap();
@@ -6006,7 +7776,9 @@ mod tests {
             .build();
 
         // Apply idle faults with incoherent dephasing.
-        model.apply_idle_faults(&gate, 0.0, &mut builder, None);
+        model
+            .apply_idle_faults(&gate, 0.0, &mut builder, None)
+            .unwrap();
 
         // The message may contain Z gates or be empty depending on random outcomes
         let message = builder.build();
@@ -6066,6 +7838,51 @@ mod tests {
     }
 
     #[test]
+    fn test_rzz_error_rate_signed_periodicity() {
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
+
+        let mut model = GeneralNoiseModel::builder()
+            .with_p2(0.01)
+            .with_p2_angle_params(2.0, 0.1, 3.0, 0.2)
+            .with_p2_angle_power(2.0)
+            .build();
+        let noise = model
+            .as_any_mut()
+            .downcast_mut::<GeneralNoiseModel>()
+            .unwrap();
+
+        // Distinct coefficients expose selection of the wrong sign branch.
+        for (angle, scaling) in [
+            (0.0, 0.15),
+            (FRAC_PI_4, 0.3875),
+            (-FRAC_PI_4, 0.225),
+            (FRAC_PI_2, 0.95),
+            (-FRAC_PI_2, 0.6),
+            (PI, 3.2),
+            (-PI, 3.2),
+        ] {
+            for turns in [-4.0, -1.0, 0.0, 1.0, 4.0] {
+                let input = angle + turns * TAU;
+                let actual = noise.p2_angle_error_rate(input);
+                let expected = 0.01 * scaling;
+                assert!(
+                    (actual - expected).abs() < 1e-12,
+                    "angle {input}: expected {expected}, got {actual}"
+                );
+            }
+        }
+
+        // Avoid adding pi before reducing: that can erase tiny signed inputs.
+        assert!((noise.p2_angle_error_rate(-1e-20) - 0.001).abs() < 1e-12);
+        assert!((noise.p2_angle_error_rate(1e-20) - 0.002).abs() < 1e-12);
+        // The positive half-turn endpoint must not absorb neighboring angles.
+        assert!((noise.p2_angle_error_rate(PI.next_up()) - 0.021).abs() < 1e-12);
+        assert!((noise.p2_angle_error_rate(PI.next_down()) - 0.032).abs() < 1e-12);
+        assert!((noise.p2_angle_error_rate((-PI).next_up()) - 0.021).abs() < 1e-12);
+        assert!((noise.p2_angle_error_rate((-PI).next_down()) - 0.032).abs() < 1e-12);
+    }
+
+    #[test]
     fn test_noiseless_gates() {
         // Create a noise model and mark RZ as a noiseless gate
         let mut model = GeneralNoiseModel::builder()
@@ -6084,7 +7901,7 @@ mod tests {
         // Create an RZ gate (noiseless - should not have noise applied)
         let rz_gate = Gate {
             gate_type: GateType::RZ,
-            angles: vec![Angle64::from_radians(0.1)].into(),
+            angles: vec![pecos_core::radians!(0.1)].into(),
             qubits: vec![QubitId(0)].into(),
             params: vec![].into(),
             meas_ids: vec![].into(),
@@ -6758,6 +8575,879 @@ mod tests {
             let (_, bits) = run(&mut noise, &[message]);
             assert_eq!(bits, vec![0]); // Two forced X errors cancel; Z preserves the bit.
             assert_eq!(noise.sampled_fault_history().unwrap(), &history);
+        }
+    }
+
+    fn deterministic_transition(
+        source: &str,
+        destination: &str,
+    ) -> crate::noise::StateTransitionChannel {
+        let mut rows = BTreeMap::from([(
+            source.to_string(),
+            BTreeMap::from([(destination.to_string(), 1.0)]),
+        )]);
+        if source == "0" || source == "1" {
+            let other = if source == "0" { "1" } else { "0" };
+            rows.insert(
+                other.to_string(),
+                BTreeMap::from([(other.to_string(), 1.0)]),
+            );
+        }
+        crate::noise::StateTransitionChannel::new(1.0, &rows).unwrap()
+    }
+
+    fn outcome_message(outcomes: &[usize]) -> ByteMessage {
+        let mut builder = ByteMessageBuilder::new();
+        let _ = builder.for_outcomes();
+        builder.add_outcomes(outcomes);
+        builder.build()
+    }
+
+    fn gate_types(message: &ByteMessage) -> Vec<GateType> {
+        message
+            .quantum_ops()
+            .unwrap()
+            .iter()
+            .map(|gate| gate.gate_type)
+            .collect()
+    }
+
+    #[test]
+    fn p2_transition_before_gate_allows_recovered_qubit_to_participate() {
+        let recovery = crate::noise::StateTransitionChannel::leak_recovery(1.0, 1.0).unwrap();
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p2_transition_channel_before_gate(&recovery)
+            .build();
+        noise.mark_as_leaked(0);
+
+        let gate = Gate::new(GateType::CZ, vec![], vec![], vec![QubitId(0), QubitId(1)]);
+        let mut builder = ByteMessage::quantum_operations_builder();
+        noise.apply_tq_faults(&gate, 0.0, &mut builder, None, None);
+        let message = builder.build();
+
+        assert!(!noise.is_leaked(0));
+        assert_eq!(gate_types(&message), vec![GateType::PZ, GateType::CZ]);
+    }
+
+    #[test]
+    fn p1_pauli_leakage_channels_respect_before_and_after_placement() {
+        let leak =
+            crate::noise::PauliLeakageChannel::new(1.0, &BTreeMap::from([("L".to_string(), 1.0)]))
+                .unwrap();
+        let pauli =
+            crate::noise::PauliLeakageChannel::new(1.0, &BTreeMap::from([("X".to_string(), 1.0)]))
+                .unwrap();
+
+        let mut before = GeneralNoiseModel::builder()
+            .add_p1_pauli_leakage_channel_before_gate(&leak)
+            .build();
+        let mut builder = ByteMessage::quantum_operations_builder();
+        before.apply_sq_faults(&Gate::h(&[0]), &mut builder, None);
+        assert!(before.is_leaked(0));
+        assert_eq!(gate_types(&builder.build()), vec![GateType::PZ]);
+
+        let mut after = GeneralNoiseModel::builder()
+            .add_p1_pauli_leakage_channel_after_gate(&pauli)
+            .build();
+        let mut builder = ByteMessage::quantum_operations_builder();
+        after.apply_sq_faults(&Gate::h(&[0]), &mut builder, None);
+        assert_eq!(gate_types(&builder.build()), vec![GateType::H, GateType::X]);
+    }
+
+    #[test]
+    fn p2_joint_pauli_leakage_channels_support_correlated_events_at_both_hooks() {
+        let channel = crate::noise::TwoQubitPauliLeakageChannel::new(
+            1.0,
+            &BTreeMap::from([("XL".to_string(), 1.0)]),
+        )
+        .unwrap();
+        let step = crate::noise::P2PauliLeakageStep::joint(channel);
+        let gate = Gate::new(GateType::CZ, vec![], vec![], vec![QubitId(0), QubitId(1)]);
+
+        let mut before = GeneralNoiseModel::builder()
+            .add_p2_pauli_leakage_step_before_gate(&step)
+            .build();
+        let mut builder = ByteMessage::quantum_operations_builder();
+        before.apply_tq_faults(&gate, 0.0, &mut builder, None, None);
+        assert!(before.is_leaked(1));
+        assert_eq!(
+            gate_types(&builder.build()),
+            vec![GateType::X, GateType::PZ]
+        );
+
+        let mut after = GeneralNoiseModel::builder()
+            .add_p2_pauli_leakage_step_after_gate(&step)
+            .build();
+        let mut builder = ByteMessage::quantum_operations_builder();
+        after.apply_tq_faults(&gate, 0.0, &mut builder, None, None);
+        assert!(after.is_leaked(1));
+        assert_eq!(
+            gate_types(&builder.build()),
+            vec![GateType::CZ, GateType::X, GateType::PZ]
+        );
+    }
+
+    #[test]
+    fn before_hook_pauli_leakage_runs_before_transition_recovery() {
+        let leak =
+            crate::noise::PauliLeakageChannel::new(1.0, &BTreeMap::from([("L".to_string(), 1.0)]))
+                .unwrap();
+        let recover = crate::noise::StateTransitionChannel::leak_recovery(1.0, 1.0).unwrap();
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p1_pauli_leakage_channel_before_gate(&leak)
+            .add_p1_transition_channel_before_gate(&recover)
+            .build();
+
+        let mut builder = ByteMessage::quantum_operations_builder();
+        noise.apply_sq_faults(&Gate::h(&[0]), &mut builder, None);
+
+        assert!(!noise.is_leaked(0));
+        assert_eq!(
+            gate_types(&builder.build()),
+            vec![GateType::PZ, GateType::PZ, GateType::H]
+        );
+    }
+
+    #[test]
+    fn distinct_independent_p2_channels_apply_to_their_respective_legs() {
+        let first = crate::noise::StateTransitionChannel::leak_recovery(1.0, 1.0).unwrap();
+        let second = crate::noise::StateTransitionChannel::leak_recovery(1.0, 0.0).unwrap();
+        let step = crate::noise::P2TransitionStep::independent(first, second);
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p2_transition_step_after_gate(&step)
+            .build();
+        noise.mark_as_leaked(0);
+        noise.mark_as_leaked(1);
+
+        let gate = Gate::new(GateType::CZ, vec![], vec![], vec![QubitId(0), QubitId(1)]);
+        let mut builder = ByteMessage::quantum_operations_builder();
+        noise.apply_tq_faults(&gate, 0.0, &mut builder, None, None);
+        let message = builder.build();
+
+        assert!(!noise.is_leaked(0));
+        assert!(!noise.is_leaked(1));
+        assert_eq!(
+            gate_types(&message),
+            vec![GateType::PZ, GateType::PZ, GateType::X]
+        );
+    }
+
+    #[test]
+    fn before_gate_computational_transition_is_resolved_before_the_gate() {
+        let channel = crate::noise::StateTransitionChannel::new(
+            1.0,
+            &BTreeMap::from([
+                ("0".to_string(), BTreeMap::from([("L".to_string(), 1.0)])),
+                ("1".to_string(), BTreeMap::from([("1".to_string(), 1.0)])),
+            ]),
+        )
+        .unwrap();
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p1_transition_channel_before_gate(&channel)
+            .build();
+
+        let mut builder = ByteMessage::quantum_operations_builder();
+        noise.apply_sq_faults(&Gate::h(&[0]), &mut builder, None);
+        let first = builder.build();
+        assert_eq!(gate_types(&first), vec![GateType::MZ]);
+
+        let follow_up = noise
+            .apply_noise_on_continue_processing(outcome_message(&[0]))
+            .unwrap();
+        assert!(noise.is_leaked(0));
+        assert_eq!(gate_types(&follow_up), vec![GateType::PZ]);
+        assert_eq!(noise.results_builder.message_count(), 0);
+    }
+
+    #[test]
+    fn before_gate_transition_preserves_gate_when_destination_is_computational() {
+        let channel = crate::noise::StateTransitionChannel::new(
+            1.0,
+            &BTreeMap::from([
+                ("0".to_string(), BTreeMap::from([("L".to_string(), 1.0)])),
+                ("1".to_string(), BTreeMap::from([("1".to_string(), 1.0)])),
+            ]),
+        )
+        .unwrap();
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p1_transition_channel_before_gate(&channel)
+            .build();
+
+        let mut builder = ByteMessage::quantum_operations_builder();
+        noise.apply_sq_faults(&Gate::h(&[0]), &mut builder, None);
+        assert_eq!(gate_types(&builder.build()), vec![GateType::MZ]);
+
+        let follow_up = noise
+            .apply_noise_on_continue_processing(outcome_message(&[1]))
+            .unwrap();
+        assert!(!noise.is_leaked(0));
+        assert_eq!(gate_types(&follow_up), vec![GateType::H]);
+    }
+
+    #[test]
+    fn omitted_computational_rows_are_identity_without_measurement() {
+        let recovery = crate::noise::StateTransitionChannel::leak_recovery(1.0, 0.5).unwrap();
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p1_transition_channel_before_gate(&recovery)
+            .build();
+
+        let mut builder = ByteMessage::quantum_operations_builder();
+        noise.apply_sq_faults(&Gate::h(&[0]), &mut builder, None);
+        assert_eq!(gate_types(&builder.build()), vec![GateType::H]);
+        assert_eq!(noise.measured_qubits, []);
+    }
+
+    #[test]
+    fn multiple_transition_channels_compose_in_insertion_order() {
+        let leak = deterministic_transition("0", "L");
+        let recover = deterministic_transition("L", "0");
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p1_transition_channel_after_gate(&leak)
+            .add_p1_transition_channel_after_gate(&recover)
+            .build();
+
+        let mut builder = ByteMessage::quantum_operations_builder();
+        noise.apply_sq_faults(&Gate::h(&[0]), &mut builder, None);
+        assert_eq!(
+            gate_types(&builder.build()),
+            vec![GateType::H, GateType::MZ]
+        );
+
+        let follow_up = noise
+            .apply_noise_on_continue_processing(outcome_message(&[0]))
+            .unwrap();
+        assert!(!noise.is_leaked(0));
+        assert_eq!(gate_types(&follow_up), vec![GateType::PZ, GateType::PZ]);
+    }
+
+    #[test]
+    fn joint_p2_transition_maps_a_full_two_qutrit_basis_state() {
+        let channel = crate::noise::TwoQubitStateTransitionChannel::new(
+            1.0,
+            &BTreeMap::from([
+                ("0L".to_string(), BTreeMap::from([("L1".to_string(), 1.0)])),
+                ("1L".to_string(), BTreeMap::from([("1L".to_string(), 1.0)])),
+            ]),
+        )
+        .unwrap();
+        let step = crate::noise::P2TransitionStep::joint(channel);
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p2_transition_step_before_gate(&step)
+            .build();
+        noise.mark_as_leaked(1);
+
+        let gate = Gate::new(GateType::CZ, vec![], vec![], vec![QubitId(0), QubitId(1)]);
+        let mut builder = ByteMessage::quantum_operations_builder();
+        noise.apply_tq_faults(&gate, 0.0, &mut builder, None, None);
+        assert_eq!(gate_types(&builder.build()), vec![GateType::MZ]);
+
+        let follow_up = noise
+            .apply_noise_on_continue_processing(outcome_message(&[0]))
+            .unwrap();
+        assert!(noise.is_leaked(0));
+        assert!(!noise.is_leaked(1));
+        assert_eq!(
+            gate_types(&follow_up),
+            vec![GateType::PZ, GateType::PZ, GateType::X]
+        );
+    }
+
+    #[test]
+    fn tensor_product_joint_map_does_not_measure_an_identity_factor() {
+        let identity_on_computational = crate::noise::TransitionDict::new(&BTreeMap::from([(
+            "L".to_string(),
+            BTreeMap::from([("L".to_string(), 1.0)]),
+        )]))
+        .unwrap();
+        let recover_to_one = crate::noise::TransitionDict::new(&BTreeMap::from([(
+            "L".to_string(),
+            BTreeMap::from([("1".to_string(), 1.0)]),
+        )]))
+        .unwrap();
+        let product = identity_on_computational.tensor(&recover_to_one);
+        let channel =
+            crate::noise::TwoQubitStateTransitionChannel::from_transition_dict(1.0, &product)
+                .unwrap();
+        let step = crate::noise::P2TransitionStep::joint(channel);
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p2_transition_step_before_gate(&step)
+            .build();
+        noise.mark_as_leaked(1);
+
+        let gate = Gate::new(GateType::CZ, vec![], vec![], vec![QubitId(0), QubitId(1)]);
+        let mut builder = ByteMessage::quantum_operations_builder();
+        noise.apply_tq_faults(&gate, 0.0, &mut builder, None, None);
+
+        assert!(!noise.is_leaked(1));
+        assert_eq!(noise.measured_qubits, []);
+        assert_eq!(
+            gate_types(&builder.build()),
+            vec![GateType::PZ, GateType::X, GateType::CZ]
+        );
+    }
+
+    #[test]
+    fn wildcard_transition_does_not_measure_the_identity_leg() {
+        let channel = crate::noise::TwoQubitStateTransitionChannel::new(
+            1.0,
+            &BTreeMap::from([
+                ("*L".to_string(), BTreeMap::from([("*0".to_string(), 1.0)])),
+                ("L*".to_string(), BTreeMap::from([("1*".to_string(), 1.0)])),
+            ]),
+        )
+        .unwrap();
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p2_transition_channel_before_gate(&channel)
+            .build();
+        noise.mark_as_leaked(1);
+
+        let gate = Gate::new(GateType::CZ, vec![], vec![], vec![QubitId(0), QubitId(1)]);
+        let mut builder = ByteMessage::quantum_operations_builder();
+        noise.apply_tq_faults(&gate, 0.0, &mut builder, None, None);
+
+        assert!(!noise.is_leaked(1));
+        assert_eq!(noise.measured_qubits, []);
+        assert_eq!(
+            gate_types(&builder.build()),
+            vec![GateType::PZ, GateType::CZ]
+        );
+    }
+
+    #[test]
+    fn transition_channel_outer_probability_zero_is_a_fast_noop() {
+        let channel = crate::noise::StateTransitionChannel::new(
+            0.0,
+            &BTreeMap::from([
+                ("0".to_string(), BTreeMap::from([("L".to_string(), 1.0)])),
+                ("1".to_string(), BTreeMap::from([("1".to_string(), 1.0)])),
+            ]),
+        )
+        .unwrap();
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p1_transition_channel_before_gate(&channel)
+            .build();
+
+        let mut builder = ByteMessage::quantum_operations_builder();
+        noise.apply_sq_faults(&Gate::h(&[0]), &mut builder, None);
+        assert_eq!(gate_types(&builder.build()), vec![GateType::H]);
+        assert_eq!(noise.measured_qubits, []);
+    }
+
+    #[test]
+    fn transition_barrier_preserves_later_input_gates() {
+        let channel = crate::noise::StateTransitionChannel::new(
+            1.0,
+            &BTreeMap::from([
+                ("0".to_string(), BTreeMap::from([("0".to_string(), 1.0)])),
+                ("1".to_string(), BTreeMap::from([("1".to_string(), 1.0)])),
+            ]),
+        )
+        .unwrap();
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p1_transition_channel_before_gate(&channel)
+            .build();
+        let later_gate = Gate::new(GateType::CZ, vec![], vec![], vec![QubitId(1), QubitId(2)]);
+        let mut input = ByteMessage::quantum_operations_builder();
+        input.add_gate_command(&Gate::h(&[0]));
+        input.add_gate_command(&later_gate);
+
+        let first = noise.apply_noise_on_start(&input.build()).unwrap();
+        assert_eq!(gate_types(&first), vec![GateType::MZ]);
+
+        let follow_up = noise
+            .apply_noise_on_continue_processing(outcome_message(&[1]))
+            .unwrap();
+        assert_eq!(gate_types(&follow_up), vec![GateType::H, GateType::CZ]);
+    }
+
+    #[test]
+    fn mixed_family_hooks_keep_insertion_order_and_resume_after_each_measurement() {
+        let identity = crate::noise::StateTransitionChannel::from_transitions(
+            1.0,
+            &BTreeMap::from([("0->0".into(), 1.0), ("1->1".into(), 1.0)]),
+        )
+        .unwrap();
+        let x = crate::noise::PauliLeakageChannel::new(1.0, &BTreeMap::from([("X".into(), 1.0)]))
+            .unwrap();
+        let leak = deterministic_transition("1", "L");
+        let recover = crate::noise::StateTransitionChannel::leak_recovery(1.0, 1.0).unwrap();
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p1_transition_channel_before_gate(&identity)
+            .add_p1_pauli_leakage_channel_before_gate(&x)
+            .add_p1_transition_channel_before_gate(&leak)
+            .add_p1_transition_channel_before_gate(&recover)
+            .build();
+        let mut input = ByteMessage::quantum_operations_builder();
+        input.h(&[0]).mz(&[0]);
+        let first = noise.apply_noise_on_start(&input.build()).unwrap();
+        assert_eq!(gate_types(&first), vec![GateType::MZ]);
+        let second = noise
+            .apply_noise_on_continue_processing(outcome_message(&[0]))
+            .unwrap();
+        assert_eq!(gate_types(&second), vec![GateType::X, GateType::MZ]);
+        let third = noise
+            .apply_noise_on_continue_processing(outcome_message(&[1]))
+            .unwrap();
+        assert_eq!(
+            gate_types(&third),
+            vec![GateType::PZ, GateType::PZ, GateType::H, GateType::MZ]
+        );
+        assert!(!noise.is_leaked(0));
+        assert_eq!(noise.results_builder.message_count(), 0);
+    }
+
+    #[test]
+    fn recovery_then_leakage_suppresses_gate_in_both_arities() {
+        let recover = crate::noise::StateTransitionChannel::leak_recovery(1.0, 1.0).unwrap();
+        let leak =
+            crate::noise::PauliLeakageChannel::new(1.0, &BTreeMap::from([("L".into(), 1.0)]))
+                .unwrap();
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p1_transition_channel_before_gate(&recover)
+            .add_p1_pauli_leakage_channel_before_gate(&leak)
+            .add_p2_transition_channel_before_gate(&recover)
+            .add_p2_pauli_leakage_channel_before_gate(&leak)
+            .build();
+        noise.mark_as_leaked(0);
+        let mut builder = ByteMessage::quantum_operations_builder();
+        noise.apply_sq_faults(&Gate::h(&[0]), &mut builder, None);
+        assert_eq!(
+            gate_types(&builder.build()),
+            vec![GateType::PZ, GateType::PZ]
+        );
+        let mut builder = ByteMessage::quantum_operations_builder();
+        noise.apply_tq_faults(&Gate::cz(&[(0, 1)]), 0.0, &mut builder, None, None);
+        assert_eq!(
+            gate_types(&builder.build()),
+            vec![GateType::PZ, GateType::PZ, GateType::PZ]
+        );
+        assert!(noise.is_leaked(0) && noise.is_leaked(1));
+    }
+
+    #[test]
+    fn after_hooks_follow_ordinary_noise_and_cannot_enable_suppressed_gate() {
+        let recover = crate::noise::StateTransitionChannel::leak_recovery(1.0, 1.0).unwrap();
+        let z = crate::noise::PauliLeakageChannel::new(1.0, &BTreeMap::from([("Z".into(), 1.0)]))
+            .unwrap();
+        let mut noise = GeneralNoiseModel::builder()
+            .with_p1(1.0)
+            .with_p1_pauli_model(&BTreeMap::from([("X".into(), 1.0)]))
+            .add_p1_transition_channel_after_gate(&recover)
+            .add_p1_pauli_leakage_channel_after_gate(&z)
+            .build();
+        let mut builder = ByteMessage::quantum_operations_builder();
+        noise.apply_sq_faults(&Gate::h(&[0]), &mut builder, None);
+        assert_eq!(
+            gate_types(&builder.build()),
+            vec![GateType::H, GateType::X, GateType::Z]
+        );
+        noise.mark_as_leaked(0);
+        let mut builder = ByteMessage::quantum_operations_builder();
+        noise.apply_sq_faults(&Gate::h(&[0]), &mut builder, None);
+        assert_eq!(
+            gate_types(&builder.build()),
+            vec![GateType::PZ, GateType::Z]
+        );
+        assert!(!noise.is_leaked(0));
+    }
+
+    #[test]
+    fn before_transition_measurements_and_recovery_are_pair_local() {
+        let transition = crate::noise::TwoQubitStateTransitionChannel::from_transitions(
+            1.0,
+            &BTreeMap::from([("0L->00".into(), 1.0), ("1L->1L".into(), 1.0)]),
+        )
+        .unwrap();
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p2_transition_channel_before_gate(&transition)
+            .build();
+        noise.mark_as_leaked(1);
+        noise.mark_as_leaked(3);
+        let mut builder = ByteMessage::quantum_operations_builder();
+        noise.apply_tq_faults(&Gate::cz(&[(0, 1), (2, 3)]), 0.0, &mut builder, None, None);
+        assert_eq!(
+            gate_types(&builder.build()),
+            vec![GateType::MZ, GateType::MZ]
+        );
+        let message = noise
+            .apply_noise_on_continue_processing(outcome_message(&[0, 1]))
+            .unwrap();
+        let gates = message.quantum_ops().unwrap();
+        assert_eq!(gate_types(&message), vec![GateType::PZ, GateType::CZ]);
+        assert_eq!(gates[1].qubits.as_slice(), &[QubitId(0), QubitId(1)]);
+        assert!(!noise.is_leaked(1));
+        assert!(noise.is_leaked(3));
+    }
+
+    #[test]
+    fn replacing_a_family_list_keeps_other_entries_and_appends_replacements() {
+        let recover = crate::noise::StateTransitionChannel::leak_recovery(1.0, 1.0).unwrap();
+        let leak =
+            crate::noise::PauliLeakageChannel::new(1.0, &BTreeMap::from([("L".into(), 1.0)]))
+                .unwrap();
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p1_transition_channel_before_gate(&recover)
+            .add_p1_pauli_leakage_channel_before_gate(&leak)
+            .with_p1_transition_channels_before_gate(&[recover])
+            .build();
+        let mut builder = ByteMessage::quantum_operations_builder();
+        noise.apply_sq_faults(&Gate::h(&[0]), &mut builder, None);
+        assert_eq!(
+            gate_types(&builder.build()),
+            vec![GateType::PZ, GateType::PZ, GateType::H]
+        );
+    }
+
+    #[test]
+    fn channel_and_crosstalk_barriers_resume_in_source_order() {
+        let identity = crate::noise::StateTransitionChannel::from_transitions(
+            1.0,
+            &BTreeMap::from([("0->0".into(), 1.0), ("1->1".into(), 1.0)]),
+        )
+        .unwrap();
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p1_transition_channel_before_gate(&identity)
+            .with_p_meas_crosstalk_local(1.0)
+            .with_p_meas_crosstalk_model(&BTreeMap::from([
+                ("0->1".into(), 1.0),
+                ("1->0".into(), 1.0),
+            ]))
+            .build();
+        let mut input = ByteMessage::quantum_operations_builder();
+        input
+            .pz(&[0])
+            .z(&[0])
+            .meas_crosstalk_local_payload(&[0])
+            .z(&[0])
+            .meas_crosstalk_local_payload(&[0])
+            .z(&[0])
+            .mz(&[0]);
+        let commands = noise.apply_noise_on_start(&input.build()).unwrap();
+        assert_eq!(gate_types(&commands), vec![GateType::PZ, GateType::MZ]);
+        for (outcome, expected) in [
+            (0, vec![GateType::Z, GateType::MZ]),
+            (0, vec![GateType::X, GateType::MZ]),
+            (1, vec![GateType::Z, GateType::MZ]),
+            (1, vec![GateType::X, GateType::MZ]),
+            (0, vec![GateType::Z, GateType::MZ]),
+            (0, vec![]),
+        ] {
+            let commands = noise
+                .apply_noise_on_continue_processing(outcome_message(&[outcome]))
+                .unwrap();
+            assert_eq!(gate_types(&commands), expected);
+        }
+        assert_eq!(noise.results_builder.build().outcomes().unwrap(), vec![0]);
+    }
+
+    #[test]
+    fn channel_leakage_does_not_rewrite_an_earlier_readout() {
+        let leak =
+            crate::noise::PauliLeakageChannel::new(1.0, &BTreeMap::from([("L".into(), 1.0)]))
+                .unwrap();
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p1_pauli_leakage_channel_before_gate(&leak)
+            .build();
+        let mut input = ByteMessage::quantum_operations_builder();
+        input.mz(&[0]).h(&[0]).mz(&[0]);
+        let commands = noise.apply_noise_on_start(&input.build()).unwrap();
+        assert_eq!(
+            gate_types(&commands),
+            vec![GateType::MZ, GateType::PZ, GateType::MZ]
+        );
+        noise
+            .apply_noise_on_continue_processing(outcome_message(&[0, 0]))
+            .unwrap();
+        assert_eq!(
+            noise.results_builder.build().outcomes().unwrap(),
+            vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn explicit_channel_leakage_suppresses_gates_at_every_legacy_leakage_scale() {
+        let transition = deterministic_transition("0", "L");
+        let pauli =
+            crate::noise::PauliLeakageChannel::new(1.0, &BTreeMap::from([("L".into(), 1.0)]))
+                .unwrap();
+        for scale in [0.0, 0.4, 1.0] {
+            for state_channel in [false, true] {
+                for two_qubit in [false, true] {
+                    let base = GeneralNoiseModel::builder()
+                        .with_leakage_scale(scale)
+                        .with_seed(17);
+                    let mut noise = match (state_channel, two_qubit) {
+                        (false, false) => base.add_p1_pauli_leakage_channel_before_gate(&pauli),
+                        (false, true) => base.add_p2_pauli_leakage_channel_before_gate(&pauli),
+                        (true, false) => base.add_p1_transition_channel_before_gate(&transition),
+                        (true, true) => base.add_p2_transition_channel_before_gate(&transition),
+                    }
+                    .build();
+                    let gate = if two_qubit {
+                        Gate::cz(&[(0, 1)])
+                    } else {
+                        Gate::h(&[0])
+                    };
+                    let mut builder = ByteMessage::quantum_operations_builder();
+                    if two_qubit {
+                        noise.apply_tq_faults(&gate, 0.0, &mut builder, None, None);
+                    } else {
+                        noise.apply_sq_faults(&gate, &mut builder, None);
+                    }
+                    let mut emitted = builder.build();
+                    let count = if two_qubit { 2 } else { 1 };
+                    if state_channel {
+                        assert_eq!(gate_types(&emitted), vec![GateType::MZ; count]);
+                        emitted = noise
+                            .apply_noise_on_continue_processing(outcome_message(&vec![0; count]))
+                            .unwrap();
+                    }
+                    assert_eq!(gate_types(&emitted), vec![GateType::PZ; count]);
+                    for qubit in 0..count {
+                        assert!(noise.is_leaked(qubit));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_leakage_scale_still_replaces_leakage_with_paulis() {
+        let mut noise = GeneralNoiseModel::builder()
+            .with_leakage_scale(0.0)
+            .with_seed(17)
+            .build();
+        let mut reference_rng = noise.rng.clone();
+        for _ in 0..100 {
+            // Preserve the legacy outer draw and Pauli draw exactly.
+            assert!(!reference_rng.occurs(0.0));
+            let expected = reference_rng.random_pauli_or_none(0);
+            assert_eq!(noise.leak(0, None).map(|(gate, _)| gate), expected);
+            assert!(!noise.is_leaked(0));
+        }
+    }
+
+    #[test]
+    fn p2_batched_pairs_handle_leakage_independently() {
+        let mut noise = GeneralNoiseModel::builder().build();
+        noise.mark_as_leaked(0);
+        let gate = Gate::new(
+            GateType::CZ,
+            vec![],
+            vec![],
+            vec![QubitId(0), QubitId(1), QubitId(2), QubitId(3)],
+        );
+        let mut builder = ByteMessage::quantum_operations_builder();
+        noise.apply_tq_faults(&gate, 0.0, &mut builder, None, None);
+        let operations = builder.build().quantum_ops().unwrap();
+
+        assert_eq!(operations.len(), 1);
+        assert_eq!(
+            operations[0]
+                .qubits
+                .iter()
+                .map(|qubit| usize::from(*qubit))
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+    }
+
+    #[test]
+    fn seepage_clears_channel_leakage_at_zero_scale() {
+        let leak =
+            crate::noise::PauliLeakageChannel::new(1.0, &BTreeMap::from([("L".into(), 1.0)]))
+                .unwrap();
+        let mut noise = GeneralNoiseModel::builder()
+            .with_leakage_scale(0.0)
+            .with_p1(1.0)
+            .with_p1_emission_ratio(1.0)
+            .with_p1_seepage_prob(1.0)
+            .add_p1_pauli_leakage_channel_before_gate(&leak)
+            .build();
+        let commands = noise
+            .apply_noise_on_start(&ByteMessage::quantum_operations_builder().h(&[0]).build())
+            .unwrap();
+        assert!(!noise.is_leaked(0));
+        let resets = commands
+            .quantum_ops()
+            .unwrap()
+            .into_iter()
+            .filter(|gate| gate.gate_type == GateType::PZ)
+            .collect::<Vec<_>>();
+        assert_eq!(resets.len(), 2, "channel leakage and seepage each emit PZ");
+        assert!(
+            resets
+                .iter()
+                .all(|gate| gate.qubits.as_slice() == [QubitId(0)])
+        );
+    }
+
+    #[test]
+    fn channel_barrier_blocks_start_until_reset() {
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p1_transition_channel_before_gate(&deterministic_transition("0", "0"))
+            .build();
+        let input = ByteMessage::quantum_operations_builder().h(&[0]).build();
+        assert_eq!(
+            gate_types(&noise.apply_noise_on_start(&input).unwrap()),
+            vec![GateType::MZ]
+        );
+        assert!(
+            noise
+                .apply_noise_on_start(&input)
+                .err()
+                .unwrap()
+                .contains("reset required")
+        );
+        noise.reset_noise_model();
+        assert!(noise.apply_noise_on_start(&input).is_ok());
+    }
+
+    #[test]
+    fn failed_channel_continuation_requires_reset() {
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p1_transition_channel_before_gate(&deterministic_transition("0", "0"))
+            .build();
+        let input = ByteMessage::quantum_operations_builder().h(&[0]).build();
+        noise.apply_noise_on_start(&input).unwrap();
+        assert!(
+            noise
+                .apply_noise_on_continue_processing(outcome_message(&[0, 1]))
+                .is_err()
+        );
+        assert!(
+            noise
+                .apply_noise_on_continue_processing(outcome_message(&[0]))
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("reset required")
+        );
+        assert!(
+            noise
+                .apply_noise_on_start(&input)
+                .err()
+                .unwrap()
+                .contains("reset required")
+        );
+        noise.reset_noise_model();
+        noise.apply_noise_on_start(&input).unwrap();
+        assert_eq!(
+            gate_types(
+                &noise
+                    .apply_noise_on_continue_processing(outcome_message(&[0]))
+                    .unwrap()
+            ),
+            vec![GateType::H]
+        );
+    }
+
+    #[test]
+    fn after_gate_transition_barrier_preserves_later_input_order() {
+        let mut noise = GeneralNoiseModel::builder()
+            .add_p1_transition_channel_after_gate(&deterministic_transition("0", "0"))
+            .build();
+        let input = ByteMessage::quantum_operations_builder()
+            .h(&[0])
+            .cz(&[(0, 1)])
+            .pz(&[2])
+            .mz(&[1])
+            .build();
+        assert_eq!(
+            gate_types(&noise.apply_noise_on_start(&input).unwrap()),
+            vec![GateType::H, GateType::MZ]
+        );
+        let resumed = noise
+            .apply_noise_on_continue_processing(outcome_message(&[0]))
+            .unwrap();
+        assert_eq!(
+            resumed.quantum_ops().unwrap(),
+            ByteMessage::quantum_operations_builder()
+                .cz(&[(0, 1)])
+                .pz(&[2])
+                .mz(&[1])
+                .build()
+                .quantum_ops()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn matching_joint_leakage_pattern_measures_and_applies_both_rows() {
+        let channel = crate::noise::TwoQubitStateTransitionChannel::from_transitions(
+            1.0,
+            &BTreeMap::from([("0L->LL".into(), 1.0), ("1L->1L".into(), 1.0)]),
+        )
+        .unwrap();
+        for outcome in [0, 1] {
+            let mut noise = GeneralNoiseModel::builder()
+                .add_p2_transition_channel_before_gate(&channel)
+                .build();
+            noise.mark_as_leaked(1);
+            let commands = noise
+                .apply_noise_on_start(
+                    &ByteMessage::quantum_operations_builder()
+                        .cz(&[(0, 1)])
+                        .build(),
+                )
+                .unwrap();
+            assert_eq!(commands.quantum_ops().unwrap(), vec![Gate::mz(&[0])]);
+            let resumed = noise
+                .apply_noise_on_continue_processing(outcome_message(&[outcome]))
+                .unwrap();
+            assert_eq!(noise.is_leaked(0), outcome == 0);
+            assert!(noise.is_leaked(1));
+            assert_eq!(
+                gate_types(&resumed),
+                if outcome == 0 {
+                    vec![GateType::PZ]
+                } else {
+                    vec![]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn p2_seepage_clears_channel_leakage_at_zero_scale() {
+        for event in ["LI", "IL", "LL"] {
+            let leak = crate::noise::P2PauliLeakageStep::joint(
+                crate::noise::TwoQubitPauliLeakageChannel::new(
+                    1.0,
+                    &BTreeMap::from([(event.to_string(), 1.0)]),
+                )
+                .unwrap(),
+            );
+            let mut noise = GeneralNoiseModel::builder()
+                .with_leakage_scale(0.0)
+                .with_p2(1.0)
+                .with_p2_emission_ratio(1.0)
+                .with_p2_seepage_prob(1.0)
+                .add_p2_pauli_leakage_step_before_gate(&leak)
+                .build();
+            let commands = noise
+                .apply_noise_on_start(
+                    &ByteMessage::quantum_operations_builder()
+                        .cz(&[(0, 1)])
+                        .build(),
+                )
+                .unwrap();
+            assert!(!noise.is_leaked(0));
+            assert!(!noise.is_leaked(1));
+            let gates = commands.quantum_ops().unwrap();
+            for (qubit, symbol) in event.chars().enumerate() {
+                let resets = gates
+                    .iter()
+                    .filter(|gate| {
+                        gate.gate_type == GateType::PZ && gate.qubits.as_slice() == [QubitId(qubit)]
+                    })
+                    .count();
+                assert_eq!(
+                    resets,
+                    if symbol == 'L' { 2 } else { 0 },
+                    "{event}, qubit {qubit}"
+                );
+            }
         }
     }
 }

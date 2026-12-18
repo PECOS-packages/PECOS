@@ -20,20 +20,148 @@
 //! Python bindings for quantum circuit representation.
 //!
 //! This module provides Python bindings for `DagCircuit`, `Gate`, `GateType`, and `QubitId`
-//! from the pecos-quantum crate, as well as HUGR conversion utilities.
+//! from the pecos-quantum crate, along with result-tag resolution.
 
 use crate::dtypes::AngleParam;
 use crate::gate_registry_bindings::PyGateRegistry;
+use pecos_core::circuit_diagram::{AngleUnit, DiagramRenderer, DiagramStyle};
 use pecos_core::{Angle64, ChannelExpr, GateQubits, GateSignature, Pauli, TimeUnits};
+use pecos_qec::fault_tolerance::circuit_definitions::{
+    definitions_from_tick_circuit, tick_circuit_measurement_emission,
+};
+use pecos_qec::fault_tolerance::propagator::{
+    GateNoiseKind, gate_noise_kind, is_supported_noop_or_metadata_gate,
+};
 use pecos_quantum::{
-    Attribute, DagCircuit, Gate, GateType, PHYSICAL_DURATION_META_KEY, QubitId, Tick, TickCircuit,
-    TickGateError,
+    Attribute, DagCircuit, DagWireError, Gate, GateType, PHYSICAL_DURATION_META_KEY, QubitId, Tick,
+    TickCircuit, TickGateError,
 };
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::types::{PyBool, PyDict, PyInt, PyList};
 use std::collections::BTreeSet;
 
 type PyMixedPauliTerm = (f64, Vec<(String, usize)>);
+
+fn diagram_style(
+    color: bool,
+    angle_unit: &str,
+    show_measurement_ids: bool,
+) -> PyResult<DiagramStyle> {
+    let angle_unit = match angle_unit {
+        "radians" => AngleUnit::Radians,
+        "turns" => AngleUnit::Turns,
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "angle_unit must be 'radians' or 'turns'",
+            ));
+        }
+    };
+    Ok(DiagramStyle::builder()
+        .color(color)
+        .angle_unit(angle_unit)
+        .show_measurement_ids(show_measurement_ids)
+        .build())
+}
+
+fn diagram_range(
+    start: Option<isize>,
+    stop: Option<isize>,
+    len: usize,
+) -> PyResult<Option<std::ops::Range<usize>>> {
+    if start.is_none() && stop.is_none() {
+        return Ok(None);
+    }
+    let bound = |value: Option<isize>, default: usize| -> PyResult<usize> {
+        value.map_or(Ok(default), |value| {
+            usize::try_from(value).map_err(|_| {
+                pyo3::exceptions::PyValueError::new_err("diagram range bounds must be non-negative")
+            })
+        })
+    };
+    Ok(Some(bound(start, 0)?..bound(stop, len)?))
+}
+
+fn render_diagram(renderer: &DiagramRenderer<'_>, format: &str) -> PyResult<String> {
+    match format {
+        "ascii" => Ok(renderer.ascii()),
+        "unicode" => Ok(renderer.unicode()),
+        "svg" => Ok(renderer.svg()),
+        "tikz" => Ok(renderer.tikz()),
+        "dot" => Ok(renderer.dot()),
+        _ => Err(pyo3::exceptions::PyValueError::new_err(
+            "format must be 'ascii', 'unicode', 'svg', 'tikz', or 'dot'",
+        )),
+    }
+}
+
+fn inspection_to_py(
+    py: Python<'_>,
+    snapshot: &pecos_quantum::CircuitInspection,
+    include_html: bool,
+) -> PyResult<Py<PyDict>> {
+    let result = PyDict::new(py);
+    result.set_item("format", "pecos_circuit_inspection_v1")?;
+    result.set_item("svg", snapshot.svg())?;
+    if include_html {
+        result.set_item("html", snapshot.to_html())?;
+    }
+    let operations = PyList::empty(py);
+    for operation in snapshot.operations() {
+        let record = PyDict::new(py);
+        record.set_item("id", &operation.id)?;
+        let source = PyDict::new(py);
+        match operation.source {
+            pecos_quantum::InspectionSource::TickBatch { tick, batch } => {
+                source.set_item("kind", "tick_batch")?;
+                source.set_item("tick", tick)?;
+                source.set_item("batch", batch)?;
+            }
+            pecos_quantum::InspectionSource::DagNode { node } => {
+                source.set_item("kind", "dag_node")?;
+                source.set_item("node", node)?;
+            }
+        }
+        record.set_item("source", source)?;
+        let gate = &operation.gate;
+        record.set_item("gate_type", gate.gate_type.to_string())?;
+        record.set_item(
+            "qubits",
+            gate.qubits.iter().map(|q| q.0).collect::<Vec<_>>(),
+        )?;
+        record.set_item(
+            "measurement_ids",
+            gate.meas_ids
+                .iter()
+                .map(|id| id.index())
+                .collect::<Vec<_>>(),
+        )?;
+        record.set_item(
+            "angles_radians",
+            gate.angles
+                .iter()
+                .map(pecos_core::Angle::to_radians)
+                .collect::<Vec<_>>(),
+        )?;
+        // Decimal strings preserve the fixed-point u64 values in browser JSON.
+        record.set_item(
+            "angle_turn_fractions",
+            gate.angles
+                .iter()
+                .map(|angle| angle.fraction().to_string())
+                .collect::<Vec<_>>(),
+        )?;
+        record.set_item("params", gate.params.to_vec())?;
+        record.set_item("has_channel_payload", gate.channel.is_some())?;
+        let metadata = PyDict::new(py);
+        for (key, value) in &operation.metadata {
+            metadata.set_item(key, attribute_to_py(py, value))?;
+        }
+        record.set_item("metadata", metadata)?;
+        operations.append(record)?;
+    }
+    result.set_item("operations", operations)?;
+    Ok(result.unbind())
+}
 
 fn pauli_string_terms(pauli: &pecos_core::PauliString) -> Vec<(String, usize)> {
     pauli
@@ -86,26 +214,6 @@ fn validate_probability(name: &str, p: f64) -> PyResult<()> {
             "{name} must be in [0, 1], got {p}"
         )))
     }
-}
-
-fn receives_two_qubit_noise(gate_type: GateType) -> bool {
-    matches!(
-        gate_type,
-        GateType::CX
-            | GateType::CY
-            | GateType::CZ
-            | GateType::SZZ
-            | GateType::SZZdg
-            | GateType::SXX
-            | GateType::SXXdg
-            | GateType::SYY
-            | GateType::SYYdg
-            | GateType::SWAP
-            | GateType::CRZ
-            | GateType::RXX
-            | GateType::RYY
-            | GateType::RZZ
-    )
 }
 
 /// Convert a Rust Attribute to a Python object.
@@ -280,6 +388,11 @@ pub struct PyGateType {
 
 #[pymethods]
 impl PyGateType {
+    /// Whether this gate produces non-collapsing loss/leakage detection outcomes.
+    fn is_detection(&self) -> bool {
+        self.inner.is_detection()
+    }
+
     /// Get the name of this gate type.
     #[getter]
     fn name(&self) -> String {
@@ -460,10 +573,18 @@ impl PyGateType {
     }
 
     #[classattr]
-    #[pyo3(name = "R1XY")]
-    fn r1xy() -> Self {
+    #[pyo3(name = "RXYXY2Q")]
+    fn rxyxy2q_attr() -> Self {
         Self {
-            inner: GateType::R1XY,
+            inner: GateType::RXYXY2Q,
+        }
+    }
+
+    #[classattr]
+    #[pyo3(name = "RXY1Q")]
+    fn rxy1q() -> Self {
+        Self {
+            inner: GateType::RXY1Q,
         }
     }
 
@@ -552,14 +673,6 @@ impl PyGateType {
     }
 
     #[classattr]
-    #[pyo3(name = "CRZ")]
-    fn crz() -> Self {
-        Self {
-            inner: GateType::CRZ,
-        }
-    }
-
-    #[classattr]
     #[pyo3(name = "CCX")]
     fn ccx() -> Self {
         Self {
@@ -581,6 +694,12 @@ impl PyGateType {
         Self {
             inner: GateType::MZ,
         }
+    }
+
+    #[classattr]
+    #[pyo3(name = "MeasureZ")]
+    fn measure_z() -> Self {
+        Self::mz()
     }
 
     #[classattr]
@@ -656,6 +775,12 @@ impl PyGateType {
     }
 }
 
+/// Whether a gate is transparent to Pauli propagation.
+#[pyfunction(name = "is_supported_noop_or_metadata_gate")]
+fn py_is_supported_noop_or_metadata_gate(gate_type: PyGateType) -> bool {
+    is_supported_noop_or_metadata_gate(gate_type.inner)
+}
+
 impl From<GateType> for PyGateType {
     fn from(inner: GateType) -> Self {
         Self { inner }
@@ -686,7 +811,11 @@ impl PyGate {
     /// * `qubits` - Qubit IDs the gate acts on
     #[new]
     #[pyo3(signature = (gate_type, params=None, qubits=None))]
-    fn new(gate_type: PyGateType, params: Option<Vec<f64>>, qubits: Option<Vec<usize>>) -> Self {
+    fn new(
+        gate_type: PyGateType,
+        params: Option<Vec<f64>>,
+        qubits: Option<Vec<usize>>,
+    ) -> PyResult<Self> {
         let params = params.unwrap_or_default();
         let qubits: Vec<QubitId> = qubits
             .unwrap_or_default()
@@ -699,12 +828,13 @@ impl PyGate {
         let angles: Vec<Angle64> = params
             .iter()
             .take(angle_count)
-            .map(|&r| Angle64::from_radians(r))
-            .collect();
+            .map(|&r| Angle64::try_from_radians(r))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
         let other_params: Vec<f64> = params.into_iter().skip(angle_count).collect();
-        Self {
-            inner: Gate::new(gate_type.inner, angles, other_params, qubits),
-        }
+        let inner = Gate::try_new(gate_type.inner, angles, other_params, qubits)
+            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
+        Ok(Self { inner })
     }
 
     /// Get the gate type.
@@ -916,11 +1046,19 @@ impl PyGate {
         }
     }
 
-    /// Create an R1XY gate.
+    /// Create an RXYXY2Q gate.
     #[staticmethod]
-    fn r1xy(theta: AngleParam, phi: AngleParam, qubits: Vec<usize>) -> Self {
+    fn rxyxy2q(theta: AngleParam, phi: AngleParam, pairs: Vec<(usize, usize)>) -> Self {
         Self {
-            inner: Gate::r1xy(theta.0, phi.0, &qubits),
+            inner: Gate::rxyxy2q(theta.0, phi.0, &pairs),
+        }
+    }
+
+    /// Create an RXY1Q gate.
+    #[staticmethod]
+    fn rxy1q(theta: AngleParam, phi: AngleParam, qubits: Vec<usize>) -> Self {
+        Self {
+            inner: Gate::rxy1q(theta.0, phi.0, &qubits),
         }
     }
 
@@ -1086,17 +1224,18 @@ impl PyDagCircuit {
         }
     }
 
-    /// Add a gate to the circuit.
+    /// Add an unwired gate, leaving append heads and the metadata target unchanged.
     ///
     /// Returns the node index of the newly added gate.
     fn add_gate(&mut self, gate: PyGate) -> PyResult<usize> {
         self.inner
             .try_add_gate(gate.inner)
-            .map_err(pyo3::exceptions::PyValueError::new_err)
+            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))
     }
 
     /// Remove a gate from the circuit.
     ///
+    /// Bridges its incoming and outgoing qubit wires and repairs append state.
     /// Returns the removed gate if it existed.
     fn remove_gate(&mut self, node: usize) -> Option<PyGate> {
         self.inner.remove_gate(node).map(PyGate::from)
@@ -1124,12 +1263,16 @@ impl PyDagCircuit {
     ///
     /// Returns the edge ID of the new wire.
     ///
-    /// Raises `DagCircuitWouldCycleError` if adding this wire would create a cycle.
+    /// Raises `DagCircuitWouldCycleError` for cycles, `ValueError` for duplicate
+    /// wires or missing gates. Gate removal already bridges incident wires.
     fn connect(&mut self, from_node: usize, to_node: usize, qubit: usize) -> PyResult<usize> {
         self.inner
             .connect(from_node, to_node, QubitId::from(qubit))
-            .map_err(|_| {
-                PyErr::new::<DagCircuitWouldCycleError, _>("Adding this wire would create a cycle")
+            .map_err(|error| match error {
+                DagWireError::WouldCycle(_) => {
+                    PyErr::new::<DagCircuitWouldCycleError, _>(error.to_string())
+                }
+                _ => pyo3::exceptions::PyValueError::new_err(error.to_string()),
             })
     }
 
@@ -1145,13 +1288,18 @@ impl PyDagCircuit {
                     .map(|(q, e)| (usize::from(q), e))
                     .collect()
             })
-            .map_err(|_| {
-                PyErr::new::<DagCircuitWouldCycleError, _>("Adding this wire would create a cycle")
+            .map_err(|error| match error {
+                DagWireError::WouldCycle(_) => {
+                    PyErr::new::<DagCircuitWouldCycleError, _>(error.to_string())
+                }
+                _ => pyo3::exceptions::PyValueError::new_err(error.to_string()),
             })
     }
 
     /// Remove a wire by its edge ID.
     ///
+    /// This manual edit leaves append heads unchanged. Later gate removal
+    /// follows the remaining incoming wires, even if the chain is disconnected.
     /// Returns the qubit that was carried by this wire.
     fn remove_wire(&mut self, edge_id: usize) -> Option<usize> {
         self.inner.remove_wire(edge_id).map(usize::from)
@@ -1308,6 +1456,18 @@ impl PyDagCircuit {
         slf
     }
 
+    /// Apply a sqrt(X) gate.
+    fn sx(slf: Py<Self>, py: Python<'_>, qubits: Vec<usize>) -> Py<Self> {
+        slf.borrow_mut(py).inner.sx(&qubits);
+        slf
+    }
+
+    /// Apply a sqrt(X)-dagger gate.
+    fn sxdg(slf: Py<Self>, py: Python<'_>, qubits: Vec<usize>) -> Py<Self> {
+        slf.borrow_mut(py).inner.sxdg(&qubits);
+        slf
+    }
+
     /// Apply a sqrt(Z) gate (S gate).
     fn sz(slf: Py<Self>, py: Python<'_>, qubits: Vec<usize>) -> Py<Self> {
         slf.borrow_mut(py).inner.sz(&qubits);
@@ -1452,7 +1612,7 @@ impl PyDagCircuit {
             .borrow_mut()
             .inner
             .try_mz(&qubits)
-            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
         Ok(refs.iter().map(|r| (r.node, r.qubit.index())).collect())
     }
 
@@ -1461,7 +1621,7 @@ impl PyDagCircuit {
         slf.borrow_mut(py)
             .inner
             .try_mz_free(&qubits)
-            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
         Ok(slf)
     }
 
@@ -1493,7 +1653,7 @@ impl PyDagCircuit {
     ///     label: Optional label string.
     ///
     /// Returns:
-    ///     The annotation index.
+    ///     The zero-based detector definition id: the number of preceding detector annotations.
     ///
     /// Example:
     ///     >>> ms = dag.mz([0, 1])
@@ -1505,12 +1665,15 @@ impl PyDagCircuit {
         label: Option<String>,
     ) -> PyResult<usize> {
         let refs = extract_dag_meas_refs(&self.inner, measurements)?;
+        let definition_id = self.inner.detectors().count();
         let result = if let Some(l) = label {
             self.inner.detector_labeled(&l, &refs)
         } else {
             self.inner.detector(&refs)
         };
-        result.map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))
+        result
+            .map(|_| definition_id)
+            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))
     }
 
     /// Annotate a logical observable: measurements whose XOR gives a logical outcome.
@@ -1521,7 +1684,7 @@ impl PyDagCircuit {
     ///     label: Optional label string.
     ///
     /// Returns:
-    ///     The annotation index.
+    ///     The zero-based observable definition id: the number of preceding observable annotations.
     #[pyo3(signature = (measurements, label=None))]
     fn observable(
         &mut self,
@@ -1529,12 +1692,15 @@ impl PyDagCircuit {
         label: Option<String>,
     ) -> PyResult<usize> {
         let refs = extract_dag_meas_refs(&self.inner, measurements)?;
+        let definition_id = self.inner.observables().count();
         let result = if let Some(l) = label {
             self.inner.observable_labeled(&l, &refs)
         } else {
             self.inner.observable(&refs)
         };
-        result.map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))
+        result
+            .map(|_| definition_id)
+            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))
     }
 
     /// Place a tracked-Pauli annotation at this point in the circuit.
@@ -1547,7 +1713,8 @@ impl PyDagCircuit {
     ///     label: Optional label string.
     ///
     /// Returns:
-    ///     The annotation index.
+    ///     The zero-based tracked-Pauli id: the number of preceding tracked-Pauli
+    ///     annotations. It is not an index into ``annotations()``.
     ///
     /// Example:
     ///     >>> from pecos import PauliString
@@ -1558,29 +1725,73 @@ impl PyDagCircuit {
         pauli: &crate::pauli_bindings::PauliString,
         label: Option<String>,
     ) -> usize {
+        let tracked_id = self.inner.tracked_paulis().count();
         if let Some(l) = label {
-            self.inner.tracked_pauli_labeled(&l, pauli.inner.clone())
+            self.inner.tracked_pauli_labeled(&l, pauli.inner.clone());
         } else {
-            self.inner.tracked_pauli(pauli.inner.clone())
+            self.inner.tracked_pauli(pauli.inner.clone());
         }
+        tracked_id
+    }
+
+    /// Resolve a measurement id to ("X" or "Z", qubit).
+    /// Raises ValueError if the identity cannot be resolved to a measurement record.
+    fn measured_pauli(&self, meas_id: &Bound<'_, PyAny>) -> PyResult<(String, usize)> {
+        let meas_id = crate::pauli_bindings::extract_usize_index(meas_id, "meas_id")?;
+        self.inner
+            .measured_pauli(pecos_core::MeasId::from_raw(meas_id))
+            .map(|(pauli, qubit)| {
+                (
+                    crate::pauli_bindings::Pauli(pauli).__str__().to_owned(),
+                    qubit.index(),
+                )
+            })
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+    }
+
+    /// Resolve IDs in one circuit scan to ("X" or "Z", qubit), aligned with the input.
+    /// Preserves input order and duplicates; raises ValueError for the first unresolved ID.
+    fn measured_paulis(&self, meas_ids: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<(String, usize)>> {
+        let meas_ids: Vec<_> = meas_ids
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                crate::pauli_bindings::extract_usize_index(value, format_args!("meas_ids[{i}]"))
+            })
+            .collect::<PyResult<_>>()?;
+        let ids: Vec<_> = meas_ids
+            .iter()
+            .copied()
+            .map(pecos_core::MeasId::from_raw)
+            .collect();
+        let measured = self
+            .inner
+            .measured_paulis(&ids)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        Ok(measured
+            .into_iter()
+            .map(|(pauli, qubit)| {
+                (
+                    crate::pauli_bindings::Pauli(pauli).__str__().to_owned(),
+                    qubit.index(),
+                )
+            })
+            .collect())
     }
 
     /// Get all annotations as a list of dicts.
     ///
-    /// Each dict has keys: "pauli" (`PauliString`), "kind" (str), "label" (str or None).
+    /// Each dict has "kind" and "label". Tracked Paulis have "pauli";
+    /// readouts have stored "measurement_ids". This method does not resolve IDs.
     fn annotations(&self, py: Python<'_>) -> PyResult<Py<pyo3::types::PyList>> {
         let list = pyo3::types::PyList::empty(py);
 
         for ann in self.inner.annotations() {
             let dict = pyo3::types::PyDict::new(py);
-            let ps = crate::pauli_bindings::PauliString {
-                inner: ann.pauli.clone(),
-            };
-            dict.set_item("pauli", ps.into_pyobject(py)?)?;
             let kind_str = match &ann.kind {
                 pecos_quantum::AnnotationKind::Detector { .. } => "detector",
                 pecos_quantum::AnnotationKind::Observable { .. } => "observable",
-                pecos_quantum::AnnotationKind::TrackedPauli => "tracked_pauli",
+                pecos_quantum::AnnotationKind::TrackedPauli { .. } => "tracked_pauli",
             };
             dict.set_item("kind", kind_str)?;
             match &ann.kind {
@@ -1591,7 +1802,12 @@ impl PyDagCircuit {
                     let ids: Vec<usize> = measurement_ids.iter().map(|id| id.index()).collect();
                     dict.set_item("measurement_ids", ids)?;
                 }
-                pecos_quantum::AnnotationKind::TrackedPauli => {}
+                pecos_quantum::AnnotationKind::TrackedPauli { pauli } => {
+                    let ps = crate::pauli_bindings::PauliString {
+                        inner: pauli.clone(),
+                    };
+                    dict.set_item("pauli", ps.into_pyobject(py)?)?;
+                }
             }
             dict.set_item("label", &ann.label)?;
             list.append(dict)?;
@@ -1602,7 +1818,8 @@ impl PyDagCircuit {
 
     // ==================== Metadata ====================
 
-    /// Add metadata to the last added gate.
+    /// Add metadata to the tail of auto-wired insertion history.
+    /// Pass replacements take the original gate's place in this history.
     ///
     /// Args:
     ///     key: The attribute name.
@@ -1618,7 +1835,8 @@ impl PyDagCircuit {
         Ok(slf)
     }
 
-    /// Add multiple metadata attributes to the last added gate.
+    /// Add multiple metadata attributes to the tail of auto-wired insertion history.
+    /// Pass replacements take the original gate's place in this history.
     ///
     /// Args:
     ///     attrs: A dictionary of attribute names to values.
@@ -1778,15 +1996,108 @@ impl PyDagCircuit {
 
     /// Convert this `DagCircuit` to a `TickCircuit`.
     ///
-    /// Each layer of parallel gates in the DAG becomes a tick.
+    /// Gates are scheduled after their predecessors, keeping measurement
+    /// emission order from the topological walk keyed by node index.
     /// Circuit-level and gate-level attributes are preserved.
     ///
     /// Returns:
-    ///     A new `TickCircuit` with the same gates organized by layers.
+    ///     A new `TickCircuit` with the same gates and measurement order.
     fn to_tick_circuit(&self) -> PyTickCircuit {
         PyTickCircuit {
             inner: TickCircuit::from(&self.inner),
         }
+    }
+
+    /// Render a wire diagram in dependency layers, not physical time.
+    ///
+    /// Formats: ascii, unicode, svg, tikz, dot. Color affects graphical
+    /// formats only; text output contains no ANSI escape sequences.
+    #[pyo3(signature = (format="svg", *, color=true, angle_unit="radians", start=None, stop=None, title=None, show_measurement_ids=false))]
+    fn render(
+        &self,
+        format: &str,
+        color: bool,
+        angle_unit: &str,
+        start: Option<isize>,
+        stop: Option<isize>,
+        title: Option<&str>,
+        show_measurement_ids: bool,
+    ) -> PyResult<String> {
+        let style = diagram_style(color, angle_unit, show_measurement_ids)?;
+        let length = if start.is_some() && stop.is_none() {
+            self.inner.layers().count()
+        } else {
+            0
+        };
+        let range = diagram_range(start, stop, length)?;
+        let renderer = if let Some(range) = range {
+            self.inner
+                .render_range(range, &style)
+                .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?
+        } else {
+            self.inner.render_with(&style)
+        };
+        let renderer = if let Some(title) = title {
+            renderer.with_title(title)
+        } else {
+            renderer
+        };
+        render_diagram(&renderer, format)
+    }
+
+    /// Return an owned inspection snapshot, optionally including standalone HTML.
+    #[pyo3(signature = (*, color=true, angle_unit="radians", start=None, stop=None, show_measurement_ids=false, include_html=false))]
+    fn inspect(
+        &self,
+        py: Python<'_>,
+        color: bool,
+        angle_unit: &str,
+        start: Option<isize>,
+        stop: Option<isize>,
+        show_measurement_ids: bool,
+        include_html: bool,
+    ) -> PyResult<Py<PyDict>> {
+        let style = diagram_style(color, angle_unit, show_measurement_ids)?;
+        let length = self.inner.layers().count();
+        let snapshot = if let Some(range) = diagram_range(start, stop, length)? {
+            self.inner
+                .inspect_range(range, &style)
+                .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?
+        } else {
+            self.inner.inspect(&style)
+        };
+        inspection_to_py(py, &snapshot, include_html)
+    }
+
+    /// Return an ASCII wire diagram in dependency layers.
+    fn to_ascii(&self) -> String {
+        self.inner.to_ascii()
+    }
+
+    /// Return a Unicode wire diagram in dependency layers.
+    fn to_unicode(&self) -> String {
+        self.inner.to_unicode()
+    }
+
+    /// Return an SVG wire diagram in dependency layers.
+    fn to_svg(&self) -> String {
+        self.inner.to_svg()
+    }
+
+    /// Return TikZ source; no TeX compiler is invoked.
+    fn to_tikz(&self) -> String {
+        self.inner.to_tikz()
+    }
+
+    /// Return DOT source for the wire diagram, not the original DAG edges.
+    fn to_dot(&self) -> String {
+        self.inner.to_dot()
+    }
+
+    /// Display the circuit as SVG in notebooks.
+    #[pyo3(name = "_repr_svg_")]
+    fn repr_svg(&self) -> String {
+        self.inner.to_svg()
     }
 
     fn __repr__(&self) -> String {
@@ -1800,13 +2111,6 @@ impl PyDagCircuit {
     }
 }
 
-// HUGR conversion exception
-pyo3::create_exception!(
-    pecos_rslib,
-    HugrConversionError,
-    pyo3::exceptions::PyException
-);
-
 // Qubit conflict exception
 pyo3::create_exception!(
     pecos_rslib,
@@ -1819,6 +2123,23 @@ pyo3::create_exception!(
     QubitConflictError,
     pyo3::exceptions::PyValueError
 );
+
+// Keep generic broadcasting and Python request preparation on the same arity rules.
+fn gate_qubit_chunks(gate_type: GateType, qubits: &[usize]) -> PyResult<Vec<&[usize]>> {
+    let arity = gate_type.quantum_arity();
+    let variable = gate_type.is_crosstalk_payload()
+        || matches!(gate_type, GateType::Channel | GateType::TrackedPauliMeta);
+    if variable || arity == 0 {
+        return Ok(vec![qubits]);
+    }
+    if qubits.is_empty() || !qubits.len().is_multiple_of(arity) {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "Gate '{gate_type:?}' requires {arity} qubit(s), got {} (not a valid multiple)",
+            qubits.len()
+        )));
+    }
+    Ok(qubits.chunks(arity).collect())
+}
 
 fn tick_gate_error_to_pyerr(err: TickGateError, tick_idx: Option<usize>) -> PyErr {
     match err {
@@ -1842,85 +2163,37 @@ fn tick_gate_error_to_pyerr(err: TickGateError, tick_idx: Option<usize>) -> PyEr
     }
 }
 
-/// Convert HUGR bytes to a `DagCircuit`.
-///
-/// This function takes serialized HUGR data (JSON or binary envelope format)
-/// and converts it to a `DagCircuit` for circuit analysis and manipulation.
-///
-/// Args:
-///     `hugr_bytes`: Serialized HUGR data as bytes. Can be:
-///         - JSON format (starts with '{')
-///         - Binary envelope format (HUGR package)
-///
-/// Returns:
-///     A `DagCircuit` representing the quantum circuit.
-///
-/// Raises:
-///     `HugrConversionError`: If the HUGR cannot be parsed or contains unsupported structures.
-///
-/// Example:
-///     >>> from `pecos_rslib.quantum` import `hugr_to_dag_circuit`
-///     >>> # Get HUGR bytes from a compiled Guppy program
-///     >>> `hugr_bytes` = `guppy_func.compile().package.to_bytes()`
-///     >>> circuit = `hugr_to_dag_circuit(hugr_bytes)`
-///     >>> `print(circuit.gate_count())`
-#[pyfunction]
-#[pyo3(name = "hugr_to_dag_circuit")]
-fn py_hugr_to_dag_circuit(hugr_bytes: &Bound<'_, PyBytes>) -> PyResult<PyDagCircuit> {
-    use pecos_hugr::load_hugr_from_bytes as read_hugr_envelope;
-    use pecos_quantum::hugr_convert::hugr_to_dag_circuit;
-
-    let bytes = hugr_bytes.as_bytes();
-
-    // Parse the HUGR bytes
-    let hugr = read_hugr_envelope(bytes)
-        .map_err(|e| PyErr::new::<HugrConversionError, _>(format!("Failed to parse HUGR: {e}")))?;
-
-    // Convert to DagCircuit
-    let dag = hugr_to_dag_circuit(&hugr).map_err(|e| {
-        PyErr::new::<HugrConversionError, _>(format!("Failed to convert HUGR to DagCircuit: {e}"))
-    })?;
-
-    Ok(PyDagCircuit { inner: dag })
-}
-
 /// Resolve `result_tags` on detector/observable JSON using the sound,
 /// reorder-immune Guppy `result(tag, ...)` -> measurement binding recovered
-/// from the compiled HUGR.
+/// from the executed lowered QIS program.
 ///
-/// All logic (HUGR extraction, the runtime-loop guard, tag->record resolution,
-/// unknown-tag validation) is performed in Rust; this is a thin entry point.
+/// Python supplies the static lowered-program analysis. The measurement-count guard,
+/// tag->record resolution, and unknown-tag validation are performed in Rust.
 /// Returns the rewritten `(detectors_json, observables_json)` with
 /// `result_tags` replaced by record offsets.
 ///
 /// Args:
 ///     `detectors_json` / `observables_json`: detector/observable JSON.
-///     `hugr_bytes`: HUGR envelope bytes (e.g. `guppy_to_hugr(program)`).
+///     `tag_to_ords`: tag occurrences in lowered execution order, with unsupported
+///         occurrences represented as None and supported ones as measurement ordinals.
+///     `static_meas_count`: certified lowered-program measurement count.
 ///     `source_meas_ids`: pre-runtime QIS measurement ids in source order.
 ///     `runtime_meas_ids`: stable measurement ids in runtime execution order.
 ///
 /// Raises:
-///     `ValueError`: on the runtime-loop guard, an unknown tag, malformed
+///     `ValueError`: on the measurement-count guard, an unknown tag, malformed
 ///         `result_tags`, or invalid JSON.
 #[pyfunction]
 #[pyo3(name = "resolve_result_tags_for_guppy")]
 fn py_resolve_result_tags_for_guppy(
     detectors_json: &str,
     observables_json: &str,
-    hugr_bytes: &Bound<'_, PyBytes>,
+    tag_to_ords: std::collections::BTreeMap<String, Vec<Option<usize>>>,
+    static_meas_count: usize,
     source_meas_ids: Vec<usize>,
     runtime_meas_ids: Vec<usize>,
 ) -> PyResult<(String, String)> {
-    use pecos_hugr::{
-        extract_result_tag_measurements, load_hugr_from_bytes as read_hugr_envelope,
-        measurement_op_count,
-    };
     use pecos_qec::fault_tolerance::dem_builder::resolve_result_tags;
-
-    let hugr = read_hugr_envelope(hugr_bytes.as_bytes())
-        .map_err(|e| PyErr::new::<HugrConversionError, _>(format!("Failed to parse HUGR: {e}")))?;
-    let tag_to_ords = extract_result_tag_measurements(&hugr);
-    let static_meas_count = measurement_op_count(&hugr);
 
     resolve_result_tags(
         detectors_json,
@@ -1931,85 +2204,6 @@ fn py_resolve_result_tags_for_guppy(
         &runtime_meas_ids,
     )
     .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
-}
-
-type ResultTagMeasurementOccurrences = (
-    std::collections::BTreeMap<String, Vec<Option<usize>>>,
-    usize,
-);
-
-/// Return occurrence-preserving direct-scalar result provenance from a Guppy HUGR.
-///
-/// Each tag maps to one entry per source ``result()`` call. A supported direct
-/// scalar measurement contains its static measurement ordinal; unsupported
-/// computed, constant, or array occurrences contain ``None``.
-#[pyfunction]
-#[pyo3(name = "extract_result_tag_measurements_for_guppy")]
-fn py_extract_result_tag_measurements_for_guppy(
-    hugr_bytes: &Bound<'_, PyBytes>,
-) -> PyResult<ResultTagMeasurementOccurrences> {
-    use pecos_hugr::{
-        extract_result_tag_measurements, load_hugr_from_bytes as read_hugr_envelope,
-        measurement_op_count,
-    };
-
-    let hugr = read_hugr_envelope(hugr_bytes.as_bytes())
-        .map_err(|e| PyErr::new::<HugrConversionError, _>(format!("Failed to parse HUGR: {e}")))?;
-    let static_meas_count = measurement_op_count(&hugr);
-    Ok((extract_result_tag_measurements(&hugr), static_meas_count))
-}
-
-/// Return whether a Guppy HUGR contains branching or looping control flow.
-#[pyfunction]
-#[pyo3(name = "guppy_hugr_has_nontrivial_control_flow")]
-fn py_guppy_hugr_has_nontrivial_control_flow(hugr_bytes: &Bound<'_, PyBytes>) -> PyResult<bool> {
-    use pecos_hugr::{has_nontrivial_control_flow, load_hugr_from_bytes as read_hugr_envelope};
-
-    let hugr = read_hugr_envelope(hugr_bytes.as_bytes())
-        .map_err(|e| PyErr::new::<HugrConversionError, _>(format!("Failed to parse HUGR: {e}")))?;
-    Ok(has_nontrivial_control_flow(&hugr))
-}
-
-/// Map a HUGR operation name to a `GateType`.
-///
-/// Args:
-///     `op_name`: The HUGR operation name (e.g., "H", "CX", "`QAlloc`").
-///
-/// Returns:
-///     The corresponding `GateType`, or None if the operation is not recognized.
-#[pyfunction]
-#[pyo3(name = "hugr_op_to_gate_type")]
-fn py_hugr_op_to_gate_type(op_name: &str) -> Option<PyGateType> {
-    use pecos_quantum::hugr_convert::hugr_op_to_gate_type;
-    hugr_op_to_gate_type(op_name).map(|gt| PyGateType { inner: gt })
-}
-
-/// Map a `GateType` to a HUGR operation name.
-///
-/// Args:
-///     `gate_type`: The `GateType` to convert.
-///
-/// Returns:
-///     The corresponding HUGR operation name, or None if the gate type is not supported.
-#[pyfunction]
-#[pyo3(name = "gate_type_to_hugr_op")]
-fn py_gate_type_to_hugr_op(gate_type: PyGateType) -> Option<String> {
-    use pecos_quantum::hugr_convert::gate_type_to_hugr_op;
-    gate_type_to_hugr_op(gate_type.inner).map(String::from)
-}
-
-/// Check if an operation name is a recognized quantum operation.
-///
-/// Args:
-///     `op_name`: The operation name to check.
-///
-/// Returns:
-///     True if the operation is a recognized quantum operation.
-#[pyfunction]
-#[pyo3(name = "is_quantum_operation")]
-fn py_is_quantum_operation(op_name: &str) -> bool {
-    use pecos_quantum::hugr_convert::is_quantum_operation;
-    is_quantum_operation(op_name)
 }
 
 // --- Time Unit Types ---
@@ -2426,6 +2620,79 @@ impl PyTickCircuit {
         self.inner.num_measurements()
     }
 
+    /// Return (qubit, optional measurement id) pairs in measurement emission order.
+    fn measurement_emission(&self) -> Vec<(usize, Option<usize>)> {
+        tick_circuit_measurement_emission(&self.inner)
+            .into_iter()
+            .map(|record| {
+                (
+                    record.qubit.index(),
+                    record.meas_id.map(pecos_core::MeasId::index),
+                )
+            })
+            .collect()
+    }
+
+    /// Return measurement-readout definitions resolved to absolute emission positions.
+    ///
+    /// Detector dictionaries always include the effective `fault_sector` (an opaque
+    /// non-empty string, or `None` when unknown). With `measurement_classes`, labels
+    /// are derived from parity-reduced support and explicit labels must agree; the
+    /// result also includes the validated classes in emission order. Without classes,
+    /// explicit labels pass through unchanged.
+    /// Observable dictionaries include `reference` (integer 0 or 1) when
+    /// metadata supplies a noiseless value, or `None` when absent.
+    fn circuit_definitions(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let definitions = definitions_from_tick_circuit(&self.inner)
+            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
+        let result = PyDict::new(py);
+        result.set_item("num_measurements", definitions.num_measurements)?;
+        let classes = definitions
+            .measurement_classes
+            .map(|classes| {
+                classes
+                    .into_iter()
+                    .map(|class| {
+                        class
+                            .map(|class| {
+                                let entry = PyDict::new(py);
+                                entry.set_item("block", class.block)?;
+                                entry.set_item("family", class.family)?;
+                                entry.set_item("round", class.round)?;
+                                Ok::<_, PyErr>(entry)
+                            })
+                            .transpose()
+                    })
+                    .collect::<PyResult<Vec<_>>>()
+            })
+            .transpose()?;
+        if let Some(classes) = classes {
+            result.set_item("measurement_classes", classes)?;
+        }
+        let detectors = PyList::empty(py);
+        for detector in definitions.detectors {
+            let entry = PyDict::new(py);
+            entry.set_item("id", detector.id)?;
+            entry.set_item("measurements", detector.measurements)?;
+            entry.set_item("coords", detector.coords)?;
+            entry.set_item("label", detector.label)?;
+            entry.set_item("fault_sector", detector.fault_sector.as_deref())?;
+            detectors.append(entry)?;
+        }
+        result.set_item("detectors", detectors)?;
+        let observables = PyList::empty(py);
+        for observable in definitions.observables {
+            let entry = PyDict::new(py);
+            entry.set_item("id", observable.id)?;
+            entry.set_item("measurements", observable.measurements)?;
+            entry.set_item("label", observable.label)?;
+            entry.set_item("reference", observable.reference)?;
+            observables.append(entry)?;
+        }
+        result.set_item("observables", observables)?;
+        Ok(result.unbind())
+    }
+
     /// Get the next tick index that will be allocated.
     fn next_tick_index(&self) -> usize {
         self.inner.next_tick_index()
@@ -2436,6 +2703,137 @@ impl PyTickCircuit {
         self.inner
             .get_tick(idx)
             .map(|t: &Tick| PyTick { inner: t.clone() })
+    }
+
+    /// Split a named gate's qubits into the applications used by generic insertion.
+    /// Custom and variable-arity payload gates retain their complete qubit list.
+    #[staticmethod]
+    fn gate_locations(name: &str, qubits: Vec<usize>) -> PyResult<Vec<Vec<usize>>> {
+        use std::str::FromStr;
+        match GateType::from_str(name) {
+            Ok(gate_type) => Ok(gate_qubit_chunks(gate_type, &qubits)?
+                .into_iter()
+                .map(<[usize]>::to_vec)
+                .collect()),
+            Err(_) => Ok(vec![qubits]),
+        }
+    }
+
+    /// Commit a prepared tick after Python has classified all its batches.
+    ///
+    /// Updates insert only selected free batches. Other modes publish the complete
+    /// prepared tick; replacement retains unrelated target tick attributes.
+    /// Payload, conflict, bounds and signature checks precede mutation.
+    #[pyo3(name = "_apply_tick")]
+    fn apply_tick(
+        &mut self,
+        request: &Self,
+        index: usize,
+        mode: &str,
+        gate_indices: Vec<usize>,
+    ) -> PyResult<()> {
+        let tick_count = self.inner.num_ticks();
+        let source = request.inner.get_tick(0).ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(
+                "request has 0 ticks; supply a request containing one tick",
+            )
+        })?;
+        for (name, signature) in request.inner.gate_signatures() {
+            self.inner
+                .validate_gate_signature(name, signature.quantum_arity, signature.angle_arity)
+                .map_err(|err| PyErr::new::<GateSignatureMismatchError, _>(err.to_string()))?;
+        }
+        let tick_index_error = || {
+            let advice = if tick_count == 0 {
+                "the circuit has no ticks; append or insert a tick before indexing".to_string()
+            } else {
+                format!("use an index below {tick_count}")
+            };
+            pyo3::exceptions::PyIndexError::new_err(format!(
+                "tick index {index} is out of bounds for {tick_count} ticks; {advice}"
+            ))
+        };
+        match mode {
+            "append" => {
+                let idx = self.inner.tick().index();
+                *self.inner.get_tick_mut(idx).ok_or_else(|| {
+                    pyo3::exceptions::PyRuntimeError::new_err("created tick is missing")
+                })? = source.clone();
+            }
+            "insert" => {
+                if index > self.inner.num_ticks() {
+                    return Err(pyo3::exceptions::PyIndexError::new_err(format!(
+                        "tick insertion index {index} is out of bounds for {tick_count} ticks; insert at an index at most {tick_count}"
+                    )));
+                }
+                let _ = self.inner.insert_tick(index);
+                *self.inner.get_tick_mut(index).ok_or_else(|| {
+                    pyo3::exceptions::PyRuntimeError::new_err("created tick is missing")
+                })? = source.clone();
+            }
+            "replace" => {
+                let tick = self
+                    .inner
+                    .get_tick_mut(index)
+                    .ok_or_else(tick_index_error)?;
+                let mut replacement = source.clone();
+                for (key, value) in tick.tick_attrs() {
+                    if key != "_symbol" && key != "_params" {
+                        replacement.set_attr(key, value.clone());
+                    }
+                }
+                *tick = replacement;
+            }
+            "update" => {
+                let gates = gate_indices
+                    .iter()
+                    .map(|&idx| {
+                        source.gate_batches().get(idx).cloned().ok_or_else(|| {
+                            let count = source.gate_batches().len();
+                            let advice = if count == 0 {
+                                "the request has no gates; add a gate before indexing".to_string()
+                            } else {
+                                format!("use an index below {count}")
+                            };
+                            pyo3::exceptions::PyIndexError::new_err(format!(
+                                "gate index {idx} is out of bounds for {count} gates; {advice}"
+                            ))
+                        })
+                    })
+                    .collect::<PyResult<Vec<_>>>()?;
+                let tick = self
+                    .inner
+                    .get_tick_mut(index)
+                    .ok_or_else(tick_index_error)?;
+                let inserted = tick
+                    .try_add_gates(gates)
+                    .map_err(|err| tick_gate_error_to_pyerr(err, Some(index)))?;
+                for (from, to) in gate_indices.into_iter().zip(inserted) {
+                    tick.set_gate_attrs(
+                        to,
+                        source
+                            .gate_attrs(from)
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                            .collect(),
+                    );
+                }
+                // Python preflight has checked an occupied operation slot for
+                // identity. Preserve its raw metadata on an identical repeat.
+                if tick.get_attr("_symbol").is_none() {
+                    for (key, value) in source.tick_attrs() {
+                        tick.set_attr(key, value.clone());
+                    }
+                }
+            }
+            _ => {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "unknown tick commit mode {mode:?}; use append, insert, replace, or update"
+                )));
+            }
+        }
+        self.inner
+            .import_signatures(request.inner.gate_signatures());
+        Ok(())
     }
 
     /// Create a new tick and return a handle for adding gates.
@@ -2476,16 +2874,44 @@ impl PyTickCircuit {
     /// This is the typed equivalent of appending to the circuit-level
     /// ``"detectors"`` JSON metadata list. Use ``detector(...)`` when you
     /// already have explicit measurement handles from this TickCircuit.
-    #[pyo3(signature = (records, coords=None, label=None, detector_id=None))]
+    #[pyo3(signature = (records, coords=None, label=None, detector_id=None, fault_sector=None))]
     fn add_detector(
         &mut self,
         records: Vec<i64>,
         coords: Option<Vec<f64>>,
         label: Option<String>,
         detector_id: Option<usize>,
+        fault_sector: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<usize> {
+        let id = match detector_id {
+            Some(id) => id,
+            None => self
+                .inner
+                .next_detector_metadata_id()
+                .map_err(pyo3::exceptions::PyValueError::new_err)?,
+        };
+        let fault_sector = fault_sector
+            .map(|value| {
+                value
+                    .extract::<String>()
+                    .map(serde_json::Value::String)
+                    .map_err(|_| {
+                        pyo3::exceptions::PyValueError::new_err(format!(
+                            "detector {id} fault_sector must be a non-empty string or null"
+                        ))
+                    })
+            })
+            .transpose()?;
+        let fault_sector = pecos_quantum::parse_fault_sector(fault_sector.as_ref(), id)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
         self.inner
-            .add_detector_metadata(&records, coords.as_deref(), label.as_deref(), detector_id)
+            .add_detector_metadata(
+                &records,
+                coords.as_deref(),
+                label.as_deref(),
+                Some(id),
+                fault_sector.as_deref(),
+            )
             .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
@@ -2493,16 +2919,32 @@ impl PyTickCircuit {
     ///
     /// Standard observables live in the ``L<n>`` decoder ID space. A label of
     /// ``"L3"`` therefore selects observable id 3 unless ``observable_id`` is
-    /// provided, in which case the two must agree.
-    #[pyo3(signature = (records, observable_id=None, label=None))]
+    /// provided, in which case the two must agree. ``reference`` is the noiseless
+    /// parity (integer 0 or 1), or None when unknown. It is stored, never applied.
+    #[pyo3(signature = (records, observable_id=None, label=None, reference=None))]
     fn add_observable(
         &mut self,
         records: Vec<i64>,
         observable_id: Option<usize>,
         label: Option<String>,
+        reference: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<usize> {
+        let reference = reference
+            .map(|value| {
+                if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "observable reference must be integer 0 or 1 or absent",
+                    ));
+                }
+                value.extract::<u8>().map_err(|_| {
+                    pyo3::exceptions::PyValueError::new_err(
+                        "observable reference must be integer 0 or 1 or absent",
+                    )
+                })
+            })
+            .transpose()?;
         self.inner
-            .add_observable_metadata(&records, observable_id, label.as_deref())
+            .add_observable_metadata(&records, observable_id, label.as_deref(), reference)
             .map_err(pyo3::exceptions::PyValueError::new_err)
     }
 
@@ -2557,7 +2999,7 @@ impl PyTickCircuit {
         Ok(PyTickHandle {
             circuit: slf,
             tick_idx: idx,
-            last_gate_idx: None,
+            last_gate_indices: Vec::new(),
         })
     }
 
@@ -2583,7 +3025,7 @@ impl PyTickCircuit {
         Ok(PyTickHandle {
             circuit: slf,
             tick_idx: idx,
-            last_gate_idx: None,
+            last_gate_indices: Vec::new(),
         })
     }
 
@@ -2651,6 +3093,17 @@ impl PyTickCircuit {
     }
 
     // --- Tick-level and gate-level metadata setters (by index) ---
+
+    /// Clear QuantumCircuit operations while retaining unrelated tick metadata.
+    #[pyo3(name = "_clear_tick")]
+    fn clear_tick(&mut self, tick_idx: usize) {
+        if let Some(tick) = self.inner.get_tick_mut(tick_idx) {
+            let indices: Vec<_> = (0..tick.len()).collect();
+            tick.remove_gates(&indices);
+            tick.remove_attr("_symbol");
+            tick.remove_attr("_params");
+        }
+    }
 
     /// Set tick-level metadata on a specific tick by index.
     ///
@@ -2779,9 +3232,17 @@ impl PyTickCircuit {
     /// stabilizer simulators may reject the circuit.
     ///
     /// Modifies the circuit in place.
-    fn lower_clifford_rotations(&mut self) {
-        use pecos_quantum::pass::{CircuitPass, SimplifyRotations};
-        SimplifyRotations.apply_tick(&mut self.inner);
+    /// Set `preserve_gate_arity=True` when preparing noise analysis to retain
+    /// two-qubit half-turns as physical two-qubit locations. The default also
+    /// decomposes those rotations into independent one-qubit Pauli gates.
+    #[pyo3(signature = (*, preserve_gate_arity=false))]
+    fn lower_clifford_rotations(&mut self, preserve_gate_arity: bool) {
+        use pecos_quantum::pass;
+        if preserve_gate_arity {
+            pass::lower_clifford_rotations_preserving_arity(&mut self.inner);
+        } else {
+            pass::lower_clifford_rotations(&mut self.inner);
+        }
     }
 
     /// Remove unitary identity gates (`I` and zero-angle rotations).
@@ -2900,9 +3361,22 @@ impl PyTickCircuit {
             ));
         }
 
-        if p2 > 0.0 {
+        if p1 > 0.0 || p2 > 0.0 || p_prep > 0.0 {
             for (tick_idx, gate) in self.inner.iter_gate_batches_with_tick() {
-                if receives_two_qubit_noise(gate.gate_type) && !gate.qubits.len().is_multiple_of(2)
+                match gate_noise_kind(gate.gate_type) {
+                    GateNoiseKind::Prep
+                    | GateNoiseKind::Single
+                    | GateNoiseKind::Two
+                    | GateNoiseKind::Measurement
+                    | GateNoiseKind::Transparent => {}
+                    GateNoiseKind::Error => {
+                        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                            "Unsupported gate type {:?} at tick {tick_idx} for with_noise",
+                            gate.gate_type
+                        )));
+                    }
+                }
+                if p2 > 0.0 && gate.gate_type.is_two_qubit() && !gate.qubits.len().is_multiple_of(2)
                 {
                     return Err(pyo3::exceptions::PyValueError::new_err(format!(
                         "{:?} at tick {tick_idx} has {} qubits; expected pairs",
@@ -2913,72 +3387,45 @@ impl PyTickCircuit {
             }
         }
 
-        let noisy = self
+        let mut noisy = self
             .inner
             .try_with_noise(&|gate: &Gate| -> Vec<ChannelExpr> {
                 let mut channels = Vec::new();
-                match gate.gate_type {
-                    GateType::PZ | GateType::QAlloc if p_prep > 0.0 => {
-                        channels.extend(
-                            gate.qubits
-                                .iter()
-                                .map(|q| pecos_core::channel::BitFlip(p_prep, q.index())),
-                        );
+                match gate_noise_kind(gate.gate_type) {
+                    GateNoiseKind::Prep if p_prep > 0.0 => {
+                        // Match pecos-qec's dem_builder/mem_builder.rs: PX errors are Z flips.
+                        channels.extend(gate.qubits.iter().map(|q| {
+                            if gate.gate_type == GateType::PX {
+                                pecos_core::channel::Dephasing(p_prep, q.index())
+                            } else {
+                                pecos_core::channel::BitFlip(p_prep, q.index())
+                            }
+                        }));
                     }
-                    GateType::I
-                    | GateType::X
-                    | GateType::Y
-                    | GateType::Z
-                    | GateType::H
-                    | GateType::F
-                    | GateType::Fdg
-                    | GateType::SX
-                    | GateType::SXdg
-                    | GateType::SY
-                    | GateType::SYdg
-                    | GateType::SZ
-                    | GateType::SZdg
-                    | GateType::T
-                    | GateType::Tdg
-                    | GateType::RX
-                    | GateType::RY
-                    | GateType::RZ
-                    | GateType::U
-                    | GateType::R1XY
-                    | GateType::Idle
-                        if p1 > 0.0 =>
-                    {
+                    GateNoiseKind::Single if p1 > 0.0 => {
                         channels.extend(
                             gate.qubits
                                 .iter()
                                 .map(|q| pecos_core::channel::Depolarizing(p1, q.index())),
                         );
                     }
-                    GateType::CX
-                    | GateType::CY
-                    | GateType::CZ
-                    | GateType::SZZ
-                    | GateType::SZZdg
-                    | GateType::SXX
-                    | GateType::SXXdg
-                    | GateType::SYY
-                    | GateType::SYYdg
-                    | GateType::SWAP
-                    | GateType::CRZ
-                    | GateType::RXX
-                    | GateType::RYY
-                    | GateType::RZZ
-                        if p2 > 0.0 =>
-                    {
+                    GateNoiseKind::Two if p2 > 0.0 => {
                         channels.extend(gate.qubits.as_chunks::<2>().0.iter().map(|pair| {
                             pecos_core::channel::Depolarizing2(p2, pair[0].index(), pair[1].index())
                         }));
                     }
-                    _ => {}
+                    // Unsupported gates were rejected above whenever noise is active.
+                    GateNoiseKind::Prep
+                    | GateNoiseKind::Single
+                    | GateNoiseKind::Two
+                    | GateNoiseKind::Measurement
+                    | GateNoiseKind::Transparent
+                    | GateNoiseKind::Error => {}
                 }
                 channels
             })
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        noisy.set_meta("pecos_noise_source", Attribute::String("inline".into()));
         Ok(Self { inner: noisy })
     }
 
@@ -3036,6 +3483,98 @@ impl PyTickCircuit {
         self.inner.import_signatures(&sigs);
     }
 
+    /// Render a wire diagram preserving explicit ticks, not physical time.
+    ///
+    /// Formats: ascii, unicode, svg, tikz, dot. Color affects graphical
+    /// formats only; text output contains no ANSI escape sequences.
+    #[pyo3(signature = (format="svg", *, color=true, angle_unit="radians", start=None, stop=None, title=None, show_measurement_ids=false))]
+    fn render(
+        &self,
+        format: &str,
+        color: bool,
+        angle_unit: &str,
+        start: Option<isize>,
+        stop: Option<isize>,
+        title: Option<&str>,
+        show_measurement_ids: bool,
+    ) -> PyResult<String> {
+        let style = diagram_style(color, angle_unit, show_measurement_ids)?;
+        let length = if start.is_some() && stop.is_none() {
+            self.inner.num_ticks()
+        } else {
+            0
+        };
+        let range = diagram_range(start, stop, length)?;
+        let renderer = if let Some(range) = range {
+            self.inner
+                .render_range(range, &style)
+                .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?
+        } else {
+            self.inner.render_with(&style)
+        };
+        let renderer = if let Some(title) = title {
+            renderer.with_title(title)
+        } else {
+            renderer
+        };
+        render_diagram(&renderer, format)
+    }
+
+    /// Return an owned inspection snapshot, optionally including standalone HTML.
+    #[pyo3(signature = (*, color=true, angle_unit="radians", start=None, stop=None, show_measurement_ids=false, include_html=false))]
+    fn inspect(
+        &self,
+        py: Python<'_>,
+        color: bool,
+        angle_unit: &str,
+        start: Option<isize>,
+        stop: Option<isize>,
+        show_measurement_ids: bool,
+        include_html: bool,
+    ) -> PyResult<Py<PyDict>> {
+        let style = diagram_style(color, angle_unit, show_measurement_ids)?;
+        let length = self.inner.num_ticks();
+        let snapshot = if let Some(range) = diagram_range(start, stop, length)? {
+            self.inner
+                .inspect_range(range, &style)
+                .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?
+        } else {
+            self.inner.inspect(&style)
+        };
+        inspection_to_py(py, &snapshot, include_html)
+    }
+
+    /// Return an ASCII wire diagram preserving explicit ticks.
+    fn to_ascii(&self) -> String {
+        self.inner.to_ascii()
+    }
+
+    /// Return a Unicode wire diagram preserving explicit ticks.
+    fn to_unicode(&self) -> String {
+        self.inner.to_unicode()
+    }
+
+    /// Return an SVG wire diagram preserving explicit ticks.
+    fn to_svg(&self) -> String {
+        self.inner.to_svg()
+    }
+
+    /// Return TikZ source; no TeX compiler is invoked.
+    fn to_tikz(&self) -> String {
+        self.inner.to_tikz()
+    }
+
+    /// Return DOT source for the wire diagram.
+    fn to_dot(&self) -> String {
+        self.inner.to_dot()
+    }
+
+    /// Display the circuit as SVG in notebooks.
+    #[pyo3(name = "_repr_svg_")]
+    fn repr_svg(&self) -> String {
+        self.inner.to_svg()
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "TickCircuit(ticks={}, gates={})",
@@ -3047,6 +3586,9 @@ impl PyTickCircuit {
     // ==================== Annotations ====================
 
     /// Annotate a detector: measurements whose XOR should be deterministic.
+    ///
+    /// Returns:
+    ///     The zero-based detector definition id: the number of preceding detector annotations.
     #[pyo3(signature = (measurements, label=None))]
     fn detector(
         &mut self,
@@ -3054,15 +3596,26 @@ impl PyTickCircuit {
         label: Option<String>,
     ) -> PyResult<usize> {
         let refs = extract_tick_meas_refs(&self.inner, measurements)?;
+        let definition_id = self
+            .inner
+            .annotations()
+            .iter()
+            .filter(|a| matches!(a.kind, pecos_quantum::AnnotationKind::Detector { .. }))
+            .count();
         let result = if let Some(l) = label {
             self.inner.detector_labeled(&l, &refs)
         } else {
             self.inner.detector(&refs)
         };
-        result.map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))
+        result
+            .map(|_| definition_id)
+            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))
     }
 
     /// Annotate a logical observable.
+    ///
+    /// Returns:
+    ///     The zero-based observable definition id: the number of preceding observable annotations.
     #[pyo3(signature = (measurements, label=None))]
     fn observable(
         &mut self,
@@ -3070,41 +3623,103 @@ impl PyTickCircuit {
         label: Option<String>,
     ) -> PyResult<usize> {
         let refs = extract_tick_meas_refs(&self.inner, measurements)?;
+        let definition_id = self
+            .inner
+            .annotations()
+            .iter()
+            .filter(|a| matches!(a.kind, pecos_quantum::AnnotationKind::Observable { .. }))
+            .count();
         let result = if let Some(l) = label {
             self.inner.observable_labeled(&l, &refs)
         } else {
             self.inner.observable(&refs)
         };
-        result.map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))
+        result
+            .map(|_| definition_id)
+            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))
     }
 
     /// Place a tracked-Pauli annotation.
+    ///
+    /// Returns:
+    ///     The zero-based tracked-Pauli id: the number of preceding tracked-Pauli
+    ///     annotations. It is not an index into ``annotations()``.
     #[pyo3(signature = (pauli, label=None))]
     fn tracked_pauli(
         &mut self,
         pauli: &crate::pauli_bindings::PauliString,
         label: Option<String>,
     ) -> usize {
+        let tracked_id = self
+            .inner
+            .annotations()
+            .iter()
+            .filter(|a| matches!(a.kind, pecos_quantum::AnnotationKind::TrackedPauli { .. }))
+            .count();
         if let Some(l) = label {
-            self.inner.tracked_pauli_labeled(&l, pauli.inner.clone())
+            self.inner.tracked_pauli_labeled(&l, pauli.inner.clone());
         } else {
-            self.inner.tracked_pauli(pauli.inner.clone())
+            self.inner.tracked_pauli(pauli.inner.clone());
         }
+        tracked_id
     }
 
-    /// Get all annotations.
+    /// Resolve a measurement id to ("X" or "Z", qubit).
+    /// Raises ValueError if the identity cannot be resolved to a measurement record.
+    fn measured_pauli(&self, meas_id: &Bound<'_, PyAny>) -> PyResult<(String, usize)> {
+        let meas_id = crate::pauli_bindings::extract_usize_index(meas_id, "meas_id")?;
+        self.inner
+            .measured_pauli(pecos_core::MeasId::from_raw(meas_id))
+            .map(|(pauli, qubit)| {
+                (
+                    crate::pauli_bindings::Pauli(pauli).__str__().to_owned(),
+                    qubit.index(),
+                )
+            })
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+    }
+
+    /// Resolve IDs in one circuit scan to ("X" or "Z", qubit), aligned with the input.
+    /// Preserves input order and duplicates; raises ValueError for the first unresolved ID.
+    /// Tick circuits have no removal record: removed IDs report "does not name a measurement".
+    fn measured_paulis(&self, meas_ids: Vec<Bound<'_, PyAny>>) -> PyResult<Vec<(String, usize)>> {
+        let meas_ids: Vec<_> = meas_ids
+            .iter()
+            .enumerate()
+            .map(|(i, value)| {
+                crate::pauli_bindings::extract_usize_index(value, format_args!("meas_ids[{i}]"))
+            })
+            .collect::<PyResult<_>>()?;
+        let ids: Vec<_> = meas_ids
+            .iter()
+            .copied()
+            .map(pecos_core::MeasId::from_raw)
+            .collect();
+        let measured = self
+            .inner
+            .measured_paulis(&ids)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        Ok(measured
+            .into_iter()
+            .map(|(pauli, qubit)| {
+                (
+                    crate::pauli_bindings::Pauli(pauli).__str__().to_owned(),
+                    qubit.index(),
+                )
+            })
+            .collect())
+    }
+
+    /// Get annotations with "kind" and "label", plus "pauli" for tracked Paulis
+    /// or stored "measurement_ids" for readouts. This method does not resolve IDs.
     fn annotations(&self, py: Python<'_>) -> PyResult<Py<pyo3::types::PyList>> {
         let list = pyo3::types::PyList::empty(py);
         for ann in self.inner.annotations() {
             let dict = pyo3::types::PyDict::new(py);
-            let ps = crate::pauli_bindings::PauliString {
-                inner: ann.pauli.clone(),
-            };
-            dict.set_item("pauli", ps.into_pyobject(py)?)?;
             let kind_str = match &ann.kind {
                 pecos_quantum::AnnotationKind::Detector { .. } => "detector",
                 pecos_quantum::AnnotationKind::Observable { .. } => "observable",
-                pecos_quantum::AnnotationKind::TrackedPauli => "tracked_pauli",
+                pecos_quantum::AnnotationKind::TrackedPauli { .. } => "tracked_pauli",
             };
             dict.set_item("kind", kind_str)?;
             match &ann.kind {
@@ -3115,7 +3730,12 @@ impl PyTickCircuit {
                     let ids: Vec<usize> = measurement_ids.iter().map(|id| id.index()).collect();
                     dict.set_item("measurement_ids", ids)?;
                 }
-                pecos_quantum::AnnotationKind::TrackedPauli => {}
+                pecos_quantum::AnnotationKind::TrackedPauli { pauli } => {
+                    let ps = crate::pauli_bindings::PauliString {
+                        inner: pauli.clone(),
+                    };
+                    dict.set_item("pauli", ps.into_pyobject(py)?)?;
+                }
             }
             dict.set_item("label", &ann.label)?;
             list.append(dict)?;
@@ -3159,7 +3779,7 @@ fn extract_tick_meas_refs(
 pub struct PyTickHandle {
     circuit: Py<PyTickCircuit>,
     tick_idx: usize,
-    last_gate_idx: Option<usize>,
+    last_gate_indices: Vec<usize>,
 }
 
 impl PyTickHandle {
@@ -3173,7 +3793,7 @@ impl PyTickHandle {
         Self {
             circuit,
             tick_idx,
-            last_gate_idx: None,
+            last_gate_indices: Vec::new(),
         }
     }
 
@@ -3182,7 +3802,7 @@ impl PyTickHandle {
         if let Some(tick) = circuit.inner.get_tick_mut(self.tick_idx) {
             match tick.try_add_gate(gate) {
                 Ok(idx) => {
-                    self.last_gate_idx = Some(idx);
+                    self.last_gate_indices = vec![idx];
                     Ok(())
                 }
                 Err(err) => Err(tick_gate_error_to_pyerr(err, Some(self.tick_idx))),
@@ -3197,7 +3817,7 @@ impl PyTickHandle {
         if let Some(tick) = circuit.inner.get_tick_mut(self.tick_idx) {
             match tick.try_add_gate(gate) {
                 Ok(idx) => {
-                    self.last_gate_idx = Some(idx);
+                    self.last_gate_indices = vec![idx];
                     Ok(idx)
                 }
                 Err(err) => Err(tick_gate_error_to_pyerr(err, Some(self.tick_idx))),
@@ -3205,6 +3825,61 @@ impl PyTickHandle {
         } else {
             Ok(0)
         }
+    }
+    fn add_measurement_with_ids(
+        &mut self,
+        py: Python<'_>,
+        mut gate: Gate,
+        meas_ids: &[usize],
+    ) -> PyResult<usize> {
+        if meas_ids.len() != gate.qubits.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "meas_ids length {} != qubits length {}",
+                meas_ids.len(),
+                gate.qubits.len()
+            )));
+        }
+        // A `MeasId` names one measurement, so a repeat inside a single call is
+        // never meaningful: stamped-id resolution would bind to whichever
+        // occurrence came first. This checks only the current call; audited
+        // trace replay additionally checks uniqueness across the whole stream.
+        let mut seen = BTreeSet::new();
+        for &mid in meas_ids {
+            if !seen.insert(mid) {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "meas_ids repeats MeasId({mid}); each measurement needs a unique id"
+                )));
+            }
+        }
+        // The highest id has to leave room for a successor, or the record counter
+        // cannot advance past it. With no ids there is nothing to make room for --
+        // treating an empty list as id 0 reserved a record for a measurement that
+        // does not exist.
+        let past_highest = match meas_ids.iter().copied().max() {
+            Some(highest) => Some(highest.checked_add(1).ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(
+                    "meas_ids contains the largest representable id, leaving no room for a later id",
+                )
+            })?),
+            None => None,
+        };
+        for &mid in meas_ids {
+            gate.meas_ids.push(pecos_core::MeasId::from_raw(mid));
+        }
+        let gate_idx = self.add_gate_get_idx(py, gate)?;
+        // Committed only once the gate is in, so a failed add leaves the counter
+        // where it was.
+        if let Some(past_highest) = past_highest {
+            let mut circuit = self.circuit.borrow_mut(py);
+            let current = circuit.inner.num_measurements();
+            if past_highest > current {
+                circuit
+                    .inner
+                    .try_advance_meas_counter(past_highest - current)
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            }
+        }
+        Ok(gate_idx)
     }
 }
 
@@ -3292,12 +3967,119 @@ impl PyTickMeasureHandle {
 
 #[pymethods]
 impl PyTickHandle {
+    /// Insert one categorical bit-flip channel at this execution step.
+    /// This is a physical X before or after a gate according to its placement,
+    /// not a classical readout annotation. Probability must be in [0, 1].
+    fn x_error(
+        slf: Py<Self>,
+        py: Python<'_>,
+        probability: f64,
+        qubit: usize,
+    ) -> PyResult<Py<Self>> {
+        validate_probability("probability", probability)?;
+        slf.borrow_mut(py).add_gate_internal(
+            py,
+            Gate::channel(pecos_core::channel::BitFlip(probability, qubit)),
+        )?;
+        Ok(slf)
+    }
+
+    /// Insert one categorical single-qubit depolarizing channel.
+    /// I has probability 1-p; X, Y and Z each have probability p/3.
+    fn depolarize1(
+        slf: Py<Self>,
+        py: Python<'_>,
+        probability: f64,
+        qubit: usize,
+    ) -> PyResult<Py<Self>> {
+        validate_probability("probability", probability)?;
+        slf.borrow_mut(py).add_gate_internal(
+            py,
+            Gate::channel(pecos_core::channel::Depolarizing(probability, qubit)),
+        )?;
+        Ok(slf)
+    }
+
+    /// Insert one categorical two-qubit depolarizing channel.
+    /// II has probability 1-p; the other 15 Pauli words each have p/15.
+    /// The two targets must be distinct. This is one physical noise location.
+    fn depolarize2(
+        slf: Py<Self>,
+        py: Python<'_>,
+        probability: f64,
+        pair: (usize, usize),
+    ) -> PyResult<Py<Self>> {
+        validate_probability("probability", probability)?;
+        if pair.0 == pair.1 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "depolarize2 requires two distinct qubits",
+            ));
+        }
+        slf.borrow_mut(py).add_gate_internal(
+            py,
+            Gate::channel(pecos_core::channel::Depolarizing2(
+                probability,
+                pair.0,
+                pair.1,
+            )),
+        )?;
+        Ok(slf)
+    }
+
     /// Get the tick index this handle refers to.
     fn index(&self) -> usize {
         self.tick_idx
     }
 
-    /// Set metadata on the last added gate, or tick-level metadata if no gate added yet.
+    /// Look up a qubit's stored batch without copying the tick.
+    fn gate_on_qubit(&self, py: Python<'_>, qubit: usize) -> Option<usize> {
+        self.circuit
+            .borrow(py)
+            .inner
+            .get_tick(self.tick_idx)?
+            .gate_on_qubit(QubitId::from(qubit))
+    }
+
+    /// Copy just one stored batch, leaving the rest of the tick untouched.
+    fn get_gate(&self, py: Python<'_>, index: usize) -> Option<PyGate> {
+        self.circuit
+            .borrow(py)
+            .inner
+            .get_tick(self.tick_idx)?
+            .gate_batches()
+            .get(index)
+            .map(|gate| PyGate {
+                inner: gate.clone(),
+            })
+    }
+
+    /// Read one gate attribute directly from the tick.
+    fn get_gate_attr(&self, py: Python<'_>, index: usize, key: &str) -> Option<Py<PyAny>> {
+        self.circuit
+            .borrow(py)
+            .inner
+            .get_tick(self.tick_idx)?
+            .get_gate_attr(index, key)
+            .map(|attr| attribute_to_py(py, attr))
+    }
+
+    /// Copy the gate batches of this tick for request classification.
+    fn gate_batches(&self, py: Python<'_>) -> Vec<PyGate> {
+        self.circuit
+            .borrow(py)
+            .inner
+            .get_tick(self.tick_idx)
+            .map_or_else(Vec::new, |tick| {
+                tick.gate_batches()
+                    .iter()
+                    .map(|gate| PyGate {
+                        inner: gate.clone(),
+                    })
+                    .collect()
+            })
+    }
+
+    /// Set metadata on every batch of the last insertion, or on an empty tick.
     fn meta(
         slf: Py<Self>,
         py: Python<'_>,
@@ -3308,36 +4090,38 @@ impl PyTickHandle {
         {
             let handle = slf.borrow_mut(py);
             let tick_idx = handle.tick_idx;
-            let last_gate_idx = handle.last_gate_idx;
+            let last_gate_indices = &handle.last_gate_indices;
 
             let mut circuit = handle.circuit.borrow_mut(py);
             if let Some(tick) = circuit.inner.get_tick_mut(tick_idx) {
-                if let Some(gate_idx) = last_gate_idx {
-                    tick.set_gate_attr(gate_idx, key, attr);
-                } else {
-                    // No gate yet - set tick-level metadata
+                if last_gate_indices.is_empty() {
                     tick.set_attr(key, attr);
+                } else {
+                    for &gate_idx in last_gate_indices {
+                        tick.set_gate_attr(gate_idx, key, attr.clone());
+                    }
                 }
             }
         }
         Ok(slf)
     }
 
-    /// Set multiple metadata attributes on the last added gate, or tick-level if no gate added yet.
+    /// Set attributes on every batch of the last insertion, or on an empty tick.
     fn metas(slf: Py<Self>, py: Python<'_>, attrs: &Bound<'_, PyDict>) -> PyResult<Py<Self>> {
         let attrs_map = py_dict_to_attrs(py, attrs)?;
         {
             let handle = slf.borrow_mut(py);
             let tick_idx = handle.tick_idx;
-            let last_gate_idx = handle.last_gate_idx;
+            let last_gate_indices = &handle.last_gate_indices;
 
             let mut circuit = handle.circuit.borrow_mut(py);
             if let Some(tick) = circuit.inner.get_tick_mut(tick_idx) {
-                if let Some(gate_idx) = last_gate_idx {
-                    tick.set_gate_attrs(gate_idx, attrs_map);
-                } else {
-                    // No gate yet - set tick-level metadata
+                if last_gate_indices.is_empty() {
                     tick.set_attrs(attrs_map);
+                } else {
+                    for &gate_idx in last_gate_indices {
+                        tick.set_gate_attrs(gate_idx, attrs_map.clone());
+                    }
                 }
             }
         }
@@ -3467,13 +4251,13 @@ impl PyTickHandle {
         Ok(slf)
     }
 
-    /// Apply an R1XY rotation (single-qubit gate with two angle parameters).
+    /// Apply an RXY1Q rotation (single-qubit gate with two angle parameters).
     ///
     /// Args:
     ///     theta: First rotation angle (angle64 or float radians).
     ///     phi: Second rotation angle (angle64 or float radians).
     ///     qubits: List of qubits to rotate.
-    fn r1xy(
+    fn rxy1q(
         slf: Py<Self>,
         py: Python<'_>,
         theta: AngleParam,
@@ -3481,7 +4265,7 @@ impl PyTickHandle {
         qubits: Vec<usize>,
     ) -> PyResult<Py<Self>> {
         slf.borrow_mut(py)
-            .add_gate_internal(py, Gate::r1xy(theta.0, phi.0, &qubits))?;
+            .add_gate_internal(py, Gate::rxy1q(theta.0, phi.0, &qubits))?;
         Ok(slf)
     }
 
@@ -3594,15 +4378,25 @@ impl PyTickHandle {
         Ok(slf)
     }
 
-    /// Apply a CRZ gate (controlled-RZ).
+    /// Lower a CRZ boundary spelling into native gates in consecutive ticks.
     fn crz(
         slf: Py<Self>,
         py: Python<'_>,
-        theta: AngleParam,
+        theta_radians: f64,
         pairs: Vec<(usize, usize)>,
     ) -> PyResult<Py<Self>> {
-        slf.borrow_mut(py)
-            .add_gate_internal(py, Gate::crz(theta.0, &pairs))?;
+        let tick_idx = slf.borrow(py).tick_idx;
+        let circuit_handle = slf.borrow(py).circuit.clone_ref(py);
+        let last_gate_idx = {
+            let mut circuit = circuit_handle.borrow_mut(py);
+            let mut tick = circuit.inner.tick_at(tick_idx);
+            tick.try_crz(theta_radians, &pairs)
+                .map_err(|err| tick_gate_error_to_pyerr(err, None))?;
+            tick.last_gate_index()
+        };
+        if let Some(last_gate_idx) = last_gate_idx {
+            slf.borrow_mut(py).last_gate_indices = vec![last_gate_idx];
+        }
         Ok(slf)
     }
 
@@ -3653,6 +4447,19 @@ impl PyTickHandle {
         Ok(slf)
     }
 
+    /// Apply an RXYXY2Q rotation.
+    fn rxyxy2q(
+        slf: Py<Self>,
+        py: Python<'_>,
+        theta: AngleParam,
+        phi: AngleParam,
+        pairs: Vec<(usize, usize)>,
+    ) -> PyResult<Py<Self>> {
+        slf.borrow_mut(py)
+            .add_gate_internal(py, Gate::rxyxy2q(theta.0, phi.0, &pairs))?;
+        Ok(slf)
+    }
+
     // --- Generic gate dispatch (name-based) ---
 
     /// Add a gate by name, resolving to a native `GateType` if possible.
@@ -3676,15 +4483,15 @@ impl PyTickHandle {
 
         match GateType::from_str(name) {
             Ok(gate_type) => {
-                let arity = gate_type.quantum_arity();
                 let angle_arity = gate_type.angle_arity();
 
                 // Validate angle count for parameterized gates
                 let angle_vals: Vec<Angle64> = angles
                     .unwrap_or_default()
                     .into_iter()
-                    .map(Angle64::from_radians)
-                    .collect();
+                    .map(Angle64::try_from_radians)
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
                 if angle_arity > 0 && angle_vals.len() != angle_arity {
                     return Err(pyo3::exceptions::PyValueError::new_err(format!(
                         "Gate '{name}' requires {angle_arity} angle(s), got {}",
@@ -3692,24 +4499,7 @@ impl PyTickHandle {
                     )));
                 }
 
-                let variable_arity_payload = gate_type.is_crosstalk_payload()
-                    || matches!(gate_type, GateType::Channel | GateType::TrackedPauliMeta);
-
-                // Determine if we need to broadcast (e.g. single-qubit gate on multiple qubits).
-                // Payload/meta gates carry their qubit list as data and must remain a single gate.
-                let needs_broadcast = !variable_arity_payload
-                    && arity > 0
-                    && qubits.len() > arity
-                    && qubits.len().is_multiple_of(arity);
-
-                if !variable_arity_payload && arity > 0 && qubits.len() != arity && !needs_broadcast
-                {
-                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                        "Gate '{name}' requires {} qubit(s), got {} (not a valid multiple)",
-                        arity,
-                        qubits.len()
-                    )));
-                }
+                let chunks = gate_qubit_chunks(gate_type, &qubits)?;
 
                 let handle = slf.borrow_mut(py);
                 let tick_idx = handle.tick_idx;
@@ -3722,44 +4512,25 @@ impl PyTickHandle {
                     ))
                 })?;
 
-                if needs_broadcast {
-                    // Broadcast: create one gate per arity-chunk of qubits
-                    let mut last_idx = None;
-                    for chunk in qubits.chunks(arity) {
+                let gates = chunks
+                    .into_iter()
+                    .map(|chunk| {
                         let qubit_ids: GateQubits =
                             chunk.iter().copied().map(QubitId::from).collect();
-                        let gate = Gate::new(gate_type, angle_vals.clone(), vec![], qubit_ids);
-                        match tick.try_add_gate(gate) {
-                            Ok(idx) => {
-                                tick.set_gate_attr(
-                                    idx,
-                                    "_symbol",
-                                    Attribute::String(name.to_string()),
-                                );
-                                last_idx = Some(idx);
-                            }
-                            Err(err) => return Err(tick_gate_error_to_pyerr(err, Some(tick_idx))),
-                        }
-                    }
-                    drop(circuit);
-                    drop(handle);
-                    slf.borrow_mut(py).last_gate_idx = last_idx;
-                    Ok(slf)
-                } else {
-                    // Normal: create single gate
-                    let qubit_ids: GateQubits = qubits.into_iter().map(QubitId::from).collect();
-                    let gate = Gate::new(gate_type, angle_vals, vec![], qubit_ids);
-                    match tick.try_add_gate(gate) {
-                        Ok(idx) => {
-                            tick.set_gate_attr(idx, "_symbol", Attribute::String(name.to_string()));
-                            drop(circuit);
-                            drop(handle);
-                            slf.borrow_mut(py).last_gate_idx = Some(idx);
-                            Ok(slf)
-                        }
-                        Err(err) => Err(tick_gate_error_to_pyerr(err, Some(tick_idx))),
-                    }
+                        Gate::try_new(gate_type, angle_vals.clone(), vec![], qubit_ids)
+                            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))
+                    })
+                    .collect::<PyResult<Vec<_>>>()?;
+                let indices = tick
+                    .try_add_gates(gates)
+                    .map_err(|err| tick_gate_error_to_pyerr(err, Some(tick_idx)))?;
+                for &idx in &indices {
+                    tick.set_gate_attr(idx, "_symbol", Attribute::String(name.to_string()));
                 }
+                drop(circuit);
+                drop(handle);
+                slf.borrow_mut(py).last_gate_indices = indices;
+                Ok(slf)
             }
             Err(_) => {
                 // Unknown gate name - fall through to custom_gate
@@ -3802,18 +4573,21 @@ impl PyTickHandle {
         let angle_vals: Vec<Angle64> = angles
             .unwrap_or_default()
             .into_iter()
-            .map(Angle64::from_radians)
-            .collect();
+            .map(Angle64::try_from_radians)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
 
         let handle = slf.borrow_mut(py);
         let tick_idx = handle.tick_idx;
         let circuit_py = handle.circuit.clone_ref(py);
 
-        // Validate/register and add gate
+        // Validate first; register only after successful insertion.
+        let quantum_arity = qubits.len();
+        let angle_arity = angle_vals.len();
         let mut circuit = circuit_py.borrow_mut(py);
         match circuit
             .inner
-            .validate_or_register_gate(name, qubits.len(), angle_vals.len())
+            .validate_gate_signature(name, quantum_arity, angle_arity)
         {
             Ok(()) => {}
             Err(e) => {
@@ -3822,16 +4596,24 @@ impl PyTickHandle {
         }
 
         let qubit_ids: GateQubits = qubits.into_iter().map(QubitId::from).collect();
-        let gate = Gate::new(GateType::Custom, angle_vals, vec![], qubit_ids);
+        let gate = Gate::try_new(GateType::Custom, angle_vals, vec![], qubit_ids)
+            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
 
         if let Some(tick) = circuit.inner.get_tick_mut(tick_idx) {
-            match tick.try_add_gate(gate) {
-                Ok(idx) => {
+            match tick.try_add_gates(vec![gate]) {
+                Ok(indices) => {
+                    let idx = indices[0];
                     tick.set_gate_attr(idx, "_symbol", Attribute::String(name.to_string()));
+                    circuit
+                        .inner
+                        .validate_or_register_gate(name, quantum_arity, angle_arity)
+                        .map_err(|err| {
+                            PyErr::new::<GateSignatureMismatchError, _>(err.to_string())
+                        })?;
                     drop(circuit);
                     drop(handle);
                     // Update last_gate_idx through a fresh borrow
-                    slf.borrow_mut(py).last_gate_idx = Some(idx);
+                    slf.borrow_mut(py).last_gate_indices = vec![idx];
                     Ok(slf)
                 }
                 Err(err) => Err(tick_gate_error_to_pyerr(err, Some(tick_idx))),
@@ -3963,57 +4745,107 @@ impl PyTickHandle {
         qubits: Vec<usize>,
         meas_ids: Vec<usize>,
     ) -> PyResult<Vec<(usize, usize, usize)>> {
-        if meas_ids.len() != qubits.len() {
-            return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                "meas_ids length {} != qubits length {}",
-                meas_ids.len(),
-                qubits.len()
-            )));
-        }
-        // A `MeasId` names one measurement, so a repeat inside a single call is
-        // never meaningful: stamped-id resolution would bind to whichever
-        // occurrence came first. Duplicates spread across calls are caught
-        // later, when the circuit is converted to a `DagCircuit`.
-        let mut seen = BTreeSet::new();
-        for &mid in &meas_ids {
-            if !seen.insert(mid) {
-                return Err(pyo3::exceptions::PyValueError::new_err(format!(
-                    "meas_ids repeats MeasId({mid}); each measurement needs a unique id"
-                )));
-            }
-        }
-        // The highest id has to leave room for a successor, or the record counter
-        // cannot advance past it. With no ids there is nothing to make room for --
-        // treating an empty list as id 0 reserved a record for a measurement that
-        // does not exist.
-        let past_highest = match meas_ids.iter().copied().max() {
-            Some(highest) => Some(highest.checked_add(1).ok_or_else(|| {
-                pyo3::exceptions::PyValueError::new_err(
-                    "meas_ids contains the largest representable id, leaving no room for a later id",
-                )
-            })?),
-            None => None,
-        };
         let mut handle = slf.borrow_mut(py);
-        let mut gate = Gate::mz(&qubits);
-        for &mid in &meas_ids {
-            gate.meas_ids.push(pecos_core::MeasId::from_raw(mid));
-        }
-        let gate_idx = handle.add_gate_get_idx(py, gate)?;
-        // Committed only once the gate is in, so a failed add leaves the counter
-        // where it was.
-        if let Some(past_highest) = past_highest {
-            let mut circuit = handle.circuit.borrow_mut(py);
-            let current = circuit.inner.num_measurements();
-            if past_highest > current {
-                circuit
-                    .inner
-                    .try_advance_meas_counter(past_highest - current)
-                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
-            }
-        }
+        let gate_idx = handle.add_measurement_with_ids(py, Gate::mz(&qubits), &meas_ids)?;
         let tick_idx = handle.tick_idx;
         Ok(qubits.iter().map(|&q| (tick_idx, gate_idx, q)).collect())
+    }
+
+    /// Insert non-collapsing detection with externally assigned result IDs.
+    /// IDs are reserved without creating Boolean annotation references.
+    fn detect_leaked_with_ids(
+        slf: Py<Self>,
+        py: Python<'_>,
+        qubits: Vec<usize>,
+        meas_ids: Vec<usize>,
+    ) -> PyResult<Py<Self>> {
+        slf.borrow_mut(py)
+            .add_measurement_with_ids(py, Gate::detect_leaked(&qubits), &meas_ids)?;
+        Ok(slf)
+    }
+
+    /// Insert non-collapsing detection with externally assigned result IDs.
+    /// IDs are reserved without creating Boolean annotation references.
+    fn detect_lost_with_ids(
+        slf: Py<Self>,
+        py: Python<'_>,
+        qubits: Vec<usize>,
+        meas_ids: Vec<usize>,
+    ) -> PyResult<Py<Self>> {
+        slf.borrow_mut(py)
+            .add_measurement_with_ids(py, Gate::detect_lost(&qubits), &meas_ids)?;
+        Ok(slf)
+    }
+
+    /// Insert non-collapsing detection with externally assigned result IDs.
+    /// IDs are reserved without creating Boolean annotation references.
+    fn detect_leaked_lost_with_ids(
+        slf: Py<Self>,
+        py: Python<'_>,
+        qubits: Vec<usize>,
+        meas_ids: Vec<usize>,
+    ) -> PyResult<Py<Self>> {
+        slf.borrow_mut(py).add_measurement_with_ids(
+            py,
+            Gate::detect_leaked_lost(&qubits),
+            &meas_ids,
+        )?;
+        Ok(slf)
+    }
+
+    /// Insert a leakage-aware Z measurement with externally assigned result IDs.
+    ///
+    /// Outcomes can be 0, 1, or 2 (leaked). Supplied IDs are reserved so later
+    /// automatic IDs cannot reuse them. Returns this handle for gate metadata;
+    /// these are not Boolean detector-annotation references.
+    fn measure_leaked_with_ids(
+        slf: Py<Self>,
+        py: Python<'_>,
+        qubits: Vec<usize>,
+        meas_ids: Vec<usize>,
+    ) -> PyResult<Py<Self>> {
+        slf.borrow_mut(py).add_measurement_with_ids(
+            py,
+            Gate::measure_z_leaked(&qubits),
+            &meas_ids,
+        )?;
+        Ok(slf)
+    }
+
+    /// Insert a loss-aware Z measurement with externally assigned result IDs.
+    ///
+    /// Outcomes can be 0, 1, or 3 (lost). IDs are reserved, as with
+    /// `measure_leaked_with_ids`, without creating Boolean annotation references.
+    fn measure_lost_with_ids(
+        slf: Py<Self>,
+        py: Python<'_>,
+        qubits: Vec<usize>,
+        meas_ids: Vec<usize>,
+    ) -> PyResult<Py<Self>> {
+        slf.borrow_mut(py).add_measurement_with_ids(
+            py,
+            Gate::measure_z_lost(&qubits),
+            &meas_ids,
+        )?;
+        Ok(slf)
+    }
+
+    /// Insert a leakage/loss-aware Z measurement with externally assigned IDs.
+    ///
+    /// Outcomes can be 0, 1, 2 (leaked), or 3 (lost). Returns this handle for
+    /// metadata; these IDs are not Boolean detector-annotation references.
+    fn measure_leaked_lost_with_ids(
+        slf: Py<Self>,
+        py: Python<'_>,
+        qubits: Vec<usize>,
+        meas_ids: Vec<usize>,
+    ) -> PyResult<Py<Self>> {
+        slf.borrow_mut(py).add_measurement_with_ids(
+            py,
+            Gate::measure_z_leaked_lost(&qubits),
+            &meas_ids,
+        )?;
+        Ok(slf)
     }
 
     /// Measure and free qubits (destructive measurement).
@@ -4119,6 +4951,10 @@ pub fn register_quantum_circuit_types(parent_module: &Bound<'_, PyModule>) -> Py
     // Add classes to parent module
     parent_module.add_class::<PyQubitId>()?;
     parent_module.add_class::<PyGateType>()?;
+    parent_module.add_function(wrap_pyfunction!(
+        py_is_supported_noop_or_metadata_gate,
+        parent_module
+    )?)?;
     parent_module.add_class::<PyGate>()?;
     parent_module.add_class::<PyDagCircuit>()?;
     parent_module.add_class::<PyTick>()?;
@@ -4133,28 +4969,15 @@ pub fn register_quantum_circuit_types(parent_module: &Bound<'_, PyModule>) -> Py
         "DagCircuitWouldCycleError",
         py.get_type::<DagCircuitWouldCycleError>(),
     )?;
-    parent_module.add("HugrConversionError", py.get_type::<HugrConversionError>())?;
     parent_module.add("QubitConflictError", py.get_type::<QubitConflictError>())?;
     parent_module.add(
         "GateSignatureMismatchError",
         py.get_type::<GateSignatureMismatchError>(),
     )?;
 
-    // Add HUGR conversion functions
-    parent_module.add_function(wrap_pyfunction!(py_hugr_to_dag_circuit, parent_module)?)?;
-    parent_module.add_function(wrap_pyfunction!(py_hugr_op_to_gate_type, parent_module)?)?;
-    parent_module.add_function(wrap_pyfunction!(py_gate_type_to_hugr_op, parent_module)?)?;
-    parent_module.add_function(wrap_pyfunction!(py_is_quantum_operation, parent_module)?)?;
+    // Resolve Python-computed result-tag provenance
     parent_module.add_function(wrap_pyfunction!(
         py_resolve_result_tags_for_guppy,
-        parent_module
-    )?)?;
-    parent_module.add_function(wrap_pyfunction!(
-        py_extract_result_tag_measurements_for_guppy,
-        parent_module
-    )?)?;
-    parent_module.add_function(wrap_pyfunction!(
-        py_guppy_hugr_has_nontrivial_control_flow,
         parent_module
     )?)?;
 

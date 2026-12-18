@@ -11,7 +11,7 @@ non-Guppy fallthrough behavior on the legacy IR path.
 import pytest
 from pecos.slr import Block, CReg, Main, Permute, QReg, Return, SlrConverter
 from pecos.slr.qeclib import qubit
-from pecos.slr.qeclib.qubit.measures import Measure
+from pecos.slr.qeclib.qubit.measures import MeasureZ
 
 from ..ast_guppy._harness import assert_ast_guppy_compiles  # noqa: TID252
 
@@ -19,7 +19,6 @@ from ..ast_guppy._harness import assert_ast_guppy_compiles  # noqa: TID252
 class TestArrayUnpacking:
     """Test array unpacking patterns for measurements."""
 
-    @pytest.mark.optional_dependency
     def test_unique_unpacked_names(self) -> None:
         """Slot-locals are disambiguated against declared register names.
 
@@ -31,9 +30,9 @@ class TestArrayUnpacking:
         to unpack a single qubit, raising UnpackableError.
 
         After the fix, `GuppyContext.populate_slot_locals` builds a
-        single namespace-wide table that is read by both
-        `GuppyLinearityState.from_allocators(..., slot_locals=...)` and
-        the emitter's `_local_name`; colliding candidates get `_`-suffixed
+        single namespace-wide table that is read by
+        `GuppyLinearityState.from_allocators(..., slot_locals=...)`, whose
+        bindings every later rebinding reuses; colliding candidates get `_`-suffixed
         until unique. So `q[0]` becomes `q_0_` (one underscore appended,
         since `q_0` is taken by the other register), and `q_0[0]` stays
         `q_0_0`. The compiled Guppy + HUGR build cleanly.
@@ -42,9 +41,9 @@ class TestArrayUnpacking:
             q := QReg("q", 2),
             q_0 := QReg("q_0", 1),  # Same name as the q[0] slot-local would default to.
             c := CReg("c", 3),
-            Measure(q[0]) > c[0],
-            Measure(q[1]) > c[1],
-            Measure(q_0[0]) > c[2],
+            MeasureZ(q[0]) > c[0],
+            MeasureZ(q[1]) > c[1],
+            MeasureZ(q_0[0]) > c[2],
             Return(c),
         )
 
@@ -75,8 +74,8 @@ class TestArraySwapPatterns:
             qubit.H(q1[0]),
             qubit.X(q2[0]),
             Permute(q1, q2),
-            Measure(q1) > c[0:2],
-            Measure(q2) > c[2:4],
+            MeasureZ(q1) > c[0:2],
+            MeasureZ(q2) > c[2:4],
             Return(c),
         )
         assert_ast_guppy_compiles(prog)
@@ -105,20 +104,12 @@ class TestComplexArrayPatterns:
             ProcessPair(q[2:4]),
             ProcessPair(q[4:6]),
             # Measure all
-            Measure(q) > c,
+            MeasureZ(q) > c,
             Return(c),
         )
 
-        # Note: Slicing syntax q[0:2] might not be fully supported yet
-        # This test documents the desired pattern
-
-        try:
-            guppy_code = SlrConverter(prog).guppy()
-            # Just verify code generates without error
-            assert "def main" in guppy_code
-        except (NotImplementedError, AttributeError):
-            # Expected to fail with current implementation
-            pass
+        guppy_code = SlrConverter(prog).guppy()
+        assert "def main" in guppy_code
 
     def test_dynamic_sized_arrays(self) -> None:
         """Test handling arrays with runtime-determined sizes."""
@@ -129,7 +120,7 @@ class TestComplexArrayPatterns:
             q := QReg("q", 4),  # Fixed size
             c := CReg("c", 4),
             # All current operations use fixed indices
-            Measure(q) > c,
+            MeasureZ(q) > c,
             Return(c),
         )
 

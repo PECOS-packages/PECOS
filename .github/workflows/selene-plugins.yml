@@ -6,42 +6,34 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: -C debuginfo=0
+  LLVM_VERSION: "21.1"
+  LLVM_RELEASE_VERSION: "21.1.8"
+  CARGO_NET_RETRY: "10"
 
 on:
+  # Merges into the main branches always run, whatever they touch.
   push:
-    branches: [master, development, dev]
-    paths:
-      - 'python/selene-plugins/**'
-      - 'crates/pecos-engines/**'
-      - 'crates/pecos-random/**'
-      - 'crates/pecos-quantum/**'
-      - 'crates/pecos-simulators/**'
-      - 'crates/pecos-core/**'
-      - 'exp/pecos-stab-tn/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'pyproject.toml'
-      - 'uv.lock'
-      - '.github/workflows/selene-plugins.yml'
+    tags: [ "py-*", "jl-*", "rs-*" ]
+    branches: [main, master, development, dev]
+  # No `paths:` filter: GitHub applies it to label events too, so adding
+  # ci:selene-plugins could never start a run on a PR that leaves
+  # python/selene-plugins/ alone. The selene-changes job decides instead
+  # (scripts/ci/pr-lane-should-run.sh).
   pull_request:
-    branches: [master, development, dev]
-    paths:
-      - 'python/selene-plugins/**'
-      - 'crates/pecos-engines/**'
-      - 'crates/pecos-random/**'
-      - 'crates/pecos-quantum/**'
-      - 'crates/pecos-simulators/**'
-      - 'crates/pecos-core/**'
-      - 'exp/pecos-stab-tn/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'pyproject.toml'
-      - 'uv.lock'
-      - '.github/workflows/selene-plugins.yml'
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+    branches: [main, master, development, dev]
   workflow_dispatch:
+  # Measured 5-9 h delays shift this stagger outside working hours;
+  # spread runner demand across the repository's five macOS slots.
+  schedule:
+    - cron: "7 21 * * *"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Pull requests cancel superseded runs. Every other event (a push to a main
+  # branch, a schedule, a dispatch) gets its own group so no trunk commit loses
+  # its validation or cache save to a later merge.
+  # Unrelated label events must not cancel an active run.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ci:selene-plugins' && github.run_id || 'validation' }}
   cancel-in-progress: true
 
 defaults:
@@ -49,23 +41,87 @@ defaults:
     shell: bash
 
 jobs:
+  selene-changes:
+    if: (github.event.action != 'labeled' && github.event.action != 'unlabeled') || github.event.label.name == 'ci:selene-plugins'
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.detect.outputs.run }}
+    steps:
+      - name: Harden the runner (egress audit)
+        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Decide whether to run Selene plugin CI
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        # The path list leaves out, on purpose, the general crates the plugins
+        # build on (pecos-core, pecos-simulators, pecos-quantum, pecos-random,
+        # exp/pecos-stab-active, and the rest of their workspace dependencies).
+        # Many Rust PRs touch one of them, and this lane runs a four-OS
+        # matrix of jobs of up to 45 min on the shared macOS slots (#1088).
+        # Those crates' Rust tests run in the workspace lanes; the plugins'
+        # Python tests then run after merge, on the push to dev and nightly.
+        # Add the ci:selene-plugins label to a PR that changes how a simulator
+        # behaves through Selene, so the PR runs this lane before merge.
+        # Assign on its own line so a git failure aborts the step (fail closed).
+        run: |
+          run="$(bash scripts/ci/pr-lane-should-run.sh ci:selene-plugins \
+            python/selene-plugins/ \
+            crates/pecos-wasm/ \
+            crates/pecos-wasm-runtime/ \
+            examples/guppy_wasm/ \
+            python/pecos-rslib/src/sim.rs \
+            python/pecos-rslib/src/engine_builders.rs \
+            python/quantum-pecos/src/pecos/_sim.py \
+            crates/pecos-engines/src/noise/ \
+            crates/pecos-selene-general-noise-adapter/ \
+            crates/pecos-qis/ \
+            crates/pecos-selene-runtime/ \
+            .github/workflows/selene-plugins.yml \
+            scripts/ci/smoke_selene_wheel.py \
+            Cargo.toml Cargo.lock uv.lock)"
+          case "$run" in
+            true|false) ;;
+            *)
+              echo "unexpected pr-lane-should-run output: <$run>" >&2
+              exit 1
+              ;;
+          esac
+          printf 'run=%s\n' "$run" >> "$GITHUB_OUTPUT"
+
   # Build and test on the current platform (fast feedback)
   test:
+    needs: selene-changes
+    if: needs.selene-changes.outputs.run == 'true'
     runs-on: ${{ matrix.os }}
-    # Linux push/dispatch runs include the extended semantic suite as well.
-    timeout-minutes: ${{ matrix.os == 'ubuntu-latest' && github.event_name != 'pull_request' && 60 || 30 }}
+    # Linux also builds the PECOS packages for the cross-runtime parity tests
+    # (about 14 min cold), and non-PR Linux runs add the extended semantic suite
+    # (about 6 min); a cold non-PR run measured about 24 min.
+    # Other runners also build cold whenever no Rust cache is available:
+    # macos-15-intel measured 22-29 min cold, and a slower run was cancelled at
+    # the former 30 min limit (2026-11-23).
+    timeout-minutes: ${{ matrix.os != 'ubuntu-latest' && 45 || github.event_name != 'pull_request' && 75 || 60 }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, macos-15-intel, windows-2022]
 
     steps:
-      - name: Harden the runner (egress audit)
-        if: runner.os == 'Linux'
-        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
-        with:
-          egress-policy: audit
-
+      # No harden-runner here: its audit agent grows to about 13.5 GB during the
+      # Selene semantic suite and exhausts the runner's memory. The worker then
+      # stops responding, so step timeouts never fire and the job log is lost.
+      # Measured on 2026-10-24: with v2.19.4, v2.22.2 or disable-file-monitoring
+      # the job ran out of memory; without the agent the suite passed with 11.5 GB
+      # still free (runs 40101278752, 40104083813, 40104086962, 40104090440).
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
           persist-credentials: false
@@ -86,10 +142,13 @@ jobs:
         run: rustup show
 
       - name: Cache Rust
-        uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           cache-bin: false
-          key: ${{ matrix.os }}
+          # One cache per runner OS/arch, shared with build-wheels. Per-plugin caches
+          # (6 plugins x 4 runners) filled the 10 GB repository cache on every dev
+          # push and evicted the caches the PR core gate restores.
+          shared-key: selene-plugins
           prefix-key: v1-rust-no-bin
           save-if: ${{ github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == 'master' || github.ref_name == 'development' || github.ref_name == 'dev') }}
 
@@ -105,6 +164,14 @@ jobs:
 
       - name: Build and install Selene plugins (Unix)
         if: runner.os != 'Windows'
+        env:
+          # The plugin libraries are built together and staged in _dist/lib here.
+          # pecos-selene-wasm's hatch hook would build its crate again on its own,
+          # and building one package alone resolves shared dependencies (serde,
+          # syn, hashbrown, ...) with different features than the combined build,
+          # so Cargo recompiled wasmtime and its stack a second time (over 7 min
+          # on macos-15-intel). Wheel builds below keep the hook.
+          HATCH_BUILD_NO_HOOKS: "true"
         run: |
           if [[ "${{ runner.os }}" == "macOS" ]]; then
             EXT="dylib"
@@ -132,6 +199,9 @@ jobs:
       - name: Build and install Selene plugins (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
+        # See the Unix step: the libraries are already staged, so skip the rebuild.
+        env:
+          HATCH_BUILD_NO_HOOKS: "true"
         run: |
           $plugins = Get-ChildItem -Directory python/selene-plugins/pecos-selene-* | Select-Object -ExpandProperty Name
           $cargoArgs = $plugins | ForEach-Object { "-p"; $_ }
@@ -148,9 +218,65 @@ jobs:
             uv pip install --system -c "$env:RUNNER_TEMP/uv-constraints.txt" -e "$($pluginDir.FullName)[test]"
           }
 
+      # The parity tests drive PECOS sim(), whose native packages link LLVM.
+      # Linux is the only runner that provisions it here.
+      - name: Install just
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: just@1.59.0
+          fallback: none
+
+      - name: Identify the runner image for the LLVM cache key
+        # The managed LLVM is built for one OS release; ImageOS (for example ubuntu24
+        # or ubuntu26) keeps a copy from one image from being restored onto another.
+        id: runner-image
+        shell: bash
+        run: echo "id=${ImageOS:?ImageOS is not set on this runner}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache LLVM ${{ env.LLVM_VERSION }}
+        if: runner.os == 'Linux'
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5
+        with:
+          path: ~/.pecos/deps/llvm-21.1
+          key: llvm-${{ env.LLVM_RELEASE_VERSION }}-${{ steps.runner-image.outputs.id }}-${{ runner.arch }}-v3
+
+      - name: Ensure LLVM ${{ env.LLVM_VERSION }}
+        if: runner.os == 'Linux'
+        run: just ci-env
+
+      - name: Install PECOS cross-runtime parity dependencies
+        if: runner.os == 'Linux'
+        run: |
+          uv pip install --system -c "${{ runner.temp }}/uv-constraints.txt" \
+            -e python/pecos-rslib-llvm \
+            -e python/pecos-rslib \
+            -e python/quantum-pecos
+
+      # Keep --release: only the LTO link reports an export that leaked into the
+      # model crate (duplicate symbols with the test's own factory).
+      - name: Test general-noise Rust composition
+        if: runner.os == 'Linux'
+        run: |
+          cargo test --locked --release -p pecos-selene-general-noise-adapter --test library
+
+      - name: Test WASM runtime lifecycle
+        run: cargo test --locked --release -p pecos-wasm-runtime
+
       - name: Run tests
+        if: runner.os == 'Linux'
         run: |
           pytest python/selene-plugins/ -m "not slow" -v --tb=short
+
+      # Without PECOS installed the modules that drive sim() cannot import, so
+      # they are excluded by name rather than skipped: a broken install on Linux
+      # fails instead of passing silently.
+      - name: Run tests (without PECOS sim modules)
+        if: runner.os != 'Linux'
+        run: |
+          pytest python/selene-plugins/ -m "not slow" -v --tb=short \
+            --ignore=python/selene-plugins/pecos-selene-general-noise/tests/test_pecos_sim_bridge.py \
+            --ignore=python/selene-plugins/pecos-selene-general-noise/tests/test_sim_parity.py
 
       - name: Run extended semantic tests
         if: runner.os == 'Linux' && github.event_name != 'pull_request'
@@ -161,23 +287,13 @@ jobs:
   build-wheels:
     needs: test
     runs-on: ${{ matrix.os }}
+    # Six sequential builds need headroom on the slower Intel macOS runner:
+    # one plugin's Intel build alone has taken up to 338 s.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, macos-15-intel, windows-2022]
-        plugin:
-          - name: pecos-selene-general-noise
-            package: pecos_selene_general_noise
-          - name: pecos-selene-stabilizer
-            package: pecos_selene_stabilizer
-          - name: pecos-selene-statevec
-            package: pecos_selene_statevec
-          - name: pecos-selene-stab-vec
-            package: pecos_selene_stab_vec
-          - name: pecos-selene-stab-mps
-            package: pecos_selene_stab_mps
-          - name: pecos-selene-mast
-            package: pecos_selene_mast
 
     steps:
       - name: Harden the runner (egress audit)
@@ -206,54 +322,76 @@ jobs:
         run: rustup show
 
       - name: Cache Rust
-        uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           cache-bin: false
-          key: ${{ matrix.os }}-${{ matrix.plugin.name }}
+          # Restore the test job's release build of every plugin; only that job saves.
+          shared-key: selene-plugins
           prefix-key: v1-rust-no-bin
-          save-if: ${{ github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == 'master' || github.ref_name == 'development' || github.ref_name == 'dev') }}
+          save-if: false
 
-      - name: Build Rust library (Unix)
-        if: runner.os != 'Windows'
+      # Build separately to avoid unifying features across shipped libraries.
+      # The test job uses editable installs; smoke-test each shipped wheel in
+      # its own clean environment outside the checkout.
+      - name: Build and smoke-test all plugin wheels
+        shell: bash
         run: |
-          cargo build --locked --release -p ${{ matrix.plugin.name }}
+          uv export --frozen --no-hashes --all-packages --no-emit-workspace -o "$RUNNER_TEMP/uv-constraints.txt"
+          case "$RUNNER_OS" in
+            Linux) prefix=lib; extension=so ;;
+            macOS) prefix=lib; extension=dylib ;;
+            Windows) prefix=; extension=dll ;;
+            *) echo "::error::Unsupported runner OS: $RUNNER_OS"; exit 1 ;;
+          esac
 
-      - name: Build Rust library (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          cargo build --locked --release -p ${{ matrix.plugin.name }}
+          build_plugin() {
+            stage=build
+            cargo build --locked --release -p "$plugin" || return
+            stage=copy
+            destination="$directory/python/$package/_dist/lib"
+            mkdir -p "$destination" || return
+            cp "target/release/$prefix$package.$extension" "$destination/" || return
+            stage=wheel
+            (cd "$directory" && uv build --wheel --out-dir "$RUNNER_TEMP/selene-wheels") || return
+            stage=smoke
+            venv="$(mktemp -d "$RUNNER_TEMP/wheel-$plugin.XXXXXX")" || return
+            uv venv "$venv" --python 3.12 || return
+            uv pip install --python "$venv" -c "$RUNNER_TEMP/uv-constraints.txt" "$RUNNER_TEMP/selene-wheels/$package"-*.whl || return
+            venv_python="$venv/bin/python"
+            if [ "$RUNNER_OS" = "Windows" ]; then venv_python="$venv/Scripts/python.exe"; fi
+            (cd "$RUNNER_TEMP" && "$venv_python" "$GITHUB_WORKSPACE/scripts/ci/smoke_selene_wheel.py" "$package") || return
+          }
 
-      - name: Copy library to Python package (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          if [[ "${{ runner.os }}" == "macOS" ]]; then
-            EXT="dylib"
-          else
-            EXT="so"
+          shopt -s nullglob
+          directories=(python/selene-plugins/pecos-selene-*/)
+          if [ "${#directories[@]}" -eq 0 ]; then
+            echo "::error::No Selene plugins discovered"
+            exit 1
           fi
-          PLUGIN_DIR="python/selene-plugins/${{ matrix.plugin.name }}"
-          mkdir -p "$PLUGIN_DIR/python/${{ matrix.plugin.package }}/_dist/lib"
-          cp "target/release/lib${{ matrix.plugin.package }}.$EXT" "$PLUGIN_DIR/python/${{ matrix.plugin.package }}/_dist/lib/"
-
-      - name: Copy library to Python package (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $pluginDir = "python/selene-plugins/${{ matrix.plugin.name }}"
-          New-Item -ItemType Directory -Force -Path "$pluginDir/python/${{ matrix.plugin.package }}/_dist/lib"
-          Copy-Item "target/release/${{ matrix.plugin.package }}.dll" "$pluginDir/python/${{ matrix.plugin.package }}/_dist/lib/"
-
-      - name: Build wheel
-        run: |
-          cd python/selene-plugins/${{ matrix.plugin.name }}
-          uv build --wheel --out-dir dist
+          failures=()
+          for directory in "${directories[@]}"; do
+            plugin="$(basename "$directory")"
+            package="${plugin//-/_}"
+            echo "::group::$plugin"
+            # Conditional functions do not inherit errexit: every stage above
+            # explicitly returns on error so later plugins still get attempted.
+            if build_plugin; then
+              echo "$plugin: wheel and smoke test passed"
+            else
+              failures+=("$plugin ($stage)")
+            fi
+            echo "::endgroup::"
+          done
+          if [ "${#failures[@]}" -gt 0 ]; then
+            printf '::error::Failed plugin: %s\n' "${failures[@]}"
+            exit 1
+          fi
 
       - name: Upload wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: wheel-${{ matrix.plugin.name }}-${{ matrix.os }}
-          path: python/selene-plugins/${{ matrix.plugin.name }}/dist/*.whl
+          name: wheel-${{ matrix.os }}
+          path: ${{ runner.temp }}/selene-wheels/*.whl
           if-no-files-found: error
 
   # Collect all wheels into a single artifact
@@ -266,12 +404,19 @@ jobs:
         with:
           egress-policy: audit
 
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
       - name: Download all wheel artifacts
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: wheels/
           pattern: wheel-*
           merge-multiple: true
+
+      - name: Assert complete wheel set
+        run: python3 scripts/ci/check_selene_wheels.py wheels/
 
       - name: List wheels
         run: |

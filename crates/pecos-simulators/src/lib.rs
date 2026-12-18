@@ -35,10 +35,13 @@ pub mod graph_state_repr;
 pub mod measurement_sampler;
 pub mod measurement_stress_test_utils;
 pub mod pauli_prop;
+pub mod stab_tn;
 pub mod stab_vec;
 // pub mod paulis;
 pub mod prelude;
 pub mod quantum_simulator;
+pub mod qubit_validation;
+pub mod qudit;
 pub mod rotation_test_utils;
 pub mod sign_algebra;
 pub mod sparse_stab;
@@ -78,16 +81,20 @@ pub type GensData = (
 pub use dense_stab::DenseStab;
 pub use dense_stab_variants::{DenseStabColOnly, DenseStabRowOnly, SparseColOnly, SparseRowOnly};
 pub use density_matrix::DensityMatrix;
-pub use gens::{Gens, GensBitSet, GensGeneric, GensHybrid, GensVecSet, PauliClassification};
+pub use gens::{
+    Gens, GensBitSet, GensGeneric, GensHybrid, GensVecSet, PauliClassification, PauliConvention,
+};
 pub use gpu_stab::GpuStab;
 pub use gpu_stab_opt::GpuStabOpt;
 pub use gpu_stab_parallel::GpuStabParallel;
 pub use graph_state::GraphStateSim;
 pub use graph_state_repr::{GraphState, GraphStateRenderer};
+pub use stab_tn::stab_mps::StabMps;
+pub use stab_tn::stab_mps::mast::Mast;
 pub use stab_vec::ch_form::{CHForm, CHFormGeneric};
 pub use stab_vec::exact_scalar::ExactScalar;
 pub use stab_vec::sparse_binary_matrix::SparseBinaryMatrix;
-pub use stab_vec::{StabVec, StabVecBuilder, StabVecGeneric};
+pub use stab_vec::{InvalidPruningThreshold, StabVec, StabVecBuilder, StabVecGeneric};
 // pub use paulis::Paulis;
 pub use measurement_sampler::{
     MeasurementKind, MeasurementSampler, MeasurementValidationError, SampleResult,
@@ -96,9 +103,15 @@ pub use measurement_sampler::{
 pub use pauli_prop::PauliProp;
 pub use pecos_core::{QubitId, VecSet, qid, qid2, qids, qids2};
 pub use quantum_simulator::QuantumSimulator;
+pub use qudit::{
+    DensityMatrixDiagnostics, InstrumentSample, KrausSample, MeasurementSample, QuditDensityMatrix,
+    QuditError, QuditStateVec, QutritDensityMatrix, QutritStateVec, basis_swap,
+    embedded_qubit_unitary, qutrit_leakage_channel, qutrit_seepage_channel,
+};
 pub use sign_algebra::{PhaseSign, SignAlgebra, SymbolicSign};
 pub use sparse_stab::{
-    SparseStab, SparseStabBitSet, SparseStabGeneric, SparseStabHybrid, SparseStabSortedVecSet,
+    MeasurementBatchOrder, MeasurementRule, MeasurementWork, SparseStab, SparseStabBitSet,
+    SparseStabGeneric, SparseStabHybrid, SparseStabSet, SparseStabSortedVecSet,
     SparseStabUnsortedVecSet, SparseStabVecSet,
 };
 pub use sparse_stab_y::{

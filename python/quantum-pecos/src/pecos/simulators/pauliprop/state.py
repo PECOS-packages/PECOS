@@ -1,4 +1,4 @@
-# Copyright 2018 The PECOS Developers
+# Copyright 2026 The PECOS Developers
 #
 # Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except in compliance with
 # the License.You may obtain a copy of the License at
@@ -23,8 +23,8 @@ from typing import TYPE_CHECKING
 
 from pecos_rslib.simulators import PauliProp as PauliPropRs
 
+from pecos.simulators.batch_validation import is_empty_batch
 from pecos.simulators.gate_syms import alt_symbols
-from pecos.simulators.pauliprop import bindings
 from pecos.simulators.pauliprop.logical_sign import find_logical_signs
 from pecos.simulators.sim_class_types import PauliPropagation
 
@@ -47,6 +47,8 @@ class PauliProp(PauliPropagation):
 
     """
 
+    _allow_sequence_locations = False
+
     def __init__(self, *, num_qubits: int, track_sign: bool = False) -> None:
         """Initialize a PauliProp state.
 
@@ -63,61 +65,34 @@ class PauliProp(PauliPropagation):
         self.track_sign = track_sign
 
         # Use Rust backend
-        self._backend = PauliPropRs(num_qubits, track_sign=track_sign)
+        self._backend = PauliPropRs(track_sign=track_sign)
 
-        # Set up optimized bindings for gates available in Rust backend
-        self._setup_optimized_bindings()
-
-        # Fall back to Python implementations for gates not in Rust
-        for gate, func in bindings.gate_dict.items():
-            if gate not in self.bindings:
-                self.bindings[gate] = func
-
-        # Add alternative symbols
+        self.bindings = self._backend.bindings
         for k, v in alt_symbols.items():
             if v in self.bindings:
                 self.bindings[k] = self.bindings[v]
 
-    def _setup_optimized_bindings(self) -> None:
-        """Set up direct bindings to Rust backend for supported gates."""
-        self.bindings = {}
-        backend = self._backend  # Local reference to avoid attribute lookup
+    def __getstate__(self) -> tuple[PauliPropRs, int]:
+        """Serialize the backend and circuit width; reconstruct bindings after unpickling."""
+        return (self._backend, self.num_qubits)
 
-        # Single-qubit gates - location is always an int
-        self.bindings["H"] = lambda _s, q, **_p: backend.h(q)
-        self.bindings["SX"] = lambda _s, q, **_p: backend.sx(q)
-        self.bindings["SY"] = lambda _s, q, **_p: backend.sy(q)
-        self.bindings["SZ"] = lambda _s, q, **_p: backend.sz(q)
-
-        # Two-qubit gates - location is always a tuple
-        self.bindings["CX"] = lambda _s, qs, **_p: backend.cx(
-            qs[0],
-            qs[1],
-        )
-        self.bindings["CY"] = lambda _s, qs, **_p: backend.cy(
-            qs[0],
-            qs[1],
-        )
-        self.bindings["CZ"] = lambda _s, qs, **_p: backend.cz(
-            qs[0],
-            qs[1],
-        )
-        self.bindings["SWAP"] = lambda _s, qs, **_p: backend.swap(
-            qs[0],
-            qs[1],
-        )
-
-        # Note: X, Y, Z are Pauli operators, not gates to apply to the state,
-        # so they should still use the Python implementations
+    def __setstate__(self, state: tuple[PauliPropRs, int]) -> None:
+        """Restore the backend and reconstruct the dynamic binding surface."""
+        self._backend, self.num_qubits = state
+        self.track_sign = self._backend.track_sign
+        self.bindings = self._backend.bindings
+        for k, v in alt_symbols.items():
+            if v in self.bindings:
+                self.bindings[k] = self.bindings[v]
 
     @property
     def faults(self) -> dict:
-        """Get the current faults dictionary."""
+        """Return a snapshot of the frame; mutate through the setter or ``add_faults``."""
         return self._backend.faults
 
     @faults.setter
     def faults(self, value: dict) -> None:
-        """Set the faults dictionary."""
+        """Replace the frame and reset its sign and imaginary phase."""
         self._backend.set_faults(value)
 
     @property
@@ -206,6 +181,13 @@ class PauliProp(PauliPropagation):
         if not self._backend.is_identity():
             # Only apply gates if there are faults to act on
             return super().run_circuit(circuit, removed_locations)
+        # Identity frames skip dispatch, but still reject malformed known gates.
+        for symbol, locations, params in circuit.items():
+            gate_locations = locations
+            if removed_locations is not None:
+                gate_locations = set(locations) - removed_locations
+            if not is_empty_batch(gate_locations):
+                self.validate_gate_batch(symbol, gate_locations, **params)
         return None
 
         # need to return output?
@@ -248,7 +230,7 @@ class PauliProp(PauliPropagation):
         Returns:
             String representation with sign and Pauli operators.
         """
-        return self._backend.to_dense_string()
+        return self._backend.to_dense_string(self.num_qubits)
 
     def fault_str_sign(self, *, strip: bool = False) -> str:
         """Get the sign component of the fault string.
@@ -285,7 +267,7 @@ class PauliProp(PauliPropagation):
             String representation of the Pauli operators.
         """
         # Get the dense string and remove the sign part
-        full_str = self._backend.to_dense_string()
+        full_str = self._backend.to_dense_string(self.num_qubits)
         # Remove the sign prefix (+, -, +i, -i)
         if full_str.startswith(("+i", "-i")):
             return full_str[2:]
@@ -300,7 +282,7 @@ class PauliProp(PauliPropagation):
             Complete string representation of the fault state.
         """
         # Use the backend's string representation but format it for compatibility
-        backend_str = self._backend.to_dense_string()
+        backend_str = self._backend.to_dense_string(self.num_qubits)
         # Ensure there's a space after the sign if no 'i'
         if backend_str.startswith("+") and not backend_str.startswith("+i"):
             return "+ " + backend_str[1:]

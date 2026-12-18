@@ -18,8 +18,8 @@
 
 use anyhow::{Result, anyhow, bail};
 use pecos_core::{Angle64, QubitId};
+use pecos_simulators::stab_tn::stab_mps::StabMps;
 use pecos_simulators::{ArbitraryRotationGateable, CliffordGateable};
-use pecos_stab_tn::stab_mps::StabMps;
 use selene_core::error_model::BatchResult;
 use selene_core::export_simulator_plugin;
 use selene_core::operation::{BatchOperation, Operation};
@@ -56,6 +56,8 @@ impl StabMpsSimulator {
     }
 
     fn rxy(&mut self, qubit: u64, theta: f64, phi: f64) -> Result<()> {
+        let theta_angle = Angle64::try_from_radians(theta)?;
+        let phi_angle = Angle64::try_from_radians(phi)?;
         if qubit >= self.n_qubits {
             return Err(anyhow!(
                 "RXY(qubit={qubit}) out of bounds (n_qubits={})",
@@ -64,27 +66,32 @@ impl StabMpsSimulator {
         }
         let q = QubitId(Self::to_usize(qubit));
         self.simulator
-            .rz(Angle64::from_radians(-phi), &[q])
-            .rx(Angle64::from_radians(theta), &[q])
-            .rz(Angle64::from_radians(phi), &[q]);
+            .rz(Angle64::try_from_radians(-phi)?, &[q])
+            .rx(theta_angle, &[q])
+            .rz(phi_angle, &[q]);
         Ok(())
     }
 
     fn rz(&mut self, qubit: u64, theta: f64) -> Result<()> {
+        let theta_angle = Angle64::try_from_radians(theta)?;
         if qubit >= self.n_qubits {
             return Err(anyhow!(
                 "RZ(qubit={qubit}) out of bounds (n_qubits={})",
                 self.n_qubits
             ));
         }
-        self.simulator.rz(
-            Angle64::from_radians(theta),
-            &[QubitId(Self::to_usize(qubit))],
-        );
+        self.simulator
+            .rz(theta_angle, &[QubitId(Self::to_usize(qubit))]);
         Ok(())
     }
 
     fn rzz(&mut self, qubit1: u64, qubit2: u64, theta: f64) -> Result<()> {
+        if qubit1 == qubit2 {
+            return Err(anyhow!(
+                "RZZ requires distinct qubits; repeated qubit {qubit1}"
+            ));
+        }
+        let theta_angle = Angle64::try_from_radians(theta)?;
         if qubit1 >= self.n_qubits || qubit2 >= self.n_qubits {
             return Err(anyhow!(
                 "RZZ(qubit1={qubit1}, qubit2={qubit2}) out of bounds (n_qubits={})",
@@ -92,7 +99,27 @@ impl StabMpsSimulator {
             ));
         }
         self.simulator.rzz(
-            Angle64::from_radians(theta),
+            theta_angle,
+            &[(
+                QubitId(Self::to_usize(qubit1)),
+                QubitId(Self::to_usize(qubit2)),
+            )],
+        );
+        Ok(())
+    }
+
+    fn rxyxy2q(&mut self, qubit1: u64, qubit2: u64, theta: f64, phi: f64) -> Result<()> {
+        let theta_angle = Angle64::try_from_radians(theta)?;
+        let phi_angle = Angle64::try_from_radians(phi)?;
+        if qubit1 >= self.n_qubits || qubit2 >= self.n_qubits || qubit1 == qubit2 {
+            return Err(anyhow!(
+                "RXYXY2Q requires two distinct qubits below {}, got ({qubit1}, {qubit2})",
+                self.n_qubits
+            ));
+        }
+        self.simulator.rxyxy2q(
+            theta_angle,
+            phi_angle,
             &[(
                 QubitId(Self::to_usize(qubit1)),
                 QubitId(Self::to_usize(qubit2)),
@@ -202,8 +229,13 @@ impl SimulatorInterface for StabMpsSimulator {
                     results.set_u64_result(result_id, u64::from(Self::measure(self, qubit_id)?));
                 }
                 Operation::Reset { qubit_id } => Self::reset(self, qubit_id)?,
-                Operation::RPPGate { .. } => {
-                    anyhow::bail!("RPP gates are not supported by StabMps")
+                Operation::RPPGate {
+                    qubit_id_1,
+                    qubit_id_2,
+                    theta,
+                    phi,
+                } => {
+                    self.rxyxy2q(qubit_id_1, qubit_id_2, theta, phi)?;
                 }
                 Operation::Custom { .. } => {}
                 _ => anyhow::bail!("Unsupported Selene operation"),
@@ -262,9 +294,76 @@ export_simulator_plugin!(crate::StabMpsSimulatorFactory);
 #[cfg(test)]
 mod tests {
     use super::{StabMpsSimulator, StabMpsSimulatorFactory};
-    use pecos_stab_tn::stab_mps::{MeasurementMode, StabMps};
+    use pecos_simulators::stab_tn::stab_mps::{MeasurementMode, StabMps};
     use selene_core::simulator::conformance_testing::run_basic_tests;
     use std::sync::Arc;
+
+    #[test]
+    fn two_qubit_operations_reject_repeated_operands() {
+        use selene_core::operation::{BatchOperation, Operation};
+        use selene_core::simulator::{SimulatorInterface, interface::SimulatorInterfaceFactory};
+        for theta in [
+            0.0,
+            std::f64::consts::FRAC_PI_2,
+            std::f64::consts::PI,
+            3.0 * std::f64::consts::FRAC_PI_2,
+        ] {
+            for (gate, operation) in [
+                (
+                    "RZZ",
+                    Operation::RZZGate {
+                        qubit_id_1: 1,
+                        qubit_id_2: 1,
+                        theta,
+                    },
+                ),
+                (
+                    "RXYXY2Q",
+                    Operation::RPPGate {
+                        qubit_id_1: 1,
+                        qubit_id_2: 1,
+                        theta,
+                        phi: 0.0,
+                    },
+                ),
+            ] {
+                let mut sim = Arc::new(StabMpsSimulatorFactory)
+                    .init(2, &[String::new()])
+                    .expect("create plugin");
+                sim.shot_start(0, 17).expect("start shot");
+                let error = sim
+                    .handle_operations(BatchOperation::error_model(vec![operation]))
+                    .err()
+                    .expect("repeated operands must return an error, never unwind through FFI");
+                let message = error.to_string();
+                assert!(message.contains(gate), "{message}");
+                assert!(message.contains("distinct"), "{message}");
+                assert!(message.contains('1'), "{message}");
+            }
+        }
+    }
+
+    #[test]
+    fn nonfinite_runtime_angles_are_errors() {
+        use selene_core::operation::{BatchOperation, Operation};
+        use selene_core::simulator::{SimulatorInterface, interface::SimulatorInterfaceFactory};
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut sim = std::sync::Arc::new(super::StabMpsSimulatorFactory)
+                .init(2, &[String::new()])
+                .unwrap();
+            sim.shot_start(0, 17).unwrap();
+            let error = sim
+                .handle_operations(BatchOperation::error_model(vec![Operation::RPPGate {
+                    qubit_id_1: 0,
+                    qubit_id_2: 1,
+                    theta: 0.0,
+                    phi: value,
+                }]))
+                .err()
+                .expect("nonfinite axis must fail");
+            assert!(error.to_string().contains(&value.to_string()));
+        }
+    }
 
     #[test]
     fn basic_conformance_test() {
@@ -288,5 +387,61 @@ mod tests {
             interface.simulator.measurement_mode(),
             MeasurementMode::Exact
         );
+    }
+
+    #[test]
+    fn rpp_batch_rotates_both_qubits_and_checks_targets() {
+        use selene_core::operation::{BatchOperation, Operation};
+        use selene_core::simulator::{SimulatorInterface, interface::SimulatorInterfaceFactory};
+
+        let args = vec![String::new()];
+        let mut sim = Arc::new(StabMpsSimulatorFactory).init(3, &args).unwrap();
+        sim.shot_start(0, 17).unwrap();
+        // Two quarter turns give a half turn, so |00> becomes |11> for
+        // any shared axis. Qubit 1 isn't targeted and should stay at zero.
+        for _ in 0..2 {
+            sim.handle_operations(BatchOperation::error_model(vec![Operation::RPPGate {
+                qubit_id_1: 2,
+                qubit_id_2: 0,
+                theta: std::f64::consts::FRAC_PI_2,
+                phi: 0.37,
+            }]))
+            .unwrap();
+        }
+        let results = sim
+            .handle_operations(BatchOperation::error_model(vec![
+                Operation::Measure {
+                    qubit_id: 0,
+                    result_id: 0,
+                },
+                Operation::Measure {
+                    qubit_id: 1,
+                    result_id: 1,
+                },
+                Operation::Measure {
+                    qubit_id: 2,
+                    result_id: 2,
+                },
+            ]))
+            .unwrap();
+        assert_eq!(
+            results
+                .bool_results
+                .iter()
+                .map(|r| r.value)
+                .collect::<Vec<_>>(),
+            vec![true, false, true]
+        );
+        for (first, second) in [(0, 3), (3, 0), (1, 1)] {
+            assert!(
+                sim.handle_operations(BatchOperation::error_model(vec![Operation::RPPGate {
+                    qubit_id_1: first,
+                    qubit_id_2: second,
+                    theta: 0.0,
+                    phi: 0.0,
+                }]))
+                .is_err()
+            );
+        }
     }
 }

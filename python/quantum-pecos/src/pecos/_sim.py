@@ -52,7 +52,7 @@ def sim(
         ...     q = qubit()
         ...     return measure(q)
         ...
-        >>> results = sim(my_circuit).run(100)
+        >>> results = sim(my_circuit).qubits(1).run(100)
     """
     from pecos.programs import (
         Guppy,
@@ -69,17 +69,4 @@ def sim(
     return pecos_rslib.sim(program)
 
 
-def get_guppy_backends() -> dict:
-    """Get available Guppy backends.
-
-    Returns a dict with:
-        - guppy_available: Always True (guppylang is now a required dependency)
-        - rust_backend: Always True (HUGR support is built into pecos-rslib)
-    """
-    return {"guppy_available": True, "rust_backend": True}
-
-
-__all__ = [
-    "get_guppy_backends",
-    "sim",
-]
+__all__ = ["sim"]

@@ -9,6 +9,7 @@
 
 #![allow(clippy::fn_params_excessive_bools)]
 
+pub mod build_context;
 pub mod cuda_cmd;
 pub mod cuquantum_cmd;
 pub mod env_cmd;
@@ -20,6 +21,7 @@ pub mod llvm_cmd;
 pub mod manifest_cmd;
 pub mod migrate_cmd;
 pub mod python_cmd;
+pub mod qis_runtime_cmd;
 pub mod rust_cmd;
 pub mod selene_cmd;
 pub mod setup_cmd;
@@ -32,19 +34,19 @@ use clap::{Subcommand, ValueEnum};
 pub enum RustCommands {
     /// Run cargo check with CUDA-aware feature handling
     Check {
-        /// Also check FFI crates (pecos-rslib, pecos-rslib-cuda, pecos-julia-ffi,
-        /// pecos-go-ffi). pecos-rslib-cuda transitively pulls in pecos-cuquantum,
-        /// whose Linux build script may download cuTensor over the network if it
-        /// isn't already cached in ~/.pecos/deps/; pecos-julia-ffi and pecos-go-ffi
-        /// also need Julia/Go installed.
+        /// Also check FFI crates (pecos-rslib, pecos-rslib-cuda,
+        /// pecos-julia-ffi). pecos-rslib-cuda transitively pulls in
+        /// pecos-cuquantum, whose Linux build script may download cuTensor over
+        /// the network if it isn't already cached in ~/.pecos/deps/;
+        /// pecos-julia-ffi also needs Julia installed.
         #[arg(long)]
         include_ffi: bool,
     },
 
     /// Run cargo clippy with CUDA-aware feature handling
     Clippy {
-        /// Also clippy FFI crates (pecos-rslib, pecos-rslib-cuda, pecos-julia-ffi,
-        /// pecos-go-ffi). Same external-toolchain caveats as `rust check
+        /// Also clippy FFI crates (pecos-rslib, pecos-rslib-cuda,
+        /// pecos-julia-ffi). Same external-toolchain caveats as `rust check
         /// --include-ffi`.
         #[arg(long)]
         include_ffi: bool,
@@ -60,8 +62,8 @@ pub enum RustCommands {
         #[arg(long, value_enum, default_value = "dev")]
         profile: BuildProfile,
 
-        /// Also test FFI crates (pecos-rslib, pecos-rslib-cuda, pecos-julia-ffi,
-        /// pecos-go-ffi). Same external-toolchain caveats as `rust check
+        /// Also test FFI crates (pecos-rslib, pecos-rslib-cuda,
+        /// pecos-julia-ffi). Same external-toolchain caveats as `rust check
         /// --include-ffi`.
         #[arg(long)]
         include_ffi: bool,
@@ -77,6 +79,22 @@ pub enum BuildProfile {
 }
 
 impl BuildProfile {
+    pub const fn cargo_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Dev | Self::Debug => &[],
+            Self::Release => &["--release"],
+            Self::Native => &["--profile", "native"],
+        }
+    }
+
+    pub const fn directory(self) -> &'static str {
+        match self {
+            Self::Dev | Self::Debug => "debug",
+            Self::Release => "release",
+            Self::Native => "native",
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Dev => "dev",

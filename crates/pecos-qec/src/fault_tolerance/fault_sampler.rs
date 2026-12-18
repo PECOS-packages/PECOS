@@ -33,39 +33,51 @@
 
 use pecos_core::gate_type::GateType;
 use pecos_core::pauli::pauli_string::PauliString;
-use pecos_core::{Pauli, QubitId};
+use pecos_core::{BitSet, Pauli, QubitId};
 use pecos_quantum::{AnnotationKind, TickCircuit};
 use pecos_random::{PecosRng, RngExt};
 use pecos_simulators::measurement_sampler::{MeasurementKind, SampleResult};
-use pecos_simulators::symbolic_sparse_stab::MeasurementHistory;
+use pecos_simulators::symbolic_sparse_stab::{MeasurementHistory, SymbolicMeasurementResult};
 use pecos_simulators::{BitmaskPauliProp, CliffordGateable};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 
-/// Error returned when `build_fault_table` encounters an unsupported gate.
-#[derive(Clone, Debug)]
-pub struct UnsupportedGateError {
-    pub gate_type: GateType,
-    pub tick: usize,
-    pub gate_in_tick: usize,
-    pub qubits: Vec<usize>,
+mod stratified;
+pub use stratified::{
+    ExactFaultStratum, FaultCountError, FaultCountPmf, FaultStratumCounts, StratifiedEstimate,
+};
+
+use super::circuit_definitions::{
+    CircuitDefinitions, DefinitionError, definitions_from_tick_circuit,
+};
+
+pub use super::propagator::UnsupportedGateError;
+use super::propagator::{
+    UnsupportedGateLocation, is_supported_noop_or_metadata_gate, is_supported_prep_gate,
+};
+
+/// Failure to build a fault catalog from circuit gates or definitions.
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum FaultCatalogError {
+    /// Gate noise metadata is invalid.
+    #[error("{0}")]
+    NoiseAttribute(String),
+    /// Invalid Pauli support in a circuit operation.
+    #[error(transparent)]
+    InvalidPauli(#[from] pecos_core::ParsePauliStringError),
+    /// A gate cannot be propagated by the catalog.
+    #[error(transparent)]
+    UnsupportedGate(#[from] UnsupportedGateError),
+    /// Detector or observable definitions are invalid.
+    #[error(transparent)]
+    Definition(#[from] Box<DefinitionError>),
 }
 
-impl fmt::Display for UnsupportedGateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "Unsupported gate {:?} at tick {} gate {} on qubits {:?}. \
-             Supported: H, X, Y, Z, SZ, SZdg, SX, SXdg, SY, SYdg, F, Fdg, \
-             CX, CY, CZ, SXX, SXXdg, SYY, SYYdg, SZZ, SZZdg, SWAP, \
-             MZ/MeasureFree/MeasureLeaked, PZ, QAlloc, QFree, I, Idle, \
-             plus metadata (MeasCrosstalk*, TrackedPauliMeta).",
-            self.gate_type, self.tick, self.gate_in_tick, self.qubits
-        )
+impl From<DefinitionError> for FaultCatalogError {
+    fn from(error: DefinitionError) -> Self {
+        Self::Definition(Box::new(error))
     }
 }
-
-impl std::error::Error for UnsupportedGateError {}
 
 /// Standard single-qubit Clifford gates supported by `CliffordGateable`.
 pub const STANDARD_1Q_CLIFFORD_GATES: &[GateType] = &[
@@ -114,26 +126,10 @@ fn is_supported_measurement_gate(gate_type: GateType) -> bool {
         GateType::MX
             | GateType::MZ
             | GateType::MeasureFree
-            | GateType::MeasureLeaked
+            | GateType::MeasureZLeaked
+            | GateType::MeasureZLost
+            | GateType::MeasureZLeakedLost
             | GateType::MPZ
-    )
-}
-
-#[inline]
-fn is_supported_prep_gate(gate_type: GateType) -> bool {
-    matches!(gate_type, GateType::PX | GateType::PZ | GateType::QAlloc)
-}
-
-#[inline]
-fn is_supported_noop_or_metadata_gate(gate_type: GateType) -> bool {
-    matches!(
-        gate_type,
-        GateType::QFree
-            | GateType::I
-            | GateType::Idle
-            | GateType::MeasCrosstalkGlobalPayload
-            | GateType::MeasCrosstalkLocalPayload
-            | GateType::TrackedPauliMeta
     )
 }
 
@@ -171,6 +167,8 @@ pub(crate) struct GateLoc {
     pub(crate) tick: usize,
     pub(crate) gate_index: usize,
     pub(crate) gate_type: GateType,
+    /// Propagation action, separate from scheduled-gate noise provenance.
+    pub(crate) clifford: pecos_core::CliffordLowering,
     pub(crate) qubits: Vec<usize>,
 }
 
@@ -186,7 +184,8 @@ pub(crate) enum PauliType {
 ///
 /// Each entry describes one possible fault mechanism: its probability and
 /// which measurements it would flip if it occurs. The table is used for
-/// independent per-shot Bernoulli sampling.
+/// independent per-shot Bernoulli sampling. Batches marked `noiseless=true`
+/// contribute no fault mechanisms.
 ///
 /// Gate ordering follows the `TickCircuit` tick-by-tick structure, which must
 /// match the measurement numbering used by detector/DEM-output record indices.
@@ -199,7 +198,7 @@ pub(crate) enum PauliType {
 /// - Two-qubit Clifford: `CX`, `CY`, `CZ`, `SXX`, `SXXdg`, `SYY`, `SYYdg`,
 ///   `SZZ`, `SZZdg`, `SWAP` → `p=p2`, 15 alternatives
 /// - State preparation: `PZ`, `QAlloc` → mechanism with `p=p_prep`, 1 alternative (`X`)
-/// - Measurement: `MZ`, `MeasureFree`, `MeasureLeaked` → mechanism with
+/// - Measurement: `MZ`, `MeasureFree`, and the Z heralds → mechanism with
 ///   `p=p_meas`, 1 alternative (flip)
 ///
 /// Each mechanism fires at most once per shot (Bernoulli with total probability p).
@@ -211,7 +210,7 @@ pub(crate) enum PauliType {
 /// - All single-qubit Cliffords: Clifford conjugation via direct Pauli-basis updates
 /// - All two-qubit Cliffords: Clifford conjugation via direct Pauli-basis updates
 /// - `PZ`, `QAlloc`: absorbs all Pauli components on the reset qubit
-/// - `MZ`, `MeasureLeaked`: records `X`-component flip, then absorbs the Z
+/// - `MZ` and the Z heralds: records `X`-component flip, then absorbs the Z
 ///   component only -- collapse projects, it does not reset, so the X keeps
 ///   propagating. `MeasureFree` absorbs everything: the qubit is discarded.
 ///
@@ -219,16 +218,19 @@ pub(crate) enum PauliType {
 /// - `I`, `Idle`, `QFree`, `MeasCrosstalkGlobalPayload`,
 ///   `MeasCrosstalkLocalPayload`, `TrackedPauliMeta`
 ///
-/// Any gate not in the above lists returns [`UnsupportedGateError`].
+/// Rotations accepted by the shared Clifford lowering policy (including
+/// phase-shaped U on the Clifford grid) use their resolved action for propagation.
+/// Their scheduled one- or two-qubit type determines the fault channel and stays
+/// in the catalog's provenance. Other rotations return [`UnsupportedGateError`].
 ///
 /// # Errors
 ///
-/// Returns [`UnsupportedGateError`] when the circuit contains a gate outside
-/// the supported Clifford/prep/measurement/metadata set.
+/// Returns [`FaultCatalogError`] for unsupported gates, invalid circuit definitions,
+/// or non-boolean `noiseless` attributes (with tick and gate batch coordinates).
 pub fn build_fault_table(
     tc: &TickCircuit,
     noise: &StochasticNoiseParams,
-) -> Result<Vec<FaultMechanism>, UnsupportedGateError> {
+) -> Result<Vec<FaultMechanism>, FaultCatalogError> {
     let mut catalog = FaultCatalog::from_circuit(tc)?;
     catalog.with_noise(noise);
     Ok(catalog.to_mechanisms())
@@ -238,18 +240,23 @@ pub fn build_fault_table(
 fn validate_tick_circuit(tc: &TickCircuit) -> Result<(), UnsupportedGateError> {
     for (tick_idx, tick) in tc.iter_ticks() {
         for gate in tick.iter_gate_batches() {
-            if is_standard_1q_clifford_gate(gate.gate_type)
-                || is_standard_2q_clifford_gate(gate.gate_type)
-                || is_supported_measurement_gate(gate.gate_type)
-                || is_supported_prep_gate(gate.gate_type)
-                || is_supported_noop_or_metadata_gate(gate.gate_type)
+            if gate.as_gate().validate().is_ok()
+                && (is_standard_1q_clifford_gate(gate.gate_type)
+                    || is_standard_2q_clifford_gate(gate.gate_type)
+                    || is_supported_measurement_gate(gate.gate_type)
+                    || is_supported_prep_gate(gate.gate_type)
+                    || is_supported_noop_or_metadata_gate(gate.gate_type)
+                    || pecos_core::try_lower_rotation_to_clifford(gate.as_gate()).is_some())
             {
                 continue;
             }
             return Err(UnsupportedGateError {
+                angles: gate.angles.to_vec(),
                 gate_type: gate.gate_type,
-                tick: tick_idx,
-                gate_in_tick: gate.batch_index(),
+                location: UnsupportedGateLocation::Tick {
+                    tick: tick_idx,
+                    gate_in_tick: gate.batch_index(),
+                },
                 qubits: gate.qubits.iter().map(pecos_core::QubitId::index).collect(),
             });
         }
@@ -285,6 +292,8 @@ pub(crate) fn flatten_tick_circuit(tc: &TickCircuit) -> (Vec<GateLoc>, HashMap<u
                 tick: tick_idx,
                 gate_index: gate.batch_index(),
                 gate_type: gate.gate_type(),
+                clifford: pecos_core::try_lower_rotation_to_clifford(&gate.to_gate())
+                    .unwrap_or(pecos_core::CliffordLowering::Named(gate.gate_type())),
                 qubits: qs,
             });
         }
@@ -444,7 +453,7 @@ fn xor_sorted_unique_indices(left: &[usize], right: &[usize]) -> Vec<usize> {
 }
 
 /// Core forward propagation: evolve a Pauli through gates, collecting affected measurements.
-fn propagate_forward(
+pub(crate) fn propagate_forward(
     prop: &mut BitmaskPauliProp,
     start: usize,
     gates: &[GateLoc],
@@ -453,7 +462,13 @@ fn propagate_forward(
     let mut affected = BTreeSet::new();
 
     for (loc_idx, loc) in gates.iter().enumerate().skip(start) {
-        match loc.gate_type {
+        // Bitmask propagation tracks Pauli support, so conjugation by a
+        // tensor product of Paulis leaves it unchanged (only signs differ).
+        let action = match loc.clifford {
+            pecos_core::CliffordLowering::Named(gate) => gate,
+            pecos_core::CliffordLowering::PerQubit(_) => GateType::I,
+        };
+        match action {
             GateType::H if !loc.qubits.is_empty() => {
                 prop.h(&[QubitId(loc.qubits[0])]);
             }
@@ -522,7 +537,7 @@ fn propagate_forward(
                 prop.swap(&pair);
             }
             // Preparation absorbs propagating errors on the reset qubit.
-            GateType::PX | GateType::PZ | GateType::QAlloc if !loc.qubits.is_empty() => {
+            gate_type if is_supported_prep_gate(gate_type) && !loc.qubits.is_empty() => {
                 prop.clear_qubit(loc.qubits[0]);
             }
             // The X component flips the measurement and then survives the
@@ -532,7 +547,9 @@ fn propagate_forward(
             GateType::MX
             | GateType::MZ
             | GateType::MeasureFree
-            | GateType::MeasureLeaked
+            | GateType::MeasureZLeaked
+            | GateType::MeasureZLost
+            | GateType::MeasureZLeakedLost
             | GateType::MPZ
                 if !loc.qubits.is_empty() =>
             {
@@ -589,6 +606,11 @@ pub enum FaultChannel {
     PMeas,
     /// State preparation flip (`p_prep`).
     PPrep,
+    /// Caller-supplied mechanism; `with_noise` preserves all its probabilities.
+    /// It follows the same model as every location: alternatives are equally
+    /// likely given that the location fires (see [`FaultLocation`]), which
+    /// [`FaultCatalog::to_mechanisms`] relies on.
+    Explicit,
 }
 
 /// One alternative within a physical fault location.
@@ -692,15 +714,19 @@ impl FaultCatalog {
     /// probabilities are initialized to zero except `no_fault_probability`, which
     /// is initialized to one.
     ///
+    /// Gates marked `noiseless = true` are omitted from `catalog.locations`.
+    /// Catalog positions therefore differ from DAG location indices; retained
+    /// entries keep their original `(tick, gate_index)` batch provenance.
+    ///
     /// # Errors
     ///
-    /// Returns [`UnsupportedGateError`] when the circuit contains a gate outside
-    /// the supported Clifford/prep/measurement/metadata set.
-    pub fn from_circuit(tc: &TickCircuit) -> Result<Self, UnsupportedGateError> {
+    /// Returns [`FaultCatalogError`] for invalid noise attributes, unsupported
+    /// gates, or invalid circuit definitions.
+    pub fn from_circuit(tc: &TickCircuit) -> Result<Self, FaultCatalogError> {
         build_structural_fault_catalog(tc)
     }
 
-    /// Recompute noise-dependent probability fields for this catalog.
+    /// Recompute built-in channel probabilities, leaving explicit locations untouched.
     ///
     /// This updates only `channel_probability`, `no_fault_probability`, and
     /// `absolute_probability`. Structural fields such as `num_alternatives`,
@@ -718,6 +744,7 @@ impl FaultCatalog {
                 FaultChannel::P2 => noise.p2,
                 FaultChannel::PMeas => noise.p_meas,
                 FaultChannel::PPrep => noise.p_prep,
+                FaultChannel::Explicit => continue,
             };
             let k = loc.num_alternatives;
             debug_assert!(k > 0, "fault location has no alternatives");
@@ -785,6 +812,121 @@ impl FaultCatalog {
     }
 }
 
+// Range products avoid rescanning every inactive location for each configuration.
+// A product tree needs no division, so zero factors and underflowed full products
+// do not prevent computing a nonzero product over the unselected locations.
+struct NoFaultProducts {
+    tree: Vec<f64>,
+    width: usize,
+    len: usize,
+}
+
+impl NoFaultProducts {
+    fn new(catalog: &FaultCatalog) -> Self {
+        let len = catalog.locations.len();
+        let width = len.next_power_of_two();
+        let mut tree = vec![1.0; 2 * width];
+        for (i, location) in catalog.locations.iter().enumerate() {
+            tree[width + i] = location.no_fault_probability;
+        }
+        for i in (1..width).rev() {
+            tree[i] = tree[2 * i] * tree[2 * i + 1];
+        }
+        Self { tree, width, len }
+    }
+
+    fn range(&self, start: usize, end: usize) -> f64 {
+        let (mut left, mut right) = (start + self.width, end + self.width);
+        let mut product = 1.0;
+        while left < right {
+            if left % 2 == 1 {
+                product *= self.tree[left];
+                left += 1;
+            }
+            if right % 2 == 1 {
+                right -= 1;
+                product *= self.tree[right];
+            }
+            left /= 2;
+            right /= 2;
+        }
+        product
+    }
+
+    fn excluding(&self, selected: &[usize]) -> f64 {
+        // Selected indices must be strictly ascending and below the catalog length.
+        debug_assert!(
+            selected.iter().all(|&index| index < self.len)
+                && selected.windows(2).all(|pair| pair[0] < pair[1]),
+            "selected locations must be strictly ascending and below the catalog length"
+        );
+        let mut product = 1.0;
+        let mut start = 0;
+        for &index in selected {
+            product *= self.range(start, index);
+            start = index + 1;
+        }
+        product * self.range(start, self.len)
+    }
+}
+
+// Sort once, retaining precisely the indices with odd multiplicity.
+fn parity_indices(mut indices: Vec<usize>) -> Vec<usize> {
+    indices.sort_unstable();
+    let mut end = 0;
+    let mut start = 0;
+    while start < indices.len() {
+        let value = indices[start];
+        let mut next = start + 1;
+        while next < indices.len() && indices[next] == value {
+            next += 1;
+        }
+        if (next - start) % 2 == 1 {
+            indices[end] = value;
+            end += 1;
+        }
+        start = next;
+    }
+    indices.truncate(end);
+    indices
+}
+
+/// Construct effects and stored probabilities for an ascending location selection.
+fn build_fault_configuration(
+    catalog: &FaultCatalog,
+    location_indices: Vec<usize>,
+    alternative_indices: Vec<usize>,
+    products: &NoFaultProducts,
+) -> FaultConfiguration {
+    let mut meas_set = Vec::new();
+    let mut det_set = Vec::new();
+    let mut obs_set = Vec::new();
+    let mut tracked_pauli_set = Vec::new();
+    let mut selected_prob = 1.0;
+
+    for (&location_index, &alternative_index) in location_indices.iter().zip(&alternative_indices) {
+        let loc = &catalog.locations[location_index];
+        let alt = &loc.faults[alternative_index];
+        selected_prob *= alt.absolute_probability;
+        meas_set.extend_from_slice(&alt.affected_measurements);
+        det_set.extend_from_slice(&alt.affected_detectors);
+        obs_set.extend_from_slice(&alt.affected_observables);
+        tracked_pauli_set.extend_from_slice(&alt.affected_tracked_paulis);
+    }
+    let unselected_no_fault = products.excluding(&location_indices);
+
+    FaultConfiguration {
+        location_indices,
+        alternative_indices,
+        affected_measurements: parity_indices(meas_set),
+        affected_detectors: parity_indices(det_set),
+        affected_observables: parity_indices(obs_set),
+        affected_tracked_paulis: parity_indices(tracked_pauli_set),
+        selected_probability: selected_prob,
+        configuration_probability: selected_prob * unselected_no_fault,
+    }
+}
+
 /// Internal cursor for k-fault configuration iteration.
 ///
 /// Holds the combination/alternative state machine. Shared by both
@@ -792,6 +934,7 @@ impl FaultCatalog {
 /// Combinations range over nonzero-probability fault alternatives only; the
 /// full structural catalog remains available through `FaultCatalog::locations`.
 struct FaultConfigCursor {
+    products: NoFaultProducts,
     k: usize,
     location_indices: Vec<usize>,
     alternative_indices: Vec<Vec<usize>>,
@@ -822,6 +965,7 @@ impl FaultConfigCursor {
         let num_active_locations = location_indices.len();
         if k == 0 || k > num_active_locations {
             return Self {
+                products: NoFaultProducts::new(catalog),
                 k,
                 location_indices,
                 alternative_indices,
@@ -839,6 +983,7 @@ impl FaultConfigCursor {
             .collect();
         let alt_indices = vec![0usize; k];
         Self {
+            products: NoFaultProducts::new(catalog),
             k,
             location_indices,
             alternative_indices,
@@ -881,90 +1026,19 @@ impl FaultConfigCursor {
 
     /// Build a `FaultConfiguration` from the current cursor state + catalog data.
     fn build(&self, catalog: &FaultCatalog) -> FaultConfiguration {
-        if self.k == 0 {
-            let no_fault_prob: f64 = catalog
-                .locations
-                .iter()
-                .map(|l| l.no_fault_probability)
-                .product();
-            return FaultConfiguration {
-                location_indices: Vec::new(),
-                alternative_indices: Vec::new(),
-                affected_measurements: Vec::new(),
-                affected_detectors: Vec::new(),
-                affected_observables: Vec::new(),
-                affected_tracked_paulis: Vec::new(),
-                selected_probability: 1.0,
-                configuration_probability: no_fault_prob,
-            };
-        }
-
-        let mut meas_set = std::collections::BTreeSet::new();
-        let mut det_set = std::collections::BTreeSet::new();
-        let mut obs_set = std::collections::BTreeSet::new();
-        let mut tracked_pauli_set = std::collections::BTreeSet::new();
-        let mut selected_prob = 1.0;
-
-        for i in 0..self.k {
-            let location_index = self.location_indices[self.combo[i]];
-            let alternative_index = self.alternative_indices[self.combo[i]][self.alt_indices[i]];
-            let loc = &catalog.locations[location_index];
-            let alt = &loc.faults[alternative_index];
-            selected_prob *= alt.absolute_probability;
-            for &m in &alt.affected_measurements {
-                if !meas_set.remove(&m) {
-                    meas_set.insert(m);
-                }
-            }
-            for &d in &alt.affected_detectors {
-                if !det_set.remove(&d) {
-                    det_set.insert(d);
-                }
-            }
-            for &o in &alt.affected_observables {
-                if !obs_set.remove(&o) {
-                    obs_set.insert(o);
-                }
-            }
-            for &op in &alt.affected_tracked_paulis {
-                if !tracked_pauli_set.remove(&op) {
-                    tracked_pauli_set.insert(op);
-                }
-            }
-        }
-
-        let selected_set: std::collections::BTreeSet<usize> = self
-            .combo
-            .iter()
-            .map(|&i| self.location_indices[i])
-            .collect();
-        let unselected_no_fault: f64 = catalog
-            .locations
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !selected_set.contains(i))
-            .map(|(_, loc)| loc.no_fault_probability)
-            .product();
-
-        FaultConfiguration {
-            location_indices: self
-                .combo
+        build_fault_configuration(
+            catalog,
+            self.combo
                 .iter()
                 .map(|&i| self.location_indices[i])
                 .collect(),
-            alternative_indices: self
-                .combo
+            self.combo
                 .iter()
-                .zip(self.alt_indices.iter())
+                .zip(&self.alt_indices)
                 .map(|(&loc_pos, &alt_pos)| self.alternative_indices[loc_pos][alt_pos])
                 .collect(),
-            affected_measurements: meas_set.into_iter().collect(),
-            affected_detectors: det_set.into_iter().collect(),
-            affected_observables: obs_set.into_iter().collect(),
-            affected_tracked_paulis: tracked_pauli_set.into_iter().collect(),
-            selected_probability: selected_prob,
-            configuration_probability: selected_prob * unselected_no_fault,
-        }
+            &self.products,
+        )
     }
 
     /// Drive the iterator: yield next configuration or None.
@@ -1036,42 +1110,40 @@ impl Iterator for OwnedFaultConfigIter {
 ///
 /// Returns per-location, per-alternative fault data including Pauli labels,
 /// affected detectors, observables, tracked Paulis, and probability fields.
+/// Batches marked `noiseless=true` are omitted.
 ///
-/// Reads detector/observable metadata and tracked-Pauli annotations
-/// from the circuit when present.
+/// Reads detector/observable metadata and annotations through the shared
+/// definition reader. Tracked-Pauli annotations use their separate propagation path.
 ///
 /// # Errors
 ///
-/// Returns [`UnsupportedGateError`] when the circuit contains a gate outside
-/// the supported Clifford/prep/measurement/metadata set.
+/// Returns [`FaultCatalogError`] for unsupported gates, invalid circuit definitions,
+/// or non-boolean `noiseless` attributes (with tick and gate batch coordinates).
 pub fn build_fault_catalog(
     tc: &TickCircuit,
     noise: &StochasticNoiseParams,
-) -> Result<FaultCatalog, UnsupportedGateError> {
+) -> Result<FaultCatalog, FaultCatalogError> {
     let mut catalog = FaultCatalog::from_circuit(tc)?;
     catalog.with_noise(noise);
     Ok(catalog)
 }
 
-fn build_structural_fault_catalog(tc: &TickCircuit) -> Result<FaultCatalog, UnsupportedGateError> {
+/// Build only noise-enabled catalog locations, retaining `(tick, gate_index)`
+/// provenance. Suppression compacts catalog positions; they are not DAG indices.
+fn build_structural_fault_catalog(tc: &TickCircuit) -> Result<FaultCatalog, FaultCatalogError> {
+    // Resolve batch attributes before flattening. Keep every gate in the
+    // propagation stream so suppressed measurements still consume records.
+    let noiseless_batches = super::noise_attributes::noiseless_tick_batches(tc)
+        .map_err(FaultCatalogError::NoiseAttribute)?;
     validate_tick_circuit(tc)?;
     let (gates, meas_positions) = flatten_tick_circuit(tc);
 
-    // Parse detector/DEM-output records for measurement→detector/op mapping
-    let det_records = parse_detector_records(tc);
-    let obs_records = parse_observable_records(tc);
+    let definitions = definitions_from_tick_circuit(tc)?;
+    // Validated record-consuming gates have arity one. Both walks visit ticks,
+    // batches and instances in storage order, so these are the same positions.
+    assert_eq!(meas_positions.len(), definitions.num_measurements);
     let tracked_pauli_annotations = parse_tracked_pauli_annotations(tc);
-    let num_meas = tc
-        .get_meta("num_measurements")
-        .and_then(|a| {
-            if let pecos_quantum::Attribute::String(s) = a {
-                s.parse::<usize>().ok()
-            } else {
-                None
-            }
-        })
-        .unwrap_or(meas_positions.len());
-    let record_effect_index = RecordEffectIndex::new(&det_records, &obs_records, num_meas);
+    let record_effect_index = RecordEffectIndex::new(&definitions);
 
     let mut locations = Vec::new();
 
@@ -1079,13 +1151,21 @@ fn build_structural_fault_catalog(tc: &TickCircuit) -> Result<FaultCatalog, Unsu
     let mut effect_cache = PropagatedEffectCache::default();
 
     for (loc_idx, loc) in gates.iter().enumerate() {
+        if noiseless_batches.contains(&(loc.tick, loc.gate_index)) {
+            continue;
+        }
         let tick_idx = loc.tick;
         let gate_idx = loc.gate_index;
         let gate_type = loc.gate_type;
         let qubits = &loc.qubits;
 
         match gate_type {
-            gate_type if is_standard_1q_clifford_gate(gate_type) && !loc.qubits.is_empty() => {
+            gate_type
+                if (is_standard_1q_clifford_gate(gate_type)
+                    || (pecos_core::is_lowerable_rotation(gate_type)
+                        && gate_type.quantum_arity() == 1))
+                    && !loc.qubits.is_empty() =>
+            {
                 let q = loc.qubits[0];
                 let num_alts = 3;
                 let conditional_probability = 1.0 / 3.0;
@@ -1127,7 +1207,12 @@ fn build_structural_fault_catalog(tc: &TickCircuit) -> Result<FaultCatalog, Unsu
                 });
             }
 
-            gate_type if is_standard_2q_clifford_gate(gate_type) && loc.qubits.len() >= 2 => {
+            gate_type
+                if (is_standard_2q_clifford_gate(gate_type)
+                    || (pecos_core::is_lowerable_rotation(gate_type)
+                        && gate_type.quantum_arity() == 2))
+                    && loc.qubits.len() >= 2 =>
+            {
                 let (q1, q2) = (loc.qubits[0], loc.qubits[1]);
                 let num_alts = 15;
                 let conditional_probability = 1.0 / 15.0;
@@ -1153,7 +1238,7 @@ fn build_structural_fault_catalog(tc: &TickCircuit) -> Result<FaultCatalog, Unsu
                             &tracked_pauli_annotations,
                         );
                         let effect = xor_fault_effects(&left, &right);
-                        let pauli = pauli_pair_to_string(p1, q1, p2, q2);
+                        let pauli = pauli_pair_to_string(p1, q1, p2, q2)?;
                         let (affected, dets, obs, tracked) =
                             catalog_effect_parts(effect, &record_effect_index);
                         faults.push(FaultAlternative {
@@ -1228,7 +1313,7 @@ fn build_structural_fault_catalog(tc: &TickCircuit) -> Result<FaultCatalog, Unsu
                 });
             }
 
-            GateType::PX | GateType::PZ | GateType::QAlloc if !loc.qubits.is_empty() => {
+            gate_type if is_supported_prep_gate(gate_type) && !loc.qubits.is_empty() => {
                 let q = loc.qubits[0];
                 let prep_fault = if gate_type == GateType::PX {
                     PauliType::Z
@@ -1270,7 +1355,9 @@ fn build_structural_fault_catalog(tc: &TickCircuit) -> Result<FaultCatalog, Unsu
             GateType::MX
             | GateType::MZ
             | GateType::MeasureFree
-            | GateType::MeasureLeaked
+            | GateType::MeasureZLeaked
+            | GateType::MeasureZLost
+            | GateType::MeasureZLeakedLost
             | GateType::MPZ => {
                 if let Some(&meas_idx) = meas_positions.get(&loc_idx) {
                     let affected = vec![meas_idx];
@@ -1321,9 +1408,15 @@ fn pauli_type_to_string(pt: PauliType, qubit: usize) -> PauliString {
         pecos_core::QuarterPhase::PlusOne,
         vec![(pauli_type_to_pauli(pt), QubitId(qubit))],
     )
+    .expect("a single-qubit Pauli has no duplicate entries")
 }
 
-fn pauli_pair_to_string(p1: PauliType, q1: usize, p2: PauliType, q2: usize) -> PauliString {
+fn pauli_pair_to_string(
+    p1: PauliType,
+    q1: usize,
+    p2: PauliType,
+    q2: usize,
+) -> Result<PauliString, pecos_core::ParsePauliStringError> {
     PauliString::with_phase_and_paulis(
         pecos_core::QuarterPhase::PlusOne,
         vec![
@@ -1333,29 +1426,16 @@ fn pauli_pair_to_string(p1: PauliType, q1: usize, p2: PauliType, q2: usize) -> P
     )
 }
 
-fn parse_records_from_meta(tc: &TickCircuit, key: &str) -> Vec<Vec<i32>> {
-    let Some(pecos_quantum::Attribute::String(json)) = tc.get_meta(key) else {
-        return Vec::new();
-    };
-    parse_records_array_list(json)
-}
-
-fn parse_detector_records(tc: &TickCircuit) -> Vec<Vec<i32>> {
-    parse_records_from_meta(tc, "detectors")
-}
-
-fn parse_observable_records(tc: &TickCircuit) -> Vec<Vec<i32>> {
-    parse_records_from_meta(tc, "observables")
-}
-
 fn parse_tracked_pauli_annotations(tc: &TickCircuit) -> Vec<PauliString> {
     tc.annotations()
         .iter()
-        .filter(|ann| matches!(ann.kind, AnnotationKind::TrackedPauli))
-        .map(|ann| {
-            let mut pauli = ann.pauli.clone();
-            pauli.set_phase(pecos_core::QuarterPhase::PlusOne);
-            pauli
+        .filter_map(|ann| match &ann.kind {
+            AnnotationKind::TrackedPauli { pauli } => {
+                let mut pauli = pauli.clone();
+                pauli.set_phase(pecos_core::QuarterPhase::PlusOne);
+                Some(pauli)
+            }
+            _ => None,
         })
         .collect()
 }
@@ -1383,53 +1463,28 @@ fn tracked_paulis_flipped_by(
         .collect()
 }
 
-/// Simple parser for `[{"records": [...]}, ...]` JSON without `serde_json`.
-fn parse_records_array_list(json: &str) -> Vec<Vec<i32>> {
-    let json = json.trim();
-    if json.is_empty() || json == "[]" {
-        return Vec::new();
-    }
-    let mut results = Vec::new();
-    // Find each "records": [...] within the JSON
-    let mut search_from = 0;
-    while let Some(pos) = json[search_from..].find("\"records\"") {
-        let pos = search_from + pos;
-        let rest = &json[pos..];
-        if let Some(arr_start) = rest.find('[') {
-            if let Some(arr_end) = rest[arr_start..].find(']') {
-                let arr_str = &rest[arr_start + 1..arr_start + arr_end];
-                let nums: Vec<i32> = arr_str
-                    .split(',')
-                    .filter_map(|s| s.trim().parse().ok())
-                    .collect();
-                results.push(nums);
-                search_from = pos + arr_start + arr_end + 1;
-            } else {
-                break;
-            }
-        } else {
-            break;
-        }
-    }
-    results
-}
-
-fn record_absolute_index(num_meas: usize, rec: i32) -> Option<usize> {
-    let base = i64::try_from(num_meas).ok()?;
-    let abs_idx = base.checked_add(i64::from(rec))?;
-    usize::try_from(abs_idx).ok()
-}
-
 struct RecordEffectIndex {
     detectors_by_measurement: Vec<Vec<usize>>,
     observables_by_measurement: Vec<Vec<usize>>,
 }
 
 impl RecordEffectIndex {
-    fn new(det_records: &[Vec<i32>], obs_records: &[Vec<i32>], num_meas: usize) -> Self {
+    fn new(definitions: &CircuitDefinitions) -> Self {
         Self {
-            detectors_by_measurement: records_by_measurement(det_records, num_meas),
-            observables_by_measurement: records_by_measurement(obs_records, num_meas),
+            detectors_by_measurement: records_by_measurement(
+                definitions
+                    .detectors
+                    .iter()
+                    .map(|def| (def.id, def.measurements.as_slice())),
+                definitions.num_measurements,
+            ),
+            observables_by_measurement: records_by_measurement(
+                definitions
+                    .observables
+                    .iter()
+                    .map(|def| (def.id, def.measurements.as_slice())),
+                definitions.num_measurements,
+            ),
         }
     }
 
@@ -1454,15 +1509,14 @@ fn catalog_effect_parts(
     (affected, dets, obs, effect.affected_tracked_paulis)
 }
 
-fn records_by_measurement(records_by_output: &[Vec<i32>], num_meas: usize) -> Vec<Vec<usize>> {
+fn records_by_measurement<'a>(
+    records_by_output: impl Iterator<Item = (u32, &'a [usize])>,
+    num_meas: usize,
+) -> Vec<Vec<usize>> {
     let mut by_measurement = vec![Vec::new(); num_meas];
-    for (output_idx, records) in records_by_output.iter().enumerate() {
-        for &rec in records {
-            if let Some(meas_idx) = record_absolute_index(num_meas, rec)
-                && meas_idx < num_meas
-            {
-                by_measurement[meas_idx].push(output_idx);
-            }
+    for (id, records) in records_by_output {
+        for &position in records {
+            by_measurement[position].push(id as usize);
         }
     }
     by_measurement
@@ -1499,25 +1553,12 @@ fn toggle_sorted(values: &mut Vec<usize>, value: usize) {
 pub enum MeasurementHistoryError {
     /// A gate outside the supported Clifford/prep/measurement/metadata set.
     UnsupportedGate(UnsupportedGateError),
-    /// The circuit contains a `MeasureLeaked`.
-    ///
-    /// It collapses its qubit and later outcomes can depend on the result, but
-    /// it consumes no measurement record, so it has no column in a
-    /// record-aligned history and its dependencies cannot be expressed without
-    /// one.
-    LeakedMeasurementNotRepresentable { tick: usize, qubits: Vec<usize> },
 }
 
 impl fmt::Display for MeasurementHistoryError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnsupportedGate(err) => write!(f, "{err}"),
-            Self::LeakedMeasurementNotRepresentable { tick, qubits } => write!(
-                f,
-                "MeasureLeaked at tick {tick} on qubits {qubits:?} consumes no measurement \
-                 record, so it cannot appear in a record-aligned measurement history; \
-                 remove it or use a path that does not require record alignment"
-            ),
         }
     }
 }
@@ -1534,6 +1575,56 @@ impl From<UnsupportedGateError> for MeasurementHistoryError {
 // Shared symbolic simulation helper
 // ============================================================================
 
+/// An emission index outside a symbolic history.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("record {record} exceeds history width {width}; use emission indices within the history")]
+pub struct AffineParityError {
+    /// Invalid emission index.
+    pub record: usize,
+    /// Number of records in the history.
+    pub width: usize,
+}
+
+/// Affine parity in the history's record-index random-variable space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AffineParity {
+    /// Constant term.
+    pub constant: bool,
+    /// Random source indices; dependencies can cancel between random records.
+    pub variables: BitSet,
+}
+
+pub(crate) fn random_vector(result: &SymbolicMeasurementResult) -> BitSet {
+    if result.is_deterministic {
+        result.outcome.clone()
+    } else {
+        BitSet::single(result.index)
+    }
+}
+
+/// XOR a set of emission-indexed symbolic records, including their random parts.
+///
+/// # Errors
+/// Rejects indices outside the history before indexing it.
+pub fn affine_parity(
+    history: &MeasurementHistory,
+    records: &BitSet,
+) -> Result<AffineParity, AffineParityError> {
+    let mut result = AffineParity {
+        constant: false,
+        variables: BitSet::new(),
+    };
+    for record in records {
+        let value = history.as_slice().get(record).ok_or(AffineParityError {
+            record,
+            width: history.len(),
+        })?;
+        result.variables ^= &random_vector(value);
+        result.constant ^= value.is_deterministic && value.flip;
+    }
+    Ok(result)
+}
+
 /// Run `SymbolicSparseStab` through a `TickCircuit` with proper PZ (reset)
 /// semantics, returning the `MeasurementHistory` with correct cross-reset
 /// correlations.
@@ -1541,42 +1632,75 @@ impl From<UnsupportedGateError> for MeasurementHistoryError {
 /// Iterates tick-by-tick to match the `TickCircuit`'s measurement numbering
 /// (which detector/DEM-output record indices reference).
 ///
-/// One column per measurement *record*. `MeasureLeaked` collapses its qubit but
-/// consumes no record, so it gets no column and the remaining columns are
-/// renumbered around it.
+/// One column per measurement *record*. Each Z herald collapses its qubit but
+/// consumes no record. Its random outcome stays hidden until a recorded
+/// measurement observes it, so simulator indices equal record columns.
 ///
 /// # Errors
 ///
 /// Returns [`MeasurementHistoryError::UnsupportedGate`] for a gate outside the
-/// supported Clifford/prep/measurement/metadata set, and
-/// [`MeasurementHistoryError::LeakedMeasurementNotRepresentable`] when a
-/// recorded outcome depends on a `MeasureLeaked` result -- that dependency
-/// names a column this history has no way to express.
+/// supported Clifford/prep/measurement/metadata set.
 pub fn symbolic_measurement_history(
     tc: &TickCircuit,
 ) -> Result<MeasurementHistory, MeasurementHistoryError> {
-    use pecos_simulators::SymbolicSparseStab;
+    let sim = pecos_simulators::SymbolicSparseStab::new(measurement_history_num_qubits(tc));
+    replay_measurement_history(tc, 0..tc.num_ticks(), sim)
+}
 
-    let num_qubits = tc
-        .iter_gate_batches()
+/// Use the full circuit, including qubits first touched after a replay window.
+pub(crate) fn measurement_history_num_qubits(tc: &TickCircuit) -> usize {
+    tc.iter_gate_batches()
         .flat_map(|g| g.as_gate().qubits.iter())
         .map(|q| q.index() + 1)
         .max()
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
 
-    let mut sim = SymbolicSparseStab::new(num_qubits);
-    // Simulator measurement index -> record column, for the measurements that
-    // consume a record; and the leaked ones, which consume none.
-    let mut column_of: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut leaked_sites: BTreeMap<usize, (usize, Vec<usize>)> = BTreeMap::new();
+/// Record-aligned replay shared by full histories and detector suffix probes.
+/// The supplied simulator has no measurements yet; it may be Bell-purified.
+/// Tick locations in errors remain absolute, while record columns start at zero.
+pub(crate) fn replay_measurement_history(
+    tc: &TickCircuit,
+    ticks: std::ops::Range<usize>,
+    mut sim: pecos_simulators::SymbolicSparseStab,
+) -> Result<MeasurementHistory, MeasurementHistoryError> {
+    use super::symbolic_replay::{Dispatch, apply_lowered_clifford, apply_unitary_clifford};
 
-    for (tick_idx, tick) in tc.iter_ticks() {
+    debug_assert_eq!(
+        sim.measurement_count(),
+        0,
+        "replay columns start at zero, so the supplied simulator must not have measured yet"
+    );
+
+    for (offset, tick) in tc.ticks()[ticks.clone()].iter().enumerate() {
+        let tick_idx = ticks.start + offset;
         for gate in tick.iter_gate_batches() {
             let gate_idx = gate.batch_index();
             let qs: Vec<usize> = gate.qubits.iter().map(pecos_core::QubitId::index).collect();
 
+            let unsupported = || {
+                MeasurementHistoryError::UnsupportedGate(UnsupportedGateError {
+                    angles: gate.angles.to_vec(),
+                    gate_type: gate.gate_type,
+                    location: UnsupportedGateLocation::Tick {
+                        tick: tick_idx,
+                        gate_in_tick: gate_idx,
+                    },
+                    qubits: qs.clone(),
+                })
+            };
+            if let Some(lowering) = pecos_core::try_lower_rotation_to_clifford(gate.as_gate()) {
+                apply_lowered_clifford(&mut sim, lowering, &qs).map_err(|_| unsupported())?;
+                continue;
+            }
+            if apply_unitary_clifford(&mut sim, gate.gate_type, &qs).map_err(|_| unsupported())?
+                == Dispatch::Applied
+            {
+                continue;
+            }
+
             match gate.gate_type {
-                GateType::PX | GateType::PZ | GateType::QAlloc => {
+                gate_type if is_supported_prep_gate(gate_type) => {
                     for &q in &qs {
                         sim.pz(q);
                         if gate.gate_type == GateType::PX {
@@ -1584,101 +1708,16 @@ pub fn symbolic_measurement_history(
                         }
                     }
                 }
-                GateType::H => {
-                    sim.h(&qs);
-                }
-                GateType::X => {
-                    sim.x(&qs);
-                }
-                GateType::Y => {
-                    sim.y(&qs);
-                }
-                GateType::Z => {
-                    sim.z(&qs);
-                }
-                GateType::SZ => {
-                    sim.sz(&qs);
-                }
-                GateType::SZdg => {
-                    sim.szdg(&qs);
-                }
-                GateType::SX => {
-                    sim.sx(&qs);
-                }
-                GateType::SXdg => {
-                    sim.sxdg(&qs);
-                }
-                GateType::SY => {
-                    sim.sy(&qs);
-                }
-                GateType::SYdg => {
-                    sim.sydg(&qs);
-                }
-                GateType::F => {
-                    sim.sx(&qs);
-                    sim.sz(&qs);
-                }
-                GateType::Fdg => {
-                    sim.szdg(&qs);
-                    sim.sxdg(&qs);
-                }
-                GateType::CX => {
-                    let pairs = symbolic_pairs(&qs);
-                    sim.cx(&pairs);
-                }
-                GateType::CY => {
-                    sim.cy(&symbolic_pairs(&qs));
-                }
-                GateType::CZ => {
-                    sim.cz(&symbolic_pairs(&qs));
-                }
-                GateType::SXX => {
-                    sim.sxx(&symbolic_pairs(&qs));
-                }
-                GateType::SXXdg => {
-                    sim.sxxdg(&symbolic_pairs(&qs));
-                }
-                GateType::SYY => {
-                    sim.syy(&symbolic_pairs(&qs));
-                }
-                GateType::SYYdg => {
-                    sim.syydg(&symbolic_pairs(&qs));
-                }
-                GateType::SZZ => {
-                    sim.szz(&symbolic_pairs(&qs));
-                }
-                GateType::SZZdg => {
-                    sim.szzdg(&symbolic_pairs(&qs));
-                }
-                GateType::SWAP => {
-                    sim.swap(&symbolic_pairs(&qs));
-                }
-                // `MeasureLeaked` consumes no measurement record, so it has no
-                // place in a record-aligned history -- but it does collapse its
-                // qubit, and later outcomes can depend on the result. A symbolic
-                // result carries its dependencies as indices into the
-                // simulator's own numbering, so dropping the column would strand
-                // every reference to it. Representing that needs a notion of a
-                // hidden random source this history does not have, so say so
-                // rather than return a history whose dependencies dangle.
-                GateType::MX
-                | GateType::MZ
-                | GateType::MeasureFree
-                | GateType::MeasureLeaked
-                | GateType::MPZ => {
-                    // Every measurement collapses its qubit, so all of them run.
-                    // Only the record-bearing ones earn a column.
-                    let records_a_result = gate.gate_type.consumes_measurement_record();
+                // Collapse without advancing record indices; later observations
+                // re-root any hidden outcome onto a recorded measurement.
+                gate if gate.is_recordless_z_measurement() => sim.mz_unrecorded(&qs),
+                GateType::MX | GateType::MZ | GateType::MeasureFree | GateType::MPZ => {
                     if gate.gate_type == GateType::MX {
                         sim.h(&qs);
                     }
-                    for result in sim.mz(&qs) {
-                        if records_a_result {
-                            let column = column_of.len();
-                            column_of.insert(result.index, column);
-                        } else {
-                            leaked_sites.insert(result.index, (tick_idx, qs.clone()));
-                        }
+                    sim.mz(&qs);
+                    if gate.gate_type == GateType::MX {
+                        sim.h(&qs);
                     }
                     // Measure-and-prepare resets after the readout.
                     if gate.gate_type == GateType::MPZ {
@@ -1687,18 +1726,16 @@ pub fn symbolic_measurement_history(
                         }
                     }
                 }
-                GateType::I
-                | GateType::Idle
-                | GateType::QFree
-                | GateType::MeasCrosstalkGlobalPayload
-                | GateType::MeasCrosstalkLocalPayload
-                | GateType::TrackedPauliMeta => {}
+                gate_type if is_supported_noop_or_metadata_gate(gate_type) => {}
                 other => {
                     return Err(MeasurementHistoryError::UnsupportedGate(
                         UnsupportedGateError {
+                            angles: gate.angles.to_vec(),
                             gate_type: other,
-                            tick: tick_idx,
-                            gate_in_tick: gate_idx,
+                            location: UnsupportedGateLocation::Tick {
+                                tick: tick_idx,
+                                gate_in_tick: gate_idx,
+                            },
                             qubits: qs,
                         },
                     ));
@@ -1707,63 +1744,7 @@ pub fn symbolic_measurement_history(
         }
     }
 
-    if leaked_sites.is_empty() {
-        return Ok(sim.measurement_history().clone());
-    }
-    remap_history_onto_records(sim.measurement_history(), &column_of, &leaked_sites)
-}
-
-/// Renumber a measurement history onto record columns, dropping the leaked
-/// measurements that hold no record.
-///
-/// A symbolic result names its dependencies by the simulator's own measurement
-/// index, so dropping a column means every surviving reference has to be
-/// rewritten. A dependency on a *leaked* measurement cannot be rewritten at all
-/// -- it names a random source with no column -- so that is where this gives up
-/// rather than emit a history whose dependencies dangle.
-fn remap_history_onto_records(
-    history: &MeasurementHistory,
-    column_of: &BTreeMap<usize, usize>,
-    leaked_sites: &BTreeMap<usize, (usize, Vec<usize>)>,
-) -> Result<MeasurementHistory, MeasurementHistoryError> {
-    let mut remapped = MeasurementHistory::new();
-    for result in history.iter() {
-        let Some(&column) = column_of.get(&result.index) else {
-            continue;
-        };
-        let mut outcome = pecos_core::BitSet::new();
-        for dependency in &result.outcome {
-            if let Some(&dependency_column) = column_of.get(&dependency) {
-                outcome.insert(dependency_column);
-            } else {
-                let (tick, qubits) = leaked_sites.get(&dependency).cloned().expect(
-                    "every simulator measurement index is either a record column or a \
-                     leaked site, so a dependency outside both means the two maps were \
-                     not built from the same walk",
-                );
-                return Err(MeasurementHistoryError::LeakedMeasurementNotRepresentable {
-                    tick,
-                    qubits,
-                });
-            }
-        }
-        remapped.push(
-            pecos_simulators::symbolic_sparse_stab::SymbolicMeasurementResult {
-                outcome,
-                flip: result.flip,
-                is_deterministic: result.is_deterministic,
-                index: column,
-            },
-        );
-    }
-    Ok(remapped)
-}
-
-fn symbolic_pairs(qs: &[usize]) -> Vec<(usize, usize)> {
-    qs.chunks(2)
-        .filter(|c| c.len() == 2)
-        .map(|c| (c[0], c[1]))
-        .collect()
+    Ok(sim.measurement_history().clone())
 }
 
 // ============================================================================
@@ -2074,9 +2055,22 @@ mod tests {
 
     #[test]
     fn test_record_effect_index_maps_measurement_effects_by_xor() {
-        let det_records = vec![vec![-1], vec![-2, -1], vec![-1, -1], vec![-4], vec![1]];
-        let obs_records = vec![vec![-2], vec![-1, -2]];
-        let index = RecordEffectIndex::new(&det_records, &obs_records, 3);
+        let mut tc = TickCircuit::new();
+        tc.tick().mz(&[0, 1, 2]);
+        tc.set_meta(
+            "detectors",
+            pecos_quantum::Attribute::String(
+                r#"[{"id":0,"records":[2]},{"id":1,"records":[1,2]},{"id":2,"records":[2,2]}]"#
+                    .into(),
+            ),
+        );
+        tc.set_meta(
+            "observables",
+            pecos_quantum::Attribute::String(
+                r#"[{"id":0,"records":[1]},{"id":1,"records":[2,1]}]"#.into(),
+            ),
+        );
+        let index = RecordEffectIndex::new(&definitions_from_tick_circuit(&tc).unwrap());
 
         assert_eq!(index.detectors_for_measurements(&[2]), vec![0, 1]);
         assert_eq!(index.detectors_for_measurements(&[1, 2]), vec![0]);
@@ -2580,7 +2574,7 @@ mod tests {
             p_prep: 0.0,
         };
         let faults = build_fault_table(&tc, &noise).unwrap();
-        assert!(faults.is_empty());
+        assert_eq!(faults, []);
     }
 
     #[test]
@@ -2599,86 +2593,105 @@ mod tests {
         };
         let result = build_fault_table(&tc, &noise);
         assert!(result.is_err(), "T should be rejected");
-        let err = result.unwrap_err();
+        let FaultCatalogError::UnsupportedGate(err) = result.unwrap_err() else {
+            panic!("expected unsupported gate");
+        };
         assert_eq!(err.gate_type, GateType::T);
-        assert_eq!(err.tick, 1, "T is in tick 1");
-        assert_eq!(err.gate_in_tick, 0, "T is gate 0 within that tick");
+        assert_eq!(
+            err.location,
+            UnsupportedGateLocation::Tick {
+                tick: 1,
+                gate_in_tick: 0,
+            }
+        );
         assert_eq!(err.qubits, vec![0], "full original qubit list");
     }
 
-    /// The fault catalogue numbers measurements by record, so a `MeasureLeaked`
-    /// must not take a position. It used to, which put every later measurement's
+    /// The fault catalogue numbers measurements by record, so no Z herald
+    /// may take a position. `MeasureZLeaked` used to, putting later measurements'
     /// faults one column off from the detector metadata.
     #[test]
     fn flatten_gives_no_record_position_to_measure_leaked() {
-        let mut tc = TickCircuit::new();
-        tc.tick().pz(&[0, 1]);
-        tc.tick()
-            .try_add_gate(pecos_core::Gate::measure_leaked(&[0usize]))
-            .expect("gate is valid");
-        tc.tick().mz(&[1]);
+        for flavor in [
+            pecos_core::gate_type::GateType::MeasureZLeaked,
+            pecos_core::gate_type::GateType::MeasureZLost,
+            pecos_core::gate_type::GateType::MeasureZLeakedLost,
+        ] {
+            let mut tc = TickCircuit::new();
+            tc.tick().pz(&[0, 1]);
+            tc.tick()
+                .try_add_gate(pecos_core::Gate::simple(flavor, vec![0.into()]))
+                .expect("gate is valid");
+            tc.tick().mz(&[1]);
 
-        let (gates, meas_positions) = flatten_tick_circuit(&tc);
+            let (gates, meas_positions) = flatten_tick_circuit(&tc);
 
-        assert_eq!(
-            meas_positions.len(),
-            1,
-            "only the MZ consumes a record position"
-        );
-        let (&loc_idx, &record) = meas_positions.iter().next().expect("one entry");
-        assert_eq!(record, 0, "the MZ holds record 0, not record 1");
-        assert_eq!(
-            gates[loc_idx].gate_type,
-            pecos_core::gate_type::GateType::MZ,
-            "the recorded position must belong to the MZ, not the leaked measurement"
-        );
+            assert_eq!(
+                meas_positions.len(),
+                1,
+                "only the MZ consumes a record position"
+            );
+            let (&loc_idx, &record) = meas_positions.iter().next().expect("one entry");
+            assert_eq!(record, 0, "the MZ holds record 0, not record 1");
+            assert_eq!(
+                gates[loc_idx].gate_type,
+                pecos_core::gate_type::GateType::MZ,
+                "the recorded position must belong to the MZ, not the Z herald"
+            );
+        }
     }
 
-    /// A leaked measurement nothing depends on is simply renumbered around: it
-    /// holds no record, so the measurements that do keep contiguous columns.
+    /// A Z herald holds no record, so recorded measurements keep
+    /// contiguous columns.
     #[test]
-    fn a_leaked_measurement_nothing_depends_on_is_renumbered_around() {
-        let mut tc = TickCircuit::new();
-        tc.tick().pz(&[0, 1]);
-        tc.tick()
-            .try_add_gate(pecos_core::Gate::measure_leaked(&[0usize]))
-            .expect("gate is valid");
-        tc.tick().mz(&[1]);
+    fn a_leaked_measurement_keeps_record_columns_contiguous() {
+        for flavor in [
+            pecos_core::gate_type::GateType::MeasureZLeaked,
+            pecos_core::gate_type::GateType::MeasureZLost,
+            pecos_core::gate_type::GateType::MeasureZLeakedLost,
+        ] {
+            let mut tc = TickCircuit::new();
+            tc.tick().pz(&[0, 1]);
+            tc.tick()
+                .try_add_gate(pecos_core::Gate::simple(flavor, vec![0.into()]))
+                .expect("gate is valid");
+            tc.tick().mz(&[1]);
 
-        let history = symbolic_measurement_history(&tc)
-            .expect("nothing records a dependency on the leaked result");
-        assert_eq!(history.len(), 1, "only the MZ holds a record");
-        assert_eq!(
-            history.get(0).expect("one column").index,
-            0,
-            "the surviving measurement takes column 0, not the simulator's index 1"
-        );
+            let history = symbolic_measurement_history(&tc)
+                .expect("nothing records a dependency on the herald result");
+            assert_eq!(history.len(), 1, "only the MZ holds a record");
+            assert_eq!(
+                history.get(0).expect("one column").index,
+                0,
+                "the recorded measurement takes simulator index and record column 0"
+            );
+        }
     }
 
-    /// When a recorded outcome *does* depend on the leaked result, there is no
-    /// column to point at, so the circuit is refused rather than handed back
-    /// with a dependency naming a column that does not exist.
+    /// The first recorded observation of a hidden herald outcome is random.
     #[test]
-    fn a_recorded_outcome_depending_on_a_leaked_result_is_refused() {
-        let mut tc = TickCircuit::new();
-        tc.tick().pz(&[0, 1]);
-        tc.tick().h(&[0]);
-        tc.tick().cx(&[(0, 1)]);
-        tc.tick()
-            .try_add_gate(pecos_core::Gate::measure_leaked(&[0usize]))
-            .expect("gate is valid");
-        tc.tick().mz(&[1]);
+    fn a_recorded_outcome_depending_on_a_leaked_result_is_random() {
+        for flavor in [
+            pecos_core::gate_type::GateType::MeasureZLeaked,
+            pecos_core::gate_type::GateType::MeasureZLost,
+            pecos_core::gate_type::GateType::MeasureZLeakedLost,
+        ] {
+            let mut tc = TickCircuit::new();
+            tc.tick().pz(&[0, 1]);
+            tc.tick().h(&[0]);
+            tc.tick().cx(&[(0, 1)]);
+            tc.tick()
+                .try_add_gate(pecos_core::Gate::simple(flavor, vec![0.into()]))
+                .expect("gate is valid");
+            tc.tick().mz(&[1]);
 
-        match symbolic_measurement_history(&tc)
-            .expect_err("the MZ outcome depends on the leaked measurement")
-        {
-            MeasurementHistoryError::LeakedMeasurementNotRepresentable { tick, qubits } => {
-                assert_eq!(tick, 3, "the error must name the leaked measurement's tick");
-                assert_eq!(qubits, vec![0], "and its qubit");
-            }
-            other @ MeasurementHistoryError::UnsupportedGate(_) => {
-                panic!("expected the leaked-dependency refusal, got: {other}")
-            }
+            let history =
+                symbolic_measurement_history(&tc).expect("hidden outcomes are representable");
+            assert_eq!(history.len(), 1);
+            let result = history.get(0).expect("the MZ holds record 0");
+            assert!(!result.is_deterministic);
+            assert_eq!(result.outcome, pecos_core::BitSet::single(0));
+            assert!(!result.flip);
         }
     }
 
@@ -2701,6 +2714,79 @@ mod tests {
         );
     }
 
+    #[test]
+    fn symbolic_history_clifford_rotations_match_named() {
+        use pecos_core::{Angle64, Gate};
+        for (raw, named) in [
+            (Gate::rz(Angle64::QUARTER_TURN, &[0]), Gate::sz(&[0])),
+            (
+                Gate::rxy1q(Angle64::QUARTER_TURN, Angle64::ZERO, &[0]),
+                Gate::sx(&[0]),
+            ),
+            (
+                Gate::rzz(Angle64::QUARTER_TURN, &[(0, 1)]),
+                Gate::szz(&[(0, 1)]),
+            ),
+            (Gate::rzz(Angle64::HALF_TURN, &[(0, 1)]), Gate::z(&[0, 1])),
+        ] {
+            let history = |gate| {
+                let mut tc = TickCircuit::new();
+                tc.tick().pz(&[0, 1]);
+                tc.tick().h(&[0]);
+                tc.tick().try_add_gate(gate).unwrap();
+                tc.tick().h(&[0, 1]);
+                tc.tick().mz(&[0, 1]);
+                symbolic_measurement_history(&tc).unwrap().format_all()
+            };
+            assert_eq!(history(raw), history(named));
+        }
+    }
+
+    #[test]
+    fn symbolic_history_non_clifford_rotation_is_unsupported() {
+        let mut tc = TickCircuit::new();
+        tc.tick()
+            .rz(pecos_core::Angle64::from_turn_ratio(1, 8), &[0]);
+        let error = symbolic_measurement_history(&tc).unwrap_err();
+        assert!(matches!(
+            error,
+            MeasurementHistoryError::UnsupportedGate(UnsupportedGateError {
+                gate_type: GateType::RZ,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn mx_history_restores_x_eigenstate() {
+        for prepared in [false, true] {
+            for minus in [false, true] {
+                let mut tc = TickCircuit::new();
+                if prepared {
+                    tc.tick().h(&[0]);
+                }
+                if minus {
+                    tc.tick().z(&[0]);
+                }
+                tc.tick().mx(&[0]);
+                tc.tick().mx(&[0]);
+                let history = symbolic_measurement_history(&tc).unwrap();
+                let first = history.get(0).unwrap();
+                let second = history.get(1).unwrap();
+                assert_eq!(first.is_deterministic, prepared);
+                assert!(second.is_deterministic);
+                assert_eq!(second.outcome, first.outcome);
+                assert_eq!(second.flip, first.flip);
+                if prepared {
+                    assert!(second.outcome.is_empty());
+                    assert_eq!(second.flip, minus);
+                } else {
+                    assert_eq!(second.outcome.iter().collect::<Vec<_>>(), [0]);
+                }
+            }
+        }
+    }
+
     // ---- symbolic_measurement_history tests ----
 
     #[test]
@@ -2715,11 +2801,11 @@ mod tests {
         match result.unwrap_err() {
             MeasurementHistoryError::UnsupportedGate(err) => {
                 assert_eq!(err.gate_type, GateType::T);
-                assert_eq!(err.tick, 1);
+                assert!(matches!(
+                    err.location,
+                    UnsupportedGateLocation::Tick { tick: 1, .. }
+                ));
                 assert_eq!(err.qubits, vec![0]);
-            }
-            other @ MeasurementHistoryError::LeakedMeasurementNotRepresentable { .. } => {
-                panic!("expected an unsupported-gate error, got: {other}")
             }
         }
     }
@@ -3247,9 +3333,9 @@ mod tests {
             "num_measurements",
             pecos_quantum::Attribute::String(tc.num_measurements().to_string()),
         );
-        tc.add_detector_metadata(&[-1], None, Some("D0"), Some(0))
+        tc.add_detector_metadata(&[-1], None, Some("D0"), Some(0), None)
             .unwrap();
-        tc.add_observable_metadata(&[-1], Some(0), Some("L0"))
+        tc.add_observable_metadata(&[-1], Some(0), Some("L0"), None)
             .unwrap();
         tc.tracked_pauli_labeled("tracked_z1", PauliString::z(1));
 
@@ -3258,7 +3344,7 @@ mod tests {
         assert_eq!(round_tripped.annotations().len(), 1);
         assert!(matches!(
             round_tripped.annotations()[0].kind,
-            AnnotationKind::TrackedPauli
+            AnnotationKind::TrackedPauli { .. }
         ));
 
         let catalog = build_fault_catalog(
@@ -3285,7 +3371,11 @@ mod tests {
         assert_eq!(x_fault.affected_measurements, vec![0]);
         assert_eq!(x_fault.affected_detectors, vec![0]);
         assert_eq!(x_fault.affected_observables, vec![0]);
-        assert!(x_fault.affected_tracked_paulis.is_empty());
+        assert!(
+            x_fault.affected_tracked_paulis.is_empty(),
+            "expected no affected tracked paulis, got {:?}",
+            x_fault.affected_tracked_paulis
+        );
 
         let tracked_h_loc = catalog
             .locations
@@ -3297,9 +3387,21 @@ mod tests {
             .iter()
             .find(|fault| fault.pauli.as_ref() == Some(&PauliString::x(1)))
             .unwrap();
-        assert!(tracked_x_fault.affected_measurements.is_empty());
-        assert!(tracked_x_fault.affected_detectors.is_empty());
-        assert!(tracked_x_fault.affected_observables.is_empty());
+        assert!(
+            tracked_x_fault.affected_measurements.is_empty(),
+            "expected no affected measurements, got {:?}",
+            tracked_x_fault.affected_measurements
+        );
+        assert!(
+            tracked_x_fault.affected_detectors.is_empty(),
+            "expected no affected detectors, got {:?}",
+            tracked_x_fault.affected_detectors
+        );
+        assert!(
+            tracked_x_fault.affected_observables.is_empty(),
+            "expected no affected observables, got {:?}",
+            tracked_x_fault.affected_observables
+        );
         assert_eq!(tracked_x_fault.affected_tracked_paulis, vec![0]);
 
         let meas_fault = catalog
@@ -3311,7 +3413,11 @@ mod tests {
         assert_eq!(meas_fault.affected_measurements, vec![0]);
         assert_eq!(meas_fault.affected_detectors, vec![0]);
         assert_eq!(meas_fault.affected_observables, vec![0]);
-        assert!(meas_fault.affected_tracked_paulis.is_empty());
+        assert!(
+            meas_fault.affected_tracked_paulis.is_empty(),
+            "expected no affected tracked paulis, got {:?}",
+            meas_fault.affected_tracked_paulis
+        );
 
         assert!(catalog.to_mechanisms().iter().any(|mechanism| {
             mechanism
@@ -3346,9 +3452,9 @@ mod tests {
                 "num_measurements",
                 pecos_quantum::Attribute::String(tc.num_measurements().to_string()),
             );
-            tc.add_detector_metadata(&[-1], None, Some("D0"), Some(0))
+            tc.add_detector_metadata(&[-1], None, Some("D0"), Some(0), None)
                 .unwrap();
-            tc.add_observable_metadata(&[-1], Some(0), Some("L0"))
+            tc.add_observable_metadata(&[-1], Some(0), Some("L0"), None)
                 .unwrap();
             tc.tracked_pauli_labeled("tracked", tracked_pauli);
 
@@ -3598,9 +3704,9 @@ mod tests {
                 "num_measurements",
                 pecos_quantum::Attribute::String(tc.num_measurements().to_string()),
             );
-            tc.add_detector_metadata(&[-1], None, Some("D0"), Some(0))
+            tc.add_detector_metadata(&[-1], None, Some("D0"), Some(0), None)
                 .unwrap();
-            tc.add_observable_metadata(&[-1], Some(0), Some("L0"))
+            tc.add_observable_metadata(&[-1], Some(0), Some("L0"), None)
                 .unwrap();
             tc.tracked_pauli_labeled("tracked_x1", PauliString::x(1));
             tc.tracked_pauli_labeled("tracked_y1", PauliString::y(1));
@@ -3671,13 +3777,13 @@ mod tests {
                 "num_measurements",
                 pecos_quantum::Attribute::String(tc.num_measurements().to_string()),
             );
-            tc.add_detector_metadata(&[-2], None, Some("D0"), Some(0))
+            tc.add_detector_metadata(&[-2], None, Some("D0"), Some(0), None)
                 .unwrap();
-            tc.add_detector_metadata(&[-1], None, Some("D1"), Some(1))
+            tc.add_detector_metadata(&[-1], None, Some("D1"), Some(1), None)
                 .unwrap();
-            tc.add_observable_metadata(&[-2], Some(0), Some("L0"))
+            tc.add_observable_metadata(&[-2], Some(0), Some("L0"), None)
                 .unwrap();
-            tc.add_observable_metadata(&[-1], Some(1), Some("L1"))
+            tc.add_observable_metadata(&[-1], Some(1), Some("L1"), None)
                 .unwrap();
             tc.tracked_pauli_labeled("tracked_x2", PauliString::x(2));
             tc.tracked_pauli_labeled("tracked_y2", PauliString::y(2));
@@ -3751,9 +3857,9 @@ mod tests {
             "num_measurements",
             pecos_quantum::Attribute::String(tc.num_measurements().to_string()),
         );
-        tc.add_detector_metadata(&[-2, -1], None, Some("D0"), Some(0))
+        tc.add_detector_metadata(&[-2, -1], None, Some("D0"), Some(0), None)
             .unwrap();
-        tc.add_observable_metadata(&[-2], Some(0), Some("L0"))
+        tc.add_observable_metadata(&[-2], Some(0), Some("L0"), None)
             .unwrap();
         tc.tracked_pauli_labeled("tracked_z2", PauliString::z(2));
 
@@ -3802,19 +3908,23 @@ mod tests {
             [0]
         );
         assert_eq!(catalog.locations[h1].faults[x1].affected_detectors, [0]);
+        let affected_observables = &catalog.locations[h1].faults[x1].affected_observables;
         assert!(
-            catalog.locations[h1].faults[x1]
-                .affected_observables
-                .is_empty()
+            affected_observables.is_empty(),
+            "expected no affected observables, got {affected_observables:?}"
         );
+        let affected_tracked_paulis = &catalog.locations[h1].faults[x1].affected_tracked_paulis;
         assert!(
-            catalog.locations[h1].faults[x1]
-                .affected_tracked_paulis
-                .is_empty()
+            affected_tracked_paulis.is_empty(),
+            "expected no affected tracked paulis, got {affected_tracked_paulis:?}"
         );
 
         assert_eq!(config.affected_measurements, [0, 1]);
-        assert!(config.affected_detectors.is_empty());
+        assert!(
+            config.affected_detectors.is_empty(),
+            "expected no affected detectors, got {:?}",
+            config.affected_detectors
+        );
         assert_eq!(config.affected_observables, [0]);
         assert_eq!(config.affected_tracked_paulis, [0]);
     }
@@ -3829,7 +3939,8 @@ mod tests {
             PauliString::with_phase_and_paulis(
                 pecos_core::QuarterPhase::MinusOne,
                 vec![(Pauli::Z, QubitId(0))],
-            ),
+            )
+            .unwrap(),
         );
 
         let tracked_paulis = parse_tracked_pauli_annotations(&tc);
@@ -3937,11 +4048,11 @@ mod tests {
         );
         tc.set_meta(
             "detectors",
-            pecos_quantum::Attribute::String(r#"[{"records":[-1]}]"#.to_string()),
+            pecos_quantum::Attribute::String(r#"[{"records":[-1],"id":0}]"#.to_string()),
         );
         tc.set_meta(
             "observables",
-            pecos_quantum::Attribute::String(r#"[{"records":[-1]}]"#.to_string()),
+            pecos_quantum::Attribute::String(r#"[{"records":[-1],"id":0}]"#.to_string()),
         );
 
         let noise = StochasticNoiseParams {
@@ -4119,7 +4230,7 @@ mod tests {
         assert!(h_loc.faults.iter().any(|fault| {
             fault.affected_measurements.is_empty() && !fault.affected_tracked_paulis.is_empty()
         }));
-        assert!(catalog.to_mechanisms().is_empty());
+        assert_eq!(catalog.to_mechanisms(), []);
     }
 
     #[test]
@@ -4237,7 +4348,7 @@ mod tests {
         );
         tc.set_meta(
             "detectors",
-            pecos_quantum::Attribute::String(r#"[{"records": [-1]}]"#.to_string()),
+            pecos_quantum::Attribute::String(r#"[{"records":[-1],"id":0}]"#.to_string()),
         );
         tc.set_meta(
             "observables",
@@ -4332,10 +4443,26 @@ mod tests {
         let configs: Vec<_> = catalog.fault_configurations(0).collect();
         assert_eq!(configs.len(), 1);
         let c = &configs[0];
-        assert!(c.location_indices.is_empty());
-        assert!(c.alternative_indices.is_empty());
-        assert!(c.affected_measurements.is_empty());
-        assert!(c.affected_detectors.is_empty());
+        assert!(
+            c.location_indices.is_empty(),
+            "expected no location indices, got {:?}",
+            c.location_indices
+        );
+        assert!(
+            c.alternative_indices.is_empty(),
+            "expected no alternative indices, got {:?}",
+            c.alternative_indices
+        );
+        assert!(
+            c.affected_measurements.is_empty(),
+            "expected no affected measurements, got {:?}",
+            c.affected_measurements
+        );
+        assert!(
+            c.affected_detectors.is_empty(),
+            "expected no affected detectors, got {:?}",
+            c.affected_detectors
+        );
         assert_close(c.selected_probability, 1.0);
         // config_prob = product of all no_fault_probability
         let expected: f64 = catalog
@@ -4535,7 +4662,7 @@ mod tests {
         );
         tc.set_meta(
             "detectors",
-            pecos_quantum::Attribute::String(r#"[{"records":[-1]}]"#.into()),
+            pecos_quantum::Attribute::String(r#"[{"records":[-1],"id":0}]"#.into()),
         );
         tc.set_meta("observables", pecos_quantum::Attribute::String("[]".into()));
 
@@ -4886,11 +5013,23 @@ mod tests {
         let raw = plan.sample_raw(0, 42);
 
         assert_eq!(raw.columns.len(), 2);
-        assert!(raw.columns[0].is_empty());
-        assert!(raw.columns[1].is_empty());
+        let columns = &raw.columns[0];
+        assert!(
+            columns.is_empty(),
+            "expected no samples in the column, got {columns:?}"
+        );
+        let columns = &raw.columns[1];
+        assert!(
+            columns.is_empty(),
+            "expected no samples in the column, got {columns:?}"
+        );
         assert_eq!(raw.r_source_measurements, vec![0]);
         assert_eq!(raw.r_columns.len(), 1);
-        assert!(raw.r_columns[0].is_empty());
+        let r_columns = &raw.r_columns[0];
+        assert!(
+            r_columns.is_empty(),
+            "expected no samples in the R column, got {r_columns:?}"
+        );
         assert_eq!(raw.shots, 0);
     }
 }

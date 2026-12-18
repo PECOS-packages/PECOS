@@ -119,9 +119,10 @@ CONSTRUCTORS: tuple[tuple[str, Callable[[str], Array]], ...] = (
 )
 
 SUPPORTED_DTYPES = (
-    "'float64'/'float', 'float32'/'f32', 'complex128'/'complex', "
-    "'int64'/'int'/'i64', 'int32'/'i32', 'int16'/'i16', 'int8'/'i8', "
-    "'uint64'/'u64', 'uint32'/'u32', 'uint16'/'u16', 'uint8'/'u8', 'bool'"
+    "'bool', 'bool_', 'f64', 'float64', 'f32', 'float32', 'i64', 'int64', "
+    "'i32', 'int32', 'i16', 'int16', 'i8', 'int8', 'u64', 'uint64', 'u32', 'uint32', "
+    "'u16', 'uint16', 'u8', 'uint8', 'complex128', 'complex', 'complex64', "
+    "'pauli', 'paulistring', 'double', 'float', 'long', 'int'"
 )
 
 
@@ -242,12 +243,12 @@ def test_constructor_supported_dtype_message_is_complete(
 
 
 @pytest.mark.parametrize("constructor", [num.array, num.asarray])
-def test_array_typestring_error_lists_unsigned_kind(
+def test_array_unknown_dtype_lists_resolver_aliases(
     constructor: Callable[..., Array],
 ) -> None:
-    with pytest.raises(TypeError) as exc_info:
+    with pytest.raises(ValueError, match="unsupported dtype: datetime64") as exc_info:
         constructor(["2026-01-01"], dtype="datetime64[D]")
-    assert str(exc_info.value).endswith("Supported typestring kinds: 'b', 'i', 'u', 'f', 'c'")
+    assert str(exc_info.value) == f"unsupported dtype: datetime64[D]. Supported: {SUPPORTED_DTYPES}"
 
 
 def test_array_class_typestring_error_lists_unsigned_kind() -> None:
@@ -1012,11 +1013,11 @@ def test_array_dunder_bool_size_one_uses_element_truth(values: list[Any]) -> Non
         ("i1", dtypes.int8),
         ("i2", dtypes.int16),
         ("i4", dtypes.int32),
-        ("i8", dtypes.int64),
+        ("i8", dtypes.int8),
         ("u1", dtypes.uint8),
         ("u2", dtypes.uint16),
         ("u4", dtypes.uint32),
-        ("u8", dtypes.uint64),
+        ("u8", dtypes.uint8),
         ("int8", dtypes.int8),
         ("uint8", dtypes.uint8),
         ("i64", dtypes.int64),
@@ -1027,13 +1028,18 @@ def test_array_dunder_bool_size_one_uses_element_truth(values: list[Any]) -> Non
 def test_num_array_dtype_spelling_compatibility(
     constructor: Callable[..., Array], spelling: str, expected: Any
 ) -> None:
+    if spelling in {"i1", "i2", "i4", "u1", "u2", "u4"}:
+        with pytest.raises(ValueError, match=f"use '{expected.numpy_str()}'"):
+            constructor([1], dtype=spelling)
+        return
     actual = constructor([1], dtype=spelling)
     assert actual.dtype == expected
 
 
-def test_i8_string_keeps_dev_numpy_typestring_behavior() -> None:
-    assert num.array([128], dtype="i8").tolist() == [128]
-    assert num.array([128], dtype="i8").dtype == dtypes.int64
+def test_i8_string_uses_int8_and_checks_overflow() -> None:
+    with pytest.raises(OverflowError, match="value 128 is out of range for int8"):
+        num.array([128], dtype="i8")
+    assert num.array([127], dtype="i8").dtype == dtypes.int8
 
 
 SHAPE_METHOD_DTYPES = (

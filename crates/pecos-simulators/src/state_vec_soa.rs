@@ -91,7 +91,7 @@ impl Complex2x2 {
     /// Matrix multiplication: self * other
     /// Computes the product of two 2x2 complex matrices.
     #[inline]
-    fn mul(&self, other: &Self) -> Self {
+    const fn mul(&self, other: &Self) -> Self {
         // (a1*a2 + b1*c2, a1*b2 + b1*d2)
         // (c1*a2 + d1*c2, c1*b2 + d1*d2)
         Self {
@@ -126,284 +126,76 @@ impl Complex2x2 {
 /// Pre-defined gate matrices for fusion
 mod gate_matrices {
     use super::Complex2x2;
+    use pecos_core::Clifford;
+    use pecos_core::gate_type::GateType;
 
-    const INV_SQRT2: f64 = std::f64::consts::FRAC_1_SQRT_2;
+    const fn from_canonical(gate: GateType) -> Complex2x2 {
+        let Some(matrix) = gate.canonical_1q_matrix() else {
+            panic!("gate has no canonical single-qubit matrix");
+        };
+        Complex2x2 {
+            a_re: matrix[0],
+            a_im: matrix[1],
+            b_re: matrix[2],
+            b_im: matrix[3],
+            c_re: matrix[4],
+            c_im: matrix[5],
+            d_re: matrix[6],
+            d_im: matrix[7],
+        }
+    }
 
-    /// Hadamard gate: (1/sqrt(2)) * [[1, 1], [1, -1]]
-    pub const H: Complex2x2 = Complex2x2 {
-        a_re: INV_SQRT2,
-        a_im: 0.0,
-        b_re: INV_SQRT2,
-        b_im: 0.0,
-        c_re: INV_SQRT2,
-        c_im: 0.0,
-        d_re: -INV_SQRT2,
-        d_im: 0.0,
-    };
+    const fn from_clifford(gate: Clifford) -> Complex2x2 {
+        let Some(matrix) = gate.canonical_1q_matrix() else {
+            panic!("gate has no canonical single-qubit Clifford matrix");
+        };
+        Complex2x2 {
+            a_re: matrix[0],
+            a_im: matrix[1],
+            b_re: matrix[2],
+            b_im: matrix[3],
+            c_re: matrix[4],
+            c_im: matrix[5],
+            d_re: matrix[6],
+            d_im: matrix[7],
+        }
+    }
 
-    /// X gate: [[0, 1], [1, 0]]
-    pub const X: Complex2x2 = Complex2x2 {
-        a_re: 0.0,
-        a_im: 0.0,
-        b_re: 1.0,
-        b_im: 0.0,
-        c_re: 1.0,
-        c_im: 0.0,
-        d_re: 0.0,
-        d_im: 0.0,
-    };
+    pub const H: Complex2x2 = from_canonical(GateType::H);
+    pub const X: Complex2x2 = from_canonical(GateType::X);
+    pub const Y: Complex2x2 = from_canonical(GateType::Y);
+    pub const Z: Complex2x2 = from_canonical(GateType::Z);
+    pub const SZ: Complex2x2 = from_canonical(GateType::SZ);
+    pub const SZDG: Complex2x2 = from_canonical(GateType::SZdg);
+    pub const SX: Complex2x2 = from_canonical(GateType::SX);
+    pub const SXDG: Complex2x2 = from_canonical(GateType::SXdg);
+    pub const SY: Complex2x2 = from_canonical(GateType::SY);
+    pub const SYDG: Complex2x2 = from_canonical(GateType::SYdg);
+    pub const F: Complex2x2 = from_canonical(GateType::F);
+    pub const FDG: Complex2x2 = from_canonical(GateType::Fdg);
 
-    /// Y gate: [[0, -i], [i, 0]]
-    pub const Y: Complex2x2 = Complex2x2 {
-        a_re: 0.0,
-        a_im: 0.0,
-        b_re: 0.0,
-        b_im: -1.0,
-        c_re: 0.0,
-        c_im: 1.0,
-        d_re: 0.0,
-        d_im: 0.0,
-    };
-
-    /// Z gate: [[1, 0], [0, -1]]
-    pub const Z: Complex2x2 = Complex2x2 {
-        a_re: 1.0,
-        a_im: 0.0,
-        b_re: 0.0,
-        b_im: 0.0,
-        c_re: 0.0,
-        c_im: 0.0,
-        d_re: -1.0,
-        d_im: 0.0,
-    };
-
-    /// S gate (SZ): [[1, 0], [0, i]]
-    pub const SZ: Complex2x2 = Complex2x2 {
-        a_re: 1.0,
-        a_im: 0.0,
-        b_re: 0.0,
-        b_im: 0.0,
-        c_re: 0.0,
-        c_im: 0.0,
-        d_re: 0.0,
-        d_im: 1.0,
-    };
-
-    /// S-dagger gate (SZDG): [[1, 0], [0, -i]]
-    pub const SZDG: Complex2x2 = Complex2x2 {
-        a_re: 1.0,
-        a_im: 0.0,
-        b_re: 0.0,
-        b_im: 0.0,
-        c_re: 0.0,
-        c_im: 0.0,
-        d_re: 0.0,
-        d_im: -1.0,
-    };
-
-    /// SX gate: (1/2)[[1+i, 1-i], [1-i, 1+i]]
-    pub const SX: Complex2x2 = Complex2x2 {
-        a_re: 0.5,
-        a_im: 0.5,
-        b_re: 0.5,
-        b_im: -0.5,
-        c_re: 0.5,
-        c_im: -0.5,
-        d_re: 0.5,
-        d_im: 0.5,
-    };
-
-    /// SXDG gate: (1/2)[[1-i, 1+i], [1+i, 1-i]]
-    pub const SXDG: Complex2x2 = Complex2x2 {
-        a_re: 0.5,
-        a_im: -0.5,
-        b_re: 0.5,
-        b_im: 0.5,
-        c_re: 0.5,
-        c_im: 0.5,
-        d_re: 0.5,
-        d_im: -0.5,
-    };
-
-    /// SY gate: (1/2)[[1+i, -1-i], [1+i, 1+i]]
-    pub const SY: Complex2x2 = Complex2x2 {
-        a_re: 0.5,
-        a_im: 0.5,
-        b_re: -0.5,
-        b_im: -0.5,
-        c_re: 0.5,
-        c_im: 0.5,
-        d_re: 0.5,
-        d_im: 0.5,
-    };
-
-    /// SYDG gate: (1/2)[[1-i, 1-i], [-1+i, 1-i]]
-    pub const SYDG: Complex2x2 = Complex2x2 {
-        a_re: 0.5,
-        a_im: -0.5,
-        b_re: 0.5,
-        b_im: -0.5,
-        c_re: -0.5,
-        c_im: 0.5,
-        d_re: 0.5,
-        d_im: -0.5,
-    };
-
-    /// F gate = SZ * SX: (1/2)[[1+i, 1-i], [1+i, -1+i]]
-    pub const F: Complex2x2 = Complex2x2 {
-        a_re: 0.5,
-        a_im: 0.5,
-        b_re: 0.5,
-        b_im: -0.5,
-        c_re: 0.5,
-        c_im: 0.5,
-        d_re: -0.5,
-        d_im: 0.5,
-    };
-
-    /// FDG gate = SXDG * SZDG: (1/2)[[1-i, 1-i], [1+i, -1-i]]
-    pub const FDG: Complex2x2 = Complex2x2 {
-        a_re: 0.5,
-        a_im: -0.5,
-        b_re: 0.5,
-        b_im: -0.5,
-        c_re: 0.5,
-        c_im: 0.5,
-        d_re: -0.5,
-        d_im: -0.5,
-    };
-
-    /// H2 gate: Z * SY = (1/2)[[1+i, -(1+i)], [-(1+i), -(1+i)]]
-    pub const H2: Complex2x2 = Complex2x2 {
-        a_re: 0.5,
-        a_im: 0.5,
-        b_re: -0.5,
-        b_im: -0.5,
-        c_re: -0.5,
-        c_im: -0.5,
-        d_re: -0.5,
-        d_im: -0.5,
-    };
-
-    /// H3 gate: Y * SZ = [[0, 1], [i, 0]]
-    pub const H3: Complex2x2 = Complex2x2 {
-        a_re: 0.0,
-        a_im: 0.0,
-        b_re: 1.0,
-        b_im: 0.0,
-        c_re: 0.0,
-        c_im: 1.0,
-        d_re: 0.0,
-        d_im: 0.0,
-    };
-
-    /// H4 gate: X * SZ = [[0, i], [1, 0]]
-    pub const H4: Complex2x2 = Complex2x2 {
-        a_re: 0.0,
-        a_im: 0.0,
-        b_re: 0.0,
-        b_im: 1.0,
-        c_re: 1.0,
-        c_im: 0.0,
-        d_re: 0.0,
-        d_im: 0.0,
-    };
-
-    /// H5 gate: Z * SX = (1/2)[[1+i, 1-i], [-(1-i), -(1+i)]]
-    pub const H5: Complex2x2 = Complex2x2 {
-        a_re: 0.5,
-        a_im: 0.5,
-        b_re: 0.5,
-        b_im: -0.5,
-        c_re: -0.5,
-        c_im: 0.5,
-        d_re: -0.5,
-        d_im: -0.5,
-    };
-
-    /// H6 gate: Y * SX = (1/2)[[-1-i, 1-i], [-1+i, 1+i]]
-    pub const H6: Complex2x2 = Complex2x2 {
-        a_re: -0.5,
-        a_im: -0.5,
-        b_re: 0.5,
-        b_im: -0.5,
-        c_re: -0.5,
-        c_im: 0.5,
-        d_re: 0.5,
-        d_im: 0.5,
-    };
-
-    /// F2 gate: SY * SXDG = (1/2)[[1-i, -1+i], [1+i, 1+i]]
-    pub const F2: Complex2x2 = Complex2x2 {
-        a_re: 0.5,
-        a_im: -0.5,
-        b_re: -0.5,
-        b_im: 0.5,
-        c_re: 0.5,
-        c_im: 0.5,
-        d_re: 0.5,
-        d_im: 0.5,
-    };
-
-    /// F2DG gate: SX * SYDG = (1/2)[[1+i, 1-i], [-1-i, 1-i]]
-    pub const F2DG: Complex2x2 = Complex2x2 {
-        a_re: 0.5,
-        a_im: 0.5,
-        b_re: 0.5,
-        b_im: -0.5,
-        c_re: -0.5,
-        c_im: -0.5,
-        d_re: 0.5,
-        d_im: -0.5,
-    };
-
-    /// F3 gate: SZ * SXDG = (1/2)[[1-i, 1+i], [-1+i, 1+i]]
-    pub const F3: Complex2x2 = Complex2x2 {
-        a_re: 0.5,
-        a_im: -0.5,
-        b_re: 0.5,
-        b_im: 0.5,
-        c_re: -0.5,
-        c_im: 0.5,
-        d_re: 0.5,
-        d_im: 0.5,
-    };
-
-    /// F3DG gate: SX * SZDG = (1/2)[[1+i, -1-i], [1-i, 1-i]]
-    pub const F3DG: Complex2x2 = Complex2x2 {
-        a_re: 0.5,
-        a_im: 0.5,
-        b_re: -0.5,
-        b_im: -0.5,
-        c_re: 0.5,
-        c_im: -0.5,
-        d_re: 0.5,
-        d_im: -0.5,
-    };
-
-    /// F4 gate: SX * SZ = (1/2)[[1+i, 1+i], [1-i, -1+i]]
-    pub const F4: Complex2x2 = Complex2x2 {
-        a_re: 0.5,
-        a_im: 0.5,
-        b_re: 0.5,
-        b_im: 0.5,
-        c_re: 0.5,
-        c_im: -0.5,
-        d_re: -0.5,
-        d_im: 0.5,
-    };
-
-    /// F4DG gate: SZDG * SXDG = (1/2)[[1-i, 1+i], [1-i, -1-i]]
-    pub const F4DG: Complex2x2 = Complex2x2 {
-        a_re: 0.5,
-        a_im: -0.5,
-        b_re: 0.5,
-        b_im: 0.5,
-        c_re: 0.5,
-        c_im: -0.5,
-        d_re: -0.5,
-        d_im: -0.5,
-    };
+    /// H2 gate: exp(-i*pi/4) * Z * SY
+    pub const H2: Complex2x2 = from_clifford(Clifford::H2);
+    /// H3 gate: exp(-i*pi/4) * Y * SZ
+    pub const H3: Complex2x2 = from_clifford(Clifford::H3);
+    /// H4 gate: exp(-i*pi/4) * X * SZ
+    pub const H4: Complex2x2 = from_clifford(Clifford::H4);
+    /// H5 gate: exp(-i*pi/4) * Z * SX
+    pub const H5: Complex2x2 = from_clifford(Clifford::H5);
+    /// H6 gate: exp(-i*pi/4) * Y * SX
+    pub const H6: Complex2x2 = from_clifford(Clifford::H6);
+    /// F2 gate: -SY * SXDG
+    pub const F2: Complex2x2 = from_clifford(Clifford::F2);
+    /// F2DG gate: -SX * SYDG
+    pub const F2DG: Complex2x2 = from_clifford(Clifford::F2dg);
+    /// F3 gate: -SZ * SXDG
+    pub const F3: Complex2x2 = from_clifford(Clifford::F3);
+    /// F3DG gate: -SX * SZDG
+    pub const F3DG: Complex2x2 = from_clifford(Clifford::F3dg);
+    /// F4 gate: i * SX * SZ
+    pub const F4: Complex2x2 = from_clifford(Clifford::F4);
+    /// F4DG gate: -i * SZDG * SXDG
+    pub const F4DG: Complex2x2 = from_clifford(Clifford::F4dg);
 }
 
 /// Optimized state vector simulator with `SoA` layout.
@@ -705,8 +497,13 @@ where
 
         // Collect low-stride pending gates (stride fits within one block)
         let mut low_gates: Vec<(usize, Complex2x2)> = Vec::new();
-        for q in 0..max_low_qubit {
-            if let Some(matrix) = self.pending_gates[q].take()
+        for (q, pending) in self
+            .pending_gates
+            .iter_mut()
+            .enumerate()
+            .take(max_low_qubit)
+        {
+            if let Some(matrix) = pending.take()
                 && !matrix.is_identity()
             {
                 low_gates.push((q, matrix));
@@ -1901,7 +1698,7 @@ where
         }
     }
 
-    /// Specialized H3 gate: [[0, 1], [i, 0]] - swap with i on lower
+    /// Specialized H3 gate: [[0, (1-i)/sqrt(2)], [(1+i)/sqrt(2), 0]].
     #[inline]
     fn apply_h3_gate(&mut self, q: usize) {
         let step = 1 << q;
@@ -1916,17 +1713,18 @@ where
                 let b_re = self.real[paired_j];
                 let b_im = self.imag[paired_j];
 
-                // new_a = b
-                // new_b = i * a = (-a_im, a_re)
-                self.real[j] = b_re;
-                self.imag[j] = b_im;
-                self.real[paired_j] = -a_im;
-                self.imag[paired_j] = a_re;
+                // new_a = (1-i) * b / sqrt(2)
+                // new_b = (1+i) * a / sqrt(2)
+                let scale = std::f64::consts::FRAC_1_SQRT_2;
+                self.real[j] = (b_re + b_im) * scale;
+                self.imag[j] = (b_im - b_re) * scale;
+                self.real[paired_j] = (a_re - a_im) * scale;
+                self.imag[paired_j] = (a_re + a_im) * scale;
             }
         }
     }
 
-    /// Specialized H4 gate: [[0, i], [1, 0]] - swap with i on upper
+    /// Specialized H4 gate: [[0, (1+i)/sqrt(2)], [(1-i)/sqrt(2), 0]].
     #[inline]
     fn apply_h4_gate(&mut self, q: usize) {
         let step = 1 << q;
@@ -1941,12 +1739,13 @@ where
                 let b_re = self.real[paired_j];
                 let b_im = self.imag[paired_j];
 
-                // new_a = i * b = (-b_im, b_re)
-                // new_b = a
-                self.real[j] = -b_im;
-                self.imag[j] = b_re;
-                self.real[paired_j] = a_re;
-                self.imag[paired_j] = a_im;
+                // new_a = (1+i) * b / sqrt(2)
+                // new_b = (1-i) * a / sqrt(2)
+                let scale = std::f64::consts::FRAC_1_SQRT_2;
+                self.real[j] = (b_re - b_im) * scale;
+                self.imag[j] = (b_re + b_im) * scale;
+                self.real[paired_j] = (a_re + a_im) * scale;
+                self.imag[paired_j] = (a_im - a_re) * scale;
             }
         }
     }
@@ -2838,6 +2637,20 @@ impl<R> CliffordGateable for StateVecSoA<R>
 where
     R: Rng,
 {
+    fn apply_global_phase(&mut self, phase: Angle64, qubits: &[QubitId]) -> &mut Self {
+        let unit_phase = Complex64::from_polar(1.0, phase.to_radians_signed());
+        let mut global_phase = Complex64::new(1.0, 0.0);
+        for _ in qubits {
+            global_phase *= unit_phase;
+        }
+        for (real, imag) in self.real.iter_mut().zip(&mut self.imag) {
+            let amplitude = Complex64::new(*real, *imag) * global_phase;
+            *real = amplitude.re;
+            *imag = amplitude.im;
+        }
+        self
+    }
+
     #[inline]
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
         if self.fusion_enabled {
@@ -3162,6 +2975,7 @@ where
 
     #[inline]
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
         for &(q0, q1) in pairs {
             let control = q0.index();
             let target = q1.index();
@@ -3245,6 +3059,7 @@ where
 
     #[inline]
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "CZ");
         for &(qa, qb) in pairs {
             let q1 = qa.index();
             let q2 = qb.index();
@@ -3305,6 +3120,7 @@ where
 
     #[inline]
     fn swap(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SWAP");
         for &(qa, qb) in pairs {
             let q1 = qa.index();
             let q2 = qb.index();
@@ -3368,6 +3184,7 @@ where
 
     #[inline]
     fn cy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "CY");
         for &(q0, q1) in pairs {
             let control = q0.index();
             let target = q1.index();
@@ -3465,7 +3282,8 @@ where
 
     #[inline]
     fn sxx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        const K: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        const HALF: f64 = 0.5;
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SXX");
 
         for &(qa, qb) in pairs {
             let q1 = qa.index();
@@ -3481,12 +3299,11 @@ where
             let mask1 = 1 << q1;
             let mask2 = 1 << q2;
 
-            // SXX = exp(-i * π/4 * X⊗X) = (1/√2)(I - i*X⊗X)
-            // Matrix: (1/√2) * [[1, 0, 0, -i], [0, 1, -i, 0], [0, -i, 1, 0], [-i, 0, 0, 1]]
+            // SXX = ((1+i)I + (1-i)X⊗X) / 2.
 
             if step_lo >= 4 {
                 // SIMD version
-                let k_v = f64x4::splat(K);
+                let half = f64x4::splat(HALF);
                 for i_hi in (0..n).step_by(step_hi * 2) {
                     for i_lo in (i_hi..i_hi + step_hi).step_by(step_lo * 2) {
                         let mut offset = 0;
@@ -3505,21 +3322,22 @@ where
                             let re_11 = f64x4::from(&self.real[idx_11..idx_11 + 4]);
                             let im_11 = f64x4::from(&self.imag[idx_11..idx_11 + 4]);
 
-                            // new_00 = K * (|00⟩ - i*|11⟩)
-                            let new_re_00: [f64; 4] = (k_v * (re_00 + im_11)).into();
-                            let new_im_00: [f64; 4] = (k_v * (im_00 - re_11)).into();
-
-                            // new_01 = K * (|01⟩ - i*|10⟩)
-                            let new_re_01: [f64; 4] = (k_v * (re_01 + im_10)).into();
-                            let new_im_01: [f64; 4] = (k_v * (im_01 - re_10)).into();
-
-                            // new_10 = K * (|10⟩ - i*|01⟩)
-                            let new_re_10: [f64; 4] = (k_v * (re_10 + im_01)).into();
-                            let new_im_10: [f64; 4] = (k_v * (im_10 - re_01)).into();
-
-                            // new_11 = K * (|11⟩ - i*|00⟩)
-                            let new_re_11: [f64; 4] = (k_v * (re_11 + im_00)).into();
-                            let new_im_11: [f64; 4] = (k_v * (im_11 - re_00)).into();
+                            let new_re_00: [f64; 4] =
+                                (half * (re_00 + re_11 - im_00 + im_11)).into();
+                            let new_im_00: [f64; 4] =
+                                (half * (im_00 + im_11 + re_00 - re_11)).into();
+                            let new_re_01: [f64; 4] =
+                                (half * (re_01 + re_10 - im_01 + im_10)).into();
+                            let new_im_01: [f64; 4] =
+                                (half * (im_01 + im_10 + re_01 - re_10)).into();
+                            let new_re_10: [f64; 4] =
+                                (half * (re_10 + re_01 - im_10 + im_01)).into();
+                            let new_im_10: [f64; 4] =
+                                (half * (im_10 + im_01 + re_10 - re_01)).into();
+                            let new_re_11: [f64; 4] =
+                                (half * (re_11 + re_00 - im_11 + im_00)).into();
+                            let new_im_11: [f64; 4] =
+                                (half * (im_11 + im_00 + re_11 - re_00)).into();
 
                             self.real[idx_00..idx_00 + 4].copy_from_slice(&new_re_00);
                             self.imag[idx_00..idx_00 + 4].copy_from_slice(&new_im_00);
@@ -3556,21 +3374,14 @@ where
                             let (re_10, im_10) = (self.real[idx_10], self.imag[idx_10]);
                             let (re_11, im_11) = (self.real[idx_11], self.imag[idx_11]);
 
-                            // new_00 = K * (|00⟩ - i*|11⟩)
-                            self.real[idx_00] = K * (re_00 + im_11);
-                            self.imag[idx_00] = K * (im_00 - re_11);
-
-                            // new_01 = K * (|01⟩ - i*|10⟩)
-                            self.real[idx_01] = K * (re_01 + im_10);
-                            self.imag[idx_01] = K * (im_01 - re_10);
-
-                            // new_10 = K * (|10⟩ - i*|01⟩)
-                            self.real[idx_10] = K * (re_10 + im_01);
-                            self.imag[idx_10] = K * (im_10 - re_01);
-
-                            // new_11 = K * (|11⟩ - i*|00⟩)
-                            self.real[idx_11] = K * (re_11 + im_00);
-                            self.imag[idx_11] = K * (im_11 - re_00);
+                            self.real[idx_00] = HALF * (re_00 + re_11 - im_00 + im_11);
+                            self.imag[idx_00] = HALF * (im_00 + im_11 + re_00 - re_11);
+                            self.real[idx_01] = HALF * (re_01 + re_10 - im_01 + im_10);
+                            self.imag[idx_01] = HALF * (im_01 + im_10 + re_01 - re_10);
+                            self.real[idx_10] = HALF * (re_10 + re_01 - im_10 + im_01);
+                            self.imag[idx_10] = HALF * (im_10 + im_01 + re_10 - re_01);
+                            self.real[idx_11] = HALF * (re_11 + re_00 - im_11 + im_00);
+                            self.imag[idx_11] = HALF * (im_11 + im_00 + re_11 - re_00);
                         }
                     }
                 }
@@ -3581,7 +3392,8 @@ where
 
     #[inline]
     fn sxxdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        const K: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        const HALF: f64 = 0.5;
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SXXDG");
 
         for &(qa, qb) in pairs {
             let q1 = qa.index();
@@ -3597,12 +3409,11 @@ where
             let mask1 = 1 << q1;
             let mask2 = 1 << q2;
 
-            // SXXDG = exp(+i * π/4 * X⊗X) = (1/√2)(I + i*X⊗X)
-            // Matrix: (1/√2) * [[1, 0, 0, i], [0, 1, i, 0], [0, i, 1, 0], [i, 0, 0, 1]]
+            // SXXdg = ((1-i)I + (1+i)X⊗X) / 2.
 
             if step_lo >= 4 {
                 // SIMD version
-                let k_v = f64x4::splat(K);
+                let half = f64x4::splat(HALF);
                 for i_hi in (0..n).step_by(step_hi * 2) {
                     for i_lo in (i_hi..i_hi + step_hi).step_by(step_lo * 2) {
                         let mut offset = 0;
@@ -3621,21 +3432,22 @@ where
                             let re_11 = f64x4::from(&self.real[idx_11..idx_11 + 4]);
                             let im_11 = f64x4::from(&self.imag[idx_11..idx_11 + 4]);
 
-                            // new_00 = K * (|00⟩ + i*|11⟩)
-                            let new_re_00: [f64; 4] = (k_v * (re_00 - im_11)).into();
-                            let new_im_00: [f64; 4] = (k_v * (im_00 + re_11)).into();
-
-                            // new_01 = K * (|01⟩ + i*|10⟩)
-                            let new_re_01: [f64; 4] = (k_v * (re_01 - im_10)).into();
-                            let new_im_01: [f64; 4] = (k_v * (im_01 + re_10)).into();
-
-                            // new_10 = K * (|10⟩ + i*|01⟩)
-                            let new_re_10: [f64; 4] = (k_v * (re_10 - im_01)).into();
-                            let new_im_10: [f64; 4] = (k_v * (im_10 + re_01)).into();
-
-                            // new_11 = K * (|11⟩ + i*|00⟩)
-                            let new_re_11: [f64; 4] = (k_v * (re_11 - im_00)).into();
-                            let new_im_11: [f64; 4] = (k_v * (im_11 + re_00)).into();
+                            let new_re_00: [f64; 4] =
+                                (half * (re_00 + re_11 + im_00 - im_11)).into();
+                            let new_im_00: [f64; 4] =
+                                (half * (im_00 + im_11 - re_00 + re_11)).into();
+                            let new_re_01: [f64; 4] =
+                                (half * (re_01 + re_10 + im_01 - im_10)).into();
+                            let new_im_01: [f64; 4] =
+                                (half * (im_01 + im_10 - re_01 + re_10)).into();
+                            let new_re_10: [f64; 4] =
+                                (half * (re_10 + re_01 + im_10 - im_01)).into();
+                            let new_im_10: [f64; 4] =
+                                (half * (im_10 + im_01 - re_10 + re_01)).into();
+                            let new_re_11: [f64; 4] =
+                                (half * (re_11 + re_00 + im_11 - im_00)).into();
+                            let new_im_11: [f64; 4] =
+                                (half * (im_11 + im_00 - re_11 + re_00)).into();
 
                             self.real[idx_00..idx_00 + 4].copy_from_slice(&new_re_00);
                             self.imag[idx_00..idx_00 + 4].copy_from_slice(&new_im_00);
@@ -3671,21 +3483,14 @@ where
                             let (re_10, im_10) = (self.real[idx_10], self.imag[idx_10]);
                             let (re_11, im_11) = (self.real[idx_11], self.imag[idx_11]);
 
-                            // new_00 = K * (|00⟩ + i*|11⟩)
-                            self.real[idx_00] = K * (re_00 - im_11);
-                            self.imag[idx_00] = K * (im_00 + re_11);
-
-                            // new_01 = K * (|01⟩ + i*|10⟩)
-                            self.real[idx_01] = K * (re_01 - im_10);
-                            self.imag[idx_01] = K * (im_01 + re_10);
-
-                            // new_10 = K * (|10⟩ + i*|01⟩)
-                            self.real[idx_10] = K * (re_10 - im_01);
-                            self.imag[idx_10] = K * (im_10 + re_01);
-
-                            // new_11 = K * (|11⟩ + i*|00⟩)
-                            self.real[idx_11] = K * (re_11 - im_00);
-                            self.imag[idx_11] = K * (im_11 + re_00);
+                            self.real[idx_00] = HALF * (re_00 + re_11 + im_00 - im_11);
+                            self.imag[idx_00] = HALF * (im_00 + im_11 - re_00 + re_11);
+                            self.real[idx_01] = HALF * (re_01 + re_10 + im_01 - im_10);
+                            self.imag[idx_01] = HALF * (im_01 + im_10 - re_01 + re_10);
+                            self.real[idx_10] = HALF * (re_10 + re_01 + im_10 - im_01);
+                            self.imag[idx_10] = HALF * (im_10 + im_01 - re_10 + re_01);
+                            self.real[idx_11] = HALF * (re_11 + re_00 + im_11 - im_00);
+                            self.imag[idx_11] = HALF * (im_11 + im_00 - re_11 + re_00);
                         }
                     }
                 }
@@ -3696,7 +3501,8 @@ where
 
     #[inline]
     fn syy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        const K: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        const HALF: f64 = 0.5;
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SYY");
 
         for &(qa, qb) in pairs {
             let q1 = qa.index();
@@ -3712,13 +3518,11 @@ where
             let mask1 = 1 << q1;
             let mask2 = 1 << q2;
 
-            // SYY = exp(-i * π/4 * Y⊗Y) = (1/√2)(I - i*Y⊗Y)
-            // Y⊗Y swaps |00⟩↔-|11⟩ and |01⟩↔|10⟩
-            // Matrix: (1/√2) * [[1, 0, 0, i], [0, 1, -i, 0], [0, -i, 1, 0], [i, 0, 0, 1]]
+            // SYY = ((1+i)I + (1-i)Y⊗Y) / 2.
 
             if step_lo >= 4 {
                 // SIMD version
-                let k_v = f64x4::splat(K);
+                let half = f64x4::splat(HALF);
                 for i_hi in (0..n).step_by(step_hi * 2) {
                     for i_lo in (i_hi..i_hi + step_hi).step_by(step_lo * 2) {
                         let mut offset = 0;
@@ -3737,21 +3541,22 @@ where
                             let re_11 = f64x4::from(&self.real[idx_11..idx_11 + 4]);
                             let im_11 = f64x4::from(&self.imag[idx_11..idx_11 + 4]);
 
-                            // new_00 = K * (|00⟩ + i*|11⟩)
-                            let new_re_00: [f64; 4] = (k_v * (re_00 - im_11)).into();
-                            let new_im_00: [f64; 4] = (k_v * (im_00 + re_11)).into();
-
-                            // new_01 = K * (|01⟩ - i*|10⟩)
-                            let new_re_01: [f64; 4] = (k_v * (re_01 + im_10)).into();
-                            let new_im_01: [f64; 4] = (k_v * (im_01 - re_10)).into();
-
-                            // new_10 = K * (|10⟩ - i*|01⟩)
-                            let new_re_10: [f64; 4] = (k_v * (re_10 + im_01)).into();
-                            let new_im_10: [f64; 4] = (k_v * (im_10 - re_01)).into();
-
-                            // new_11 = K * (|11⟩ + i*|00⟩)
-                            let new_re_11: [f64; 4] = (k_v * (re_11 - im_00)).into();
-                            let new_im_11: [f64; 4] = (k_v * (im_11 + re_00)).into();
+                            let new_re_00: [f64; 4] =
+                                (half * (re_00 - re_11 - im_00 - im_11)).into();
+                            let new_im_00: [f64; 4] =
+                                (half * (im_00 - im_11 + re_00 + re_11)).into();
+                            let new_re_01: [f64; 4] =
+                                (half * (re_01 + re_10 - im_01 + im_10)).into();
+                            let new_im_01: [f64; 4] =
+                                (half * (im_01 + im_10 + re_01 - re_10)).into();
+                            let new_re_10: [f64; 4] =
+                                (half * (re_10 + re_01 - im_10 + im_01)).into();
+                            let new_im_10: [f64; 4] =
+                                (half * (im_10 + im_01 + re_10 - re_01)).into();
+                            let new_re_11: [f64; 4] =
+                                (half * (re_11 - re_00 - im_11 - im_00)).into();
+                            let new_im_11: [f64; 4] =
+                                (half * (im_11 - im_00 + re_11 + re_00)).into();
 
                             self.real[idx_00..idx_00 + 4].copy_from_slice(&new_re_00);
                             self.imag[idx_00..idx_00 + 4].copy_from_slice(&new_im_00);
@@ -3787,21 +3592,14 @@ where
                             let (re_10, im_10) = (self.real[idx_10], self.imag[idx_10]);
                             let (re_11, im_11) = (self.real[idx_11], self.imag[idx_11]);
 
-                            // new_00 = K * (|00⟩ + i*|11⟩)
-                            self.real[idx_00] = K * (re_00 - im_11);
-                            self.imag[idx_00] = K * (im_00 + re_11);
-
-                            // new_01 = K * (|01⟩ - i*|10⟩)
-                            self.real[idx_01] = K * (re_01 + im_10);
-                            self.imag[idx_01] = K * (im_01 - re_10);
-
-                            // new_10 = K * (|10⟩ - i*|01⟩)
-                            self.real[idx_10] = K * (re_10 + im_01);
-                            self.imag[idx_10] = K * (im_10 - re_01);
-
-                            // new_11 = K * (|11⟩ + i*|00⟩)
-                            self.real[idx_11] = K * (re_11 - im_00);
-                            self.imag[idx_11] = K * (im_11 + re_00);
+                            self.real[idx_00] = HALF * (re_00 - re_11 - im_00 - im_11);
+                            self.imag[idx_00] = HALF * (im_00 - im_11 + re_00 + re_11);
+                            self.real[idx_01] = HALF * (re_01 + re_10 - im_01 + im_10);
+                            self.imag[idx_01] = HALF * (im_01 + im_10 + re_01 - re_10);
+                            self.real[idx_10] = HALF * (re_10 + re_01 - im_10 + im_01);
+                            self.imag[idx_10] = HALF * (im_10 + im_01 + re_10 - re_01);
+                            self.real[idx_11] = HALF * (re_11 - re_00 - im_11 - im_00);
+                            self.imag[idx_11] = HALF * (im_11 - im_00 + re_11 + re_00);
                         }
                     }
                 }
@@ -3812,7 +3610,8 @@ where
 
     #[inline]
     fn syydg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        const K: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        const HALF: f64 = 0.5;
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SYYDG");
 
         for &(qa, qb) in pairs {
             let q1 = qa.index();
@@ -3828,12 +3627,11 @@ where
             let mask1 = 1 << q1;
             let mask2 = 1 << q2;
 
-            // SYYDG = exp(+i * π/4 * Y⊗Y) = (1/√2)(I + i*Y⊗Y)
-            // Matrix: (1/√2) * [[1, 0, 0, -i], [0, 1, i, 0], [0, i, 1, 0], [-i, 0, 0, 1]]
+            // SYYdg = ((1-i)I + (1+i)Y⊗Y) / 2.
 
             if step_lo >= 4 {
                 // SIMD version
-                let k_v = f64x4::splat(K);
+                let half = f64x4::splat(HALF);
                 for i_hi in (0..n).step_by(step_hi * 2) {
                     for i_lo in (i_hi..i_hi + step_hi).step_by(step_lo * 2) {
                         let mut offset = 0;
@@ -3852,21 +3650,22 @@ where
                             let re_11 = f64x4::from(&self.real[idx_11..idx_11 + 4]);
                             let im_11 = f64x4::from(&self.imag[idx_11..idx_11 + 4]);
 
-                            // new_00 = K * (|00⟩ - i*|11⟩)
-                            let new_re_00: [f64; 4] = (k_v * (re_00 + im_11)).into();
-                            let new_im_00: [f64; 4] = (k_v * (im_00 - re_11)).into();
-
-                            // new_01 = K * (|01⟩ + i*|10⟩)
-                            let new_re_01: [f64; 4] = (k_v * (re_01 - im_10)).into();
-                            let new_im_01: [f64; 4] = (k_v * (im_01 + re_10)).into();
-
-                            // new_10 = K * (|10⟩ + i*|01⟩)
-                            let new_re_10: [f64; 4] = (k_v * (re_10 - im_01)).into();
-                            let new_im_10: [f64; 4] = (k_v * (im_10 + re_01)).into();
-
-                            // new_11 = K * (|11⟩ - i*|00⟩)
-                            let new_re_11: [f64; 4] = (k_v * (re_11 + im_00)).into();
-                            let new_im_11: [f64; 4] = (k_v * (im_11 - re_00)).into();
+                            let new_re_00: [f64; 4] =
+                                (half * (re_00 - re_11 + im_00 + im_11)).into();
+                            let new_im_00: [f64; 4] =
+                                (half * (im_00 - im_11 - re_00 - re_11)).into();
+                            let new_re_01: [f64; 4] =
+                                (half * (re_01 + re_10 + im_01 - im_10)).into();
+                            let new_im_01: [f64; 4] =
+                                (half * (im_01 + im_10 - re_01 + re_10)).into();
+                            let new_re_10: [f64; 4] =
+                                (half * (re_10 + re_01 + im_10 - im_01)).into();
+                            let new_im_10: [f64; 4] =
+                                (half * (im_10 + im_01 - re_10 + re_01)).into();
+                            let new_re_11: [f64; 4] =
+                                (half * (re_11 - re_00 + im_11 + im_00)).into();
+                            let new_im_11: [f64; 4] =
+                                (half * (im_11 - im_00 - re_11 - re_00)).into();
 
                             self.real[idx_00..idx_00 + 4].copy_from_slice(&new_re_00);
                             self.imag[idx_00..idx_00 + 4].copy_from_slice(&new_im_00);
@@ -3902,21 +3701,14 @@ where
                             let (re_10, im_10) = (self.real[idx_10], self.imag[idx_10]);
                             let (re_11, im_11) = (self.real[idx_11], self.imag[idx_11]);
 
-                            // new_00 = K * (|00⟩ - i*|11⟩)
-                            self.real[idx_00] = K * (re_00 + im_11);
-                            self.imag[idx_00] = K * (im_00 - re_11);
-
-                            // new_01 = K * (|01⟩ + i*|10⟩)
-                            self.real[idx_01] = K * (re_01 - im_10);
-                            self.imag[idx_01] = K * (im_01 + re_10);
-
-                            // new_10 = K * (|10⟩ + i*|01⟩)
-                            self.real[idx_10] = K * (re_10 - im_01);
-                            self.imag[idx_10] = K * (im_10 + re_01);
-
-                            // new_11 = K * (|11⟩ - i*|00⟩)
-                            self.real[idx_11] = K * (re_11 + im_00);
-                            self.imag[idx_11] = K * (im_11 - re_00);
+                            self.real[idx_00] = HALF * (re_00 - re_11 + im_00 + im_11);
+                            self.imag[idx_00] = HALF * (im_00 - im_11 - re_00 - re_11);
+                            self.real[idx_01] = HALF * (re_01 + re_10 + im_01 - im_10);
+                            self.imag[idx_01] = HALF * (im_01 + im_10 - re_01 + re_10);
+                            self.real[idx_10] = HALF * (re_10 + re_01 + im_10 - im_01);
+                            self.imag[idx_10] = HALF * (im_10 + im_01 - re_10 + re_01);
+                            self.real[idx_11] = HALF * (re_11 - re_00 + im_11 + im_00);
+                            self.imag[idx_11] = HALF * (im_11 - im_00 - re_11 - re_00);
                         }
                     }
                 }
@@ -3927,12 +3719,8 @@ where
 
     #[inline]
     fn szz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        // SZZ = exp(-i * π/4 * Z⊗Z)
-        // Z⊗Z is diagonal: diag(1, -1, -1, 1)
-        // SZZ = diag(e^{-iπ/4}, e^{iπ/4}, e^{iπ/4}, e^{-iπ/4})
-        // e^{-iπ/4} = (1-i)/√2: (re,im) -> K*(re+im, -re+im)
-        // e^{iπ/4} = (1+i)/√2: (re,im) -> K*(re-im, re+im)
-        const K: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SZZ");
+        // SZZ = diag(1, i, i, 1). Only the odd-parity amplitudes change.
 
         for &(qa, qb) in pairs {
             let q1 = qa.index();
@@ -3945,26 +3733,19 @@ where
             // When both qubits >= 2, consecutive indices share the same phase
             if q_lo >= 2 {
                 let n = self.real.len();
-                let k_v = f64x4::splat(K);
                 let mut i = 0;
                 while i + 4 <= n {
                     let bit1 = (i >> q1) & 1;
                     let bit2 = (i >> q2) & 1;
 
-                    let re = f64x4::from(&self.real[i..i + 4]);
-                    let im = f64x4::from(&self.imag[i..i + 4]);
-
-                    let (new_re, new_im) = if bit1 == bit2 {
-                        // e^{-iπ/4}: (re,im) -> K*(re+im, -re+im)
-                        (k_v * (re + im), k_v * (im - re))
-                    } else {
-                        // e^{iπ/4}: (re,im) -> K*(re-im, re+im)
-                        (k_v * (re - im), k_v * (re + im))
-                    };
-                    let arr_re: [f64; 4] = new_re.into();
-                    let arr_im: [f64; 4] = new_im.into();
-                    self.real[i..i + 4].copy_from_slice(&arr_re);
-                    self.imag[i..i + 4].copy_from_slice(&arr_im);
+                    if bit1 != bit2 {
+                        let re = f64x4::from(&self.real[i..i + 4]);
+                        let im = f64x4::from(&self.imag[i..i + 4]);
+                        let new_re: [f64; 4] = (-im).into();
+                        let new_im: [f64; 4] = re.into();
+                        self.real[i..i + 4].copy_from_slice(&new_re);
+                        self.imag[i..i + 4].copy_from_slice(&new_im);
+                    }
                     i += 4;
                 }
             } else {
@@ -3988,27 +3769,15 @@ where
 
                             let idx_01 = idx_00 | mask2;
                             let idx_10 = idx_00 | mask1;
-                            let idx_11 = idx_00 | mask1 | mask2;
-
-                            // |00⟩ → (1-i)/√2 |00⟩
-                            let (re, im) = (self.real[idx_00], self.imag[idx_00]);
-                            self.real[idx_00] = K * (re + im);
-                            self.imag[idx_00] = K * (-re + im);
-
-                            // |01⟩ → (1+i)/√2 |01⟩
+                            // |01⟩ → i|01⟩
                             let (re, im) = (self.real[idx_01], self.imag[idx_01]);
-                            self.real[idx_01] = K * (re - im);
-                            self.imag[idx_01] = K * (re + im);
+                            self.real[idx_01] = -im;
+                            self.imag[idx_01] = re;
 
-                            // |10⟩ → (1+i)/√2 |10⟩
+                            // |10⟩ → i|10⟩
                             let (re, im) = (self.real[idx_10], self.imag[idx_10]);
-                            self.real[idx_10] = K * (re - im);
-                            self.imag[idx_10] = K * (re + im);
-
-                            // |11⟩ → (1-i)/√2 |11⟩
-                            let (re, im) = (self.real[idx_11], self.imag[idx_11]);
-                            self.real[idx_11] = K * (re + im);
-                            self.imag[idx_11] = K * (-re + im);
+                            self.real[idx_10] = -im;
+                            self.imag[idx_10] = re;
                         }
                     }
                 }
@@ -4019,11 +3788,8 @@ where
 
     #[inline]
     fn szzdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        // SZZDG = exp(+i * π/4 * Z⊗Z)
-        // SZZDG = diag(e^{iπ/4}, e^{-iπ/4}, e^{-iπ/4}, e^{iπ/4})
-        // e^{iπ/4} = (1+i)/√2: (re,im) -> K*(re-im, re+im)
-        // e^{-iπ/4} = (1-i)/√2: (re,im) -> K*(re+im, -re+im)
-        const K: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SZZDG");
+        // SZZdg = diag(1, -i, -i, 1). Only the odd-parity amplitudes change.
 
         for &(qa, qb) in pairs {
             let q1 = qa.index();
@@ -4036,26 +3802,19 @@ where
             // When both qubits >= 2, consecutive indices share the same phase
             if q_lo >= 2 {
                 let n = self.real.len();
-                let k_v = f64x4::splat(K);
                 let mut i = 0;
                 while i + 4 <= n {
                     let bit1 = (i >> q1) & 1;
                     let bit2 = (i >> q2) & 1;
 
-                    let re = f64x4::from(&self.real[i..i + 4]);
-                    let im = f64x4::from(&self.imag[i..i + 4]);
-
-                    let (new_re, new_im) = if bit1 == bit2 {
-                        // e^{iπ/4}: (re,im) -> K*(re-im, re+im)
-                        (k_v * (re - im), k_v * (re + im))
-                    } else {
-                        // e^{-iπ/4}: (re,im) -> K*(re+im, -re+im)
-                        (k_v * (re + im), k_v * (im - re))
-                    };
-                    let arr_re: [f64; 4] = new_re.into();
-                    let arr_im: [f64; 4] = new_im.into();
-                    self.real[i..i + 4].copy_from_slice(&arr_re);
-                    self.imag[i..i + 4].copy_from_slice(&arr_im);
+                    if bit1 != bit2 {
+                        let re = f64x4::from(&self.real[i..i + 4]);
+                        let im = f64x4::from(&self.imag[i..i + 4]);
+                        let new_re: [f64; 4] = im.into();
+                        let new_im: [f64; 4] = (-re).into();
+                        self.real[i..i + 4].copy_from_slice(&new_re);
+                        self.imag[i..i + 4].copy_from_slice(&new_im);
+                    }
                     i += 4;
                 }
             } else {
@@ -4079,27 +3838,15 @@ where
 
                             let idx_01 = idx_00 | mask2;
                             let idx_10 = idx_00 | mask1;
-                            let idx_11 = idx_00 | mask1 | mask2;
-
-                            // |00⟩ → (1+i)/√2 |00⟩
-                            let (re, im) = (self.real[idx_00], self.imag[idx_00]);
-                            self.real[idx_00] = K * (re - im);
-                            self.imag[idx_00] = K * (re + im);
-
-                            // |01⟩ → (1-i)/√2 |01⟩
+                            // |01⟩ → -i|01⟩
                             let (re, im) = (self.real[idx_01], self.imag[idx_01]);
-                            self.real[idx_01] = K * (re + im);
-                            self.imag[idx_01] = K * (-re + im);
+                            self.real[idx_01] = im;
+                            self.imag[idx_01] = -re;
 
-                            // |10⟩ → (1-i)/√2 |10⟩
+                            // |10⟩ → -i|10⟩
                             let (re, im) = (self.real[idx_10], self.imag[idx_10]);
-                            self.real[idx_10] = K * (re + im);
-                            self.imag[idx_10] = K * (-re + im);
-
-                            // |11⟩ → (1+i)/√2 |11⟩
-                            let (re, im) = (self.real[idx_11], self.imag[idx_11]);
-                            self.real[idx_11] = K * (re - im);
-                            self.imag[idx_11] = K * (re + im);
+                            self.real[idx_10] = im;
+                            self.imag[idx_10] = -re;
                         }
                     }
                 }
@@ -4110,6 +3857,7 @@ where
 
     #[inline]
     fn iswap(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "ISWAP");
         // iSWAP matrix:
         // [[1, 0, 0, 0],
         //  [0, 0, i, 0],
@@ -4203,6 +3951,7 @@ where
 
     #[inline]
     fn g(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "G");
         // G = CZ.H(q1).H(q2).CZ
         // Traced through the decomposition, the actual matrix is:
         // [[1,  1,  1, -1],
@@ -4218,6 +3967,8 @@ where
         for &(qa, qb) in pairs {
             let q1 = qa.index();
             let q2 = qb.index();
+
+            self.flush_two_qubit(q1, q2);
 
             let n = self.real.len();
             let (q_lo, q_hi) = if q1 < q2 { (q1, q2) } else { (q2, q1) };
@@ -4235,8 +3986,8 @@ where
                         let mut offset = 0;
                         while offset + 4 <= step_lo {
                             let idx_00 = i_lo + offset;
-                            let idx_01 = idx_00 | mask2;
-                            let idx_10 = idx_00 | mask1;
+                            let idx_01 = idx_00 | mask1;
+                            let idx_10 = idx_00 | mask2;
                             let idx_11 = idx_00 | mask1 | mask2;
 
                             let re_00 = f64x4::from(&self.real[idx_00..idx_00 + 4]);
@@ -4292,8 +4043,8 @@ where
                         for offset in 0..step_lo {
                             let base = i_lo + offset;
                             let idx_00 = base & !(mask1 | mask2);
-                            let idx_01 = idx_00 | mask2;
-                            let idx_10 = idx_00 | mask1;
+                            let idx_01 = idx_00 | mask1;
+                            let idx_10 = idx_00 | mask2;
                             let idx_11 = idx_00 | mask1 | mask2;
 
                             // Skip if we've already processed this quartet
@@ -4626,12 +4377,12 @@ where
     }
 
     #[inline]
-    fn r1xy(&mut self, theta: Angle64, phi: Angle64, qubits: &[QubitId]) -> &mut Self {
+    fn rxy1q(&mut self, theta: Angle64, phi: Angle64, qubits: &[QubitId]) -> &mut Self {
         let theta = theta.to_radians_signed();
         let phi = phi.to_radians_signed();
         let cos = (theta / 2.0).cos();
         let sin = (theta / 2.0).sin();
-        // R1XY: [[cos, r01], [r10, cos]]
+        // RXY1Q: [[cos, r01], [r10, cos]]
         // r01 = -i*sin*e^(-iφ) = -sin*sinφ - i*sin*cosφ
         // r10 = -i*sin*e^(iφ)  = sin*sinφ - i*sin*cosφ
         let m = Complex2x2 {
@@ -4652,6 +4403,7 @@ where
 
     #[inline]
     fn rzz(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "RZZ");
         let theta = theta.to_radians_signed();
         let cos_pos = (theta / 2.0).cos();
         let sin_pos = (theta / 2.0).sin();
@@ -4720,6 +4472,7 @@ where
 
     #[inline]
     fn rxx(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "RXX");
         let theta = theta.to_radians_signed();
         let cos = (theta / 2.0).cos();
         let sin = (theta / 2.0).sin();
@@ -4790,6 +4543,7 @@ where
 
     #[inline]
     fn ryy(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "RYY");
         let theta = theta.to_radians_signed();
         let cos = (theta / 2.0).cos();
         let sin = (theta / 2.0).sin();
@@ -5267,8 +5021,8 @@ mod tests {
             let mut sv = StateVecSoA::new(2);
             let mut opt: StateVecSoA = StateVecSoA::new(2);
 
-            sv.rx(Angle64::from_radians(theta), &[QubitId(0)]);
-            opt.rx(Angle64::from_radians(theta), &[QubitId(0)]);
+            sv.rx(Angle64::try_from_radians(theta).unwrap(), &[QubitId(0)]);
+            opt.rx(Angle64::try_from_radians(theta).unwrap(), &[QubitId(0)]);
 
             assert_states_match(&mut sv, &mut opt, &format!("RX({theta})"));
         }
@@ -5280,15 +5034,15 @@ mod tests {
         let mut opt: StateVecSoA = StateVecSoA::new(2);
 
         sv.u(
-            Angle64::from_radians(PI / 3.0),
-            Angle64::from_radians(PI / 4.0),
-            Angle64::from_radians(PI / 5.0),
+            pecos_core::radians!(PI / 3.0),
+            Angle64::from_turn_ratio(1, 8),
+            pecos_core::radians!(PI / 5.0),
             &[QubitId(0)],
         );
         opt.u(
-            Angle64::from_radians(PI / 3.0),
-            Angle64::from_radians(PI / 4.0),
-            Angle64::from_radians(PI / 5.0),
+            pecos_core::radians!(PI / 3.0),
+            Angle64::from_turn_ratio(1, 8),
+            pecos_core::radians!(PI / 5.0),
             &[QubitId(0)],
         );
 
@@ -5749,8 +5503,8 @@ mod tests {
             let mut sv = StateVecSoA::new(2);
             let mut opt: StateVecSoA = StateVecSoA::new(2);
 
-            sv.ry(Angle64::from_radians(theta), &[QubitId(0)]);
-            opt.ry(Angle64::from_radians(theta), &[QubitId(0)]);
+            sv.ry(Angle64::try_from_radians(theta).unwrap(), &[QubitId(0)]);
+            opt.ry(Angle64::try_from_radians(theta).unwrap(), &[QubitId(0)]);
 
             assert_states_match(&mut sv, &mut opt, &format!("RY({theta})"));
         }
@@ -5766,33 +5520,33 @@ mod tests {
             // Put in superposition to see phase effects
             sv.h(&[QubitId(0)]);
             opt.h(&[QubitId(0)]);
-            sv.rz(Angle64::from_radians(theta), &[QubitId(0)]);
-            opt.rz(Angle64::from_radians(theta), &[QubitId(0)]);
+            sv.rz(Angle64::try_from_radians(theta).unwrap(), &[QubitId(0)]);
+            opt.rz(Angle64::try_from_radians(theta).unwrap(), &[QubitId(0)]);
 
             assert_states_match(&mut sv, &mut opt, &format!("RZ({theta})"));
         }
     }
 
     #[test]
-    fn test_r1xy_gate() {
+    fn test_rxy1q_gate() {
         let mut sv = StateVecSoA::new(1);
         let mut opt: StateVecSoA = StateVecSoA::new(1);
 
         let theta = FRAC_PI_3;
         let phi = FRAC_PI_4;
 
-        sv.r1xy(
-            Angle64::from_radians(theta),
-            Angle64::from_radians(phi),
+        sv.rxy1q(
+            Angle64::try_from_radians(theta).unwrap(),
+            Angle64::try_from_radians(phi).unwrap(),
             &[QubitId(0)],
         );
-        opt.r1xy(
-            Angle64::from_radians(theta),
-            Angle64::from_radians(phi),
+        opt.rxy1q(
+            Angle64::try_from_radians(theta).unwrap(),
+            Angle64::try_from_radians(phi).unwrap(),
             &[QubitId(0)],
         );
 
-        assert_states_match(&mut sv, &mut opt, "R1XY gate");
+        assert_states_match(&mut sv, &mut opt, "RXY1Q gate");
     }
 
     #[test]
@@ -5802,8 +5556,14 @@ mod tests {
             let mut sv = StateVecSoA::new(2);
             let mut opt: StateVecSoA = StateVecSoA::new(2);
 
-            sv.rxx(Angle64::from_radians(theta), &[(QubitId(0), QubitId(1))]);
-            opt.rxx(Angle64::from_radians(theta), &[(QubitId(0), QubitId(1))]);
+            sv.rxx(
+                Angle64::try_from_radians(theta).unwrap(),
+                &[(QubitId(0), QubitId(1))],
+            );
+            opt.rxx(
+                Angle64::try_from_radians(theta).unwrap(),
+                &[(QubitId(0), QubitId(1))],
+            );
 
             assert_states_match(&mut sv, &mut opt, &format!("RXX({theta})"));
         }
@@ -5816,8 +5576,14 @@ mod tests {
             let mut sv = StateVecSoA::new(2);
             let mut opt: StateVecSoA = StateVecSoA::new(2);
 
-            sv.ryy(Angle64::from_radians(theta), &[(QubitId(0), QubitId(1))]);
-            opt.ryy(Angle64::from_radians(theta), &[(QubitId(0), QubitId(1))]);
+            sv.ryy(
+                Angle64::try_from_radians(theta).unwrap(),
+                &[(QubitId(0), QubitId(1))],
+            );
+            opt.ryy(
+                Angle64::try_from_radians(theta).unwrap(),
+                &[(QubitId(0), QubitId(1))],
+            );
 
             assert_states_match(&mut sv, &mut opt, &format!("RYY({theta})"));
         }
@@ -5836,8 +5602,14 @@ mod tests {
             sv.h(&[QubitId(1)]);
             opt.h(&[QubitId(1)]);
 
-            sv.rzz(Angle64::from_radians(theta), &[(QubitId(0), QubitId(1))]);
-            opt.rzz(Angle64::from_radians(theta), &[(QubitId(0), QubitId(1))]);
+            sv.rzz(
+                Angle64::try_from_radians(theta).unwrap(),
+                &[(QubitId(0), QubitId(1))],
+            );
+            opt.rzz(
+                Angle64::try_from_radians(theta).unwrap(),
+                &[(QubitId(0), QubitId(1))],
+            );
 
             assert_states_match(&mut sv, &mut opt, &format!("RZZ({theta})"));
         }

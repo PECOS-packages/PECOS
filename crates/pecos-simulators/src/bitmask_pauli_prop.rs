@@ -168,9 +168,29 @@ impl BitmaskPauliProp {
         self.set_x_component(q, x);
         self.set_z_component(q, z);
     }
+
+    fn clear_qubits(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for &q in qubits {
+            self.clear_qubit(q.index());
+        }
+        self
+    }
+
+    fn clear_qubits_after_measurement(
+        &mut self,
+        qubits: &[QubitId],
+        results: Vec<MeasurementResult>,
+    ) -> Vec<MeasurementResult> {
+        self.clear_qubits(qubits);
+        results
+    }
 }
 
 impl QuantumSimulator for BitmaskPauliProp {
+    fn qubit_capacity(&self) -> Option<usize> {
+        None
+    }
+
     #[inline]
     fn reset(&mut self) -> &mut Self {
         self.label = PauliBitmaskSmall::identity();
@@ -246,6 +266,7 @@ impl CliffordGateable for BitmaskPauliProp {
 
     #[inline]
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
         for &(control, target) in pairs {
             let control = control.index();
             let target = target.index();
@@ -264,6 +285,7 @@ impl CliffordGateable for BitmaskPauliProp {
 
     #[inline]
     fn cy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "CY");
         for &(q1, q2) in pairs {
             let q1 = q1.index();
             let q2 = q2.index();
@@ -279,6 +301,7 @@ impl CliffordGateable for BitmaskPauliProp {
 
     #[inline]
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "CZ");
         for &(q1, q2) in pairs {
             let q1 = q1.index();
             let q2 = q2.index();
@@ -294,6 +317,7 @@ impl CliffordGateable for BitmaskPauliProp {
 
     #[inline]
     fn sxx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SXX");
         for &(q1, q2) in pairs {
             let q1 = q1.index();
             let q2 = q2.index();
@@ -310,11 +334,13 @@ impl CliffordGateable for BitmaskPauliProp {
 
     #[inline]
     fn sxxdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SXXDG");
         self.sxx(pairs)
     }
 
     #[inline]
     fn syy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SYY");
         for &(q1, q2) in pairs {
             let q1 = q1.index();
             let q2 = q2.index();
@@ -330,11 +356,13 @@ impl CliffordGateable for BitmaskPauliProp {
 
     #[inline]
     fn syydg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SYYDG");
         self.syy(pairs)
     }
 
     #[inline]
     fn szz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SZZ");
         for &(q1, q2) in pairs {
             let q1 = q1.index();
             let q2 = q2.index();
@@ -351,11 +379,13 @@ impl CliffordGateable for BitmaskPauliProp {
 
     #[inline]
     fn szzdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SZZDG");
         self.szz(pairs)
     }
 
     #[inline]
     fn swap(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SWAP");
         for &(q1, q2) in pairs {
             let q1 = q1.index();
             let q2 = q2.index();
@@ -367,6 +397,109 @@ impl CliffordGateable for BitmaskPauliProp {
             self.set_components(q2, x1, z1);
         }
         self
+    }
+
+    #[inline]
+    fn px(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.clear_qubits(qubits)
+    }
+
+    #[inline]
+    fn pnx(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.clear_qubits(qubits)
+    }
+
+    #[inline]
+    fn py(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.clear_qubits(qubits)
+    }
+
+    #[inline]
+    fn pny(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.clear_qubits(qubits)
+    }
+
+    #[inline]
+    fn pz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.clear_qubits(qubits)
+    }
+
+    #[inline]
+    fn pnz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.clear_qubits(qubits)
+    }
+
+    #[inline]
+    fn mpx(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        let results = self.mx(qubits);
+        self.clear_qubits_after_measurement(qubits, results)
+    }
+
+    #[inline]
+    fn mpnx(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        let results = self.mnx(qubits);
+        self.clear_qubits_after_measurement(qubits, results)
+    }
+
+    #[inline]
+    fn mpy(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        let results = self.my(qubits);
+        self.clear_qubits_after_measurement(qubits, results)
+    }
+
+    #[inline]
+    fn mpny(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        let results = self.mny(qubits);
+        self.clear_qubits_after_measurement(qubits, results)
+    }
+
+    #[inline]
+    fn mpz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        let results = self.mz(qubits);
+        self.clear_qubits_after_measurement(qubits, results)
+    }
+
+    #[inline]
+    fn mpnz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        let results = self.mnz(qubits);
+        self.clear_qubits_after_measurement(qubits, results)
+    }
+
+    #[inline]
+    fn mx(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        qubits
+            .iter()
+            .map(|&q| MeasurementResult {
+                outcome: self.contains_z(q.index()),
+                is_deterministic: true,
+            })
+            .collect()
+    }
+
+    #[inline]
+    fn my(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        qubits
+            .iter()
+            .map(|&q| MeasurementResult {
+                outcome: self.contains_x(q.index()) ^ self.contains_z(q.index()),
+                is_deterministic: true,
+            })
+            .collect()
+    }
+
+    #[inline]
+    fn mnx(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.mx(qubits)
+    }
+
+    #[inline]
+    fn mny(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.my(qubits)
+    }
+
+    #[inline]
+    fn mnz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.mz(qubits)
     }
 
     #[inline]
@@ -403,7 +536,7 @@ mod tests {
     }
 
     fn sparse_prop_from_dense(input: &str) -> PauliProp {
-        let mut prop = PauliProp::with_sign_tracking(input.len());
+        let mut prop = PauliProp::with_sign_tracking();
         for (q, p) in input.chars().enumerate() {
             match p {
                 'I' => {}
@@ -442,8 +575,40 @@ mod tests {
             apply_bitmask(&mut bitmask);
             assert_eq!(
                 bitmask.dense_string(),
-                sparse.dense_string(),
+                sparse.dense_string_width(bitmask.num_qubits()).unwrap(),
                 "{name}: {input}"
+            );
+        }
+    }
+
+    fn assert_measure_then_prep_matches_sparse<F, G>(
+        name: &str,
+        mut apply_sparse: F,
+        mut apply_bitmask: G,
+    ) where
+        F: FnMut(&mut PauliProp) -> Vec<MeasurementResult>,
+        G: FnMut(&mut BitmaskPauliProp) -> Vec<MeasurementResult>,
+    {
+        for input in all_paulis(1) {
+            let mut sparse = sparse_prop_from_dense(&input);
+            let mut bitmask = bitmask_prop_from_dense(&input);
+            let sparse_results = apply_sparse(&mut sparse);
+            let bitmask_results = apply_bitmask(&mut bitmask);
+            assert_eq!(
+                bitmask_results
+                    .iter()
+                    .map(|result| (result.outcome, result.is_deterministic))
+                    .collect::<Vec<_>>(),
+                sparse_results
+                    .iter()
+                    .map(|result| (result.outcome, result.is_deterministic))
+                    .collect::<Vec<_>>(),
+                "{name}: {input} results"
+            );
+            assert_eq!(
+                bitmask.dense_string(),
+                sparse.dense_string_width(bitmask.num_qubits()).unwrap(),
+                "{name}: {input} frame"
             );
         }
     }
@@ -461,7 +626,7 @@ mod tests {
             apply_bitmask(&mut bitmask, &pair);
             assert_eq!(
                 bitmask.dense_string(),
-                sparse.dense_string(),
+                sparse.dense_string_width(bitmask.num_qubits()).unwrap(),
                 "{name}: {input}"
             );
         }
@@ -492,7 +657,7 @@ mod tests {
                 apply_bitmask(&mut bitmask, &pairs);
                 assert_eq!(
                     bitmask.dense_string(),
-                    sparse.dense_string(),
+                    sparse.dense_string_width(bitmask.num_qubits()).unwrap(),
                     "{name}: pair {pair:?}, input {input}"
                 );
             }
@@ -604,6 +769,50 @@ mod tests {
                 p.fdg(&[QubitId(0)]);
             },
         );
+    }
+
+    #[test]
+    fn preparations_match_sparse_pauli_prop() {
+        macro_rules! check_prep {
+            ($name:literal, $method:ident) => {
+                assert_matches_sparse_1q(
+                    $name,
+                    |prop| {
+                        prop.$method(&[QubitId(0)]);
+                    },
+                    |prop| {
+                        prop.$method(&[QubitId(0)]);
+                    },
+                );
+            };
+        }
+
+        check_prep!("PX", px);
+        check_prep!("PNX", pnx);
+        check_prep!("PY", py);
+        check_prep!("PNY", pny);
+        check_prep!("PZ", pz);
+        check_prep!("PNZ", pnz);
+    }
+
+    #[test]
+    fn measure_then_preparations_match_sparse_pauli_prop() {
+        macro_rules! check_measure_then_prep {
+            ($name:literal, $method:ident) => {
+                assert_measure_then_prep_matches_sparse(
+                    $name,
+                    |prop| prop.$method(&[QubitId(0)]),
+                    |prop| prop.$method(&[QubitId(0)]),
+                );
+            };
+        }
+
+        check_measure_then_prep!("MPX", mpx);
+        check_measure_then_prep!("MPNX", mpnx);
+        check_measure_then_prep!("MPY", mpy);
+        check_measure_then_prep!("MPNY", mpny);
+        check_measure_then_prep!("MPZ", mpz);
+        check_measure_then_prep!("MPNZ", mpnz);
     }
 
     #[test]
@@ -1087,7 +1296,7 @@ mod tests {
     fn word_boundary_propagation_matches_sparse_pauli_prop() {
         let qubits = [63, 64, 65];
         let qids = qubits.map(QubitId);
-        let mut sparse = PauliProp::with_sign_tracking(66);
+        let mut sparse = PauliProp::with_sign_tracking();
         let mut bitmask = BitmaskPauliProp::with_num_qubits(66);
 
         sparse.track_z(&qubits);
@@ -1095,7 +1304,10 @@ mod tests {
         sparse.h(&qids);
         bitmask.h(&qids);
 
-        assert_eq!(bitmask.dense_string(), sparse.dense_string());
+        assert_eq!(
+            bitmask.dense_string(),
+            sparse.dense_string_width(bitmask.num_qubits()).unwrap()
+        );
 
         let sparse_meas = sparse.mz(&qids);
         let bitmask_meas = bitmask.mz(&qids);
@@ -1144,7 +1356,7 @@ mod tests {
             sequence(&mut sparse, &mut bitmask);
             assert_eq!(
                 bitmask.dense_string(),
-                sparse.dense_string(),
+                sparse.dense_string_width(bitmask.num_qubits()).unwrap(),
                 "sequential composition: {input}"
             );
         }

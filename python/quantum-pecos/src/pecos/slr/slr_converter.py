@@ -35,17 +35,26 @@ class SlrConverter:
     analysis, and optimization capabilities.
     """
 
-    def __init__(self, block: Main | None = None, *, optimize_parallel: bool = True):
+    def __init__(
+        self,
+        block: Main | None = None,
+        *,
+        optimize_parallel: bool = True,
+        includes: list[str] | None = None,
+    ):
         """Initialize the SLR converter.
 
         Args:
             block: The SLR block to convert (optional for using from_* methods)
             optimize_parallel: Whether to apply ParallelOptimizer transformation (default: True).
                              Only affects blocks containing Parallel() statements.
+            includes: QASM include files. Defaults to ["qelib1.inc"]. An hqslib1.inc-only
+                list cannot resolve emitted ch, rzz, crx, cry, or crz operations.
         """
         self._original_block = block
         self._block = block
         self._optimize_parallel = optimize_parallel
+        self._qasm_includes = includes
 
         # Apply transformations if requested and block is provided
         if block is not None and optimize_parallel:
@@ -103,7 +112,7 @@ class SlrConverter:
         from pecos.slr.ast.codegen.qasm import ast_to_qasm
 
         ast = self._to_ast()
-        return ast_to_qasm(ast, include_header=include_header)
+        return ast_to_qasm(ast, include_header=include_header, includes=self._qasm_includes)
 
     def _generate_guppy(self) -> str:
         """Generate Guppy code using AST-based codegen."""
@@ -235,6 +244,10 @@ class SlrConverter:
     def stim(self) -> stim.Circuit:
         """Generate a Stim circuit from the SLR block.
 
+        Sample columns are measurement records in program order (REPEAT bodies
+        counted per iteration), not classical-register bits. Use
+        stim_with_records() for the mapping to bits written at measurement time.
+
         Returns:
             stim.Circuit: The generated Stim circuit
         """
@@ -242,6 +255,25 @@ class SlrConverter:
 
         ast = self._to_ast()
         return ast_to_stim(ast)
+
+    def stim_with_records(self) -> tuple[stim.Circuit, tuple[tuple[str, int] | None, ...]]:
+        """Generate a Stim circuit and its measurement destinations.
+
+        Returns:
+            The circuit and a tuple with exactly one entry per measurement
+            record, in program order with REPEAT bodies counted per iteration.
+            Each entry is the (register_name, index) bit written by that
+            measurement, or None when the target has no result bit. A later
+            classical assignment or permutation does not change the entry:
+            it names the bit written at measurement time, as in qasm().
+            REPEAT blocks are expanded, so the tuple has
+            circuit.num_measurements entries even where the circuit itself
+            stays compact.
+        """
+        from pecos.slr.ast.codegen.stim import ast_to_stim_with_records
+
+        ast = self._to_ast()
+        return ast_to_stim_with_records(ast)
 
     def quantum_circuit(self) -> QuantumCircuit:
         """Generate a PECOS QuantumCircuit from the SLR block.
@@ -298,6 +330,7 @@ class SlrConverter:
         Note:
             - QuantumCircuit's parallel gate structure is preserved
             - Assumes standard gate names from PECOS
+            - qvars and qvar_spec metadata, when present, give the quantum registers
         """
         try:
             from pecos.slr.converters.from_quantum_circuit import quantum_circuit_to_slr

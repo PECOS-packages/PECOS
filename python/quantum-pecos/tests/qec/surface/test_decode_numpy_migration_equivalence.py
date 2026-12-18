@@ -16,6 +16,10 @@ the raw syndromes, the exact detector/raw-syndrome payload sent to the decoder,
 and the correction and logical prediction returned.  Tests replay those inputs;
 they do not regenerate random cases.
 
+The PyMatching weight captures were subsequently halved to their true values
+for #1628, checked against graphs rebuilt with explicit edge weights. All
+other captured values retain the pre-migration values.
+
 The same script provides the migration performance smoke over the largest
 native batch-decode case used here::
 
@@ -381,7 +385,8 @@ def test_native_decoder_path_does_not_import_stim(monkeypatch: pytest.MonkeyPatc
 
 def test_stim_extra_interoperability_boundaries() -> None:
     """Exercise both lazy Stim helpers and an outbound PECOS Array target buffer."""
-    stim = pytest.importorskip("stim")
+    import stim
+
     patch = SurfacePatch.create(distance=3)
     for basis in ("X", "Z"):
         generated = generate_circuit_level_dem(3, 3, _NOISE, basis)

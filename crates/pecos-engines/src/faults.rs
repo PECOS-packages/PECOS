@@ -1187,6 +1187,8 @@ mod probability_tests {
             .h(&[17]).build()).unwrap();
         noise.apply_noise_on_continue_processing(
             ByteMessage::outcomes_builder().add_outcomes(&[0]).build()).unwrap();
+        // Finish the operations emitted after resolving the crosstalk barrier.
+        noise.apply_noise_on_continue_processing(ByteMessage::create_empty()).unwrap();
         noise.apply_noise_on_start(&ByteMessage::quantum_operations_builder()
             .h(&[17]).pz(&[17]).h(&[17]).mz(&[42]).build()).unwrap();
         let general = noise.fault_catalog().unwrap();
@@ -1258,7 +1260,7 @@ mod probability_tests {
         noise.set_replay_fault_history(Some(history.clone())).unwrap();
 
         // Sites: prep=0, crosstalk=1, same-message gate=2. The gate is
-        // processed before the crosstalk measurement result causes leakage.
+        // processed after the crosstalk measurement result causes leakage.
         let first = ByteMessage::quantum_operations_builder().pz(&[0])
             .add_gate_command(&Gate::new(GateType::MeasCrosstalkLocalPayload,
                 vec![], vec![], vec![QubitId(0)]))
@@ -1266,6 +1268,8 @@ mod probability_tests {
         noise.apply_noise_on_start(&first).unwrap();
         noise.apply_noise_on_continue_processing(
             ByteMessage::outcomes_builder().add_outcomes(&[0]).build()).unwrap();
+        // Finish the operations emitted after resolving the crosstalk barrier.
+        noise.apply_noise_on_continue_processing(ByteMessage::create_empty()).unwrap();
 
         // Site 3 sees leakage; preparation at site 4 clears it before site 5.
         let next = ByteMessage::quantum_operations_builder().h(&[0]).pz(&[0]).h(&[0]).build();
@@ -1277,14 +1281,14 @@ mod probability_tests {
         assert_eq!(catalog.len(), 6);
         let states = catalog.leakage_from_history(&history);
         assert_eq!(states[&1], vec![false]);
-        assert_eq!(states[&2], vec![false]);
+        assert_eq!(states[&2], vec![true]);
         assert_eq!(states[&3], vec![true]);
         assert_eq!(states[&4], vec![false]);
         assert_eq!(states[&5], vec![false]);
 
-        // P(leak)=0.3; the gates before leakage and after reset each have
-        // P(NoFault)=0.8. The skipped gate while leaked has P(NoFault)=1.
-        assert_close(catalog.fault_history_probability(&history), 0.3 * 0.8 * 1.0 * 0.8);
+        // P(leak)=0.3; both gates before reset are skipped while leaked and
+        // have P(NoFault)=1. The gate after reset has P(NoFault)=0.8.
+        assert_close(catalog.fault_history_probability(&history), 0.3 * 1.0 * 1.0 * 0.8);
 
         // Adjacent levels share leakage even when their gate probabilities differ.
         let mut other = catalog.clone();

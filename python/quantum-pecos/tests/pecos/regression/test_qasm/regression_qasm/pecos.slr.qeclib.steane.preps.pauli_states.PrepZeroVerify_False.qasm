@@ -1,6 +1,6 @@
 OPENQASM 2.0;
-include "hqslib1.inc";
-barrier ;
+include "qelib1.inc";
+barrier a_test, q_test;
 // verification step
 cx q_test[5], a_test[0];
 cx q_test[1], a_test[0];

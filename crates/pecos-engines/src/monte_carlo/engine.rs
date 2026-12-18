@@ -24,16 +24,20 @@ use log::debug;
 use pecos_core::errors::PecosError;
 use pecos_core::rng::RngManageable;
 use pecos_core::rng::rng_manageable::derive_seed;
-use pecos_random::PecosRng;
+use pecos_random::{PecosRng, nth_derived_seed};
 use rayon::{
     ThreadPoolBuilder,
     iter::{IntoParallelIterator, ParallelIterator},
 };
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{BufWriter, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use super::builder::MonteCarloEngineBuilder;
+use super::worker_scope::{DirectWorkerScope, WorkerScope, execute_scoped};
 
 /// Orchestrates parallel Monte Carlo simulations of quantum programs with noise
 ///
@@ -52,8 +56,8 @@ use super::builder::MonteCarloEngineBuilder;
 ///
 /// - **Parallelization**: Distributes shots across multiple worker threads
 /// - **Seed Management**: Hierarchical seeding for reproducible results
-///   - Base seed → Worker seeds → Component seeds
-/// - **Noise Integration**: Applies noise before quantum operations
+///   - Run base seed → Global shot seeds → Component seeds
+/// - **Noise Integration**: Routes quantum command batches through the configured noise model
 ///
 /// # Tips
 ///
@@ -69,6 +73,7 @@ use super::builder::MonteCarloEngineBuilder;
 /// use pecos_engines::monte_carlo::engine::ExternalClassicalEngine;
 /// use pecos_engines::quantum::StateVecEngine;
 ///
+/// # fn main() -> Result<(), pecos_core::errors::PecosError> {
 /// // Create sample engines
 /// let classical_engine = Box::new(ExternalClassicalEngine::new());
 /// let quantum_engine = Box::new(StateVecEngine::new(2));
@@ -77,15 +82,16 @@ use super::builder::MonteCarloEngineBuilder;
 /// let mut engine = MonteCarloEngine::builder()
 ///     .with_classical_engine(classical_engine)
 ///     .with_quantum_engine(quantum_engine)
-///     .with_depolarizing_noise(0.01)
+///     .with_depolarizing_noise(0.01)?
 ///     .build();
 ///
 /// // For reproducibility
 /// engine.set_seed(42);
 ///
-/// // This would run the simulation but we won't actually run it in the doctest
-/// # let num_shots = 10; // Using a small number for the doctest
-/// # let _results = engine.run(num_shots);
+/// let results = engine.run(10)?;
+/// assert_eq!(results.len(), 10);
+/// # Ok(())
+/// # }
 /// ```
 pub struct MonteCarloEngine {
     /// Template `HybridEngine` that is cloned for each worker
@@ -140,7 +146,8 @@ impl MonteCarloEngine {
     /// Convenience method to create a Monte Carlo engine with a classical engine and default components.
     ///
     /// This is the simplest way to create a Monte Carlo engine when you only have a classical engine.
-    /// It will automatically create a state vector quantum engine and a pass-through noise model.
+    /// It creates a fixed-size state-vector engine from a known classical count
+    /// and a pass-through noise model. Unknown dynamic zero requires an explicit count.
     ///
     /// # Parameters
     /// - `classical_engine`: The classical engine to use for the simulation.
@@ -154,30 +161,42 @@ impl MonteCarloEngine {
     /// // Import necessary types for the example
     /// use pecos_engines::monte_carlo::MonteCarloEngine;
     /// use pecos_engines::monte_carlo::engine::ExternalClassicalEngine;
-    /// use pecos_engines::quantum;
-    ///
     /// // Create a Monte Carlo engine with default settings
+    /// # fn main() -> Result<(), pecos_core::errors::PecosError> {
     /// let classical_engine = Box::new(ExternalClassicalEngine::new());
-    /// let mut engine = MonteCarloEngine::new_with_defaults(classical_engine);
+    /// let engine = MonteCarloEngine::new_with_defaults(classical_engine)?;
+    /// # Ok(())
+    /// # }
     /// ```
-    #[must_use]
-    pub fn new_with_defaults(classical_engine: Box<dyn ClassicalControlEngine>) -> Self {
+    ///
+    /// # Errors
+    /// Returns an error when a dynamic engine reports an unknown count of zero;
+    /// use `MonteCarloEngineBuilder::with_num_qubits` to supply a fixed capacity.
+    pub fn new_with_defaults(
+        classical_engine: Box<dyn ClassicalControlEngine>,
+    ) -> Result<Self, PecosError> {
         // Use the builder pattern
-        let num_qubits = classical_engine.num_qubits();
-        Self::builder()
+        let num_qubits = crate::classical::resolve_qubit_count(
+            classical_engine.as_ref(),
+            None,
+            "build with MonteCarloEngine::builder() and set MonteCarloEngineBuilder::with_num_qubits(n)",
+        )?;
+        Ok(Self::builder()
             .with_classical_engine(classical_engine)
             .with_quantum_engine(Box::new(StateVecEngine::new(num_qubits)))
-            .build()
+            .build())
     }
 
-    /// Create a Monte Carlo engine with a classical engine and a depolarizing noise model.
+    /// Create a Monte Carlo engine with a classical engine and uniform depolarizing noise.
     ///
-    /// This is a convenience method that sets up a `MonteCarloEngine` with a state vector
-    /// quantum engine and a depolarizing noise model with the specified probability.
+    /// This convenience method creates a state-vector quantum engine sized from
+    /// a known [`ClassicalEngine::num_qubits`] and applies `p` uniformly to preparation,
+    /// measurement, single-qubit, and two-qubit errors.
     ///
     /// # Parameters
     /// - `classical_engine`: The classical engine to use for the simulation.
-    /// - `p`: The probability parameter for the depolarizing noise model (between 0.0 and 1.0).
+    /// - `p`: The uniform depolarizing error probability, in the inclusive range
+    ///   `0.0..=1.0`.
     ///
     /// # Returns
     /// A configured `MonteCarloEngine` ready for use.
@@ -185,36 +204,56 @@ impl MonteCarloEngine {
     /// # Examples
     ///
     /// ```
-    /// // Import necessary types for the example
+    /// use pecos_engines::ByteMessage;
     /// use pecos_engines::monte_carlo::MonteCarloEngine;
     /// use pecos_engines::monte_carlo::engine::ExternalClassicalEngine;
-    /// use pecos_engines::quantum;
     ///
-    /// // Create a Monte Carlo engine with depolarizing noise
-    /// let classical_engine = Box::new(ExternalClassicalEngine::new());
-    /// let mut engine = MonteCarloEngine::builder()
-    ///     .with_classical_engine(classical_engine)
-    ///     .with_quantum_engine(quantum::new_quantum_engine_with_seed(2, 42))
-    ///     .with_depolarizing_noise(0.01)
+    /// # fn main() -> Result<(), pecos_core::errors::PecosError> {
+    /// // Prepare |+> on qubit 0, then measure it in the Z basis.
+    /// let circuit = ByteMessage::quantum_operations_builder()
+    ///     .pz(&[0])
+    ///     .h(&[0])
+    ///     .mz(&[0])
     ///     .build();
+    /// let classical_engine = Box::new(ExternalClassicalEngine::new_with_circuit(circuit));
+    ///
+    /// let mut engine =
+    ///     MonteCarloEngine::new_with_depolarizing_noise(classical_engine, 0.1)?;
+    /// engine.set_seed(42);
+    /// let results = engine.run(10)?;
+    /// assert_eq!(results.len(), 10);
+    /// # Ok(())
+    /// # }
     /// ```
-    #[must_use]
+    ///
+    /// # Errors
+    /// Returns an error for a non-finite `p` or one outside `0.0..=1.0`, or an
+    /// unknown dynamic qubit count. Supply an explicit count with the builder.
     pub fn new_with_depolarizing_noise(
         classical_engine: Box<dyn ClassicalControlEngine>,
         p: f64,
-    ) -> Self {
+    ) -> Result<Self, PecosError> {
         // Use the builder pattern
-        Self::builder()
+        let num_qubits = crate::classical::resolve_qubit_count(
+            classical_engine.as_ref(),
+            None,
+            "build with MonteCarloEngine::builder() and set MonteCarloEngineBuilder::with_num_qubits(n)",
+        )?;
+        Ok(Self::builder()
             .with_classical_engine(classical_engine)
-            .with_depolarizing_noise(p)
-            .build()
+            .with_quantum_engine(Box::new(StateVecEngine::new(num_qubits)))
+            .with_depolarizing_noise(p)?
+            .build())
     }
 
     /// Set a specific seed for the random number generator.
     ///
-    /// Setting a seed ensures deterministic behavior across runs with the same seed.
+    /// Setting a seed restarts the run-seed stream. Each run draws a base seed,
+    /// then derives each shot's seed from its global index, independently of the
+    /// worker count and earlier shots. Component seeds are derived with a fixed
+    /// hash, so they do not depend on the Rust release.
     /// This method sets the seed for:
-    /// - The internal `PecosRng` used for shot distribution
+    /// - The internal `PecosRng` used to draw the base seed for each run
     /// - The template `HybridEngine` (which sets seeds for the noise model and quantum engine)
     ///
     /// # Arguments
@@ -243,15 +282,13 @@ impl MonteCarloEngine {
         Ok(self)
     }
 
-    /// Run a Monte Carlo simulation with the specified number of shots and worker threads.
+    /// Run a Monte Carlo simulation with the configured default worker count.
     ///
-    /// This method executes multiple shots of the quantum program in parallel using
-    /// the configured components. It distributes the shots across the specified number
-    /// of workers and collects the results.
+    /// This method executes `num_shots` shots using the worker count configured on
+    /// the engine and collects their results.
     ///
     /// # Parameters
     /// - `num_shots`: The total number of circuit executions to perform.
-    /// - `num_workers`: The number of worker threads to use for parallel execution.
     ///
     /// # Returns
     /// Aggregated results from all shots.
@@ -261,6 +298,7 @@ impl MonteCarloEngine {
     ///
     /// # Panics
     /// - If `num_shots` is zero.
+    /// - If the configured default worker count is zero.
     pub fn run(&mut self, num_shots: usize) -> Result<ShotVec, PecosError> {
         self.run_with_workers(num_shots, self.default_workers)
     }
@@ -296,50 +334,231 @@ impl MonteCarloEngine {
         num_shots: usize,
         num_workers: usize,
     ) -> Result<ShotVec, PecosError> {
-        Ok(self
-            .run_with_workers_and_fault_tracking(num_shots, num_workers)?
-            .results)
+        let (shots, _) = self.run_with_workers_report_seeds(num_shots, num_workers)?;
+        Ok(shots)
     }
 
-    /// Run with an explicit worker count and also return generic fault histories.
+    /// Run with an explicit worker count and return generic fault histories.
+    /// Histories are empty when `fault_history_enabled` is false.
+    ///
+    /// # Errors
+    /// Returns an error if execution or fault-history collection fails.
+    /// # Panics
+    /// Panics if either count is zero.
     pub fn run_with_workers_and_fault_tracking(
         &mut self,
         num_shots: usize,
         num_workers: usize,
     ) -> Result<MonteCarloRunResult, PecosError> {
+        let (result, _) =
+            self.run_with_workers_collect_in_scope(num_shots, num_workers, &DirectWorkerScope)?;
+        Ok(result)
+    }
+
+    /// Run with a lexical scope around each logical worker's owned shot loop.
+    ///
+    /// Engine clones and initial worker seeding happen on the caller before scope
+    /// entry. Per-shot seeding, reset, execution, and worker-engine destruction
+    /// happen inside the scope. No scope is entered for an empty worker.
+    ///
+    /// # Errors
+    /// Returns an error if scope entry, scope execution, or a shot fails.
+    /// # Panics
+    /// Panics if either count is zero, as does [`Self::run_with_workers`].
+    pub fn run_with_workers_in_scope(
+        &mut self,
+        num_shots: usize,
+        num_workers: usize,
+        scope: &dyn WorkerScope,
+    ) -> Result<ShotVec, PecosError> {
+        let (shots, _) =
+            self.run_with_workers_report_seeds_in_scope(num_shots, num_workers, scope)?;
+        Ok(shots)
+    }
+
+    /// Runs a Monte Carlo simulation and returns its run seed and worker shot ranges.
+    ///
+    /// The seed report records the engine root seed, the base seed drawn for the run,
+    /// and each worker's first global shot index and shot count so the run can be reproduced
+    /// or audited.
+    /// This method runs the simulation with the specified number of shots and worker threads,
+    /// overriding the default worker count configured during construction.
+    ///
+    /// # Arguments
+    /// * `num_shots` - The number of shots to run
+    /// * `num_workers` - The number of parallel worker threads to use
+    ///
+    /// # Returns
+    /// A tuple containing the aggregated shot results and the seed report for the run.
+    ///
+    /// # Errors
+    /// Returns a `PecosError` if any part of the simulation fails.
+    ///
+    /// # Panics
+    /// - If `num_shots` is zero.
+    /// - If `num_workers` is zero.
+    pub fn run_with_workers_report_seeds(
+        &mut self,
+        num_shots: usize,
+        num_workers: usize,
+    ) -> Result<(ShotVec, SeedReport), PecosError> {
+        self.run_with_workers_report_seeds_in_scope(num_shots, num_workers, &DirectWorkerScope)
+    }
+
+    /// Scoped counterpart of [`Self::run_with_workers_report_seeds`].
+    ///
+    /// # Errors
+    /// Returns scope or simulation errors.
+    /// # Panics
+    /// Panics if either count is zero.
+    pub fn run_with_workers_report_seeds_in_scope(
+        &mut self,
+        num_shots: usize,
+        num_workers: usize,
+        scope: &dyn WorkerScope,
+    ) -> Result<(ShotVec, SeedReport), PecosError> {
+        let (result, report) =
+            self.run_with_workers_collect_in_scope(num_shots, num_workers, scope)?;
+        Ok((result.results, report))
+    }
+
+    /// Generate one run seed for the shared execution path. Public wrappers
+    /// select the payload they expose without starting another simulation.
+    fn run_with_workers_collect_in_scope(
+        &mut self,
+        num_shots: usize,
+        num_workers: usize,
+        scope: &dyn WorkerScope,
+    ) -> Result<(MonteCarloRunResult, SeedReport), PecosError> {
         assert!(num_shots > 0, "num_shots cannot be zero");
         assert!(num_workers > 0, "num_workers cannot be zero");
 
-        debug!("Running Monte Carlo simulation: {num_shots} shots, {num_workers} workers");
+        // Determine shots per worker and draw the run seed
+        let shots_per_worker = distribute_shots(num_shots, num_workers);
+        let base_seed = self.rng.next_u64();
 
-        // Shared results collection
-        let results_vec = Arc::new(Mutex::new(Vec::<(usize, usize, Shot)>::with_capacity(
+        // Create the seed report for this run
+        let mut first_shot = 0;
+        let seed_report = SeedReport {
+            root_seed: self.seed,
+            base_seed,
             num_shots,
-        )));
+            num_workers,
+            workers: (0..num_workers)
+                .map(|worker_idx| {
+                    let shots = shots_per_worker[worker_idx];
+                    let record = WorkerSeedRecord {
+                        worker_idx,
+                        shots,
+                        first_shot,
+                    };
+                    first_shot += shots;
+                    record
+                })
+                .collect(),
+        };
 
-        // Shared fault history collection if enabled
+        let result = self.collect_from_seed_report_in_scope(&seed_report, scope)?;
+        Ok((result, seed_report))
+    }
+
+    /// Runs a Monte Carlo simulation using the run seed and worker shot ranges
+    /// recorded in `seed_report`.
+    ///
+    /// The recorded base seed, first shot indices, and shot counts drive replay;
+    /// records may be reordered or describe uneven or subset shot distributions. The returned
+    /// shots are ordered deterministically by worker and shot index.
+    /// Replay leaves the caller's root seed, RNG stream, and engine template unchanged.
+    ///
+    /// # Arguments
+    /// * `seed_report` - The run seed and worker shot ranges to replay
+    ///
+    /// # Returns
+    /// The aggregated shot results.
+    ///
+    /// # Errors
+    /// Returns `PecosError::Input` if the report has zero shots or workers, a
+    /// mismatched worker count or total shot count, duplicate worker indices,
+    /// an overflowing total shot count, or a worker shot range
+    /// (`first_shot + shots`) that overflows. Returns a `PecosError` if the worker
+    /// pool cannot be created or any shot fails.
+    ///
+    /// # Panics
+    /// Panics if the results mutex is poisoned.
+    pub fn run_with_workers_from_seed_report(
+        &self,
+        seed_report: &SeedReport,
+    ) -> Result<ShotVec, PecosError> {
+        self.run_with_workers_from_seed_report_in_scope(seed_report, &DirectWorkerScope)
+    }
+
+    /// Replay with a lexical scope for each nonempty logical worker.
+    ///
+    /// See [`Self::run_with_workers_in_scope`] for scope ownership and lifetime.
+    /// # Errors
+    /// Returns invalid-report, scope, or simulation errors.
+    /// # Panics
+    /// Panics if the results mutex is poisoned.
+    pub fn run_with_workers_from_seed_report_in_scope(
+        &self,
+        seed_report: &SeedReport,
+        scope: &dyn WorkerScope,
+    ) -> Result<ShotVec, PecosError> {
+        let result = self.collect_from_seed_report_in_scope(seed_report, scope)?;
+        Ok(result.results)
+    }
+
+    /// Execute both ordinary and history-tracking runs in the same worker loop.
+    /// Seed-report replay does not advance the caller's random-number stream.
+    fn collect_from_seed_report_in_scope(
+        &self,
+        seed_report: &SeedReport,
+        scope: &dyn WorkerScope,
+    ) -> Result<MonteCarloRunResult, PecosError> {
+        seed_report.validate()?;
+        let run = if self
+            .hybrid_engine_template
+            .quantum_system
+            .uses_runtime_frames()
+        {
+            Some(crate::runtime_frame::next_run()?)
+        } else {
+            None
+        };
+
+        debug!(
+            "Executing {} shots across {} workers",
+            seed_report.num_shots, seed_report.num_workers
+        );
+
+        // Shared results collection. Grow as shots complete instead of allocating
+        // from report metadata.
+        let results_vec = Arc::new(Mutex::new(Vec::<(usize, usize, Shot)>::new()));
+
+        // Allocate history storage only when tracking is enabled. Like results,
+        // grow it as shots complete rather than trusting report sizes.
         let fault_histories_vec = if self.fault_history_enabled {
             Some(Arc::new(Mutex::new(
-                Vec::<(usize, usize, FaultHistory)>::with_capacity(num_shots),
+                Vec::<(usize, usize, FaultHistory)>::new(),
             )))
         } else {
             None
         };
 
-        // Determine shots per worker and generate deterministic seeds
-        let shots_per_worker = distribute_shots(num_shots, num_workers);
-        let base_seed = self.rng.next_u64();
-
         // CRITICAL: Pre-create worker engines on the main thread before parallel execution.
         // This avoids potential deadlocks when worker threads try to clone engines
         // simultaneously, which can trigger concurrent library loading operations
         // that contend with each other or the dynamic linker.
-        let worker_engines: Vec<_> = (0..num_workers)
-            .map(|worker_idx| {
+        let worker_engines: Vec<_> = seed_report
+            .workers
+            .iter()
+            .map(|record| {
                 let mut engine = self.hybrid_engine_template.clone();
-                let worker_seed = derive_seed(base_seed, &format!("worker_{worker_idx}"));
-                engine.set_seed(worker_seed);
-                (worker_idx, shots_per_worker[worker_idx], engine)
+                engine.set_seed(derive_seed(
+                    seed_report.base_seed,
+                    &format!("worker_{}", record.worker_idx),
+                ));
+                (record.worker_idx, record.shots, record.first_shot, engine)
             })
             .collect();
 
@@ -348,7 +567,7 @@ impl MonteCarloEngine {
         // CRITICAL: For QIS programs, we need to ensure each test gets its own
         // isolated thread pool to prevent TLS conflicts during library cleanup.
         let thread_pool = ThreadPoolBuilder::new()
-            .num_threads(num_workers)
+            .num_threads(seed_report.workers.len())
             .thread_name(|index| format!("pecos-mc-worker-{index}"))
             .build()
             .map_err(|e| PecosError::Processing(format!("Failed to create thread pool: {e}")))?;
@@ -358,38 +577,62 @@ impl MonteCarloEngine {
         let parallel_result = thread_pool.install(|| {
             worker_engines
                 .into_par_iter()
-                .map(|(worker_idx, shots_this_worker, mut engine)| {
+                .map(|(worker_idx, shots_this_worker, first_shot, mut engine)| {
                     if shots_this_worker == 0 {
                         return Ok(());
                     }
 
-                    // Ask the configured noise model to collect its generic fault history.
-                    if self.fault_history_enabled {
-                        engine
-                            .quantum_system
-                            .noise_model_mut()
-                            .set_sampled_fault_history_enabled(true)?;
-                    }
+                    let results_vec = &results_vec;
+                    let fault_histories_vec = &fault_histories_vec;
+                    execute_scoped(scope, move || {
+                        // Keep noise-model setup and history access inside the
+                        // worker scope along with shot execution and engine drop.
+                        if fault_histories_vec.is_some() {
+                            engine
+                                .quantum_system
+                                .noise_model_mut()
+                                .set_sampled_fault_history_enabled(true)?;
+                        }
+                        // Process all shots for this worker
+                        debug!("Worker {worker_idx} running {shots_this_worker} shots");
 
-                    // Process all shots for this worker
-                    debug!("Worker {worker_idx} running {shots_this_worker} shots");
+                        for shot_idx in 0..shots_this_worker {
+                            let shot_seed = nth_derived_seed(
+                                seed_report.base_seed,
+                                (first_shot + shot_idx) as u64,
+                            );
+                            engine.set_seed(shot_seed);
+                            engine.reset()?;
+                            engine.classical_engine.set_program_shot(
+                                u64::try_from(first_shot + shot_idx).map_err(|_| {
+                                    PecosError::Input("program shot index exceeds u64".into())
+                                })?,
+                            );
 
-                    for shot_idx in 0..shots_this_worker {
-                        engine.reset()?;
+                            // Catch panics during shot execution and convert to PecosError
+                            let shot_result =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                    if let Some(run) = run {
+                                        engine.run_shot_with_context(
+                                            crate::runtime_frame::ShotContext {
+                                                run,
+                                                worker: worker_idx,
+                                                shot: shot_idx,
+                                            },
+                                        )
+                                    } else {
+                                        engine.run_shot()
+                                    }
+                                }));
 
-                        // Catch panics during shot execution and convert to PecosError
-                        let shot_result =
-                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                engine.run_shot()
-                            }));
-
-                        let shot_result = match shot_result {
-                            Ok(Ok(result)) => result,
-                            Ok(Err(e)) => return Err(e),
-                            Err(panic_payload) => {
-                                // Convert panic to PecosError
-                                let panic_msg =
-                                    if let Some(s) = panic_payload.downcast_ref::<String>() {
+                            let shot_result = match shot_result {
+                                Ok(Ok(result)) => result,
+                                Ok(Err(e)) => return Err(e),
+                                Err(panic_payload) => {
+                                    // Convert panic to PecosError
+                                    let panic_msg = if let Some(s) =
+                                        panic_payload.downcast_ref::<String>()
+                                    {
                                         s.clone()
                                     } else if let Some(s) = panic_payload.downcast_ref::<&str>() {
                                         (*s).to_string()
@@ -397,45 +640,45 @@ impl MonteCarloEngine {
                                         "Unknown panic occurred during shot execution".to_string()
                                     };
 
-                                return Err(PecosError::Processing(format!(
-                                    "Shot execution failed: {panic_msg}"
-                                )));
+                                    return Err(PecosError::Processing(format!(
+                                        "Shot execution failed: {panic_msg}"
+                                    )));
+                                }
+                            };
+
+                            // Read this shot's history before the next reset clears it.
+                            // Use the same ordering keys as the measurement results.
+                            if let Some(histories_shared) = fault_histories_vec {
+                                let history = engine
+                                    .quantum_system
+                                    .noise_model_mut()
+                                    .sampled_fault_history()?;
+                                histories_shared
+                                    .lock()
+                                    .expect("fault histories mutex poisoned")
+                                    .push((worker_idx, shot_idx, history));
                             }
-                        };
 
-                        // Store with worker/shot indices for deterministic ordering
-                        results_vec.lock().expect("results mutex poisoned").push((
-                            worker_idx,
-                            shot_idx,
-                            shot_result,
-                        ));
-
-                        // Extract the fault history from the noise model
-                        if let Some(histories_shared) = &fault_histories_vec {
-                            let history = engine
-                                .quantum_system
-                                .noise_model_mut()
-                                .sampled_fault_history()?;
-
-                            // Add history to the history vector
-                            histories_shared
-                                .lock()
-                                .expect("fault histories mutex poisoned")
-                                .push((worker_idx, shot_idx, history));
+                            // Store with worker/shot indices for deterministic ordering
+                            results_vec.lock().expect("results mutex poisoned").push((
+                                worker_idx,
+                                shot_idx,
+                                shot_result,
+                            ));
                         }
-                    }
 
-                    Ok(())
+                        Ok(())
+                    })
                 })
-                .collect::<Result<Vec<()>, PecosError>>()
+                // Join every logical job, including errors, before returning.
+                .collect::<Vec<Result<(), PecosError>>>()
         });
 
         // Handle the parallel execution result
-        parallel_result?;
-
         // CRITICAL: Explicitly drop the thread pool to ensure clean shutdown
         // This helps prevent TLS issues during test cleanup
         drop(thread_pool);
+        parallel_result.into_iter().collect::<Result<Vec<_>, _>>()?;
 
         // Ensure deterministic ordering of results
         let mut results = results_vec.lock().expect("results mutex poisoned");
@@ -640,7 +883,8 @@ impl MonteCarloEngine {
     /// Aggregated results from all shots.
     ///
     /// # Errors
-    /// Returns a `PecosError` if any part of the simulation fails.
+    /// Returns an error for an unknown dynamic count of zero or a simulation failure.
+    /// Use [`Self::run_with_noise_model_and_max_qubits`] to supply a fixed capacity.
     pub fn run_with_noise_model(
         classical_engine: Box<dyn ClassicalControlEngine>,
         noise_model: Box<dyn NoiseModel>,
@@ -649,7 +893,11 @@ impl MonteCarloEngine {
         seed: Option<u64>,
     ) -> Result<ShotVec, PecosError> {
         // Create a hybrid engine with the state vector quantum engine
-        let num_qubits = classical_engine.num_qubits();
+        let num_qubits = crate::classical::resolve_qubit_count(
+            classical_engine.as_ref(),
+            None,
+            "use MonteCarloEngine::run_with_noise_model_and_max_qubits with an explicit count",
+        )?;
         debug!(
             "MonteCarloEngine::run_with_noise_model: Creating StateVecEngine with {num_qubits} qubits"
         );
@@ -687,7 +935,7 @@ impl MonteCarloEngine {
     /// # Errors
     /// Returns a `PecosError` if any part of the simulation fails.
     pub fn run_with_noise_model_and_max_qubits(
-        classical_engine: Box<dyn ClassicalControlEngine>,
+        mut classical_engine: Box<dyn ClassicalControlEngine>,
         noise_model: Box<dyn NoiseModel>,
         num_qubits: usize,
         num_shots: usize,
@@ -697,6 +945,7 @@ impl MonteCarloEngine {
         debug!(
             "MonteCarloEngine::run_with_noise_model_and_max_qubits: Creating StateVecEngine with {num_qubits} qubits"
         );
+        classical_engine.set_num_qubits_hint(num_qubits);
         let quantum_engine = Box::new(StateVecEngine::new(num_qubits));
         let mut hybrid_engine = HybridEngineBuilder::new()
             .with_classical_engine(classical_engine)
@@ -712,13 +961,15 @@ impl MonteCarloEngine {
         Self::run_with_hybrid_engine(hybrid_engine, num_shots, num_workers, seed)
     }
 
-    /// Static method to run a simulation based on a configuration string.
+    /// Run a simulation using a uniform depolarizing probability from a string.
     ///
-    /// This method is intended for use with configuration management systems where
-    /// the engine configuration is specified as a string.
+    /// `config` is parsed as an `f64` and used for preparation, measurement,
+    /// single-qubit, and two-qubit depolarizing error probabilities. The simulation
+    /// uses the default [`ExternalClassicalEngine`], which has an empty circuit.
     ///
     /// # Parameters
-    /// - `config`: Configuration string specifying the engine components.
+    /// - `config`: Uniform depolarizing probability in the inclusive range
+    ///   `0.0..=1.0`.
     /// - `num_shots`: The total number of circuit executions to perform.
     /// - `num_workers`: The number of worker threads to use for parallel execution.
     /// - `seed`: Optional seed for deterministic behavior.
@@ -727,7 +978,12 @@ impl MonteCarloEngine {
     /// Aggregated results from all shots.
     ///
     /// # Errors
-    /// Returns a `PecosError` if any part of the simulation fails.
+    /// Returns a `PecosError` if `config` cannot be parsed as an `f64`, the
+    /// probability is non-finite or outside `0.0..=1.0`, or the simulation fails.
+    ///
+    /// # Panics
+    /// - If `num_shots` is zero.
+    /// - If `num_workers` is zero.
     pub fn run_with_config(
         config: &str,
         num_shots: usize,
@@ -736,11 +992,13 @@ impl MonteCarloEngine {
     ) -> Result<ShotVec, PecosError> {
         // Parse the configuration string as a noise probability
         let p = config.parse::<f64>().map_err(|e| {
-            PecosError::Input(format!("Failed to parse config string as float: {e}"))
+            PecosError::Input(format!(
+                "invalid depolarizing config {config:?}: {e}; supply a finite probability in 0.0..=1.0"
+            ))
         })?;
 
         // Create and seed a depolarizing noise model
-        let mut noise_model = crate::noise::DepolarizingNoiseModel::new_uniform(p);
+        let mut noise_model = crate::noise::DepolarizingNoiseModel::try_new_uniform(p)?;
 
         if let Some(s) = seed {
             noise_model.set_seed(derive_seed(s, "noise_model"));
@@ -789,13 +1047,164 @@ fn distribute_shots(num_shots: usize, num_workers: usize) -> Vec<usize> {
     result
 }
 
-/// An external classical engine implementation used for testing and examples.
+/// Seed metadata for one Monte Carlo worker.
 ///
-/// This implementation provides a basic classical engine that returns predetermined results
-/// for demonstration and testing purposes.
-#[derive(Debug, Clone)]
+/// Each record captures the worker index, the number of shots assigned to that
+/// worker, and the global index of its first shot.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct WorkerSeedRecord {
+    pub worker_idx: usize,
+    pub shots: usize,
+    pub first_shot: usize,
+}
+
+/// Reproducibility metadata captured for a Monte Carlo simulation run.
+///
+/// The report records the engine's root seed, the base seed drawn for this run,
+/// the shot and worker configuration, and each worker's first global shot index.
+///
+/// # Note
+/// `root_seed` alone cannot reproduce `base_seed` if the engine has a job history
+/// before this one. `root_seed` is provenance only; `base_seed` and each recorded
+/// `first_shot` determine the per-shot seeds used for replay.
+/// Worker indices must be unique but need not be contiguous or stored in order.
+/// The recorded shot counts must sum to `num_shots`; individual workers may have
+/// zero shots. Replay uses these counts rather than redistributing shots.
+/// First shot indices may exceed `num_shots`, for example in a subset replay.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SeedReport {
+    pub root_seed: u64,
+    pub base_seed: u64,
+    pub num_shots: usize,
+    pub num_workers: usize,
+    pub workers: Vec<WorkerSeedRecord>,
+}
+
+/// JSON serialization helpers for `SeedReport`.
+///
+/// Use these methods to save or reload reproducibility metadata when rerunning
+/// or investigating specific shot ranges.
+impl SeedReport {
+    /// Check consistency before allocating engines or executing a loaded report.
+    fn validate(&self) -> Result<(), PecosError> {
+        if self.num_shots == 0 {
+            return Err(PecosError::Input(
+                "Seed report num_shots cannot be zero".into(),
+            ));
+        }
+        if self.num_workers == 0 || self.workers.is_empty() {
+            return Err(PecosError::Input("Seed report contains no workers".into()));
+        }
+        if self.workers.len() != self.num_workers {
+            return Err(PecosError::Input(format!(
+                "Seed report contains {} worker records, but num_workers is {}",
+                self.workers.len(),
+                self.num_workers
+            )));
+        }
+
+        let mut indices = BTreeSet::new();
+        let mut total_shots = 0usize;
+        for record in &self.workers {
+            if !indices.insert(record.worker_idx) {
+                return Err(PecosError::Input(format!(
+                    "Seed report contains duplicate worker_idx {}",
+                    record.worker_idx
+                )));
+            }
+            total_shots = total_shots.checked_add(record.shots).ok_or_else(|| {
+                PecosError::Input("Seed report worker shot count total overflows usize".into())
+            })?;
+            if record.first_shot.checked_add(record.shots).is_none() {
+                return Err(PecosError::Input(format!(
+                    "Seed report worker {} shot range overflows usize",
+                    record.worker_idx
+                )));
+            }
+        }
+        if total_shots != self.num_shots {
+            return Err(PecosError::Input(format!(
+                "Seed report worker shots total {total_shots}, but num_shots is {}",
+                self.num_shots
+            )));
+        }
+        Ok(())
+    }
+
+    /// Deserializes a `SeedReport` from a JSON string.
+    ///
+    /// # Returns
+    /// `SeedReport` imported from the JSON string.
+    ///
+    /// # Errors
+    /// Returns `PecosError::Input` when the JSON is malformed or does not match
+    /// the expected seed report schema, or when worker metadata is inconsistent.
+    pub fn from_json_str(json: &str) -> Result<Self, PecosError> {
+        let report: Self = serde_json::from_str(json)
+            .map_err(|err| PecosError::Input(format!("Failed to parse seed report JSON: {err}")))?;
+        report.validate()?;
+        Ok(report)
+    }
+
+    /// Reads and deserializes a `SeedReport` from a JSON file.
+    ///
+    /// # Returns
+    /// `SeedReport` imported from a JSON file.
+    ///
+    /// # Errors
+    /// Returns `PecosError::Input` when the file cannot be read or the file
+    /// contents cannot be parsed as a seed report.
+    pub fn from_json_file<P: AsRef<Path>>(path: P) -> Result<Self, PecosError> {
+        let json = fs::read_to_string(path)
+            .map_err(|err| PecosError::Input(format!("Failed to read seed report JSON: {err}")))?;
+        Self::from_json_str(&json)
+    }
+
+    /// Serializes this `SeedReport` to the given JSON file.
+    ///
+    /// # Errors
+    /// Returns `PecosError::Input` if the file cannot be created or written, or
+    /// if the report cannot be serialized.
+    pub fn to_json_file<P: AsRef<Path>>(&self, path: P) -> Result<(), PecosError> {
+        let file = fs::File::create(path)
+            .map_err(|err| PecosError::Input(format!("Failed to write seed report JSON: {err}")))?;
+        let mut writer = BufWriter::new(file);
+
+        serde_json::to_writer(&mut writer, self).map_err(|err| {
+            PecosError::Input(format!("Failed to serialize seed report JSON: {err}"))
+        })?;
+        writer
+            .flush()
+            .map_err(|err| PecosError::Input(format!("Failed to write seed report JSON: {err}")))
+    }
+}
+
+/// A minimal classical controller for testing and examples.
+///
+/// When driven through [`ControlEngine`] (for example, by [`HybridEngine`]), the
+/// default controller has no quantum commands and completes each shot with
+/// `result = 0`. Use [`Self::new_with_circuit`] to supply a fixed batch of quantum
+/// commands that is emitted once per shot. Returned measurement outcomes are exposed
+/// in message order as `result` for the first measurement and `result_1`, `result_2`,
+/// and so on for subsequent measurements.
+///
+/// The controller reports a fixed capacity of two qubits, so configured circuits
+/// should target only qubits 0 and 1. Calling [`Engine::process`] directly does not
+/// provide a quantum backend; it returns the current result values without executing
+/// the configured circuit.
+#[derive(Clone)]
 pub struct ExternalClassicalEngine {
     results: BTreeMap<String, i64>,
+    circuit: ByteMessage,
+}
+
+impl std::fmt::Debug for ExternalClassicalEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalClassicalEngine")
+            .field("results", &self.results)
+            .field("circuit_bytes", &self.circuit.as_bytes().len())
+            .finish()
+    }
 }
 
 impl Default for ExternalClassicalEngine {
@@ -805,14 +1214,45 @@ impl Default for ExternalClassicalEngine {
 }
 
 impl ExternalClassicalEngine {
-    /// Create a new `ExternalClassicalEngine` with default results.
+    /// Create a controller with an empty circuit and `result` initialized to zero.
+    ///
+    /// Because the circuit is empty, the controller completes without invoking a
+    /// quantum engine.
     #[must_use]
     pub fn new() -> Self {
+        Self::new_with_circuit(ByteMessage::create_empty())
+    }
+
+    /// Create a controller that emits `circuit` once per shot.
+    ///
+    /// Measurement outcomes returned by the quantum engine are recorded in message order.
+    /// The first is named `result`; later outcomes are named `result_1`, `result_2`,
+    /// and so on. Calling `reset` retains the existing result fields and sets every
+    /// value back to zero before the next shot.
+    ///
+    /// This test controller reports two available qubits, so `circuit` should target
+    /// only qubits 0 and 1.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use pecos_engines::ByteMessage;
+    /// use pecos_engines::monte_carlo::engine::ExternalClassicalEngine;
+    ///
+    /// let circuit = ByteMessage::quantum_operations_builder()
+    ///     .pz(&[0])
+    ///     .h(&[0])
+    ///     .mz(&[0])
+    ///     .build();
+    /// let controller = ExternalClassicalEngine::new_with_circuit(circuit);
+    /// ```
+    #[must_use]
+    pub fn new_with_circuit(circuit: ByteMessage) -> Self {
         // Initialize with a default results map
         let mut results = BTreeMap::new();
         results.insert("result".to_string(), 0);
 
-        Self { results }
+        Self { results, circuit }
     }
 }
 
@@ -821,13 +1261,14 @@ impl Engine for ExternalClassicalEngine {
     type Output = Shot;
 
     fn process(&mut self, _input: Self::Input) -> Result<Self::Output, PecosError> {
-        // For this stub implementation, just generate commands and return results
+        // Direct processing has no quantum backend, so retrieve the configured batch
+        // and return the controller's current results without executing it.
         let _message = self.generate_commands()?;
         self.get_results()
     }
 
     fn reset(&mut self) -> Result<(), PecosError> {
-        // Reset all results to 0
+        // Retain every result field while resetting its value to zero.
         for value in self.results.values_mut() {
             *value = 0;
         }
@@ -838,17 +1279,23 @@ impl Engine for ExternalClassicalEngine {
 
 impl ClassicalEngine for ExternalClassicalEngine {
     fn num_qubits(&self) -> usize {
-        // Default to 2 qubits for testing
+        // This fixed-circuit test controller exposes a hard-coded two-qubit capacity.
         2
     }
 
     fn generate_commands(&mut self) -> Result<ByteMessage, PecosError> {
-        // Create a simple command that prepares and measures a qubit
-        Ok(ByteMessage::builder().build())
+        Ok(self.circuit.clone())
     }
 
-    fn handle_measurements(&mut self, _: ByteMessage) -> Result<(), PecosError> {
-        // Store a random result
+    fn handle_measurements(&mut self, message: ByteMessage) -> Result<(), PecosError> {
+        for (index, outcome) in message.outcomes()?.into_iter().enumerate() {
+            let name = if index == 0 {
+                "result".to_string()
+            } else {
+                format!("result_{index}")
+            };
+            self.results.insert(name, i64::from(outcome));
+        }
         Ok(())
     }
 
@@ -877,8 +1324,12 @@ impl ClassicalEngine for ExternalClassicalEngine {
     }
 
     fn compile(&self) -> Result<(), PecosError> {
-        // Nothing to compile for this stub
+        // The fixed ByteMessage circuit needs no compilation.
         Ok(())
+    }
+
+    fn reset(&mut self) -> Result<(), PecosError> {
+        Engine::reset(self)
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -897,15 +1348,12 @@ impl ControlEngine for ExternalClassicalEngine {
     type EngineOutput = ByteMessage;
 
     fn start(&mut self, (): ()) -> Result<EngineStage<ByteMessage, Shot>, PecosError> {
-        // Generate commands and return NeedsProcessing
+        // Retrieve the configured command batch for this shot.
         let commands = self.generate_commands()?;
 
-        // If the message is empty and we're in compatibility mode, still return NeedsProcessing
-        // to ensure MonteCarloEngine receives at least one batch
-        let is_empty = commands.is_empty().unwrap_or(true);
+        // Empty circuits complete immediately with the current result values.
+        let is_empty = commands.is_empty()?;
         if is_empty {
-            // Decide whether to return Complete or continue with an empty message
-            // For empty messages, we'll check if it's the first batch (just after reset)
             let shot_result = self.get_results()?;
             Ok(EngineStage::Complete(shot_result))
         } else {
@@ -1027,6 +1475,7 @@ mod tests {
             .with_classical_engine(classical_engine)
             .with_quantum_engine(Box::new(StateVecEngine::new(2)))
             .with_depolarizing_noise(1.0)
+            .expect("valid noise probability")
             .fault_history_enabled()
             .build();
 
@@ -1064,6 +1513,7 @@ mod tests {
             .with_classical_engine(classical_engine)
             .with_quantum_engine(Box::new(StateVecEngine::new(2)))
             .with_depolarizing_noise(0.5)
+            .expect("valid noise probability")
             .build();
 
         mc.set_seed(1234);
@@ -1080,6 +1530,7 @@ mod tests {
                 .with_classical_engine(Box::new(FixedCircuitClassicalEngine::new()))
                 .with_quantum_engine(Box::new(StateVecEngine::new(2)))
                 .with_depolarizing_noise(0.5)
+                .expect("valid noise probability")
                 .fault_history_enabled()
                 .with_default_workers(2)
                 .build()
@@ -1102,6 +1553,44 @@ mod tests {
     }
 
     #[test]
+    fn tracking_and_seed_reports_share_shot_seeding() {
+        let build_engine = || {
+            MonteCarloEngine::builder()
+                .with_classical_engine(Box::new(FixedCircuitClassicalEngine::new()))
+                .with_quantum_engine(Box::new(StateVecEngine::new(2)))
+                .with_depolarizing_noise(0.5)
+                .expect("valid noise probability")
+                .fault_history_enabled()
+                .build()
+        };
+        let mut one_worker = build_engine();
+        let mut many_workers = build_engine();
+        let mut reported = build_engine();
+        one_worker.set_seed(1234);
+        many_workers.set_seed(1234);
+        reported.set_seed(1234);
+
+        // Uneven distributions and empty workers must not change shot seeds.
+        for workers in [3, 12] {
+            let reference = one_worker
+                .run_with_workers_and_fault_tracking(7, 1)
+                .unwrap();
+            let tracked = many_workers
+                .run_with_workers_and_fault_tracking(7, workers)
+                .unwrap();
+            let (_, report) = reported.run_with_workers_report_seeds(7, workers).unwrap();
+            let replayed = reported
+                .collect_from_seed_report_in_scope(&report, &DirectWorkerScope)
+                .unwrap();
+            assert_eq!(reference.fault_histories.len(), 7);
+            assert_eq!(reference.fault_histories, tracked.fault_histories);
+            assert_eq!(tracked.fault_histories, replayed.fault_histories);
+            assert_eq!(tracked.results.shots.len(), 7);
+            assert_eq!(replayed.results.shots.len(), 7);
+        }
+    }
+
+    #[test]
     fn test_run_with_fault_histories_replays_sampled_histories() {
         // Test that runs with specified fault histories produce the same
         // results as the original sampled run.
@@ -1109,6 +1598,7 @@ mod tests {
             .with_classical_engine(Box::new(FixedCircuitClassicalEngine::new()))
             .with_quantum_engine(Box::new(StateVecEngine::new(2)))
             .with_depolarizing_noise(0.5)
+            .expect("valid noise probability")
             .fault_history_enabled()
             .build();
 
@@ -1126,6 +1616,7 @@ mod tests {
             .with_classical_engine(Box::new(FixedCircuitClassicalEngine::new()))
             .with_quantum_engine(Box::new(StateVecEngine::new(2)))
             .with_depolarizing_noise(0.0)
+            .expect("valid noise probability")
             .fault_history_enabled()
             .build();
 
@@ -1147,6 +1638,7 @@ mod tests {
             .with_classical_engine(Box::new(FixedCircuitClassicalEngine::new()))
             .with_quantum_engine(Box::new(StateVecEngine::new(2)))
             .with_depolarizing_noise(0.5)
+            .expect("valid noise probability")
             .fault_history_enabled()
             .build();
 
@@ -1164,6 +1656,7 @@ mod tests {
             .with_classical_engine(Box::new(FixedCircuitClassicalEngine::new()))
             .with_quantum_engine(Box::new(StateVecEngine::new(2)))
             .with_depolarizing_noise(0.0)
+            .expect("valid noise probability")
             .fault_history_enabled()
             .build();
 

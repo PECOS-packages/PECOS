@@ -38,18 +38,18 @@ _LLVM_SCRIPT = textwrap.dedent(
     if loaded:
         raise AssertionError(f"import pecos loaded pecos_rslib_llvm eagerly: {loaded}")
 
-    # Prove the native binary itself is installed and importable, not just the
-    # pure-Python wrapper package.
-    import pecos_rslib_llvm.pecos_rslib_llvm  # noqa: F401
-
-    # Prove the lazy public symbols resolve to working objects.
-    from pecos.engines import compile_hugr_to_qis, get_compilation_backends
+    # Resolving the public lowering API must also leave the LLVM wheel unloaded.
+    from pecos.compilation_pipeline import compile_hugr_to_qis
 
     if not callable(compile_hugr_to_qis):
         raise AssertionError("compile_hugr_to_qis did not resolve to a callable")
-    backends = get_compilation_backends()
-    if "backends" not in backends:
-        raise AssertionError(f"unexpected get_compilation_backends() result: {backends!r}")
+    loaded = sorted(name for name in sys.modules if "pecos_rslib_llvm" in name)
+    if loaded:
+        raise AssertionError(f"lowering API imported the LLVM wheel: {loaded}")
+
+    # Prove the native binary itself is installed and importable, not just the
+    # pure-Python wrapper package.
+    import pecos_rslib_llvm.pecos_rslib_llvm  # noqa: F401
     """,
 )
 
@@ -93,3 +93,37 @@ def test_import_pecos_does_not_load_cuda_extension() -> None:
     if importlib.util.find_spec("pecos_rslib_cuda") is None:
         pytest.skip("pecos-rslib-cuda is not installed; the CUDA laziness guard cannot run")
     _run_fresh_interpreter(_CUDA_SCRIPT)
+
+
+def test_lowering_import_does_not_require_high_level_package_or_compiler() -> None:
+    _run_fresh_interpreter(
+        "import sys; sys.modules['pecos'] = None; sys.modules['selene_hugr_qis_compiler'] = None; "
+        "import pecos_rslib.hugr_lowering; "
+        "assert callable(pecos_rslib.hugr_lowering.compile_hugr_to_qis)",
+    )
+
+
+def test_import_pecos_does_not_load_wasm_plugin() -> None:
+    _run_fresh_interpreter(
+        "import sys; import pecos; "
+        "assert 'pecos_selene_wasm' not in sys.modules; "
+        "from pecos_selene_wasm import WasmOptions; "
+        "assert pecos.WasmOptions is WasmOptions; "
+        "assert 'WasmOptions' not in vars(pecos)",
+    )
+
+
+def test_import_pecos_and_star_work_without_wasm_plugin() -> None:
+    _run_fresh_interpreter(textwrap.dedent("""
+        import sys
+        sys.modules['pecos_selene_wasm'] = None
+        import pecos
+        from pecos import *
+        for resolve in (lambda: pecos.WasmOptions, lambda: hasattr(pecos, 'WasmOptions')):
+            try:
+                resolve()
+            except ImportError as error:
+                assert str(error) == 'Guppy WASM lowering requires the pecos-selene-wasm package (quantum-pecos[wasm])'
+            else:
+                raise AssertionError('missing WASM extra did not raise ImportError')
+        """))

@@ -4,17 +4,43 @@
 //! which accelerates state vector quantum simulation on CUDA GPUs.
 
 use crate::error::{CuQuantumError, Result, TryClone, check_status};
-use pecos_core::{Angle64, QubitId};
+use pecos_core::gate_type::GateType;
+use pecos_core::{Angle64, Clifford, QubitId};
 use pecos_cuquantum_sys::{
     CuQuantumBackend, cuDoubleComplex, cudaDataType_t, cudaMemcpyKind_cudaMemcpyDeviceToDevice,
     cudaMemcpyKind_cudaMemcpyHostToDevice, custatevecCollapseOp_t, custatevecComputeType_t,
     custatevecHandle_t, custatevecMatrixLayout_t,
 };
+use pecos_random::{PecosRng, RngExt};
 use pecos_simulators::{
     ArbitraryRotationGateable, CliffordGateable, MeasurementResult, QuantumSimulator,
 };
 use std::ffi::c_void;
 use std::ptr;
+
+const fn canonical_single_qubit_matrix(gate: GateType) -> [[f64; 2]; 4] {
+    let Some(matrix) = gate.canonical_1q_matrix() else {
+        panic!("gate has no canonical single-qubit matrix");
+    };
+    [
+        [matrix[0], matrix[1]],
+        [matrix[2], matrix[3]],
+        [matrix[4], matrix[5]],
+        [matrix[6], matrix[7]],
+    ]
+}
+
+const fn canonical_clifford_matrix(gate: Clifford) -> [[f64; 2]; 4] {
+    let Some(matrix) = gate.canonical_1q_matrix() else {
+        panic!("gate has no canonical single-qubit Clifford matrix");
+    };
+    [
+        [matrix[0], matrix[1]],
+        [matrix[2], matrix[3]],
+        [matrix[4], matrix[5]],
+        [matrix[6], matrix[7]],
+    ]
+}
 
 /// State vector simulator using NVIDIA cuStateVec
 ///
@@ -43,10 +69,14 @@ pub struct CuStateVec {
     /// Device pointer to the state vector (2^n complex doubles)
     state_vector: *mut c_void,
     /// Random number generator for non-deterministic measurements
-    rng: fastrand::Rng,
+    rng: PecosRng,
 }
 
 impl CuStateVec {
+    fn check_qubit(&self, index: usize) {
+        pecos_simulators::qubit_validation::check_qubit(index, self.num_qubits, "CuStateVec");
+    }
+
     /// Create a new state vector simulator
     ///
     /// Initializes the state to |0...0>.
@@ -109,7 +139,7 @@ impl CuStateVec {
             )));
         }
 
-        let rng = fastrand::Rng::with_seed(seed);
+        let rng = PecosRng::seed_from_u64(seed);
 
         let mut sim = Self {
             backend,
@@ -189,9 +219,16 @@ impl CuStateVec {
     /// * `qubit` - Target qubit index
     /// * `matrix` - 2x2 unitary matrix in row-major order [a, b, c, d]
     ///   Each element is [real, imag]
+    ///
+    /// # Panics
+    /// Panics if any qubit is outside this simulator's register.
     pub fn apply_matrix_1q(&mut self, qubit: usize, matrix: &[[f64; 2]; 4]) {
-        debug_assert!(qubit < self.num_qubits, "qubit index out of range");
+        self.check_qubit(qubit);
+        self.apply_matrix_1q_validated(qubit, matrix);
+    }
 
+    // Caller validates the complete batch before entering its gate loop.
+    fn apply_matrix_1q_validated(&mut self, qubit: usize, matrix: &[[f64; 2]; 4]) {
         // Convert to cuDoubleComplex format
         let gate_matrix: [cuDoubleComplex; 4] = [
             cuDoubleComplex {
@@ -247,9 +284,22 @@ impl CuStateVec {
     /// * `qubit_a` - First qubit index (lower in ordering)
     /// * `qubit_b` - Second qubit index (higher in ordering)
     /// * `matrix` - 4x4 unitary matrix in row-major order (16 complex elements)
+    ///
+    /// # Panics
+    /// Panics if any qubit is outside this simulator's register.
     pub fn apply_matrix_2q(&mut self, qubit_a: usize, qubit_b: usize, matrix: &[[f64; 2]; 16]) {
-        debug_assert!(qubit_a < self.num_qubits, "qubit_a index out of range");
-        debug_assert!(qubit_b < self.num_qubits, "qubit_b index out of range");
+        self.check_qubit(qubit_a);
+        self.check_qubit(qubit_b);
+        self.apply_matrix_2q_validated(qubit_a, qubit_b, matrix);
+    }
+
+    // Caller validates the complete batch before entering its gate loop.
+    fn apply_matrix_2q_validated(
+        &mut self,
+        qubit_a: usize,
+        qubit_b: usize,
+        matrix: &[[f64; 2]; 16],
+    ) {
         debug_assert!(qubit_a != qubit_b, "qubits must be different");
 
         // Convert to cuDoubleComplex format
@@ -351,11 +401,9 @@ impl CuStateVec {
 
     /// Measure a single qubit in the Z basis
     fn measure_single(&mut self, qubit: usize) -> MeasurementResult {
-        debug_assert!(qubit < self.num_qubits, "qubit index out of range");
-
         let basis_bits = [qubit as i32];
         let mut parity: i32 = 0;
-        let rand_num = self.rng.f64();
+        let rand_num = self.rng.random::<f64>();
 
         // SAFETY: All pointers are valid
         let status = unsafe {
@@ -402,7 +450,7 @@ impl CuStateVec {
         let mut bit_string = vec![0i32; self.num_qubits];
 
         for _ in 0..num_samples {
-            let rand_num = self.rng.f64();
+            let rand_num = self.rng.random::<f64>();
 
             // SAFETY: All pointers are valid
             let status = unsafe {
@@ -515,7 +563,7 @@ impl TryClone for CuStateVec {
             )));
         }
 
-        // Clone the RNG with a derived seed to ensure independent random streams
+        // The clone continues the same RNG stream, as the CPU StateVec clone does
         let rng = self.rng.clone();
 
         Ok(Self {
@@ -545,31 +593,108 @@ impl QuantumSimulator for CuStateVec {
     }
 }
 
+/// # Panics
+/// Panics if any qubit operand is outside the register.
 impl CliffordGateable for CuStateVec {
-    fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
-        // S gate = [[1, 0], [0, i]]
-        let matrix = [[1.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 1.0]];
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+    }
+    fn apply_global_phase(&mut self, phase: Angle64, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let (sin, cos) = phase.to_radians_signed().sin_cos();
+        let matrix = [[cos, sin], [0.0, 0.0], [0.0, 0.0], [cos, sin]];
         for &q in qubits {
-            self.apply_matrix_1q(q.0, &matrix);
+            self.apply_matrix_1q_validated(q.0, &matrix);
+        }
+        self
+    }
+
+    fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_single_qubit_matrix(GateType::SZ);
+        for &q in qubits {
+            self.apply_matrix_1q_validated(q.0, &matrix);
         }
         self
     }
 
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
-        let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
-        let matrix = [
-            [inv_sqrt2, 0.0],
-            [inv_sqrt2, 0.0],
-            [inv_sqrt2, 0.0],
-            [-inv_sqrt2, 0.0],
-        ];
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_single_qubit_matrix(GateType::H);
         for &q in qubits {
-            self.apply_matrix_1q(q.0, &matrix);
+            self.apply_matrix_1q_validated(q.0, &matrix);
+        }
+        self
+    }
+
+    fn h2(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_clifford_matrix(Clifford::H2);
+        for &q in qubits {
+            self.apply_matrix_1q_validated(q.0, &matrix);
+        }
+        self
+    }
+
+    fn h3(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_clifford_matrix(Clifford::H3);
+        for &q in qubits {
+            self.apply_matrix_1q_validated(q.0, &matrix);
+        }
+        self
+    }
+
+    fn h4(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_clifford_matrix(Clifford::H4);
+        for &q in qubits {
+            self.apply_matrix_1q_validated(q.0, &matrix);
+        }
+        self
+    }
+
+    fn h5(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_clifford_matrix(Clifford::H5);
+        for &q in qubits {
+            self.apply_matrix_1q_validated(q.0, &matrix);
+        }
+        self
+    }
+
+    fn h6(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_clifford_matrix(Clifford::H6);
+        for &q in qubits {
+            self.apply_matrix_1q_validated(q.0, &matrix);
         }
         self
     }
 
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        for (a, b) in pairs {
+            self.check_qubit(a.index());
+            self.check_qubit(b.index());
+        }
         // CNOT matrix (4x4)
         // [[1,0,0,0], [0,1,0,0], [0,0,0,1], [0,0,1,0]]
         #[rustfmt::skip]
@@ -580,51 +705,179 @@ impl CliffordGateable for CuStateVec {
             [0.0, 0.0], [0.0, 0.0], [1.0, 0.0], [0.0, 0.0],
         ];
         for &(q0, q1) in pairs {
-            self.apply_matrix_2q(q0.0, q1.0, &matrix);
+            self.apply_matrix_2q_validated(q0.0, q1.0, &matrix);
         }
         self
     }
 
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         qubits.iter().map(|&q| self.measure_single(q.0)).collect()
     }
 
     // Override some gates for efficiency (direct GPU implementation)
 
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
-        let matrix = [[0.0, 0.0], [1.0, 0.0], [1.0, 0.0], [0.0, 0.0]];
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_single_qubit_matrix(GateType::X);
         for &q in qubits {
-            self.apply_matrix_1q(q.0, &matrix);
+            self.apply_matrix_1q_validated(q.0, &matrix);
         }
         self
     }
 
     fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
-        let matrix = [[0.0, 0.0], [0.0, -1.0], [0.0, 1.0], [0.0, 0.0]];
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_single_qubit_matrix(GateType::Y);
         for &q in qubits {
-            self.apply_matrix_1q(q.0, &matrix);
+            self.apply_matrix_1q_validated(q.0, &matrix);
         }
         self
     }
 
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
-        let matrix = [[1.0, 0.0], [0.0, 0.0], [0.0, 0.0], [-1.0, 0.0]];
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_single_qubit_matrix(GateType::Z);
         for &q in qubits {
-            self.apply_matrix_1q(q.0, &matrix);
+            self.apply_matrix_1q_validated(q.0, &matrix);
         }
         self
     }
 
     fn szdg(&mut self, qubits: &[QubitId]) -> &mut Self {
-        // S-dagger gate = [[1, 0], [0, -i]]
-        let matrix = [[1.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, -1.0]];
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_single_qubit_matrix(GateType::SZdg);
         for &q in qubits {
-            self.apply_matrix_1q(q.0, &matrix);
+            self.apply_matrix_1q_validated(q.0, &matrix);
+        }
+        self
+    }
+
+    fn sy(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_single_qubit_matrix(GateType::SY);
+        for &q in qubits {
+            self.apply_matrix_1q_validated(q.0, &matrix);
+        }
+        self
+    }
+
+    fn sydg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_single_qubit_matrix(GateType::SYdg);
+        for &q in qubits {
+            self.apply_matrix_1q_validated(q.0, &matrix);
+        }
+        self
+    }
+
+    fn f(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_clifford_matrix(Clifford::F);
+        for &q in qubits {
+            self.apply_matrix_1q_validated(q.0, &matrix);
+        }
+        self
+    }
+
+    fn fdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_clifford_matrix(Clifford::Fdg);
+        for &q in qubits {
+            self.apply_matrix_1q_validated(q.0, &matrix);
+        }
+        self
+    }
+
+    fn f2(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_clifford_matrix(Clifford::F2);
+        for &q in qubits {
+            self.apply_matrix_1q_validated(q.0, &matrix);
+        }
+        self
+    }
+
+    fn f2dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_clifford_matrix(Clifford::F2dg);
+        for &q in qubits {
+            self.apply_matrix_1q_validated(q.0, &matrix);
+        }
+        self
+    }
+
+    fn f3(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_clifford_matrix(Clifford::F3);
+        for &q in qubits {
+            self.apply_matrix_1q_validated(q.0, &matrix);
+        }
+        self
+    }
+
+    fn f3dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_clifford_matrix(Clifford::F3dg);
+        for &q in qubits {
+            self.apply_matrix_1q_validated(q.0, &matrix);
+        }
+        self
+    }
+
+    fn f4(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_clifford_matrix(Clifford::F4);
+        for &q in qubits {
+            self.apply_matrix_1q_validated(q.0, &matrix);
+        }
+        self
+    }
+
+    fn f4dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_clifford_matrix(Clifford::F4dg);
+        for &q in qubits {
+            self.apply_matrix_1q_validated(q.0, &matrix);
         }
         self
     }
 
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        for (a, b) in pairs {
+            self.check_qubit(a.index());
+            self.check_qubit(b.index());
+        }
         // CZ matrix (4x4)
         // [[1,0,0,0], [0,1,0,0], [0,0,1,0], [0,0,0,-1]]
         #[rustfmt::skip]
@@ -635,12 +888,16 @@ impl CliffordGateable for CuStateVec {
             [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [-1.0, 0.0],
         ];
         for &(q0, q1) in pairs {
-            self.apply_matrix_2q(q0.0, q1.0, &matrix);
+            self.apply_matrix_2q_validated(q0.0, q1.0, &matrix);
         }
         self
     }
 
     fn swap(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        for (a, b) in pairs {
+            self.check_qubit(a.index());
+            self.check_qubit(b.index());
+        }
         // SWAP matrix (4x4)
         // [[1,0,0,0], [0,0,1,0], [0,1,0,0], [0,0,0,1]]
         #[rustfmt::skip]
@@ -651,38 +908,50 @@ impl CliffordGateable for CuStateVec {
             [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [1.0, 0.0],
         ];
         for &(q0, q1) in pairs {
-            self.apply_matrix_2q(q0.0, q1.0, &matrix);
+            self.apply_matrix_2q_validated(q0.0, q1.0, &matrix);
         }
         self
     }
 }
 
+/// # Panics
+/// Panics if any qubit operand is outside the register.
 impl ArbitraryRotationGateable for CuStateVec {
     fn rx(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         let theta = theta.to_radians_signed();
         // RX(theta) = [[cos(theta/2), -i*sin(theta/2)], [-i*sin(theta/2), cos(theta/2)]]
         let c = (theta / 2.0).cos();
         let s = (theta / 2.0).sin();
         let matrix = [[c, 0.0], [0.0, -s], [0.0, -s], [c, 0.0]];
         for &q in qubits {
-            self.apply_matrix_1q(q.0, &matrix);
+            self.apply_matrix_1q_validated(q.0, &matrix);
         }
         self
     }
 
     fn rz(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         let theta = theta.to_radians_signed();
         // RZ(theta) = [[e^(-i*theta/2), 0], [0, e^(i*theta/2)]]
         let c = (theta / 2.0).cos();
         let s = (theta / 2.0).sin();
         let matrix = [[c, -s], [0.0, 0.0], [0.0, 0.0], [c, s]];
         for &q in qubits {
-            self.apply_matrix_1q(q.0, &matrix);
+            self.apply_matrix_1q_validated(q.0, &matrix);
         }
         self
     }
 
     fn rzz(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        for (a, b) in pairs {
+            self.check_qubit(a.index());
+            self.check_qubit(b.index());
+        }
         let theta = theta.to_radians_signed();
         // RZZ(theta) = diag(e^(-i*theta/2), e^(i*theta/2), e^(i*theta/2), e^(-i*theta/2))
         let c = (theta / 2.0).cos();
@@ -695,44 +964,47 @@ impl ArbitraryRotationGateable for CuStateVec {
             [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [c, -s],
         ];
         for &(q0, q1) in pairs {
-            self.apply_matrix_2q(q0.0, q1.0, &matrix);
+            self.apply_matrix_2q_validated(q0.0, q1.0, &matrix);
         }
         self
     }
 
     // Override ry for efficiency
     fn ry(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         let theta = theta.to_radians_signed();
         // RY(theta) = [[cos(theta/2), -sin(theta/2)], [sin(theta/2), cos(theta/2)]]
         let c = (theta / 2.0).cos();
         let s = (theta / 2.0).sin();
         let matrix = [[c, 0.0], [-s, 0.0], [s, 0.0], [c, 0.0]];
         for &q in qubits {
-            self.apply_matrix_1q(q.0, &matrix);
+            self.apply_matrix_1q_validated(q.0, &matrix);
         }
         self
     }
 
     // Override T gate for efficiency
     fn t(&mut self, qubits: &[QubitId]) -> &mut Self {
-        // T = [[1, 0], [0, e^(i*pi/4)]]
-        let cos = std::f64::consts::FRAC_PI_4.cos();
-        let sin = std::f64::consts::FRAC_PI_4.sin();
-        let matrix = [[1.0, 0.0], [0.0, 0.0], [0.0, 0.0], [cos, sin]];
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_single_qubit_matrix(GateType::T);
         for &q in qubits {
-            self.apply_matrix_1q(q.0, &matrix);
+            self.apply_matrix_1q_validated(q.0, &matrix);
         }
         self
     }
 
     // Override T-dagger for efficiency
     fn tdg(&mut self, qubits: &[QubitId]) -> &mut Self {
-        // T-dagger = [[1, 0], [0, e^(-i*pi/4)]]
-        let cos = std::f64::consts::FRAC_PI_4.cos();
-        let sin = std::f64::consts::FRAC_PI_4.sin();
-        let matrix = [[1.0, 0.0], [0.0, 0.0], [0.0, 0.0], [cos, -sin]];
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+        let matrix = canonical_single_qubit_matrix(GateType::Tdg);
         for &q in qubits {
-            self.apply_matrix_1q(q.0, &matrix);
+            self.apply_matrix_1q_validated(q.0, &matrix);
         }
         self
     }
@@ -750,12 +1022,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_gate_matrix_values() {
-        // Test that our gate matrices are correct (pure Rust, no FFI)
-        let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
-
-        // H gate should have 1/sqrt(2) entries
-        assert!((inv_sqrt2 - std::f64::consts::FRAC_1_SQRT_2).abs() < 1e-10);
+    fn canonical_gate_matrix_conversion_preserves_every_entry() {
+        for gate in pecos_core::gate_type::NAMED_SINGLE_QUBIT_GATES {
+            let canonical = gate
+                .canonical_1q_matrix()
+                .expect("named single-qubit gate must have a canonical matrix");
+            let converted = canonical_single_qubit_matrix(gate);
+            assert_eq!(
+                converted,
+                [
+                    [canonical[0], canonical[1]],
+                    [canonical[2], canonical[3]],
+                    [canonical[4], canonical[5]],
+                    [canonical[6], canonical[7]],
+                ]
+            );
+        }
     }
 
     #[test]

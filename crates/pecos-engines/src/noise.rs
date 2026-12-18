@@ -16,6 +16,9 @@
 //! realistic quantum computation with errors. Each noise model implements
 //! the `NoiseModel` trait and can be used with the quantum engines.
 
+mod channel_validation;
+pub use channel_validation::ChannelValidationError;
+
 pub mod biased_depolarizing;
 pub mod depolarizing;
 pub mod general;
@@ -27,15 +30,20 @@ pub mod weighted_sampler;
 pub use self::biased_depolarizing::{
     BiasedDepolarizingNoiseModel, BiasedDepolarizingNoiseModelBuilder,
 };
-pub use self::depolarizing::{
-    DepolarizingNoiseModel, DepolarizingNoiseModelBuilder, DepolarizingSampledFault,
+pub use self::depolarizing::{DepolarizingNoiseModel, DepolarizingNoiseModelBuilder, DepolarizingSampledFault};
+pub use self::general::{
+    GeneralNoiseConfig, GeneralNoiseModel, GeneralNoiseModelBuilder, LossSite,
+    PauliWithAngleScaling, QubitLoss, QubitLossBuilder, ReadoutMatrix,
 };
-pub use self::general::{GeneralNoiseModel, GeneralNoiseModelBuilder, PauliWithAngleScaling};
 pub use self::noise_rng::NoiseRng;
 pub use self::pass_through::{PassThroughNoiseModel, PassThroughNoiseModelBuilder};
 pub use self::utils::{NoiseUtils, ProbabilityValidator};
 pub use self::weighted_sampler::{
-    CrosstalkWeightedSampler, SingleQubitWeightedSampler, TwoQubitWeightedSampler, WeightedSampler,
+    CrosstalkWeightedSampler, P2PauliLeakageStep, P2TransitionStep, PauliLeakageChannel,
+    PauliLeakageDict, PauliLeakageEvent, PauliLeakageWeightedSampler, QubitTransitionState,
+    QubitTransitionWeightedSampler, SingleQubitWeightedSampler, StateTransitionChannel,
+    TransitionDict, TwoQubitPauliLeakageChannel, TwoQubitPauliLeakageWeightedSampler,
+    TwoQubitStateTransitionChannel, TwoQubitWeightedSampler, WeightedSampler,
 };
 
 use crate::byte_message::ByteMessage;
@@ -129,11 +137,14 @@ pub trait NoiseModel:
 
 /// Trait for types that can be converted into a noise model
 ///
-/// This trait enables lazy evaluation by storing a closure that builds
-/// the noise model when needed.
+/// This trait enables builders to construct the noise model when needed and
+/// report construction errors to the caller.
 pub trait IntoNoiseModel: Send + Sync {
-    /// Convert into a boxed noise model
-    fn into_noise_model(self) -> Box<dyn NoiseModel>;
+    /// Convert into a boxed noise model.
+    ///
+    /// # Errors
+    /// Returns an error if the implementation rejects the model configuration.
+    fn into_noise_model(self) -> Result<Box<dyn NoiseModel>, PecosError>;
 }
 
 // Register traits with dyn_clone
@@ -175,18 +186,6 @@ impl BaseNoiseModel {
     #[must_use]
     pub fn rng_mut(&mut self) -> &mut NoiseRng<PecosRng> {
         &mut self.rng
-    }
-
-    /// Check if a message contains measurement results
-    ///
-    /// # Arguments
-    /// * `message` - The `ByteMessage` to check
-    ///
-    /// # Returns
-    /// true if the message contains measurement results, false otherwise
-    #[must_use]
-    pub fn has_measurements(&self, message: &ByteMessage) -> bool {
-        NoiseUtils::has_measurements(message)
     }
 }
 
@@ -240,6 +239,14 @@ impl ControlEngine for Box<dyn NoiseModel> {
         (**self).continue_processing(result)
     }
 
+    fn run_with(
+        &mut self,
+        input: Self::Input,
+        process: &mut dyn FnMut(Self::EngineInput) -> Result<Self::EngineOutput, PecosError>,
+    ) -> Result<Self::Output, PecosError> {
+        (**self).run_with(input, process)
+    }
+
     fn reset(&mut self) -> Result<(), PecosError> {
         (**self).reset()
     }
@@ -266,21 +273,6 @@ mod base_tests {
             PecosRng::seed_from_u64(42),
             "RNG should be initialized with seed 42"
         );
-    }
-
-    #[test]
-    fn test_base_noise_model_has_measurements() {
-        let model = BaseNoiseModel::new();
-
-        // Test with a message that has no measurements
-        let empty_msg = ByteMessage::new(&[]);
-        assert!(!model.has_measurements(&empty_msg));
-
-        // Test with a message that has measurements
-        let mut builder = ByteMessage::outcomes_builder();
-        builder.add_outcomes(&[0]);
-        let measure_msg = builder.build();
-        assert!(model.has_measurements(&measure_msg));
     }
 }
 

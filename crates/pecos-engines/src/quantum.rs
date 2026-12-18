@@ -8,6 +8,7 @@ use pecos_core::ChannelExpr;
 use pecos_core::QubitId;
 use pecos_core::RngManageable;
 use pecos_core::errors::PecosError;
+use pecos_core::gates::Gate;
 use pecos_random::{PecosRng, SeedableRng};
 use pecos_simulators::clifford_rotation::CliffordRotation;
 use pecos_simulators::{
@@ -20,6 +21,19 @@ use std::fmt::Debug;
 /// Helper function to create quantum engine errors
 fn quantum_error<S: Into<String>>(msg: S) -> PecosError {
     PecosError::Processing(msg.into())
+}
+
+fn validate_dispatch_gate(gate: &Gate) -> Result<(), PecosError> {
+    let expected = gate.gate_type.angle_arity();
+    if gate.angles.len() != expected {
+        return Err(PecosError::Processing(format!(
+            "Gate {:?} expected {} angle parameters, got {}",
+            gate.gate_type,
+            expected,
+            gate.angles.len()
+        )));
+    }
+    Ok(())
 }
 
 /// Apply a closure to a flat qubit slice `[c0, t0, c1, t1, ...]` and return its result.
@@ -104,7 +118,7 @@ fn check_qubit_capacity(
             return Err(PecosError::Generic(format!(
                 "quantum op {gate_type:?} targets qubit {} but the simulator holds \
                  {capacity} qubits (dynamic allocation exceeded the configured \
-                 capacity; raise the builder's qubit count)",
+                 capacity; construct the engine or builder with a qubit count greater than the targeted index)",
                 q.0
             )));
         }
@@ -123,12 +137,17 @@ fn process_clifford_message<S: CliffordGateable + CliffordRotation + QuantumSimu
     let mut measurements: Vec<usize> = Vec::new();
     let mut pair_scratch: Vec<(QubitId, QubitId)> = Vec::new();
     let mut mz_qubits: Vec<QubitId> = Vec::new();
+    let mut mz_seen: Vec<bool> = Vec::new();
 
     let mut cmd_idx = 0;
     while cmd_idx < batch.len() {
         let cmd = &batch[cmd_idx];
+        validate_dispatch_gate(cmd)?;
         check_qubit_capacity(cmd.gate_type, &cmd.qubits, sim.num_qubits())?;
         match cmd.gate_type {
+            gate if gate.is_detection() => {
+                measurements.extend(std::iter::repeat_n(0, cmd.qubits.len()));
+            }
             // Single-qubit Clifford gates
             GateType::X => {
                 sim.x(&cmd.qubits);
@@ -214,28 +233,52 @@ fn process_clifford_message<S: CliffordGateable + CliffordRotation + QuantumSimu
             }
 
             GateType::MX => {
-                sim.h(&cmd.qubits);
-                for meas_id in sim.mz(&cmd.qubits) {
+                for meas_id in sim.mx(&cmd.qubits) {
                     measurements.push(usize::from(meas_id.outcome));
                 }
             }
             // Batch consecutive MZ commands
-            GateType::MZ | GateType::MeasureLeaked => {
+            GateType::MZ
+            | GateType::MeasureZLeaked
+            | GateType::MeasureZLost
+            | GateType::MeasureZLeakedLost => {
+                // Clear only the previous group, keeping work linear in measured qubits.
+                if !mz_seen.is_empty() {
+                    for q in &mz_qubits {
+                        mz_seen[q.0] = false;
+                    }
+                    for q in &cmd.qubits {
+                        mz_seen[q.0] = true;
+                    }
+                }
                 mz_qubits.clear();
                 mz_qubits.extend_from_slice(&cmd.qubits);
                 while cmd_idx + 1 < batch.len()
                     && matches!(
                         batch[cmd_idx + 1].gate_type,
-                        GateType::MZ | GateType::MeasureLeaked
+                        GateType::MZ
+                            | GateType::MeasureZLeaked
+                            | GateType::MeasureZLost
+                            | GateType::MeasureZLeakedLost
                     )
                 {
+                    let next = &batch[cmd_idx + 1];
+                    validate_dispatch_gate(next)?;
+                    check_qubit_capacity(next.gate_type, &next.qubits, sim.num_qubits())?;
+                    // Allocate flags only when there is a following MZ-family command.
+                    if mz_seen.is_empty() {
+                        mz_seen.resize(sim.num_qubits(), false);
+                        for q in &mz_qubits {
+                            mz_seen[q.0] = true;
+                        }
+                    }
+                    if next.qubits.iter().any(|q| mz_seen[q.0]) {
+                        break;
+                    }
+                    for q in &next.qubits {
+                        mz_seen[q.0] = true;
+                    }
                     cmd_idx += 1;
-                    // Lookahead-consumed commands need the guard too.
-                    check_qubit_capacity(
-                        batch[cmd_idx].gate_type,
-                        &batch[cmd_idx].qubits,
-                        sim.num_qubits(),
-                    )?;
                     mz_qubits.extend_from_slice(&batch[cmd_idx].qubits);
                 }
                 let meas_ids = sim.mz(&mz_qubits);
@@ -260,71 +303,60 @@ fn process_clifford_message<S: CliffordGateable + CliffordRotation + QuantumSimu
             | GateType::RZZ
             | GateType::RXX
             | GateType::RYY => {
-                if !cmd.angles.is_empty() {
-                    let angle = cmd.angles[0];
-                    let result: Result<(), String> = match cmd.gate_type {
-                        GateType::RZ => sim.try_rz(angle, &cmd.qubits).map(|_| ()),
-                        GateType::RX => sim.try_rx(angle, &cmd.qubits).map(|_| ()),
-                        GateType::RY => sim.try_ry(angle, &cmd.qubits).map(|_| ()),
-                        GateType::RZZ => with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
-                            sim.try_rzz(angle, pairs).map(|_| ())
-                        }),
-                        GateType::RXX => with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
-                            sim.try_rxx(angle, pairs).map(|_| ())
-                        }),
-                        GateType::RYY => with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
-                            sim.try_ryy(angle, pairs).map(|_| ())
-                        }),
-                        _ => unreachable!(),
-                    };
-                    result.map_err(PecosError::Processing)?;
-                }
+                let angle = cmd.angles[0];
+                let result: Result<(), String> = match cmd.gate_type {
+                    GateType::RZ => sim.try_rz(angle, &cmd.qubits).map(|_| ()),
+                    GateType::RX => sim.try_rx(angle, &cmd.qubits).map(|_| ()),
+                    GateType::RY => sim.try_ry(angle, &cmd.qubits).map(|_| ()),
+                    GateType::RZZ => with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
+                        sim.try_rzz(angle, pairs).map(|_| ())
+                    }),
+                    GateType::RXX => with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
+                        sim.try_rxx(angle, pairs).map(|_| ())
+                    }),
+                    GateType::RYY => with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
+                        sim.try_ryy(angle, pairs).map(|_| ())
+                    }),
+                    _ => unreachable!(),
+                };
+                result.map_err(PecosError::Processing)?;
             }
-            GateType::R1XY => {
-                if cmd.angles.len() >= 2 {
-                    sim.try_r1xy(cmd.angles[0], cmd.angles[1], &cmd.qubits)
-                        .map_err(PecosError::Processing)?;
-                }
+            GateType::RXYXY2Q => {
+                with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
+                    sim.try_rxyxy2q(cmd.angles[0], cmd.angles[1], pairs)
+                        .map(|_| ())
+                })
+                .map_err(PecosError::Processing)?;
             }
-            GateType::CRZ => {
-                if !cmd.angles.is_empty() {
-                    with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
-                        sim.try_crz(cmd.angles[0], pairs).map(|_| ())
-                    })
+            GateType::RXY1Q => {
+                sim.try_rxy1q(cmd.angles[0], cmd.angles[1], &cmd.qubits)
                     .map_err(PecosError::Processing)?;
-                }
             }
             GateType::U => {
-                if cmd.angles.len() >= 3 {
-                    sim.try_u(cmd.angles[0], cmd.angles[1], cmd.angles[2], &cmd.qubits)
-                        .map_err(PecosError::Processing)?;
-                }
+                sim.try_u(cmd.angles[0], cmd.angles[1], cmd.angles[2], &cmd.qubits)
+                    .map_err(PecosError::Processing)?;
             }
             GateType::RXXRYYRZZ => {
-                if cmd.angles.len() >= 3 {
-                    with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
-                        sim.try_rxxryyrzz(cmd.angles[0], cmd.angles[1], cmd.angles[2], pairs)
-                            .map(|_| ())
-                    })
-                    .map_err(PecosError::Processing)?;
-                }
+                with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
+                    sim.try_rxxryyrzz(cmd.angles[0], cmd.angles[1], cmd.angles[2], pairs)
+                        .map(|_| ())
+                })
+                .map_err(PecosError::Processing)?;
             }
             GateType::U2q => {
-                if cmd.angles.len() >= 15 {
-                    let before = [
-                        [cmd.angles[0], cmd.angles[1], cmd.angles[2]],
-                        [cmd.angles[3], cmd.angles[4], cmd.angles[5]],
-                    ];
-                    let interaction = [cmd.angles[6], cmd.angles[7], cmd.angles[8]];
-                    let after = [
-                        [cmd.angles[9], cmd.angles[10], cmd.angles[11]],
-                        [cmd.angles[12], cmd.angles[13], cmd.angles[14]],
-                    ];
-                    with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
-                        sim.try_u2q(before, interaction, after, pairs).map(|_| ())
-                    })
-                    .map_err(PecosError::Processing)?;
-                }
+                let before = [
+                    [cmd.angles[0], cmd.angles[1], cmd.angles[2]],
+                    [cmd.angles[3], cmd.angles[4], cmd.angles[5]],
+                ];
+                let interaction = [cmd.angles[6], cmd.angles[7], cmd.angles[8]];
+                let after = [
+                    [cmd.angles[9], cmd.angles[10], cmd.angles[11]],
+                    [cmd.angles[12], cmd.angles[13], cmd.angles[14]],
+                ];
+                with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
+                    sim.try_u2q(before, interaction, after, pairs).map(|_| ())
+                })
+                .map_err(PecosError::Processing)?;
             }
 
             GateType::MPZ => {
@@ -349,10 +381,31 @@ fn process_clifford_message<S: CliffordGateable + CliffordRotation + QuantumSimu
     Ok(builder.build())
 }
 
+/// Apply diag(1, 1, 1, +/-i) exactly, including the control phase.
+fn apply_controlled_s<S: CliffordGateable + ArbitraryRotationGateable>(
+    sim: &mut S,
+    a: QubitId,
+    b: QubitId,
+    dagger: bool,
+) {
+    if dagger {
+        sim.tdg(&[a, b]);
+    } else {
+        sim.t(&[a, b]);
+    }
+    sim.cx(&[(a, b)]);
+    if dagger {
+        sim.t(&[b]);
+    } else {
+        sim.tdg(&[b]);
+    }
+    sim.cx(&[(a, b)]);
+}
+
 /// Process a `ByteMessage` against any simulator supporting full gate set.
 ///
 /// Shared gate dispatch for `StabVecEngine`, `DensityMatrixEngine`, etc.
-/// Supports all Clifford gates, arbitrary rotations, composite gates (CH, CCX, CRZ),
+/// Supports all Clifford gates, arbitrary rotations, composite gates (CH, CCX),
 /// preparations, and measurements with MZ batching.
 fn process_general_message<
     S: CliffordGateable + ArbitraryRotationGateable + QuantumSimulator + ChannelDispatch,
@@ -364,12 +417,17 @@ fn process_general_message<
     let mut measurements: Vec<usize> = Vec::new();
     let mut pair_scratch: Vec<(QubitId, QubitId)> = Vec::new();
     let mut mz_qubits: Vec<QubitId> = Vec::new();
+    let mut mz_seen: Vec<bool> = Vec::new();
 
     let mut cmd_idx = 0;
     while cmd_idx < batch.len() {
         let cmd = &batch[cmd_idx];
+        validate_dispatch_gate(cmd)?;
         check_qubit_capacity(cmd.gate_type, &cmd.qubits, sim.num_qubits())?;
         match cmd.gate_type {
+            GateType::DetectLeaked | GateType::DetectLost | GateType::DetectLeakedLost => {
+                measurements.extend(std::iter::repeat_n(0, cmd.qubits.len()));
+            }
             // Single-qubit Clifford gates
             GateType::X => {
                 sim.x(&cmd.qubits);
@@ -472,22 +530,24 @@ fn process_general_message<
             GateType::CH => {
                 for qubits in cmd.qubits.as_chunks::<2>().0 {
                     let target_slice = &[qubits[1]];
-                    sim.ry(
-                        Angle64::from_radians(std::f64::consts::FRAC_PI_4),
-                        target_slice,
-                    );
+                    sim.ry(Angle64::from_turn_ratio(1, 8), target_slice);
                     sim.cx(&[(qubits[0], qubits[1])]);
-                    sim.ry(
-                        Angle64::from_radians(-std::f64::consts::FRAC_PI_4),
-                        target_slice,
-                    );
+                    sim.ry(Angle64::from_turn_ratio(7, 8), target_slice);
                 }
             }
-            GateType::CCX => {
+            GateType::CS | GateType::CSdg => {
+                for &[a, b] in cmd.qubits.as_chunks::<2>().0 {
+                    apply_controlled_s(sim, a, b, cmd.gate_type == GateType::CSdg);
+                }
+            }
+            GateType::CCX | GateType::CCZ => {
                 for qubits in cmd.qubits.as_chunks::<3>().0 {
                     let c0 = qubits[0];
                     let c1 = qubits[1];
                     let target = qubits[2];
+                    if cmd.gate_type == GateType::CCZ {
+                        sim.h(&[target]);
+                    }
                     sim.h(&[target]);
                     sim.cx(&[(c1, target)]);
                     sim.tdg(&[target]);
@@ -503,115 +563,115 @@ fn process_general_message<
                     sim.t(&[c0]);
                     sim.tdg(&[c1]);
                     sim.cx(&[(c0, c1)]);
+                    if cmd.gate_type == GateType::CCZ {
+                        sim.h(&[target]);
+                    }
                 }
             }
 
             // Rotation gates
             GateType::RZ => {
-                if !cmd.angles.is_empty() {
-                    sim.rz(cmd.angles[0], &cmd.qubits);
-                }
+                sim.rz(cmd.angles[0], &cmd.qubits);
             }
             GateType::RX => {
-                if !cmd.angles.is_empty() {
-                    sim.rx(cmd.angles[0], &cmd.qubits);
-                }
+                sim.rx(cmd.angles[0], &cmd.qubits);
             }
             GateType::RY => {
-                if !cmd.angles.is_empty() {
-                    sim.ry(cmd.angles[0], &cmd.qubits);
-                }
+                sim.ry(cmd.angles[0], &cmd.qubits);
             }
             GateType::RZZ => {
-                if !cmd.angles.is_empty() {
-                    with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
-                        sim.rzz(cmd.angles[0], pairs);
-                    });
-                }
+                with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
+                    sim.rzz(cmd.angles[0], pairs);
+                });
             }
             GateType::RXX => {
-                if !cmd.angles.is_empty() {
-                    with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
-                        sim.rxx(cmd.angles[0], pairs);
-                    });
-                }
+                with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
+                    sim.rxx(cmd.angles[0], pairs);
+                });
             }
             GateType::RYY => {
-                if !cmd.angles.is_empty() {
-                    with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
-                        sim.ryy(cmd.angles[0], pairs);
-                    });
-                }
+                with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
+                    sim.ryy(cmd.angles[0], pairs);
+                });
             }
-            GateType::CRZ => {
-                if !cmd.angles.is_empty() {
-                    let angle = cmd.angles[0];
-                    let half_angle = angle / 2u64;
-                    for qubits in cmd.qubits.as_chunks::<2>().0 {
-                        sim.rz(half_angle, &[qubits[1]]);
-                        sim.cx(&[(qubits[0], qubits[1])]);
-                        sim.rz(-half_angle, &[qubits[1]]);
-                        sim.cx(&[(qubits[0], qubits[1])]);
-                    }
-                }
+            GateType::RXYXY2Q => {
+                with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
+                    sim.rxyxy2q(cmd.angles[0], cmd.angles[1], pairs);
+                });
             }
-            GateType::R1XY => {
-                if cmd.angles.len() >= 2 {
-                    sim.r1xy(cmd.angles[0], cmd.angles[1], &cmd.qubits);
-                }
+            GateType::RXY1Q => {
+                sim.rxy1q(cmd.angles[0], cmd.angles[1], &cmd.qubits);
             }
             GateType::U => {
-                if cmd.angles.len() >= 3 {
-                    sim.u(cmd.angles[0], cmd.angles[1], cmd.angles[2], &cmd.qubits);
-                }
+                sim.u(cmd.angles[0], cmd.angles[1], cmd.angles[2], &cmd.qubits);
             }
             GateType::RXXRYYRZZ => {
-                if cmd.angles.len() >= 3 {
-                    with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
-                        sim.rxxryyrzz(cmd.angles[0], cmd.angles[1], cmd.angles[2], pairs);
-                    });
-                }
+                with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
+                    sim.rxxryyrzz(cmd.angles[0], cmd.angles[1], cmd.angles[2], pairs);
+                });
             }
             GateType::U2q => {
-                if cmd.angles.len() >= 15 {
-                    let before = [
-                        [cmd.angles[0], cmd.angles[1], cmd.angles[2]],
-                        [cmd.angles[3], cmd.angles[4], cmd.angles[5]],
-                    ];
-                    let interaction = [cmd.angles[6], cmd.angles[7], cmd.angles[8]];
-                    let after = [
-                        [cmd.angles[9], cmd.angles[10], cmd.angles[11]],
-                        [cmd.angles[12], cmd.angles[13], cmd.angles[14]],
-                    ];
-                    with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
-                        sim.u2q(before, interaction, after, pairs);
-                    });
-                }
+                let before = [
+                    [cmd.angles[0], cmd.angles[1], cmd.angles[2]],
+                    [cmd.angles[3], cmd.angles[4], cmd.angles[5]],
+                ];
+                let interaction = [cmd.angles[6], cmd.angles[7], cmd.angles[8]];
+                let after = [
+                    [cmd.angles[9], cmd.angles[10], cmd.angles[11]],
+                    [cmd.angles[12], cmd.angles[13], cmd.angles[14]],
+                ];
+                with_flat_pairs(&cmd.qubits, &mut pair_scratch, |pairs| {
+                    sim.u2q(before, interaction, after, pairs);
+                });
             }
 
             GateType::MX => {
-                sim.h(&cmd.qubits);
-                for meas_id in sim.mz(&cmd.qubits) {
+                for meas_id in sim.mx(&cmd.qubits) {
                     measurements.push(usize::from(meas_id.outcome));
                 }
             }
             // Batch consecutive MZ commands into one simulator call
-            GateType::MZ | GateType::MeasureLeaked => {
+            GateType::MZ
+            | GateType::MeasureZLeaked
+            | GateType::MeasureZLost
+            | GateType::MeasureZLeakedLost => {
+                // Clear only the previous group, keeping work linear in measured qubits.
+                if !mz_seen.is_empty() {
+                    for q in &mz_qubits {
+                        mz_seen[q.0] = false;
+                    }
+                    for q in &cmd.qubits {
+                        mz_seen[q.0] = true;
+                    }
+                }
                 mz_qubits.clear();
                 mz_qubits.extend_from_slice(&cmd.qubits);
                 while cmd_idx + 1 < batch.len()
                     && matches!(
                         batch[cmd_idx + 1].gate_type,
-                        GateType::MZ | GateType::MeasureLeaked
+                        GateType::MZ
+                            | GateType::MeasureZLeaked
+                            | GateType::MeasureZLost
+                            | GateType::MeasureZLeakedLost
                     )
                 {
+                    let next = &batch[cmd_idx + 1];
+                    validate_dispatch_gate(next)?;
+                    check_qubit_capacity(next.gate_type, &next.qubits, sim.num_qubits())?;
+                    // Allocate flags only when there is a following MZ-family command.
+                    if mz_seen.is_empty() {
+                        mz_seen.resize(sim.num_qubits(), false);
+                        for q in &mz_qubits {
+                            mz_seen[q.0] = true;
+                        }
+                    }
+                    if next.qubits.iter().any(|q| mz_seen[q.0]) {
+                        break;
+                    }
+                    for q in &next.qubits {
+                        mz_seen[q.0] = true;
+                    }
                     cmd_idx += 1;
-                    // Lookahead-consumed commands need the guard too.
-                    check_qubit_capacity(
-                        batch[cmd_idx].gate_type,
-                        &batch[cmd_idx].qubits,
-                        sim.num_qubits(),
-                    )?;
                     mz_qubits.extend_from_slice(&batch[cmd_idx].qubits);
                 }
                 let meas_ids = sim.mz(&mz_qubits);
@@ -681,6 +741,74 @@ pub trait QuantumEngine:
     fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
+// Closed admission of reviewed built-in backends. This is not an opt-in promise
+// from arbitrary QuantumEngine implementations: new consumers need validation.
+#[derive(Clone, Copy)]
+pub(crate) struct ScheduledBackend {
+    pub(crate) capacity: usize,
+    pub(crate) clifford: bool,
+}
+impl ScheduledBackend {
+    pub(crate) fn inspect(engine: &dyn QuantumEngine) -> Result<Self, PecosError> {
+        if let Some(sim) = engine.as_any().downcast_ref::<StateVecEngine>() {
+            Ok(Self {
+                capacity: sim.simulator().num_qubits(),
+                clifford: false,
+            })
+        } else if let Some(sim) = engine.as_any().downcast_ref::<StabilizerEngine>() {
+            Ok(Self {
+                capacity: sim.simulator.num_qubits(),
+                clifford: true,
+            })
+        } else {
+            Err(PecosError::Input(
+                "scheduled execution requires StateVecEngine or StabilizerEngine".into(),
+            ))
+        }
+    }
+    pub(crate) fn validate(&self, gates: &[Gate], metadata: bool) -> Result<(), PecosError> {
+        for gate in gates {
+            gate.validate().map_err(PecosError::Input)?;
+            check_qubit_capacity(gate.gate_type, &gate.qubits, self.capacity)?;
+            if matches!(
+                gate.gate_type,
+                GateType::MeasureZLost | GateType::MeasureZLeakedLost
+            ) || gate.gate_type.is_detection()
+            {
+                return Err(crate::scheduled_frame::unsupported_scheduled_gate(
+                    gate.gate_type,
+                ));
+            }
+            if !self.clifford {
+                continue;
+            }
+            let admitted = match gate.gate_type {
+                GateType::PZ
+                | GateType::MZ
+                | GateType::MeasureZLeaked
+                | GateType::X
+                | GateType::Y
+                | GateType::Z
+                | GateType::I => true,
+                GateType::Idle
+                | GateType::MeasCrosstalkLocalPayload
+                | GateType::MeasCrosstalkGlobalPayload => metadata,
+                kind => pecos_simulators::clifford_rotation::supports_clifford_rotation(
+                    kind,
+                    &gate.angles,
+                ),
+            };
+            if !admitted {
+                return Err(PecosError::Input(format!(
+                    "unsupported scheduled stabilizer gate {:?}: requires supported Clifford rotations",
+                    gate.gate_type
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 dyn_clone::clone_trait_object!(QuantumEngine);
 
 // Implement Engine for Box<dyn QuantumEngine> to allow using it directly
@@ -718,9 +846,6 @@ where
 
     /// Create a new simulator with a specific seed.
     fn create_with_seed(num_qubits: usize, seed: u64) -> Self;
-
-    /// Create a new simulator with a custom RNG.
-    fn create_with_rng(num_qubits: usize, rng: <Self as RngManageable>::Rng) -> Self;
 }
 
 impl StateVectorSimulator for StateVec {
@@ -730,10 +855,6 @@ impl StateVectorSimulator for StateVec {
 
     fn create_with_seed(num_qubits: usize, seed: u64) -> Self {
         StateVec::with_seed(num_qubits, seed)
-    }
-
-    fn create_with_rng(num_qubits: usize, rng: PecosRng) -> Self {
-        StateVec::with_rng(num_qubits, rng)
     }
 }
 
@@ -745,10 +866,6 @@ impl StateVectorSimulator for StateVecAoS {
     fn create_with_seed(num_qubits: usize, seed: u64) -> Self {
         StateVecAoS::with_seed(num_qubits, seed)
     }
-
-    fn create_with_rng(num_qubits: usize, rng: PecosRng) -> Self {
-        StateVecAoS::with_rng(num_qubits, rng)
-    }
 }
 
 impl StateVectorSimulator for StateVecSoA {
@@ -758,10 +875,6 @@ impl StateVectorSimulator for StateVecSoA {
 
     fn create_with_seed(num_qubits: usize, seed: u64) -> Self {
         StateVecSoA::with_seed(num_qubits, seed)
-    }
-
-    fn create_with_rng(num_qubits: usize, rng: PecosRng) -> Self {
-        StateVecSoA::with_rng(num_qubits, rng)
     }
 }
 
@@ -796,17 +909,15 @@ where
         }
     }
 
-    /// Ensure the simulator has the correct number of qubits, recreating if necessary
-    pub fn ensure_qubit_count(&mut self, required_qubits: usize) {
-        if self.simulator.num_qubits() < required_qubits {
-            debug!(
-                "StateVectorEngine: Expanding simulator (was {} qubits, now {} qubits)",
-                self.simulator.num_qubits(),
-                required_qubits
-            );
-            let rng = self.simulator.rng().clone();
-            self.simulator = S::create_with_rng(required_qubits, rng);
-        }
+    /// Return the state-vector simulator owned by this engine.
+    #[must_use]
+    pub fn simulator(&self) -> &S {
+        &self.simulator
+    }
+
+    /// Return the mutable state-vector simulator owned by this engine.
+    pub fn simulator_mut(&mut self) -> &mut S {
+        &mut self.simulator
     }
 }
 
@@ -851,26 +962,22 @@ where
         // Parse commands from the message
         let batch = message.quantum_ops()?;
 
-        // Calculate required number of qubits from operations and ensure simulator has correct size
-        if !batch.is_empty() {
-            let max_qubit_index = batch
-                .iter()
-                .flat_map(|cmd| cmd.qubits.iter())
-                .map(|q| usize::from(*q))
-                .max()
-                .unwrap_or(0);
-            let required_qubits = max_qubit_index + 1;
-            self.ensure_qubit_count(required_qubits);
-        }
-
         let mut measurements: Vec<usize> = Vec::new();
+
+        let mut mz_qubits: Vec<QubitId> = Vec::new();
+        let mut mz_seen: Vec<bool> = Vec::new();
 
         // Use indexed iteration so we can batch consecutive MZ commands into
         // one simulator call, enabling joint-sampling optimizations.
         let mut cmd_idx = 0;
         while cmd_idx < batch.len() {
             let cmd = &batch[cmd_idx];
+            validate_dispatch_gate(cmd)?;
+            check_qubit_capacity(cmd.gate_type, &cmd.qubits, self.simulator.num_qubits())?;
             match cmd.gate_type {
+                GateType::DetectLeaked | GateType::DetectLost | GateType::DetectLeakedLost => {
+                    measurements.extend(std::iter::repeat_n(0, cmd.qubits.len()));
+                }
                 GateType::X => {
                     debug!("Processing X gate on qubits {:?}", cmd.qubits);
                     self.simulator.x(&cmd.qubits);
@@ -958,15 +1065,11 @@ where
                             qubits[0], qubits[1]
                         );
                         let target_slice = &[qubits[1]];
-                        self.simulator.ry(
-                            Angle64::from_radians(std::f64::consts::FRAC_PI_4),
-                            target_slice,
-                        );
+                        self.simulator
+                            .ry(Angle64::from_turn_ratio(1, 8), target_slice);
                         self.simulator.cx(&[(qubits[0], qubits[1])]);
-                        self.simulator.ry(
-                            Angle64::from_radians(-std::f64::consts::FRAC_PI_4),
-                            target_slice,
-                        );
+                        self.simulator
+                            .ry(Angle64::from_turn_ratio(7, 8), target_slice);
                     }
                 }
                 GateType::RZZ => {
@@ -975,9 +1078,6 @@ where
                             "RZZ gate requires even number of qubits, got {}",
                             cmd.qubits.len()
                         )));
-                    }
-                    if cmd.angles.is_empty() {
-                        return Err(quantum_error("RZZ gate requires at least one angle"));
                     }
                     let angle = cmd.angles[0];
                     debug!("Processing RZZ gate on qubits {:?}", cmd.qubits);
@@ -1077,31 +1177,17 @@ where
                     let pairs = flat_to_pairs(&cmd.qubits);
                     self.simulator.swap(&pairs);
                 }
-                GateType::CRZ => {
-                    if cmd.qubits.len() % 2 != 0 {
-                        return Err(quantum_error(format!(
-                            "CRZ gate requires even number of qubits, got {}",
-                            cmd.qubits.len()
-                        )));
-                    }
-                    if cmd.angles.is_empty() {
-                        return Err(quantum_error("CRZ gate requires at least one angle"));
-                    }
-                    let angle = cmd.angles[0];
-                    let half_angle = angle / 2u64;
-                    // CRZ(θ) = Rz(θ/2) on target, CX, Rz(-θ/2) on target, CX
-                    for qubits in cmd.qubits.as_chunks::<2>().0 {
-                        debug!(
-                            "Processing CRZ gate on qubits {:?} and {:?} with angle {:?}",
-                            qubits[0], qubits[1], angle
+                GateType::CS | GateType::CSdg => {
+                    for &[a, b] in cmd.qubits.as_chunks::<2>().0 {
+                        apply_controlled_s(
+                            &mut self.simulator,
+                            a,
+                            b,
+                            cmd.gate_type == GateType::CSdg,
                         );
-                        self.simulator.rz(half_angle, &[qubits[1]]);
-                        self.simulator.cx(&[(qubits[0], qubits[1])]);
-                        self.simulator.rz(-half_angle, &[qubits[1]]);
-                        self.simulator.cx(&[(qubits[0], qubits[1])]);
                     }
                 }
-                GateType::CCX => {
+                GateType::CCX | GateType::CCZ => {
                     if cmd.qubits.len() % 3 != 0 {
                         return Err(quantum_error(format!(
                             "CCX gate requires a multiple of 3 qubits, got {}",
@@ -1118,6 +1204,9 @@ where
                         let c1 = qubits[1];
                         let target = qubits[2];
                         // Standard decomposition (15 gates)
+                        if cmd.gate_type == GateType::CCZ {
+                            self.simulator.h(&[target]);
+                        }
                         self.simulator.h(&[target]);
                         self.simulator.cx(&[(c1, target)]);
                         self.simulator.tdg(&[target]);
@@ -1133,68 +1222,108 @@ where
                         self.simulator.t(&[c0]);
                         self.simulator.tdg(&[c1]);
                         self.simulator.cx(&[(c0, c1)]);
+                        if cmd.gate_type == GateType::CCZ {
+                            self.simulator.h(&[target]);
+                        }
                     }
                 }
                 GateType::RX => {
-                    if !cmd.angles.is_empty() {
-                        let angle = cmd.angles[0];
-                        debug!(
-                            "Processing RX gate with angle {angle:?} on qubits {:?}",
-                            cmd.qubits
-                        );
-                        self.simulator.rx(angle, &cmd.qubits);
-                    }
+                    let angle = cmd.angles[0];
+                    debug!(
+                        "Processing RX gate with angle {angle:?} on qubits {:?}",
+                        cmd.qubits
+                    );
+                    self.simulator.rx(angle, &cmd.qubits);
                 }
                 GateType::RY => {
-                    if !cmd.angles.is_empty() {
-                        let angle = cmd.angles[0];
-                        debug!(
-                            "Processing RY gate with angle {angle:?} on qubits {:?}",
-                            cmd.qubits
-                        );
-                        self.simulator.ry(angle, &cmd.qubits);
-                    }
+                    let angle = cmd.angles[0];
+                    debug!(
+                        "Processing RY gate with angle {angle:?} on qubits {:?}",
+                        cmd.qubits
+                    );
+                    self.simulator.ry(angle, &cmd.qubits);
                 }
                 GateType::RZ => {
-                    if !cmd.angles.is_empty() {
-                        let angle = cmd.angles[0];
-                        debug!(
-                            "Processing RZ gate with angle {angle:?} on qubits {:?}",
-                            cmd.qubits
-                        );
-                        self.simulator.rz(angle, &cmd.qubits);
-                    }
+                    let angle = cmd.angles[0];
+                    debug!(
+                        "Processing RZ gate with angle {angle:?} on qubits {:?}",
+                        cmd.qubits
+                    );
+                    self.simulator.rz(angle, &cmd.qubits);
                 }
-                GateType::R1XY => {
-                    if cmd.angles.len() >= 2 {
-                        let theta = cmd.angles[0];
-                        let phi = cmd.angles[1];
-                        debug!(
-                            "Processing R1XY gate with angles theta={theta:?}, phi={phi:?} on qubits {:?}",
-                            cmd.qubits
-                        );
-                        self.simulator.r1xy(theta, phi, &cmd.qubits);
+                GateType::RXYXY2Q => {
+                    if cmd.qubits.len() % 2 != 0 {
+                        return Err(quantum_error(format!(
+                            "RXYXY2Q gate requires even number of qubits, got {}",
+                            cmd.qubits.len()
+                        )));
                     }
+                    let pairs = flat_to_pairs(&cmd.qubits);
+                    self.simulator.rxyxy2q(cmd.angles[0], cmd.angles[1], &pairs);
+                }
+                GateType::RXY1Q => {
+                    let theta = cmd.angles[0];
+                    let phi = cmd.angles[1];
+                    debug!(
+                        "Processing RXY1Q gate with angles theta={theta:?}, phi={phi:?} on qubits {:?}",
+                        cmd.qubits
+                    );
+                    self.simulator.rxy1q(theta, phi, &cmd.qubits);
                 }
 
-                // Batch consecutive MZ commands into one simulator call.
-                // This enables joint-sampling optimizations (fewer state vector passes).
                 GateType::MX => {
-                    self.simulator.h(&cmd.qubits);
-                    let meas_ids = self.simulator.mz(&cmd.qubits);
+                    let meas_ids = self.simulator.mx(&cmd.qubits);
                     for meas_id in meas_ids {
                         measurements.push(usize::from(meas_id.outcome));
                     }
                 }
-                GateType::MZ | GateType::MeasureLeaked => {
-                    // Collect qubits from consecutive MZ/MeasureLeaked commands
-                    let mut mz_qubits: Vec<QubitId> = cmd.qubits.to_vec();
+                // Batch consecutive MZ commands into one simulator call.
+                // This enables joint-sampling optimizations (fewer state vector passes).
+                GateType::MZ
+                | GateType::MeasureZLeaked
+                | GateType::MeasureZLost
+                | GateType::MeasureZLeakedLost => {
+                    // Clear only the previous group, keeping work linear in measured qubits.
+                    if !mz_seen.is_empty() {
+                        for q in &mz_qubits {
+                            mz_seen[q.0] = false;
+                        }
+                        for q in &cmd.qubits {
+                            mz_seen[q.0] = true;
+                        }
+                    }
+                    mz_qubits.clear();
+                    mz_qubits.extend_from_slice(&cmd.qubits);
+                    // Collect qubits from consecutive MZ or Z-herald commands.
                     while cmd_idx + 1 < batch.len()
                         && matches!(
                             batch[cmd_idx + 1].gate_type,
-                            GateType::MZ | GateType::MeasureLeaked
+                            GateType::MZ
+                                | GateType::MeasureZLeaked
+                                | GateType::MeasureZLost
+                                | GateType::MeasureZLeakedLost
                         )
                     {
+                        let next = &batch[cmd_idx + 1];
+                        validate_dispatch_gate(next)?;
+                        check_qubit_capacity(
+                            next.gate_type,
+                            &next.qubits,
+                            self.simulator.num_qubits(),
+                        )?;
+                        // Allocate flags only when there is a following MZ-family command.
+                        if mz_seen.is_empty() {
+                            mz_seen.resize(self.simulator.num_qubits(), false);
+                            for q in &mz_qubits {
+                                mz_seen[q.0] = true;
+                            }
+                        }
+                        if next.qubits.iter().any(|q| mz_seen[q.0]) {
+                            break;
+                        }
+                        for q in &next.qubits {
+                            mz_seen[q.0] = true;
+                        }
                         cmd_idx += 1;
                         mz_qubits.extend_from_slice(&batch[cmd_idx].qubits);
                     }
@@ -1240,9 +1369,6 @@ where
                             cmd.qubits.len()
                         )));
                     }
-                    if cmd.angles.is_empty() {
-                        return Err(quantum_error("RXX gate requires at least one angle"));
-                    }
                     let angle = cmd.angles[0];
                     debug!("Processing RXX gate on qubits {:?}", cmd.qubits);
                     let pairs = flat_to_pairs(&cmd.qubits);
@@ -1254,9 +1380,6 @@ where
                             "RYY gate requires even number of qubits, got {}",
                             cmd.qubits.len()
                         )));
-                    }
-                    if cmd.angles.is_empty() {
-                        return Err(quantum_error("RYY gate requires at least one angle"));
                     }
                     let angle = cmd.angles[0];
                     debug!("Processing RYY gate on qubits {:?}", cmd.qubits);
@@ -1284,16 +1407,14 @@ where
                     }
                 }
                 GateType::U => {
-                    if cmd.angles.len() >= 3 {
-                        let theta = cmd.angles[0];
-                        let phi = cmd.angles[1];
-                        let lambda = cmd.angles[2];
-                        debug!(
-                            "Processing U gate with angles theta={theta:?}, phi={phi:?}, lambda={lambda:?} on qubits {:?}",
-                            cmd.qubits
-                        );
-                        self.simulator.u(theta, phi, lambda, &cmd.qubits);
-                    }
+                    let theta = cmd.angles[0];
+                    let phi = cmd.angles[1];
+                    let lambda = cmd.angles[2];
+                    debug!(
+                        "Processing U gate with angles theta={theta:?}, phi={phi:?}, lambda={lambda:?} on qubits {:?}",
+                        cmd.qubits
+                    );
+                    self.simulator.u(theta, phi, lambda, &cmd.qubits);
                 }
                 GateType::RXXRYYRZZ => {
                     if cmd.qubits.len() % 2 != 0 {
@@ -1301,11 +1422,6 @@ where
                             "RXXRYYRZZ gate requires even number of qubits, got {}",
                             cmd.qubits.len()
                         )));
-                    }
-                    if cmd.angles.len() < 3 {
-                        return Err(quantum_error(
-                            "RXXRYYRZZ gate requires 3 angles (alpha, beta, gamma)",
-                        ));
                     }
                     let alpha = cmd.angles[0];
                     let beta = cmd.angles[1];
@@ -1320,9 +1436,6 @@ where
                             "U2q gate requires even number of qubits, got {}",
                             cmd.qubits.len()
                         )));
-                    }
-                    if cmd.angles.len() < 15 {
-                        return Err(quantum_error("U2q gate requires 15 angles"));
                     }
                     let before = [
                         [cmd.angles[0], cmd.angles[1], cmd.angles[2]],
@@ -1760,9 +1873,18 @@ impl Engine for CoinTossEngine {
         let mut measurements = Vec::new();
 
         for cmd in &batch {
+            check_qubit_capacity(cmd.gate_type, &cmd.qubits, self.simulator.num_qubits())?;
             match cmd.gate_type {
+                gate if gate.is_detection() => {
+                    measurements.extend(std::iter::repeat_n(0, cmd.qubits.len()));
+                }
                 // All gates are no-ops for CoinToss - only measurements matter
-                GateType::MZ | GateType::MeasureLeaked | GateType::MeasureFree | GateType::MPZ => {
+                GateType::MZ
+                | GateType::MeasureZLeaked
+                | GateType::MeasureZLost
+                | GateType::MeasureZLeakedLost
+                | GateType::MeasureFree
+                | GateType::MPZ => {
                     for q in &cmd.qubits {
                         debug!("CoinToss: Processing measurement on qubit {q:?}");
                         let meas_ids = self.simulator.mz(&[*q]);
@@ -1881,4 +2003,357 @@ pub fn new_stabilizer_engine(num_qubits: usize) -> Box<dyn QuantumEngine> {
 #[must_use]
 pub fn new_stabilizer_engine_with_seed(num_qubits: usize, seed: u64) -> Box<dyn QuantumEngine> {
     Box::new(SparseStabEngine::with_seed(num_qubits, seed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::byte_message::ByteMessageBuilder;
+    use std::f64::consts::FRAC_1_SQRT_2;
+
+    #[derive(Clone, Debug)]
+    struct MeasurementRecorder {
+        batches: Vec<Vec<QubitId>>,
+        rng: PecosRng,
+    }
+
+    impl QuantumSimulator for MeasurementRecorder {
+        fn reset(&mut self) -> &mut Self {
+            self.batches.clear();
+            self
+        }
+        fn num_qubits(&self) -> usize {
+            4
+        }
+    }
+
+    impl CliffordGateable for MeasurementRecorder {
+        fn h(&mut self, _: &[QubitId]) -> &mut Self {
+            panic!("unexpected H")
+        }
+        fn sz(&mut self, _: &[QubitId]) -> &mut Self {
+            panic!("unexpected SZ")
+        }
+        fn cx(&mut self, _: &[(QubitId, QubitId)]) -> &mut Self {
+            panic!("unexpected CX")
+        }
+        fn mz(&mut self, qubits: &[QubitId]) -> Vec<pecos_simulators::MeasurementResult> {
+            assert_eq!(
+                pecos_core::duplicate_qubits(qubits.iter().map(|q| q.0)),
+                [] as [usize; 0]
+            );
+            self.batches.push(qubits.to_vec());
+            qubits
+                .iter()
+                .map(|q| pecos_simulators::MeasurementResult {
+                    outcome: q.0 % 2 == 1,
+                    is_deterministic: true,
+                })
+                .collect()
+        }
+    }
+
+    impl ArbitraryRotationGateable for MeasurementRecorder {
+        fn rx(&mut self, _: Angle64, _: &[QubitId]) -> &mut Self {
+            panic!("unexpected RX")
+        }
+        fn rz(&mut self, _: Angle64, _: &[QubitId]) -> &mut Self {
+            panic!("unexpected RZ")
+        }
+        fn rzz(&mut self, _: Angle64, _: &[(QubitId, QubitId)]) -> &mut Self {
+            panic!("unexpected RZZ")
+        }
+    }
+
+    impl ChannelDispatch for MeasurementRecorder {
+        fn apply_channel_expr(&mut self, _: &ChannelExpr) -> Result<(), PecosError> {
+            panic!("unexpected channel")
+        }
+    }
+
+    impl RngManageable for MeasurementRecorder {
+        type Rng = PecosRng;
+        fn rng(&self) -> &Self::Rng {
+            &self.rng
+        }
+        fn rng_mut(&mut self) -> &mut Self::Rng {
+            &mut self.rng
+        }
+        fn set_rng(&mut self, rng: Self::Rng) {
+            self.rng = rng;
+        }
+    }
+
+    impl StateVectorSimulator for MeasurementRecorder {
+        fn create(_: usize) -> Self {
+            Self::create_with_seed(4, 0)
+        }
+        fn create_with_seed(_: usize, seed: u64) -> Self {
+            Self {
+                batches: Vec::new(),
+                rng: PecosRng::seed_from_u64(seed),
+            }
+        }
+    }
+
+    #[test]
+    fn measurement_coalescing_preserves_disjoint_batches_and_order() {
+        for path in 0..3 {
+            for kinds in [
+                [GateType::MZ; 4],
+                [
+                    GateType::MZ,
+                    GateType::MeasureZLeaked,
+                    GateType::MeasureZLost,
+                    GateType::MeasureZLeakedLost,
+                ],
+            ] {
+                // The three- and four-command cases need each later group to look
+                // ahead, so they check that a group's flags are set at its start
+                // and cleared when it ends.
+                for (commands, expected) in [
+                    (vec![vec![0], vec![0]], vec![vec![0], vec![0]]),
+                    (
+                        vec![vec![0, 1], vec![2], vec![1], vec![3]],
+                        vec![vec![0, 1, 2], vec![1, 3]],
+                    ),
+                    (
+                        vec![vec![0], vec![0], vec![0]],
+                        vec![vec![0], vec![0], vec![0]],
+                    ),
+                    (
+                        vec![vec![0], vec![1], vec![0], vec![1]],
+                        vec![vec![0, 1], vec![0, 1]],
+                    ),
+                ] {
+                    let mut builder = ByteMessage::quantum_operations_builder();
+                    for (qubits, kind) in commands.iter().zip(kinds) {
+                        builder.add_gate_command(&Gate::simple(
+                            kind,
+                            qubits.iter().copied().map(QubitId).collect::<Vec<_>>(),
+                        ));
+                    }
+                    let message = builder.build();
+                    let mut recorder = MeasurementRecorder::create(4);
+                    let result = match path {
+                        0 => process_clifford_message(&mut recorder, &message).unwrap(),
+                        1 => process_general_message(&mut recorder, &message).unwrap(),
+                        _ => {
+                            let mut engine = StateVectorEngine {
+                                simulator: recorder,
+                            };
+                            let result = engine.process(message).unwrap();
+                            recorder = engine.simulator;
+                            result
+                        }
+                    };
+                    assert_eq!(
+                        recorder.batches,
+                        expected
+                            .into_iter()
+                            .map(|qs| qs.into_iter().map(QubitId).collect::<Vec<_>>())
+                            .collect::<Vec<_>>()
+                    );
+                    assert_eq!(
+                        result.outcomes().unwrap(),
+                        commands
+                            .iter()
+                            .flatten()
+                            .map(|q| u32::from(q % 2 == 1))
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scheduled_backend_rejects_detection_after_validation() {
+        for clifford in [false, true] {
+            for kind in [
+                GateType::DetectLeaked,
+                GateType::DetectLost,
+                GateType::DetectLeakedLost,
+            ] {
+                let backend = ScheduledBackend {
+                    capacity: 1,
+                    clifford,
+                };
+                let error = backend
+                    .validate(&[Gate::simple(kind, vec![0.into()])], false)
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(&format!("{kind} is a non-collapsing detect gate")));
+                let error = backend
+                    .validate(&[Gate::simple(kind, vec![1.into()])], false)
+                    .unwrap_err()
+                    .to_string();
+                assert!(!error.contains("is a non-collapsing detect gate"));
+            }
+        }
+    }
+
+    #[test]
+    fn scheduled_backend_rejects_unencoded_heralds() {
+        for clifford in [false, true] {
+            let backend = ScheduledBackend {
+                capacity: 1,
+                clifford,
+            };
+            backend
+                .validate(&[Gate::measure_z_leaked(&[0])], false)
+                .unwrap();
+            for flavor in [GateType::MeasureZLost, GateType::MeasureZLeakedLost] {
+                let error = backend
+                    .validate(&[Gate::simple(flavor, vec![0.into()])], false)
+                    .expect_err("scheduled wire has no opcode for this herald")
+                    .to_string();
+                assert!(error.contains(&flavor.to_string()), "{error}");
+                assert!(
+                    error.contains(
+                        "use MeasureZLeaked (which cannot herald loss) or a non-scheduled engine"
+                    ),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn diagonal_gates_are_exact_in_both_engine_dispatchers() {
+        for gt in [GateType::CS, GateType::CSdg, GateType::CCZ] {
+            let n = gt.quantum_arity();
+            let qubits: Vec<_> = (0..n).map(QubitId).collect();
+            for input in 0..=(1 << n) {
+                let mut prep = ByteMessage::quantum_operations_builder();
+                if input == 1 << n {
+                    prep.h(&(0..n).collect::<Vec<_>>());
+                } else {
+                    for &q in &qubits {
+                        if input & (1 << q.index()) != 0 {
+                            prep.x(&[q.index()]);
+                        }
+                    }
+                }
+                let prep = prep.build();
+                let mut engine = DenseStateVecEngine::new(n);
+                engine.process(prep.clone()).unwrap();
+                let mut expected = engine.simulator.state().clone();
+                let last = &mut expected[(1 << n) - 1];
+                let (re, im) = (last.re, last.im);
+                (last.re, last.im) = match gt {
+                    GateType::CS => (-im, re),
+                    GateType::CSdg => (im, -re),
+                    _ => (-re, -im),
+                };
+                let mut message = ByteMessage::quantum_operations_builder();
+                message.add_gate_command(&Gate::simple(gt, qubits.clone()));
+                let message = message.build();
+                engine.process(message.clone()).unwrap();
+                let mut general = StabVec::new(n);
+                process_general_message(&mut general, &prep).unwrap();
+                process_general_message(&mut general, &message).unwrap();
+                for state in [engine.simulator.state().clone(), general.state_vector()] {
+                    for (a, b) in state.iter().zip(&expected) {
+                        assert!((*a - *b).norm() < 1e-13, "{gt}, input {input}: {a} != {b}");
+                    }
+                }
+                assert!(SparseStabEngine::new(n).process(message).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_validation_uses_exact_core_angle_arity() {
+        let mut missing = Gate::rz(Angle64::ZERO, &[QubitId(0)]);
+        missing.angles.clear();
+        let err = validate_dispatch_gate(&missing).expect_err("missing angle must fail");
+        assert!(
+            err.to_string()
+                .contains("Gate RZ expected 1 angle parameters, got 0")
+        );
+
+        let mut surplus = Gate::rz(Angle64::ZERO, &[QubitId(0)]);
+        surplus.angles.push(Angle64::ZERO);
+        let err = validate_dispatch_gate(&surplus).expect_err("surplus angle must fail");
+        assert!(
+            err.to_string()
+                .contains("Gate RZ expected 1 angle parameters, got 2")
+        );
+    }
+
+    #[test]
+    fn byte_message_engine_executes_conventional_t_amplitudes() {
+        let mut builder = ByteMessageBuilder::new();
+        let _ = builder.for_quantum_operations();
+        builder.h(&[0]).t(&[0]);
+
+        let mut engine = DenseStateVecEngine::new(1);
+        engine.process(builder.build()).unwrap();
+        let state = engine.simulator.state();
+        let expected = [(FRAC_1_SQRT_2, 0.0), (0.5, 0.5)];
+
+        for (actual, (expected_re, expected_im)) in state.iter().zip(expected) {
+            assert!(
+                (actual.re - expected_re).abs() < 1e-14 && (actual.im - expected_im).abs() < 1e-14,
+                "actual {actual:?}, expected ({expected_re}, {expected_im})"
+            );
+        }
+    }
+
+    fn state_after_phase_gates(gates: impl FnOnce(&mut ByteMessageBuilder)) -> Vec<(f64, f64)> {
+        let mut builder = ByteMessageBuilder::new();
+        let _ = builder.for_quantum_operations();
+        builder.h(&[0]);
+        gates(&mut builder);
+
+        let mut engine = DenseStateVecEngine::new(1);
+        engine.process(builder.build()).unwrap();
+        engine
+            .simulator
+            .state()
+            .iter()
+            .map(|amplitude| (amplitude.re, amplitude.im))
+            .collect()
+    }
+
+    fn assert_amplitudes_equal(actual: &[(f64, f64)], expected: &[(f64, f64)], context: &str) {
+        assert_eq!(actual.len(), expected.len());
+        for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (actual.0 - expected.0).abs() < 1e-14 && (actual.1 - expected.1).abs() < 1e-14,
+                "{context}, basis {index}: actual={actual:?}, expected={expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn byte_message_engine_executes_t_squared_as_exact_s() {
+        let t_squared = state_after_phase_gates(|builder| {
+            builder.t(&[0]).t(&[0]);
+        });
+        let s = state_after_phase_gates(|builder| {
+            builder.sz(&[0]);
+        });
+        let expected = [(FRAC_1_SQRT_2, 0.0), (0.0, FRAC_1_SQRT_2)];
+
+        assert_amplitudes_equal(&t_squared, &expected, "T^2 literal amplitudes");
+        assert_amplitudes_equal(&s, &expected, "S literal amplitudes");
+        assert_amplitudes_equal(&t_squared, &s, "T^2 == S");
+    }
+
+    #[test]
+    fn byte_message_engine_executes_tdg_squared_as_exact_sdg() {
+        let tdg_squared = state_after_phase_gates(|builder| {
+            builder.tdg(&[0]).tdg(&[0]);
+        });
+        let sdg = state_after_phase_gates(|builder| {
+            builder.szdg(&[0]);
+        });
+        let expected = [(FRAC_1_SQRT_2, 0.0), (0.0, -FRAC_1_SQRT_2)];
+
+        assert_amplitudes_equal(&tdg_squared, &expected, "Tdg^2 literal amplitudes");
+        assert_amplitudes_equal(&sdg, &expected, "Sdg literal amplitudes");
+        assert_amplitudes_equal(&tdg_squared, &sdg, "Tdg^2 == Sdg");
+    }
 }

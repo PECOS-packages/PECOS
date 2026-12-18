@@ -3,8 +3,9 @@ repos:
     rev: v6.0.0
     hooks:
       - id: trailing-whitespace
-        exclude: ^python/quantum-pecos/docs/reference/_autosummary/
+        exclude: ^(python/quantum-pecos/docs/reference/_autosummary/|python/quantum-pecos/tests/qec/surface/goldens/)
       - id: end-of-file-fixer
+        # Published reference sources are byte-for-byte pinned by provenance.json.
         exclude: |
           (?x)^(
             python/quantum-pecos/docs/reference/_autosummary/|
@@ -12,7 +13,9 @@ repos:
             crates/.*/LICENSE$|
             python/.*/LICENSE$|
             python/quantum-pecos/NOTICE$|
-            python/quantum-pecos/README\.md$
+            python/quantum-pecos/README\.md$|
+            python/quantum-pecos/src/pecos/qec/color/_(shutty488|shutty_torus488|shutty_torus488_cz)/|
+            python/quantum-pecos/tests/qec/surface/goldens/
           )
       - id: check-toml
       - id: check-yaml
@@ -53,6 +56,12 @@ repos:
 
   - repo: local
     hooks:
+      - id: no-by-value-selene-ir
+        name: 'Selene IR returns: selene_test_ir for 16-byte results, i64 for 8-byte, i32 for 4-byte'
+        language: pygrep
+        entry: '\b(declare|call|invoke)\b(?![^@\n]*\b(void|i32|i64)\s+@)[^@\n]*@selene_'
+        files: ^(crates|python|exp)/.*\.(rs|py|ll)$
+
       - id: dependency-integrity-check
         name: dependency integrity check
         entry: scripts/dependency-integrity-check.sh

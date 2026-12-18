@@ -15,18 +15,56 @@
 //! The decoder performs ordered dynamic programming over independent binary
 //! fault mechanisms. Prefixes with identical active detector boundary and
 //! logical labels are merged by log-sum-exp, preserving degeneracy mass. The
-//! configured frontier width and log-mass window provide deterministic pruning
-//! for a fixed build and platform; underlying `ln`/`exp` implementations may
-//! differ across platforms.
+//! configured frontier width and log-mass window provide deterministic pruning,
+//! and the engine's `libm` transcendentals make outputs bit-identical across
+//! platforms.
 //! [`FrontierDecoder`] is the parity port of Leverrier and Urbanke's Frontier
 //! decoder. Its input-order defaults remain those of that port.
 
+pub mod recovery;
+pub mod windowed;
+
 use pecos_decoder_core::ObservableDecoder;
+pub use pecos_trellis::factor::{Factor, FactorModel, Outcome};
+#[cfg(feature = "experimental-conditional-retirement")]
 pub use pecos_trellis::{
-    DecoderError, ObsMask, SparseDem, backward_deadline_column_order, deadline_column_order,
+    ConditionalLinearClassPreview, ConditionalLinearRetirement, ConditionalLogicalClassPreview,
+    ConditionalLogicalRetirement, ConditionalLogicalRetirementDecision,
+};
+pub use pecos_trellis::{
+    DecoderError, MetricMode, ObsMask, SparseDem, StreamingMode, TrellisBoundedProgress,
+    TrellisOrdering, TrellisResumableDecoder, TrellisStreamingDecoder,
+    backward_deadline_column_order, backward_deadline_column_order_for_factors,
+    deadline_column_order, deadline_column_order_for_factors,
 };
 use std::cmp::Ordering;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::time::Instant;
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+type TimerStart = Instant;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+struct TimerStart;
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn timer_start() -> TimerStart {
+    Instant::now()
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn timer_start() -> TimerStart {
+    TimerStart
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+fn timer_seconds(start: TimerStart) -> f64 {
+    start.elapsed().as_secs_f64()
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn timer_seconds(_: TimerStart) -> f64 {
+    0.0
+}
 
 /// Parity-port name for [`pecos_trellis::TrellisDecoder`].
 pub type FrontierDecoder = pecos_trellis::TrellisDecoder;
@@ -90,6 +128,50 @@ pub struct FrontierCommittee {
     build_seconds: f64,
 }
 
+/// Phase of an exact window committee split across bounded invocations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FrontierBoundedProgress {
+    /// The configured-order leg is pending; a ready leg needs one more step to
+    /// construct its result and prepare the backward leg, without column work.
+    Forward(TrellisBoundedProgress),
+    /// The reversed-order leg is pending; a ready leg needs one more step to
+    /// construct its result, without column work.
+    Backward(TrellisBoundedProgress),
+    /// Both structured attempts are ready for the unchanged committee resolver.
+    Ready,
+}
+
+/// Exact full-input committee decoding resumed across bounded calls.
+///
+/// Every begin starts the same independent forward/backward window attempts as
+/// [`FrontierCommittee::decode`]. No beam is carried between windows. Both legs
+/// always run, including after a first-leg failure, and the existing structured
+/// resolver alone decides fallback, error precedence, ranking and direction.
+///
+/// A step does at most one leg's column budget, or a phase transition that
+/// constructs one terminal result and prepares the next leg. Begin, transitions
+/// and finish must also be timed: column budgets do not bound wall-clock time.
+pub struct FrontierResumableCommittee {
+    forward: TrellisResumableDecoder,
+    backward: TrellisResumableDecoder,
+    build_seconds: f64,
+    attempt: Option<BoundedCommitteeAttempt>,
+}
+
+struct BoundedCommitteeAttempt {
+    syndrome: Vec<u8>,
+    phase: BoundedCommitteePhase,
+    forward: Option<FrontierDecodeAttempt>,
+    backward: Option<FrontierDecodeAttempt>,
+}
+
+#[derive(Clone, Copy)]
+enum BoundedCommitteePhase {
+    Forward,
+    Backward,
+    Ready,
+}
+
 impl FrontierCommittee {
     /// Construct a forward/backward committee from a sparse DEM.
     ///
@@ -101,38 +183,56 @@ impl FrontierCommittee {
     /// Returns [`DecoderError::InvalidConfiguration`] when the configuration or
     /// DEM is invalid.
     pub fn from_sparse_dem(dem: &SparseDem, config: FrontierConfig) -> Result<Self, DecoderError> {
-        let build_started = Instant::now();
+        let build_started = timer_start();
+        if config.metric_mode == MetricMode::MaxLogInt {
+            return Err(DecoderError::InvalidConfiguration(
+                "FrontierCommittee arbitration ranks on coset-mass posteriors; the integer max-log metric is not supported"
+                    .into(),
+            ));
+        }
         let FrontierConfig {
+            dropped_mass,
+            incremental_score,
             k,
             delta,
             score_alpha,
             column_order,
             merge_indistinguishable,
             bp_score_iterations,
+            metric_mode,
+            int_metric_scale,
         } = config;
         let mut forward_order = column_order.unwrap_or_else(|| (0..dem.mechanisms.len()).collect());
         let forward = FrontierDecoder::from_sparse_dem(
             dem,
             FrontierConfig {
+                dropped_mass,
+                incremental_score,
                 k,
                 delta,
                 score_alpha,
                 column_order: Some(forward_order.clone()),
                 merge_indistinguishable,
                 bp_score_iterations,
+                metric_mode,
+                int_metric_scale,
             },
         )?;
         forward_order.reverse();
         let backward_config = FrontierConfig {
+            dropped_mass,
+            incremental_score,
             k,
             delta,
             score_alpha,
             column_order: Some(forward_order),
             merge_indistinguishable,
             bp_score_iterations,
+            metric_mode,
+            int_metric_scale,
         };
         let backward = FrontierDecoder::from_sparse_dem(dem, backward_config)?;
-        let build_seconds = build_started.elapsed().as_secs_f64();
+        let build_seconds = timer_seconds(build_started);
         Ok(Self {
             forward,
             backward,
@@ -147,6 +247,29 @@ impl FrontierCommittee {
         self.build_seconds
     }
 
+    /// Consume this committee into an owning exact resumable wrapper.
+    ///
+    /// Infallible: every committee is built from a sparse DEM (binary kernel)
+    /// and its constructor rejects the integer metric.
+    ///
+    /// # Panics
+    /// Panics if a committee leg is not a binary float kernel, which the
+    /// committee constructor rules out.
+    #[must_use]
+    pub fn into_resumable(self) -> FrontierResumableCommittee {
+        let resumable = |leg: FrontierDecoder| {
+            leg.into_resumable().unwrap_or_else(|(error, _)| {
+                panic!("committee constructor guarantees binary float legs: {error}")
+            })
+        };
+        FrontierResumableCommittee {
+            forward: resumable(self.forward),
+            backward: resumable(self.backward),
+            build_seconds: self.build_seconds,
+            attempt: None,
+        }
+    }
+
     /// Parse a Stim-format detector error model and construct a committee.
     ///
     /// # Errors
@@ -155,6 +278,30 @@ impl FrontierCommittee {
     pub fn from_dem_str(dem_str: &str, config: FrontierConfig) -> Result<Self, DecoderError> {
         let dem = SparseDem::from_dem_str(dem_str)?;
         Self::from_sparse_dem(&dem, config)
+    }
+
+    /// Decode dense shots in input order with shared models and worker-local scratch.
+    ///
+    /// Workers are capped at one per shot, with one worker for an empty batch.
+    ///
+    /// # Errors
+    /// Returns `InvalidConfiguration` for zero workers and `InternalError` for pool creation failure.
+    /// Individual shot errors are retained in input order.
+    pub fn decode_batch(
+        &self,
+        shots: &[Vec<u8>],
+        workers: usize,
+    ) -> Result<Vec<Result<FrontierCommitteeResult, DecoderError>>, DecoderError> {
+        pecos_trellis::batch::decode_batch(
+            shots,
+            workers,
+            || Self {
+                forward: self.forward.fresh_worker(),
+                backward: self.backward.fresh_worker(),
+                build_seconds: self.build_seconds,
+            },
+            Self::decode,
+        )
     }
 
     /// Decode with both processing directions and select the stronger result.
@@ -179,6 +326,182 @@ impl FrontierCommittee {
         let forward_attempt = self.forward.decode_attempt(syndrome);
         let backward_attempt = self.backward.decode_attempt(syndrome);
         resolve_committee_attempts(forward_attempt, backward_attempt)
+    }
+
+    /// Decode like [`Self::decode`], running the backward leg on a second thread.
+    ///
+    /// The legs share no state, so the result is identical to [`Self::decode`];
+    /// only the wall-clock latency changes. This spawns one scoped thread per
+    /// call, so combining it with multi-worker [`Self::decode_batch`] would use
+    /// two threads per batch worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::decode`], plus `InternalError` when
+    /// the second thread cannot be spawned.
+    pub fn decode_parallel(
+        &mut self,
+        syndrome: &[u8],
+    ) -> Result<FrontierCommitteeResult, DecoderError> {
+        let Self {
+            forward, backward, ..
+        } = self;
+        let (forward_attempt, backward_attempt) = std::thread::scope(|scope| {
+            let backward_leg = std::thread::Builder::new()
+                .spawn_scoped(scope, || backward.decode_attempt(syndrome))
+                .map_err(|error| DecoderError::InternalError(error.to_string()))?;
+            let forward_attempt = forward.decode_attempt(syndrome);
+            let backward_attempt = backward_leg
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+            Ok::<_, DecoderError>((forward_attempt, backward_attempt))
+        })?;
+        resolve_committee_attempts(forward_attempt, backward_attempt)
+    }
+}
+
+impl FrontierResumableCommittee {
+    /// Begin the configured-order leg of a new full-syndrome window.
+    ///
+    /// Preparation errors remain structured until both legs reach the resolver.
+    /// This performs no DP columns or terminal class aggregation.
+    ///
+    /// # Errors
+    /// Returns `InvalidConfiguration` while another window is pending.
+    pub fn begin(&mut self, syndrome: &[u8]) -> Result<FrontierBoundedProgress, DecoderError> {
+        if self.attempt.is_some() {
+            return Err(DecoderError::InvalidConfiguration(
+                "finish or cancel the pending resumable committee before beginning another".into(),
+            ));
+        }
+        let progress = self.forward.begin(syndrome)?;
+        self.attempt = Some(BoundedCommitteeAttempt {
+            syndrome: syndrome.to_vec(),
+            phase: BoundedCommitteePhase::Forward,
+            forward: None,
+            backward: None,
+        });
+        Ok(FrontierBoundedProgress::Forward(progress))
+    }
+
+    /// Advance one leg by at most `max_columns`, or perform one phase boundary.
+    ///
+    /// A phase-boundary call performs no column work. It constructs a ready
+    /// leg's original result and, after forward, prepares backward on the same
+    /// stored input. Both legs run even when forward produced `NoPath` or `Error`.
+    /// Positive-budget steps on a ready committee are idempotent.
+    ///
+    /// # Errors
+    /// Returns `InvalidConfiguration` for zero budget or a missing begin.
+    ///
+    /// # Panics
+    /// Panics if the private phase and its owned leg attempt disagree,
+    /// indicating an internal coordinator invariant violation.
+    pub fn step(&mut self, max_columns: usize) -> Result<FrontierBoundedProgress, DecoderError> {
+        if max_columns == 0 {
+            return Err(DecoderError::InvalidConfiguration(
+                "resumable committees require a positive column budget".into(),
+            ));
+        }
+        let state = self.attempt.as_mut().ok_or_else(|| {
+            DecoderError::InvalidConfiguration("begin a resumable committee before stepping".into())
+        })?;
+        match state.phase {
+            BoundedCommitteePhase::Forward => {
+                if !self
+                    .forward
+                    .progress()
+                    .expect("coordinator owns the forward attempt")
+                    .ready_to_finish
+                {
+                    return self
+                        .forward
+                        .step(max_columns)
+                        .map(FrontierBoundedProgress::Forward);
+                }
+                state.forward = Some(self.forward.finish()?);
+                let progress = self.backward.begin(&state.syndrome)?;
+                state.phase = BoundedCommitteePhase::Backward;
+                Ok(FrontierBoundedProgress::Backward(progress))
+            }
+            BoundedCommitteePhase::Backward => {
+                if !self
+                    .backward
+                    .progress()
+                    .expect("coordinator owns the backward attempt")
+                    .ready_to_finish
+                {
+                    return self
+                        .backward
+                        .step(max_columns)
+                        .map(FrontierBoundedProgress::Backward);
+                }
+                state.backward = Some(self.backward.finish()?);
+                state.phase = BoundedCommitteePhase::Ready;
+                Ok(FrontierBoundedProgress::Ready)
+            }
+            BoundedCommitteePhase::Ready => Ok(FrontierBoundedProgress::Ready),
+        }
+    }
+
+    /// Inspect the pending phase without doing DP or terminal work.
+    ///
+    /// # Panics
+    /// Panics if a pending private phase lacks its owned leg attempt,
+    /// indicating an internal coordinator invariant violation.
+    #[must_use]
+    pub fn progress(&self) -> Option<FrontierBoundedProgress> {
+        self.attempt.as_ref().map(|state| match state.phase {
+            BoundedCommitteePhase::Forward => FrontierBoundedProgress::Forward(
+                self.forward
+                    .progress()
+                    .expect("coordinator owns the forward attempt"),
+            ),
+            BoundedCommitteePhase::Backward => FrontierBoundedProgress::Backward(
+                self.backward
+                    .progress()
+                    .expect("coordinator owns the backward attempt"),
+            ),
+            BoundedCommitteePhase::Ready => FrontierBoundedProgress::Ready,
+        })
+    }
+
+    /// Consume both ready attempts with the unchanged committee resolver.
+    ///
+    /// This does no DP or terminal class construction. Protocol failures leave
+    /// the pending window intact; an engine error consumes the completed window.
+    ///
+    /// # Errors
+    /// Returns `InvalidConfiguration` before both legs are ready; otherwise
+    /// returns exactly the structured resolver's engine error, if any.
+    ///
+    /// # Panics
+    /// Panics if the checked ready phase lacks its stored leg attempts,
+    /// indicating an internal coordinator invariant violation.
+    pub fn finish(&mut self) -> Result<FrontierCommitteeResult, DecoderError> {
+        if !matches!(self.progress(), Some(FrontierBoundedProgress::Ready)) {
+            return Err(DecoderError::InvalidConfiguration(
+                "drain both resumable committee legs before finishing".into(),
+            ));
+        }
+        let state = self.attempt.take().expect("checked pending committee");
+        resolve_committee_attempts(
+            state.forward.expect("ready forward attempt"),
+            state.backward.expect("ready backward attempt"),
+        )
+    }
+
+    /// Cancel both pending legs. The next begin prepares a fresh window.
+    pub fn cancel(&mut self) {
+        self.forward.cancel();
+        self.backward.cancel();
+        self.attempt = None;
+    }
+
+    /// The original committee's model-construction cost.
+    #[must_use]
+    pub fn build_seconds(&self) -> f64 {
+        self.build_seconds
     }
 }
 
@@ -308,11 +631,184 @@ fn committee_rank(result: Option<&FrontierResult>, is_forward: bool) -> [f64; 6]
 mod tests {
     use super::{
         CommitteeStatus, DecoderError, FrontierCommittee, FrontierConfig, FrontierDecodeAttempt,
-        FrontierLogicalMass, FrontierResult, FrontierStatus, SparseDem, committee_rank,
-        resolve_committee_attempts,
+        FrontierDecoder, FrontierLogicalMass, FrontierResult, FrontierStatus, MetricMode,
+        SparseDem, committee_rank, resolve_committee_attempts,
     };
     use pecos_decoder_core::obs_mask::ObsMask;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn resumable_committee_preserves_both_complete_leg_attempts() {
+        fn fingerprint(attempt: &FrontierDecodeAttempt) -> String {
+            match attempt {
+                FrontierDecodeAttempt::Success(result) => {
+                    let mut result = result.clone();
+                    assert!(result.bp_seconds.is_finite() && result.bp_seconds >= 0.0);
+                    result.bp_seconds = 0.0;
+                    assert!(result.dropped_log_mass.is_some());
+                    format!("{result:?}")
+                }
+                FrontierDecodeAttempt::NoPath {
+                    error,
+                    transitions,
+                    dropped_states,
+                    bp_seconds,
+                } => {
+                    assert!(bp_seconds.is_finite() && *bp_seconds >= 0.0);
+                    format!("{error:?}/{transitions}/{dropped_states}")
+                }
+                FrontierDecodeAttempt::Error(error) => format!("Error({error:?})"),
+            }
+        }
+        let dem = SparseDem {
+            mechanisms: vec![
+                (0.15, vec![0], vec![]),
+                (0.15, vec![0, 1], vec![130]),
+                (0.08, vec![1], vec![]),
+                (0.21, vec![0], vec![0]),
+            ],
+            detector_coords: BTreeMap::new(),
+            num_detectors: 2,
+            num_observables: 131,
+        };
+        for bp_score_iterations in [0, 2] {
+            let base = FrontierCommittee::from_sparse_dem(
+                &dem,
+                FrontierConfig {
+                    dropped_mass: true,
+                    k: 1,
+                    bp_score_iterations,
+                    merge_indistinguishable: false,
+                    ..FrontierConfig::default()
+                },
+            )
+            .unwrap();
+            let mut batch = base.clone();
+            let mut bounded = base.into_resumable();
+            for budget in [1, 2, 7, 64] {
+                for shot in [&[0, 0][..], &[1, 0][..], &[0, 1][..], &[1, 1][..], &[0][..]] {
+                    let forward = batch.forward.decode_attempt(shot);
+                    let backward = batch.backward.decode_attempt(shot);
+                    bounded.begin(shot).unwrap();
+                    while bounded.progress() != Some(super::FrontierBoundedProgress::Ready) {
+                        bounded.step(budget).unwrap();
+                    }
+                    let state = bounded.attempt.as_ref().unwrap();
+                    assert_eq!(
+                        fingerprint(&forward),
+                        fingerprint(state.forward.as_ref().unwrap())
+                    );
+                    assert_eq!(
+                        fingerprint(&backward),
+                        fingerprint(state.backward.as_ref().unwrap())
+                    );
+                    assert_eq!(batch.forward.bp_refreshes(), bounded.forward.bp_refreshes());
+                    assert_eq!(
+                        batch.backward.bp_refreshes(),
+                        bounded.backward.bp_refreshes()
+                    );
+                    let _ = bounded.finish();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resumable_committee_runs_both_legs_through_one_sided_engine_faults() {
+        // Legs expecting different detector counts make exactly one leg fail
+        // with an engine error on the same input, in either phase.
+        let config = FrontierConfig::default();
+        let two =
+            FrontierDecoder::from_dem_str("error(0.2) D0 L0\nerror(0.1) D0 D1", config.clone())
+                .unwrap();
+        let three = FrontierDecoder::from_dem_str(
+            "error(0.2) D0 L0\nerror(0.1) D0 D1\ndetector D2",
+            config,
+        )
+        .unwrap();
+        for (forward, backward) in [(two.clone(), three.clone()), (three, two)] {
+            let mut batch_forward = forward.clone();
+            let mut batch_backward = backward.clone();
+            let mut bounded = super::FrontierResumableCommittee {
+                forward: forward.into_resumable().unwrap(),
+                backward: backward.into_resumable().unwrap(),
+                build_seconds: 0.0,
+                attempt: None,
+            };
+            for shot in [&[1, 0][..], &[1, 0, 0][..]] {
+                let expected = resolve_committee_attempts(
+                    batch_forward.decode_attempt(shot),
+                    batch_backward.decode_attempt(shot),
+                );
+                bounded.begin(shot).unwrap();
+                while bounded.progress() != Some(super::FrontierBoundedProgress::Ready) {
+                    bounded.step(1).unwrap();
+                }
+                let state = bounded.attempt.as_ref().unwrap();
+                let legs = [state.forward.as_ref(), state.backward.as_ref()];
+                assert_eq!(
+                    legs.iter()
+                        .filter(|leg| matches!(leg, Some(FrontierDecodeAttempt::Error(_))))
+                        .count(),
+                    1,
+                    "exactly one leg faults"
+                );
+                assert!(
+                    legs.iter()
+                        .any(|leg| matches!(leg, Some(FrontierDecodeAttempt::Success(_)))),
+                    "the other leg still runs to completion"
+                );
+                let actual = bounded.finish();
+                assert!(matches!(
+                    actual,
+                    Err(DecoderError::InvalidDimensions { .. })
+                ));
+                assert_eq!(format!("{expected:?}"), format!("{actual:?}"));
+            }
+        }
+    }
+
+    #[test]
+    fn committee_batch_matches_sequential() {
+        let dem =
+            SparseDem::from_dem_str("error(0.2) D0 D1 L0\nerror(0.1) D0\ndetector D2\n").unwrap();
+        let mut decoder = FrontierCommittee::from_sparse_dem(
+            &dem,
+            FrontierConfig {
+                k: 1,
+                bp_score_iterations: 5,
+                ..FrontierConfig::default()
+            },
+        )
+        .unwrap();
+        let shots: Vec<Vec<u8>> = (0..257)
+            .map(|i| (0..3).map(|bit| u8::from(i & (1 << bit) != 0)).collect())
+            .collect();
+        for workers in [1, 4] {
+            for (actual, shot) in decoder
+                .decode_batch(&shots, workers)
+                .unwrap()
+                .into_iter()
+                .zip(&shots)
+            {
+                match (actual, decoder.decode(shot)) {
+                    (Ok(mut actual), Ok(mut expected)) => {
+                        actual.selected.bp_seconds = 0.0;
+                        expected.selected.bp_seconds = 0.0;
+                        assert_eq!(actual, expected);
+                    }
+                    (Err(actual), Err(expected)) => {
+                        assert_eq!(actual.to_string(), expected.to_string());
+                    }
+                    _ => panic!("committee batch outcome differs"),
+                }
+            }
+        }
+        assert!(matches!(
+            decoder.decode_batch(&[], 0),
+            Err(DecoderError::InvalidConfiguration(_))
+        ));
+    }
 
     fn no_path_attempt() -> FrontierDecodeAttempt {
         FrontierDecodeAttempt::NoPath {
@@ -321,6 +817,7 @@ mod tests {
             ),
             transitions: 0,
             bp_seconds: 0.0,
+            dropped_states: 0,
         }
     }
 
@@ -381,6 +878,10 @@ mod tests {
                 column_order: None,
                 merge_indistinguishable: false,
                 bp_score_iterations: 0,
+                metric_mode: MetricMode::default(),
+                int_metric_scale: 1024,
+                dropped_mass: false,
+                incremental_score: false,
             },
         )
         .unwrap();
@@ -421,6 +922,10 @@ mod tests {
                 column_order: None,
                 merge_indistinguishable: true,
                 bp_score_iterations: 0,
+                metric_mode: MetricMode::default(),
+                int_metric_scale: 1024,
+                dropped_mass: false,
+                incremental_score: false,
             },
         )
         .unwrap();
@@ -430,6 +935,28 @@ mod tests {
         assert_eq!(forward.processed_columns, 2);
         assert_eq!(backward.processed_columns, 2);
         assert_eq!(forward.processed_columns, backward.processed_columns);
+    }
+
+    #[test]
+    fn committee_rejects_maxlog_metric() {
+        let dem = SparseDem {
+            mechanisms: vec![(0.2, vec![0], vec![0])],
+            detector_coords: BTreeMap::new(),
+            num_detectors: 1,
+            num_observables: 1,
+        };
+        let error = FrontierCommittee::from_sparse_dem(
+            &dem,
+            FrontierConfig {
+                metric_mode: MetricMode::MaxLogInt,
+                ..FrontierConfig::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Invalid configuration: FrontierCommittee arbitration ranks on coset-mass posteriors; the integer max-log metric is not supported"
+        );
     }
 
     #[test]
@@ -453,6 +980,10 @@ mod tests {
                 column_order: None,
                 merge_indistinguishable: false,
                 bp_score_iterations: 5,
+                metric_mode: MetricMode::default(),
+                int_metric_scale: 1024,
+                dropped_mass: false,
+                incremental_score: false,
             },
         )
         .unwrap();
@@ -477,8 +1008,9 @@ mod tests {
             processed_columns: 0,
             transitions: 0,
             dropped_states: 0,
-            dropped_log_mass: f64::NEG_INFINITY,
+            dropped_log_mass: Some(f64::NEG_INFINITY),
             bp_seconds: 0.0,
+            bp_runs: 0,
             escalation_rungs_used: 0,
             status: FrontierStatus::Exact,
             logical_masses: vec![FrontierLogicalMass {

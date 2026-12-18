@@ -28,6 +28,9 @@ const PROBABILITY_SUM_TOLERANCE: f64 = 1e-9;
 /// Error returned while executing a circuit with inline channel gates.
 #[derive(Debug, Error)]
 pub enum InlineChannelError {
+    /// Detection outcomes cannot be represented by neo.
+    #[error("neo has no detect gate; remove {gate_type}")]
+    UnsupportedDetection { gate_type: GateType },
     /// A `Channel` gate had no channel payload.
     #[error("Channel gate missing channel payload")]
     MissingChannelPayload,
@@ -62,6 +65,10 @@ pub enum InlineChannelError {
     /// A mixed-unitary channel had invalid probabilities.
     #[error("channel probabilities must be non-negative and sum to 1")]
     InvalidProbabilities,
+
+    /// An invalid caller-supplied sampling probability or total.
+    #[error("{0}")]
+    InvalidSamplingWeights(#[from] crate::noise::validation::ValidationError),
 
     /// Probability validation passed, but random sampling still missed every term.
     #[error("Pauli channel sampling failed after probability validation")]
@@ -194,6 +201,9 @@ fn apply_gate_to_density_matrix(
 ) -> Result<Vec<u8>, InlineChannelError> {
     let qubits = gate.qubits.as_slice();
     match gate.gate_type {
+        gate_type if gate_type.is_detection() => {
+            Err(InlineChannelError::UnsupportedDetection { gate_type })
+        }
         GateType::Channel => {
             let channel = gate
                 .channel_expr()
@@ -206,7 +216,11 @@ fn apply_gate_to_density_matrix(
             sim.pz(qubits);
             Ok(Vec::new())
         }
-        GateType::MZ | GateType::MeasureFree | GateType::MeasureLeaked => Ok(sim
+        GateType::MZ
+        | GateType::MeasureFree
+        | GateType::MeasureZLeaked
+        | GateType::MeasureZLost
+        | GateType::MeasureZLeakedLost => Ok(sim
             .mz(qubits)
             .into_iter()
             .map(|r| u8::from(r.outcome))
@@ -329,8 +343,16 @@ fn apply_gate_to_density_matrix(
             );
             Ok(Vec::new())
         }
-        GateType::R1XY => {
-            sim.r1xy(gate_angle(gate, 0)?, gate_angle(gate, 1)?, qubits);
+        GateType::RXYXY2Q => {
+            sim.rxyxy2q(
+                gate_angle(gate, 0)?,
+                gate_angle(gate, 1)?,
+                &qubit_pairs(qubits, gate.gate_type)?,
+            );
+            Ok(Vec::new())
+        }
+        GateType::RXY1Q => {
+            sim.rxy1q(gate_angle(gate, 0)?, gate_angle(gate, 1)?, qubits);
             Ok(Vec::new())
         }
         GateType::RXX => {
@@ -382,9 +404,17 @@ fn sample_pauli_channel(
         _ => return Err(InlineChannelError::NonPauliMixedUnitaryChannel),
     };
 
-    let total: f64 = ops.iter().map(|(p, _)| *p).sum();
+    let probabilities: Vec<f64> = ops.iter().map(|(p, _)| *p).collect();
+    crate::noise::validation::validate_weights_sum(&probabilities, "inline channel probabilities")?;
+    let total: f64 = probabilities.iter().sum();
     if (total - 1.0).abs() > PROBABILITY_SUM_TOLERANCE || ops.iter().any(|(p, _)| *p < 0.0) {
-        return Err(InlineChannelError::InvalidProbabilities);
+        return Err(crate::noise::validation::ValidationError::new(
+            "inline channel probabilities",
+            "probabilities must sum to one",
+        )
+        .with_value(&total)
+        .with_suggestion("Normalize the probabilities so they sum to one")
+        .into());
     }
 
     let mut threshold = rng.random::<f64>() * total;
@@ -409,6 +439,9 @@ fn apply_gate_to_stabilizer_with_pauli_channels(
 ) -> Result<Vec<u8>, InlineChannelError> {
     let qubits = gate.qubits.as_slice();
     match gate.gate_type {
+        gate_type if gate_type.is_detection() => {
+            Err(InlineChannelError::UnsupportedDetection { gate_type })
+        }
         GateType::Channel => {
             let channel = gate
                 .channel_expr()
@@ -422,7 +455,11 @@ fn apply_gate_to_stabilizer_with_pauli_channels(
             sim.pz(qubits);
             Ok(Vec::new())
         }
-        GateType::MZ | GateType::MeasureFree | GateType::MeasureLeaked => Ok(sim
+        GateType::MZ
+        | GateType::MeasureFree
+        | GateType::MeasureZLeaked
+        | GateType::MeasureZLost
+        | GateType::MeasureZLeakedLost => Ok(sim
             .mz(qubits)
             .into_iter()
             .map(|r| u8::from(r.outcome))
@@ -523,6 +560,76 @@ fn apply_gate_to_stabilizer_with_pauli_channels(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_backends_reject_detection() {
+        for kind in [
+            GateType::DetectLeaked,
+            GateType::DetectLost,
+            GateType::DetectLeakedLost,
+        ] {
+            let gate = Gate::simple(kind, vec![0.into()]);
+            let mut density = DensityMatrix::with_seed(1, 42);
+            let mut stabilizer = SparseStab::with_seed(1, 42);
+            let mut rng = PecosRng::seed_from_u64(42);
+            for error in [
+                apply_gate_to_density_matrix(&mut density, &gate).unwrap_err(),
+                apply_gate_to_stabilizer_with_pauli_channels(&mut stabilizer, &gate, &mut rng)
+                    .unwrap_err(),
+            ] {
+                assert!(
+                    error
+                        .to_string()
+                        .contains(&format!("neo has no detect gate; remove {kind}"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn inline_backends_measure_new_heralds() {
+        for gate_type in [GateType::MeasureZLost, GateType::MeasureZLeakedLost] {
+            let gate = Gate::simple(gate_type, vec![0.into()]);
+            let mut density = DensityMatrix::with_seed(1, 42);
+            assert_eq!(
+                apply_gate_to_density_matrix(&mut density, &gate).unwrap(),
+                [0]
+            );
+            let mut stabilizer = SparseStab::with_seed(1, 42);
+            let mut rng = PecosRng::seed_from_u64(42);
+            assert_eq!(
+                apply_gate_to_stabilizer_with_pauli_channels(&mut stabilizer, &gate, &mut rng)
+                    .unwrap(),
+                [0]
+            );
+            apply_gate_to_density_matrix(&mut density, &Gate::x(&[0])).unwrap();
+            apply_gate_to_stabilizer_with_pauli_channels(&mut stabilizer, &Gate::x(&[0]), &mut rng)
+                .unwrap();
+            assert_eq!(
+                apply_gate_to_density_matrix(&mut density, &gate).unwrap(),
+                [1]
+            );
+            assert_eq!(
+                apply_gate_to_stabilizer_with_pauli_channels(&mut stabilizer, &gate, &mut rng)
+                    .unwrap(),
+                [1]
+            );
+        }
+    }
+
+    #[test]
+    fn inline_sampling_rejects_nonfinite_probability_with_value_and_fix() {
+        let channel = ChannelExpr::MixedUnitary(vec![(f64::NAN, pecos_core::unitary::X(0))]);
+        let mut rng = PecosRng::seed_from_u64(42);
+        let error = sample_pauli_channel(&channel, &mut rng).unwrap_err();
+        assert!(matches!(
+            error,
+            InlineChannelError::InvalidSamplingWeights(_)
+        ));
+        let message = error.to_string();
+        assert!(message.contains("NaN"), "{message}");
+        assert!(message.contains("finite"), "{message}");
+    }
 
     #[test]
     fn density_matrix_inline_bit_flip_channel_flips_measurement() {

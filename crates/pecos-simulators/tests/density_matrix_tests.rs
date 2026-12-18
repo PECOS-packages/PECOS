@@ -3,7 +3,6 @@ use pecos_simulators::DensityMatrix;
 use pecos_simulators::arbitrary_rotation_gateable::ArbitraryRotationGateable;
 use pecos_simulators::clifford_gateable::CliffordGateable;
 use pecos_simulators::quantum_simulator::QuantumSimulator;
-use std::f64::consts::PI;
 
 #[test]
 fn test_new_density_matrix() {
@@ -16,6 +15,39 @@ fn test_new_density_matrix() {
 
     // Check that it's a pure state
     assert!(dm.is_pure());
+}
+
+fn assert_density_matrices_equal(lhs: &mut DensityMatrix, rhs: &mut DensityMatrix, context: &str) {
+    for (index, (lhs, rhs)) in lhs
+        .get_flattened_density_matrix()
+        .iter()
+        .zip(rhs.get_flattened_density_matrix())
+        .enumerate()
+    {
+        assert!(
+            (*lhs - rhs).norm() < 1e-10,
+            "{context}, element {index}: lhs={lhs}, rhs={rhs}"
+        );
+    }
+}
+
+#[test]
+fn test_t_identities_projectively_as_density_channels() {
+    let q0 = qid(0);
+    let mut t_squared = DensityMatrix::new(1);
+    let mut sz = DensityMatrix::new(1);
+    t_squared.h(&q0).t(&q0).t(&q0);
+    sz.h(&q0).sz(&q0);
+    assert_density_matrices_equal(&mut t_squared, &mut sz, "T^2 channel must equal SZ");
+
+    let mut t_eighth = DensityMatrix::new(1);
+    let mut identity = DensityMatrix::new(1);
+    t_eighth.h(&q0);
+    identity.h(&q0);
+    for _ in 0..8 {
+        t_eighth.t(&q0);
+    }
+    assert_density_matrices_equal(&mut t_eighth, &mut identity, "T^8 channel must equal I");
 }
 
 #[test]
@@ -140,7 +172,7 @@ fn test_rotation_gates() {
     let mut dm = DensityMatrix::new(1);
 
     // Apply Rx(pi/2) to |0><0|
-    dm.rx(Angle64::from_radians(PI / 2.0), &qid(0));
+    dm.rx(Angle64::QUARTER_TURN, &qid(0));
 
     // Should result in equal superposition in X basis
     assert!((dm.probability(0) - 0.5).abs() < 1e-10);
@@ -148,7 +180,7 @@ fn test_rotation_gates() {
 
     // Reset and try Ry
     dm.reset();
-    dm.ry(Angle64::from_radians(PI / 2.0), &qid(0));
+    dm.ry(Angle64::QUARTER_TURN, &qid(0));
 
     // Should result in equal superposition in Y basis
     assert!((dm.probability(0) - 0.5).abs() < 1e-10);

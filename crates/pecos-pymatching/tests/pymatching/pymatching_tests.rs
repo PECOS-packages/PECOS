@@ -119,7 +119,7 @@ fn test_boundary_management() {
     let mut decoder = PyMatchingDecoder::new(config).unwrap();
 
     // Set boundary nodes
-    decoder.set_boundary(&[0, 2, 4, 6]);
+    decoder.set_boundary(&[0, 2, 4, 6]).unwrap();
 
     // Check boundary
     assert!(decoder.is_boundary_node(0));
@@ -197,7 +197,7 @@ fn test_extended_decoding() {
         .unwrap();
 
     // Set boundary
-    decoder.set_boundary(&[0, 2]);
+    decoder.set_boundary(&[0, 2]).unwrap();
 
     // Test decoding with a simple syndrome
     // Get the actual number of detectors after setting boundary
@@ -251,7 +251,7 @@ fn test_decode_to_matched_pairs_error_handling() {
     // Verify matched pairs structure
 
     // Should have matched the detection events
-    assert!(!pairs.is_empty());
+    assert!(!pairs.is_empty(), "decoder returned no matched pairs");
 
     // Check that our detection events (0, 1, 3, 4) are involved in matchings
     let matched_detectors: Vec<i64> = pairs
@@ -360,7 +360,7 @@ fn test_decode_to_edges_error_handling() {
     // Verify edges in solution
 
     // Should have edges in the solution
-    assert!(!edges.is_empty());
+    assert!(!edges.is_empty(), "decoder returned no edges");
 
     // The edges should connect our detection events (1 and 2)
     // Check that edges involve detectors 1 and 2
@@ -700,7 +700,9 @@ fn test_weight_normalisation() {
     let decoder = PyMatchingDecoder::new(config).unwrap();
 
     // Get normalising constant
-    let norm_const = decoder.get_edge_weight_normalising_constant(1000);
+    let norm_const = decoder
+        .get_edge_weight_normalising_constant(1000)
+        .expect("the graph's weights are in range");
     assert!(norm_const > 0.0);
 }
 
@@ -780,16 +782,12 @@ fn test_error_probability_check() {
     // Initially no edges, so should return true (vacuously)
     assert!(decoder.all_edges_have_error_probabilities());
 
-    // Add edge with weight only (PyMatching may assign default error probability)
     decoder.add_edge(0, 1, &[0], Some(1.0), None, None).unwrap();
-    // PyMatching's behavior with edges without explicit error probabilities may vary
-    // So we just check that the method works without asserting specific behavior
-    let _ = decoder.all_edges_have_error_probabilities();
-
-    // Add edge with explicit error probability
+    assert!(!decoder.all_edges_have_error_probabilities());
     decoder.add_edge(1, 2, &[0], None, Some(0.1), None).unwrap();
-    // PyMatching may have different behavior, so we don't assert specific values
-    let _has_probs = decoder.all_edges_have_error_probabilities();
+    assert!(!decoder.all_edges_have_error_probabilities());
+    decoder.set_all_error_probabilities(0.1).unwrap();
+    assert!(decoder.all_edges_have_error_probabilities());
 }
 
 #[test]

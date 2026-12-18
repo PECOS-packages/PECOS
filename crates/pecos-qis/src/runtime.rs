@@ -14,6 +14,44 @@ use log::trace;
 use pecos_qis_ffi_types::{LoweredQuantumOp, Operation, OperationCollector, QuantumOp};
 use std::collections::BTreeMap;
 
+pub(crate) fn for_each_quantum_qubit(qop: &QuantumOp, mut include: impl FnMut(usize)) {
+    match qop {
+        QuantumOp::H(qubit)
+        | QuantumOp::X(qubit)
+        | QuantumOp::Y(qubit)
+        | QuantumOp::Z(qubit)
+        | QuantumOp::S(qubit)
+        | QuantumOp::Sdg(qubit)
+        | QuantumOp::T(qubit)
+        | QuantumOp::Tdg(qubit)
+        | QuantumOp::RX(_, qubit)
+        | QuantumOp::RY(_, qubit)
+        | QuantumOp::RZ(_, qubit)
+        | QuantumOp::RXY(_, _, qubit)
+        | QuantumOp::Idle(_, qubit)
+        | QuantumOp::Reset(qubit) => include(*qubit),
+        QuantumOp::CX(qubit_1, qubit_2)
+        | QuantumOp::CY(qubit_1, qubit_2)
+        | QuantumOp::CZ(qubit_1, qubit_2)
+        | QuantumOp::CH(qubit_1, qubit_2)
+        | QuantumOp::CRZ(_, qubit_1, qubit_2)
+        | QuantumOp::ZZ(qubit_1, qubit_2)
+        | QuantumOp::RZZ(_, qubit_1, qubit_2)
+        | QuantumOp::RXYXY2Q(_, _, qubit_1, qubit_2) => {
+            include(*qubit_1);
+            include(*qubit_2);
+        }
+        QuantumOp::CCX(qubit_1, qubit_2, qubit_3) => {
+            include(*qubit_1);
+            include(*qubit_2);
+            include(*qubit_3);
+        }
+        QuantumOp::Measure(qubit, _) | QuantumOp::MeasureLeaked(qubit, _) => {
+            include(*qubit);
+        }
+    }
+}
+
 /// Result type for runtime operations
 pub type Result<T> = std::result::Result<T, RuntimeError>;
 
@@ -53,6 +91,12 @@ impl std::fmt::Display for RuntimeError {
 }
 
 impl std::error::Error for RuntimeError {}
+
+impl From<pecos_core::NonFiniteAngleError> for RuntimeError {
+    fn from(error: pecos_core::NonFiniteAngleError) -> Self {
+        Self::ExecutionError(error.to_string())
+    }
+}
 
 /// Classical state maintained by the runtime
 #[derive(Debug, Clone, Default)]
@@ -146,15 +190,24 @@ pub trait QisRuntime: Send + Sync + dyn_clone::DynClone {
     /// Returns an error if the measurements cannot be provided.
     fn provide_measurements(&mut self, measurements: BTreeMap<usize, bool>) -> Result<()>;
 
+    /// Runtime identity used in execution diagnostics.
+    fn name(&self) -> &str {
+        std::any::type_name::<Self>()
+    }
+
     /// Provide integer-valued measurement outcomes back to the runtime.
     ///
     /// The default keeps existing Boolean runtimes compatible and rejects a
-    /// leakage outcome instead of silently converting 2 to true.
+    /// leakage outcome instead of silently converting 2 to true. Deliveries are
+    /// ordered and may repeat a program result slot; every delivery is retained.
+    /// After validating all outcomes, the default calls `provide_measurements`
+    /// once per outcome, in order. Delivery is not atomic across the batch:
+    /// an error leaves earlier successful deliveries applied.
     ///
     /// # Errors
     /// Returns an error if any outcome is not 0 or 1, since a Boolean runtime cannot
     /// represent a leakage outcome, or if providing the measurements themselves fails.
-    fn provide_measurement_outcomes(&mut self, outcomes: BTreeMap<usize, u32>) -> Result<()> {
+    fn provide_measurement_outcomes(&mut self, outcomes: Vec<(usize, u32)>) -> Result<()> {
         let measurements = outcomes
             .into_iter()
             .map(|(result_id, value)| match value {
@@ -164,8 +217,11 @@ pub trait QisRuntime: Send + Sync + dyn_clone::DynClone {
                     "runtime does not support leakage outcome {value} for result {result_id}"
                 ))),
             })
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        self.provide_measurements(measurements)
+            .collect::<Result<Vec<_>>>()?;
+        for measurement in measurements {
+            self.provide_measurements(BTreeMap::from([measurement]))?;
+        }
+        Ok(())
     }
 
     /// Get the current classical state (for debugging/inspection)
@@ -177,7 +233,10 @@ pub trait QisRuntime: Send + Sync + dyn_clone::DynClone {
     /// Start a new shot
     ///
     /// This resets the runtime state for a new execution of the program.
-    /// Inspired by Selene's `shot_start()`.
+    /// Inspired by Selene's `shot_start()`. `QisEngine` supplies zero-based,
+    /// increasing IDs per engine instance, retained across resets. Template
+    /// clones start a new sequence. IDs are not global Monte Carlo indices and
+    /// are independent of the supplied seed. Direct callers choose their IDs.
     ///
     /// # Errors
     /// Returns an error if the shot cannot be started.
@@ -207,6 +266,37 @@ pub trait QisRuntime: Send + Sync + dyn_clone::DynClone {
             registers: state.registers.clone(),
             metadata: BTreeMap::new(),
         })
+    }
+
+    /// End the shot and return every final flat operation before certification.
+    /// The caller executes the returned work before reporting completion. Terminal
+    /// measurements are unsupported by `QisEngine` and cause a sticky failure.
+    /// Override this if the ordinary drain submits work that is illegal after end.
+    /// Non-lowering runtimes must not generate quantum work in their end hook.
+    ///
+    /// # Errors
+    /// Returns end-hook or final-drain errors; callers must not retry a failed end.
+    fn finish_operations(&mut self) -> Result<Vec<LoweredQuantumOp>> {
+        self.shot_end()?;
+        if self.supports_operation_lowering() {
+            self.drain_pending_operations()
+                .map(|ops| ops.into_iter().map(LoweredQuantumOp::from).collect())
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    /// End the shot and return its complete final native batches, with original
+    /// timing and identities. The end hook must release all remaining work;
+    /// terminal feedback is unsupported. The default calls
+    /// `drain_pending_scheduled_operations` after `shot_end`; override this when
+    /// that drain submits a barrier or is otherwise invalid after end.
+    ///
+    /// # Errors
+    /// Returns end-hook or final-drain errors. A partial drain cannot be retried.
+    fn finish_scheduled_operations(&mut self) -> Result<Vec<crate::scheduled::ScheduledBatch>> {
+        self.shot_end()?;
+        self.drain_pending_scheduled_operations()
     }
 
     /// Check if program execution is complete
@@ -274,6 +364,104 @@ pub trait QisRuntime: Send + Sync + dyn_clone::DynClone {
         Err(RuntimeError::ExecutionError(
             "runtime does not support operation lowering".to_string(),
         ))
+    }
+
+    /// The runtime owns future values and shot completion, as in Selene.
+    ///
+    /// Consumers poll ready work instead of inserting terminal barriers, query
+    /// native futures instead of returning simulator outcomes directly, and
+    /// allow the end hook to decide what pending work to release.
+    fn uses_native_runtime_protocol(&self) -> bool {
+        false
+    }
+
+    /// Read a native future after returning any physical measurement feedback.
+    /// `None` means the future is pending. The value belongs to the runtime and
+    /// may differ from an individual physical measurement outcome.
+    ///
+    /// # Errors
+    /// Returns an error if native result reads are unsupported or fail.
+    fn read_result(&mut self, _program_result: usize) -> Result<Option<u64>> {
+        Err(RuntimeError::ExecutionError(
+            "native result reads are unsupported".into(),
+        ))
+    }
+
+    /// Ask the scheduler to make a program measurement result available for a read.
+    ///
+    /// Measurement submission alone must not force execution. Return `true` when
+    /// this runtime supports targeted result forcing; the caller then extracts
+    /// ready operations with an empty lowering call. Return `false` to retain
+    /// the generic runtime drain fallback. This does not simulate a measurement.
+    ///
+    /// # Errors
+    /// Returns an error for an unknown result or a failed scheduler request.
+    fn force_result(&mut self, _program_result: usize) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Whether lowering yields at measurement batches for immediate feedback.
+    ///
+    /// After delivering outcomes, the engine polls with empty input before
+    /// allowing the program to submit further work. This preserves runtimes
+    /// whose scheduling decisions depend on receiving those outcomes.
+    fn yields_at_measurements(&self) -> bool {
+        false
+    }
+
+    /// Extract original scheduler batches before idle insertion or physical effects.
+    /// This opt-in Rust API is not used by the ordinary QIS engine. Opaque events
+    /// are unhandled data, not metadata acknowledgements. See [`crate::scheduled`].
+    ///
+    /// # Errors
+    /// Defaults to rejection for runtimes without scheduled extraction support.
+    fn lower_scheduled_operations(
+        &mut self,
+        _operations: &[Operation],
+    ) -> Result<Vec<crate::scheduled::ScheduledBatch>> {
+        Err(RuntimeError::ExecutionError(
+            "runtime does not support scheduled extraction".into(),
+        ))
+    }
+
+    /// Force release of all held native scheduled work, without execution.
+    /// Used when a mid-shot read needs its measurement and before shot completion.
+    /// Consume all returned batches; subsequent submissions or feedback may
+    /// create more pending work and require another drain.
+    ///
+    /// # Errors
+    /// Defaults to rejection; implementors must guarantee a full flush.
+    fn drain_pending_scheduled_operations(
+        &mut self,
+    ) -> Result<Vec<crate::scheduled::ScheduledBatch>> {
+        Err(RuntimeError::ExecutionError(
+            "runtime does not support scheduled drain".into(),
+        ))
+    }
+
+    /// Enable bounded emitted-batch snapshots for live decoder providers.
+    /// # Errors
+    /// Unsupported runtimes must reject rather than return fabricated prefixes.
+    fn enable_decoder_batch_capture(&mut self) -> Result<()> {
+        Err(RuntimeError::ExecutionError(
+            "runtime does not support decoder batch provenance".into(),
+        ))
+    }
+
+    /// Consume the emitted interval without flushing or forcing any work.
+    /// # Errors
+    /// Reject unavailable or failed provenance.
+    fn take_decoder_batches(&mut self) -> Result<crate::decoder_batches::DecoderBatchPrefix> {
+        Err(RuntimeError::ExecutionError(
+            "runtime does not support decoder batch provenance".into(),
+        ))
+    }
+
+    /// Whether every custom event in this shot has been modeled or explicitly
+    /// acknowledged as metadata. Capture-only histories must return false, even
+    /// after those histories have been drained.
+    fn runtime_events_complete(&self) -> bool {
+        true
     }
 
     /// Lower freshly collected program operations through the runtime with provenance.

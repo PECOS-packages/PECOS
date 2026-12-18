@@ -55,7 +55,6 @@ def telep(prep_basis: str, meas_basis: str) -> str:
     )
 
 
-@pytest.mark.optional_dependency
 def test_bell_qir() -> None:
     """Test that a simple Bell prep and measure circuit can be created."""
     prog: Main = Main(
@@ -63,7 +62,7 @@ def test_bell_qir() -> None:
         m := CReg("m", 2),
         p.H(q[0]),
         p.CX(q[0], q[1]),
-        p.Measure(q) > m,
+        p.MeasureZ(q) > m,
         Return(m),
     )
 
@@ -71,7 +70,6 @@ def test_bell_qir() -> None:
     assert "__quantum__qis__h__body" in qir
 
 
-@pytest.mark.optional_dependency
 def test_bell_qreg_qir() -> None:
     """Test that a simple Bell prep and measure circuit can be created."""
     prog: Main = Main(
@@ -79,7 +77,7 @@ def test_bell_qreg_qir() -> None:
         m := CReg("m", 2),
         p.H(q),
         p.CX(q[0], q[1]),
-        p.Measure(q) > m,
+        p.MeasureZ(q) > m,
         Return(m),
     )
 
@@ -87,7 +85,6 @@ def test_bell_qreg_qir() -> None:
     assert "__quantum__qis__h__body" in qir
 
 
-@pytest.mark.optional_dependency
 def test_qir_creg_size_too_large() -> None:
     """Test that a simple Bell prep and measure circuit can be created."""
     prog: Main = Main(
@@ -95,7 +92,7 @@ def test_qir_creg_size_too_large() -> None:
         m := CReg("m", 75),
         p.H(q[0]),
         p.CX(q[0], q[1]),
-        p.Measure(q) > m,
+        p.MeasureZ(q) > m,
         Return(m),
     )
 
@@ -107,7 +104,6 @@ def test_qir_creg_size_too_large() -> None:
         SlrConverter(prog).qir()
 
 
-@pytest.mark.optional_dependency
 def test_control_flow_qir() -> None:
     """Test a program with control flow into QIR."""
     prog = Main(
@@ -137,7 +133,7 @@ def test_control_flow_qir() -> None:
         p.CX(q[0], q[1]),
         Barrier(q[1], q[0]),
         p.RX(rad(0.3), q[0]),
-        p.Measure(q) > m,
+        p.MeasureZ(q) > m,
         Return(m),
     )
     # Whole-CReg scalar conditions (`If(m == 0)` / `If(m <
@@ -157,7 +153,6 @@ def test_control_flow_qir() -> None:
     assert "or i64" in qir, "whole-CReg pack must emit OR_i (zext c[i] << i)"
 
 
-@pytest.mark.optional_dependency
 def test_plus_qir() -> None:
     """Whole-CReg scalar arithmetic (`o.set(m + n)`) lowers via
     `_pack_creg` + i64 `add`, then unpacks back to `o`'s bits."""
@@ -185,7 +180,6 @@ def test_plus_qir() -> None:
         assert [v for (_t, v) in shot] == [2, 2, 4], shot
 
 
-@pytest.mark.optional_dependency
 def test_nested_xor_qir() -> None:
     """Test a program with addition compiling into QIR."""
     prog = Main(
@@ -204,7 +198,6 @@ def test_nested_xor_qir() -> None:
     assert "xor" in qir
 
 
-@pytest.mark.optional_dependency
 def test_minus_qir() -> None:
     """Whole-CReg scalar subtraction (`o.set(m - n)`) lowers via
     `_pack_creg` + i64 `sub`. Pure-classical + Clifford only -- runs
@@ -231,7 +224,6 @@ def test_minus_qir() -> None:
         assert [v for (_t, v) in shot] == [3, 1, 2], shot
 
 
-@pytest.mark.optional_dependency
 def test_steane_qir() -> None:
     """The Steane teleportation uses a classical scalar var
     (`smid_flag_x` -- a `CReg(..., 3)`); `_pack_creg` lowers
@@ -244,7 +236,6 @@ def test_steane_qir() -> None:
     assert "or i64" in qir, "Steane telep flag pack must emit OR_i (zext c[i] << i)"
 
 
-@pytest.mark.optional_dependency
 def test_steane_qir_bc() -> None:
     """Same Steane telep program through the QIR bitcode path.
     The bitcode builds (no longer fails loud on classical-variable
@@ -253,7 +244,6 @@ def test_steane_qir_bc() -> None:
     assert bc, "qir_bc must return non-empty bitcode for Steane telep"
 
 
-@pytest.mark.optional_dependency
 def test_sx_sxdg() -> None:
     """SX/SXdg lower to a verified executable-Clifford sequence.
 
@@ -272,7 +262,7 @@ def test_sx_sxdg() -> None:
         p.CX(q[0], q[1]),
         p.SX(q[0]),
         p.SXdg(q[1]),
-        p.Measure(q) > m,
+        p.MeasureZ(q) > m,
         Return(m),
     )
 
@@ -286,7 +276,6 @@ def test_sx_sxdg() -> None:
     assert qir == SlrConverter(prog).qir(), "QIR generation is not deterministic"
 
 
-@pytest.mark.optional_dependency
 def test_parallel_qir() -> None:
     """Test that a parallel block can be compiled to QIR."""
     prog: Main = Main(
@@ -298,7 +287,7 @@ def test_parallel_qir() -> None:
             p.Y(q[2]),
             p.Z(q[3]),
         ),
-        p.Measure(q) > m,
+        p.MeasureZ(q) > m,
         Return(m),
     )
     qir = SlrConverter(prog).qir()
@@ -308,7 +297,6 @@ def test_parallel_qir() -> None:
     assert "__quantum__qis__z__body" in qir
 
 
-@pytest.mark.optional_dependency
 def test_nested_parallel_qir() -> None:
     """Test that nested parallel blocks can be compiled to QIR."""
     prog: Main = Main(
@@ -323,7 +311,7 @@ def test_nested_parallel_qir() -> None:
             p.Z(q[3]),
         ),
         Barrier(q),
-        p.Measure(q) > m,
+        p.MeasureZ(q) > m,
         Return(m),
     )
     qir = SlrConverter(prog).qir()
@@ -333,14 +321,13 @@ def test_nested_parallel_qir() -> None:
     assert "__quantum__qis__z__body" in qir
 
 
-@pytest.mark.optional_dependency
 def test_parallel_in_control_flow_qir() -> None:
     """Test parallel blocks within control flow structures in QIR."""
     prog: Main = Main(
         q := QReg("q", 4),
         m := CReg("m", 4),
         p.H(q[0]),
-        p.Measure(q[0]) > m[0],
+        p.MeasureZ(q[0]) > m[0],
         If(m[0] == 1).Then(
             Parallel(
                 p.X(q[1]),
@@ -355,7 +342,7 @@ def test_parallel_in_control_flow_qir() -> None:
                 p.RZ(rad(0.5), q[2]),
             ),
         ),
-        p.Measure(q) > m,
+        p.MeasureZ(q) > m,
         Return(m),
     )
     qir = SlrConverter(prog).qir()

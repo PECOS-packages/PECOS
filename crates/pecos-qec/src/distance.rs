@@ -243,6 +243,7 @@ impl WeightedPauliIterator {
             .collect();
 
         PauliString::with_phase_and_paulis(pecos_core::QuarterPhase::PlusOne, paulis)
+            .expect("error enumeration chooses distinct qubit positions")
     }
 }
 
@@ -706,6 +707,7 @@ fn pauli_string_for_assignment(positions: &[usize], paulis: &[usize]) -> PauliSt
         .collect();
 
     PauliString::with_phase_and_paulis(pecos_core::QuarterPhase::PlusOne, paulis)
+        .expect("error enumeration chooses distinct qubit positions")
 }
 
 fn increment_pauli_assignment(paulis: &mut [usize]) -> bool {
@@ -764,6 +766,7 @@ mod tests {
             pecos_core::QuarterPhase::PlusOne,
             paulis.iter().map(|&(p, q)| (p, QubitId::new(q))).collect(),
         )
+        .unwrap()
     }
 
     fn five_qubit_code() -> StabilizerCodeSpec {
@@ -1076,12 +1079,18 @@ mod tests {
 
         // Should find single-qubit Z errors (equivalent to Z0)
         // and single-qubit X errors (equivalent to X0)
-        assert!(!logicals.is_empty());
+        assert!(
+            !logicals.is_empty(),
+            "code must have shortest logical operators"
+        );
 
         // All weight-1 operators should have exactly one equivalent logical
         for info in &logicals {
             assert_eq!(info.weight, 1);
-            assert!(!info.equivalent_logicals.is_empty());
+            assert!(
+                !info.equivalent_logicals.is_empty(),
+                "logical operator must have an equivalent logical"
+            );
 
             // Check that the equivalence string is sensible
             let equiv_str = info.equivalence_string();

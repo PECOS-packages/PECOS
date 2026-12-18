@@ -10,6 +10,7 @@
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
+pub mod adaptive_index_set;
 pub mod angle;
 pub mod bit;
 pub mod bit_int;
@@ -20,9 +21,11 @@ pub mod circuit_diagram;
 pub mod classical_bit_id;
 pub mod clifford_rep;
 pub mod clifford_simplify;
+pub mod controlled_rotations;
 pub mod duration;
 pub mod element;
 pub mod errors;
+pub mod expression;
 pub mod gate_registry;
 pub mod gate_type;
 pub mod gates;
@@ -33,6 +36,7 @@ pub mod phase;
 pub mod prelude;
 pub mod qubit_id;
 mod qubit_support;
+pub use qubit_support::duplicate_qubits;
 pub mod rng;
 pub mod sets;
 pub mod signal;
@@ -40,13 +44,18 @@ pub mod sorted_vec_set;
 pub mod unitary_rep;
 pub mod value;
 
-pub use angle::{Angle, Angle8, Angle16, Angle32, Angle64, Angle128, LossyInto};
+pub use adaptive_index_set::AdaptiveIndexSet;
+pub use angle::{
+    Angle, Angle8, Angle16, Angle32, Angle64, Angle128, InverseTrigError, LossyInto,
+    NonFiniteAngleError, ParseAngleError,
+};
 pub use bit::{Bit, Bits};
 pub use bit_int::BitInt;
 pub use bit_uint::BitUInt;
 pub use bitset::BitSet;
 pub use duration::{TimeScale, TimeUnits};
 pub use element::Element;
+pub use expression::{ExprValue, MIN_EVAL_WIDTH, eval_binary_op, eval_unary_op};
 pub use index_set::IndexSet;
 pub use meas_id::MeasId;
 pub use phase::GlobalPhase;
@@ -66,20 +75,22 @@ pub use rng::RandomUtils;
 
 pub use classical_bit_id::ClassicalBitId;
 pub use clifford_simplify::{
-    half_turn_decomposition, is_rzz_z_tensor_z, try_simplify_r1xy, try_simplify_rotation,
+    CliffordLowering, half_turn_decomposition, half_turn_decomposition_snapped,
+    is_lowerable_rotation, is_rzz_z_tensor_z, try_lower_rotation_to_clifford,
+    try_simplify_rotation, try_simplify_rotation_snapped, try_simplify_rxy1q,
 };
 pub use gate_registry::{
     AngleSource, ConcreteStep, DecompStep, GateDefinition, GateDefinitionBuilder, GateRegistry,
     GateSignature,
 };
-pub use gates::{Gate, GateAngles, GateMeasIds, GateParams, GateQubits};
+pub use gates::{Gate, GateAngleArityError, GateAngles, GateMeasIds, GateParams, GateQubits};
 pub use pauli::pauli_bitmap::PauliBitmap;
 pub use pauli::pauli_bitmask::{
     BitmaskStorage, Conjugated, PauliBitmask, PauliBitmaskGeneric, PauliBitmaskSmall,
     PauliBitmaskVec,
 };
 pub use pauli::pauli_sparse::PauliSparse;
-pub use pauli::pauli_string::{ParsePauliStringError, PauliString};
+pub use pauli::pauli_string::{ParsePauliStringError, PauliString, PauliWidthError};
 pub use pauli::{Pauli, PauliOperator};
 pub use phase::Phase;
 pub use rng::choices::Choices;
@@ -104,7 +115,7 @@ pub use circuit_diagram::{
 //   use pecos_core::op::*;        // MZ, PZ, Depolarizing, ... -> Op (promoted)
 
 pub mod unitary;
-pub use unitary_rep::{Is, Unitary, UnitaryRep};
+pub use unitary_rep::{ControlError, Is, PhaseGateError, Unitary, UnitaryGateError, UnitaryRep};
 
 pub use pauli::constructors::{I, X, Xs, Y, Ys, Z, Zs};
 

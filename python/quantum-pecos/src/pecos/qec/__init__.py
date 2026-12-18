@@ -8,6 +8,7 @@ with no SLR or runtime dependencies.
 
 Submodules:
     analysis: Result analysis and post-processing utilities
+    circuit_steps: Circuit step vocabulary shared by code-family gadget builders
     generic: Generic stabilizer check framework
     protocols: Protocol geometry (MSD, etc.)
     surface: Surface code geometry (square and rotated lattices)
@@ -39,8 +40,10 @@ from pecos_rslib.qec import (
     DagFaultAnalyzer,
     DagFaultInfluenceMap,
     DemBuilder,
+    DemInferenceSettings,
     DemSampler,
     DemSamplerBuilder,
+    DiscoveredDetectors,
     DistanceProblem,
     DistanceResult,
     EquivalenceResult,
@@ -60,6 +63,7 @@ from pecos_rslib.qec import (
     StabilizerDistanceSearchResult,
     assert_dems_equivalent,
     bb_memory_circuit,
+    block_cyclic_translation,
     bounded_enumeration_code_distance,
     bounded_enumeration_stabilizer_distance,
     bounded_enumeration_x_distance,
@@ -72,6 +76,8 @@ from pecos_rslib.qec import (
     compare_dems_exact,
     compare_dems_statistical,
     connected_cluster_code_distance,
+    connected_cluster_code_distance_with_symmetry,
+    discover_detectors,
     logical_generator_coset_weights,
     randomized_code_distance_upper_bound,
     stabilizer_code_distance,
@@ -101,6 +107,7 @@ from pecos.qec.analysis import (
     syndrome_difference,
     syndrome_to_detection_events,
 )
+from pecos.qec.circuit_steps import CircuitStep, OpType
 from pecos.qec.color import (
     ColorCode488,
     ColorCode488Builder,
@@ -138,6 +145,34 @@ from pecos.qec.protocols import (
     OuterCodeGeometry,
     create_msd_protocol,
 )
+from pecos.qec.runtime_control import (
+    RuntimeControlEvent,
+    RuntimeControlLoop,
+    RuntimeControlManifest,
+    RuntimeControlSite,
+    RuntimeControlSnapshot,
+)
+from pecos.qec.runtime_decode_context import (
+    RuntimeBranchRecord,
+    RuntimeClassicalInput,
+    RuntimeDecodeBinding,
+    RuntimeDecodeContext,
+    RuntimeDecodeSchema,
+    RuntimeDetectorBinding,
+    RuntimeInputDependency,
+    RuntimeLoopRecord,
+    RuntimeRecordRef,
+)
+from pecos.qec.runtime_decode_qis import RuntimeDecodeQisSite
+from pecos.qec.runtime_decoder import (
+    RuntimeDecodeBatchRequest,
+    RuntimeDecodeControlRequest,
+    RuntimeDecoder,
+    RuntimeDecodeRequest,
+    RuntimeDecodeWindow,
+)
+from pecos.qec.runtime_decoder_batches import RuntimeDecodeBatch, RuntimeDecodeBatchPrefix, RuntimeDecodeOperation
+from pecos.qec.runtime_observed_reads import RuntimeReadSource
 from pecos.qec.surface import (
     LogicalOperator,
     PatchGeometry,
@@ -155,10 +190,39 @@ from pecos.qec.surface import (
     parity_matrix_z,
     surface_code_memory,
 )
+from pecos.qec.surface._detection_events import MissingObservableReferenceError
 
 __all__ = [
+    "RuntimeRecordRef",
+    "RuntimeReadSource",
+    "RuntimeDetectorBinding",
+    "RuntimeDecodeSchema",
+    "RuntimeDecodeBinding",
+    "RuntimeDecodeQisSite",
+    "RuntimeBranchRecord",
+    "RuntimeLoopRecord",
+    "RuntimeInputDependency",
+    "RuntimeClassicalInput",
+    "RuntimeDecodeContext",
+    "RuntimeDecodeRequest",
+    "RuntimeDecodeBatchRequest",
+    "RuntimeDecodeControlRequest",
+    "RuntimeControlSnapshot",
+    "RuntimeControlManifest",
+    "RuntimeControlSite",
+    "RuntimeControlEvent",
+    "RuntimeControlLoop",
+    "RuntimeDecodeBatch",
+    "RuntimeDecodeBatchPrefix",
+    "RuntimeDecodeOperation",
+    "RuntimeDecodeWindow",
+    "RuntimeDecoder",
+    "CircuitStep",
+    "OpType",
+    "MissingObservableReferenceError",
     # Submodules
     "analysis",
+    "circuit_steps",
     "color",
     "protocols",
     "surface",
@@ -171,6 +235,7 @@ __all__ = [
     "CircuitFaultAnalyzer",
     "CircuitFaultLocation",
     "DemBuilder",
+    "DemInferenceSettings",
     "DemSampler",
     "DemSamplerBuilder",
     "SampleBatch",
@@ -198,7 +263,10 @@ __all__ = [
     "InferredGuppyDemAnnotations",
     "Observable",
     "assert_dems_equivalent",
+    "DiscoveredDetectors",
+    "discover_detectors",
     "bb_memory_circuit",
+    "block_cyclic_translation",
     "bounded_enumeration_code_distance",
     "bounded_enumeration_stabilizer_distance",
     "bounded_enumeration_x_distance",
@@ -211,6 +279,7 @@ __all__ = [
     "randomized_code_distance_upper_bound",
     "coloration_memory_circuit",
     "connected_cluster_code_distance",
+    "connected_cluster_code_distance_with_symmetry",
     "compare_dems_exact",
     "compare_dems_statistical",
     "DistanceResult",

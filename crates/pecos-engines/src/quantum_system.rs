@@ -3,6 +3,7 @@ use crate::byte_message::ByteMessage;
 use crate::engine_system::EngineSystem;
 use crate::noise::{NoiseModel, PassThroughNoiseModel};
 use crate::quantum::QuantumEngine;
+use crate::runtime_frame::{self, FrameExecutor, RuntimeGeneralNoise, ShotContext};
 use pecos_core::errors::PecosError;
 use std::fmt::Debug;
 
@@ -31,6 +32,88 @@ pub struct QuantumSystem {
     // Core components
     noise_model: Box<dyn NoiseModel>,
     quantum_engine: Box<dyn QuantumEngine>,
+    shot_context: Option<ShotContext>,
+    frame_poisoned: bool,
+    host_blocked: bool,
+}
+
+// Per native batch, across all internal simulator calls. Only checked profiles
+// choose these limits; neither a runtime nor a noise callback can replenish them.
+#[derive(Clone, Copy)]
+struct ScheduledExecutionLimits {
+    operations: usize,
+    bytes: usize,
+    simulator_calls: usize,
+}
+
+impl ScheduledExecutionLimits {
+    fn for_batch(gates: &[crate::Gate], qubits: usize) -> Result<Self, PecosError> {
+        // Admission bounds record bytes and validates spectator IDs against capacity.
+        let overflow = || runtime_frame::error("scheduled expansion overflow");
+        let mut exposures = 0usize;
+        let mut targets = 0usize;
+        for gate in gates {
+            if gate.gate_type.is_crosstalk_payload() {
+                exposures += 1;
+                let candidates = if gate.gate_type == crate::GateType::MeasCrosstalkGlobalPayload {
+                    qubits
+                } else {
+                    gate.qubits.len()
+                };
+                targets = targets.checked_add(candidates).ok_or_else(overflow)?;
+            }
+        }
+        let ordinary = gates.len() - exposures;
+        // Each preparation can collapse every other prepared qubit. The
+        // general model emits one internal MZ command per affected target.
+        let preparations = gates
+            .iter()
+            .filter(|g| g.gate_type == crate::GateType::PZ)
+            .count();
+        let operations = ordinary
+            .checked_mul(16)
+            .and_then(|n| {
+                preparations
+                    .checked_mul(qubits)
+                    .and_then(|p| n.checked_add(p))
+            })
+            .and_then(|n| targets.checked_mul(2).and_then(|t| n.checked_add(t)))
+            .ok_or_else(overflow)?;
+        if exposures == 0 {
+            return Self::single_pass(operations);
+        }
+        // Each exposure yields at most once, followed by the last transition/
+        // source suffix. Per candidate target the general model emits at most one
+        // single-qubit internal MZ and one transition gate; the exposure itself
+        // emits nothing. Every emitted command fits the 128-byte operation charge.
+        let simulator_calls = exposures.checked_add(1).ok_or_else(overflow)?;
+        let bytes = operations
+            .checked_mul(128)
+            .and_then(|n| {
+                simulator_calls
+                    .checked_mul(16)
+                    .and_then(|h| n.checked_add(h))
+            })
+            .ok_or_else(overflow)?;
+        Ok(Self {
+            operations,
+            bytes,
+            simulator_calls,
+        })
+    }
+    // Existing closed profiles still admit exactly one simulator call. Their
+    // emitted commands have at most two targets, fitting within 128 bytes each.
+    fn single_pass(operations: usize) -> Result<Self, PecosError> {
+        let bytes = operations
+            .checked_mul(128)
+            .and_then(|n| n.checked_add(16))
+            .ok_or_else(|| runtime_frame::processing_error("scheduled byte budget overflow"))?;
+        Ok(Self {
+            operations,
+            bytes,
+            simulator_calls: 1,
+        })
+    }
 }
 
 impl QuantumSystem {
@@ -47,7 +130,241 @@ impl QuantumSystem {
         Self {
             noise_model,
             quantum_engine,
+            shot_context: None,
+            frame_poisoned: false,
+            host_blocked: false,
         }
+    }
+
+    /// Consume the system and return its noise model and quantum engine, in that order.
+    ///
+    /// Component state, including RNG streams, is preserved. Shot authorization,
+    /// frame poison and host blocking are transient execution state and are discarded.
+    /// Recompose with [`Self::new`] to start a fresh execution owner.
+    ///
+    /// The components themselves are returned as they are: if this system ran or
+    /// failed a shot, they still hold that shot's simulator, noise and scheduled-timeline
+    /// state. Call `reset()` on the recomposed owner before running its next shot.
+    #[must_use]
+    pub fn into_components(self) -> (Box<dyn NoiseModel>, Box<dyn QuantumEngine>) {
+        (self.noise_model, self.quantum_engine)
+    }
+
+    fn drive_legacy(&mut self, input: ByteMessage) -> Result<ByteMessage, PecosError> {
+        let stage = self.noise_model.start(input)?;
+        self.drive_stage(stage)
+    }
+
+    fn drive_stage(
+        &mut self,
+        mut stage: crate::EngineStage<ByteMessage, ByteMessage>,
+    ) -> Result<ByteMessage, PecosError> {
+        loop {
+            match stage {
+                crate::EngineStage::Complete(output) => return Ok(output),
+                crate::EngineStage::NeedsProcessing(commands) => {
+                    let reply = self.quantum_engine.process(commands)?;
+                    stage = self.noise_model.continue_processing(reply)?;
+                }
+            }
+        }
+    }
+
+    fn drive_scheduled(
+        &mut self,
+        mut stage: crate::EngineStage<ByteMessage, ByteMessage>,
+        limits: ScheduledExecutionLimits,
+    ) -> Result<ByteMessage, PecosError> {
+        // The caller starts the controller once and latches shot poison before
+        // entering. A continuation is part of that lifecycle, never a new input.
+        let mut remaining = limits;
+        loop {
+            match stage {
+                crate::EngineStage::Complete(output) => return Ok(output),
+                crate::EngineStage::NeedsProcessing(commands) => {
+                    remaining.simulator_calls =
+                        remaining.simulator_calls.checked_sub(1).ok_or_else(|| {
+                            runtime_frame::processing_error(&format!(
+                                "scheduled simulator call limit: batch allows {} call(s)",
+                                limits.simulator_calls
+                            ))
+                        })?;
+                    // Bound bytes before parsing/allocation, then operations before
+                    // executing. Empty messages consume a call and their header bytes.
+                    let bytes = commands.as_bytes().len();
+                    remaining.bytes = remaining.bytes.checked_sub(bytes).ok_or_else(|| {
+                        runtime_frame::processing_error(&format!(
+                            "scheduled noise expansion limit (bytes): request needs {bytes}, \
+                             {} of {} remain",
+                            remaining.bytes, limits.bytes
+                        ))
+                    })?;
+                    let gates = commands.quantum_ops()?;
+                    let operations = gates.len();
+                    remaining.operations = remaining
+                        .operations
+                        .checked_sub(operations)
+                        .ok_or_else(|| {
+                            runtime_frame::processing_error(&format!(
+                                "scheduled noise expansion limit (operations): request needs \
+                                 {operations}, {} of {} remain",
+                                remaining.operations, limits.operations
+                            ))
+                        })?;
+                    crate::quantum::ScheduledBackend::inspect(&*self.quantum_engine)?
+                        .validate(&gates, false)?;
+                    let reply = self.quantum_engine.process(commands)?;
+                    stage = self.noise_model.continue_processing(reply)?;
+                }
+            }
+        }
+    }
+
+    /// Establish host identity after reset. Identity never changes RNG streams.
+    ///
+    /// # Errors
+    /// Rejects a failed owner or an already active shot. Multiple process inputs
+    /// retain this context until reset; no per-input shot identity is inferred.
+    pub fn begin_shot(&mut self, context: ShotContext) -> Result<(), PecosError> {
+        if self.frame_poisoned || self.host_blocked || self.shot_context.is_some() {
+            return Err(runtime_frame::processing_error(
+                "shot requires successful reset",
+            ));
+        }
+        self.shot_context = Some(context);
+        Ok(())
+    }
+
+    fn scheduled_model(&self) -> Option<&crate::scheduled_frame::ScheduledIdleModel> {
+        if let Some(model) = self
+            .noise_model
+            .as_any()
+            .downcast_ref::<crate::scheduled_events::ScheduledEventModel>()
+        {
+            Some(&model.inner)
+        } else {
+            self.noise_model
+                .as_any()
+                .downcast_ref::<crate::scheduled_frame::ScheduledIdleModel>()
+        }
+    }
+    fn scheduled_model_mut(&mut self) -> &mut crate::scheduled_frame::ScheduledIdleModel {
+        if self
+            .noise_model
+            .as_any()
+            .is::<crate::scheduled_events::ScheduledEventModel>()
+        {
+            &mut self
+                .noise_model
+                .as_any_mut()
+                .downcast_mut::<crate::scheduled_events::ScheduledEventModel>()
+                .expect("checked event model")
+                .inner
+        } else {
+            self.noise_model
+                .as_any_mut()
+                .downcast_mut::<crate::scheduled_frame::ScheduledIdleModel>()
+                .expect("checked scheduled model")
+        }
+    }
+
+    fn process_scheduled(&mut self, input: &ByteMessage) -> Result<ByteMessage, PecosError> {
+        if self.frame_poisoned || self.host_blocked || self.shot_context.is_none() {
+            return Err(runtime_frame::processing_error(
+                "scheduled shot requires successful reset and host context",
+            ));
+        }
+        let model = self
+            .scheduled_model()
+            .ok_or_else(|| runtime_frame::error("scheduled capability required"))?;
+        let backend = crate::quantum::ScheduledBackend::inspect(&*self.quantum_engine)?;
+        model.validate_backend(backend)?;
+        // The classical engine can yield an empty wait message. No other legacy
+        // input may bypass this capability's timing/capacity admission.
+        if input.as_bytes() == ByteMessage::builder().build().as_bytes() {
+            return Ok(ByteMessage::outcomes_builder().build());
+        }
+        let (mut prepared, source_timeline) = if let Some(model) =
+            self.noise_model
+                .as_any_mut()
+                .downcast_mut::<crate::scheduled_events::ScheduledEventModel>()
+        {
+            let admitted = model.admit(input)?;
+            // Latch before any factory/adapter invocation, including unwinding.
+            self.frame_poisoned = true;
+            let (prepared, source) =
+                model.prepare(admitted, self.shot_context.expect("checked context"))?;
+            (prepared, Some(source))
+        } else {
+            (
+                self.scheduled_model()
+                    .expect("checked model")
+                    .prepare(input)?,
+                None,
+            )
+        };
+        // Validate every normalized batch before starting the noise controller.
+        // Later live inputs remain separate admissions, not whole-shot preflight.
+        for message in &prepared.messages {
+            backend.validate(&message.quantum_ops()?, true)?;
+        }
+        self.frame_poisoned = true;
+        let mut outcomes = Vec::new();
+        for message in std::mem::take(&mut prepared.messages) {
+            let gates = message.quantum_ops()?;
+            let expected = gates
+                .iter()
+                .filter(|g| {
+                    matches!(
+                        g.gate_type,
+                        crate::GateType::MZ | crate::GateType::MeasureZLeaked
+                    )
+                })
+                .map(|g| g.qubits.len())
+                .sum::<usize>();
+            let limits = ScheduledExecutionLimits::for_batch(
+                &gates,
+                self.scheduled_model().expect("checked model").qubits(),
+            )?;
+            let stage = self.scheduled_model_mut().start_admitted(&message)?;
+            let reply = self.drive_scheduled(stage, limits)?;
+            let values = reply.outcomes()?;
+            if values.len() != expected {
+                return Err(runtime_frame::processing_error(
+                    "scheduled outcome count mismatch",
+                ));
+            }
+            outcomes.extend(values.into_iter().map(|v| v as usize));
+        }
+        if let Some(source) = source_timeline {
+            self.noise_model
+                .as_any_mut()
+                .downcast_mut::<crate::scheduled_events::ScheduledEventModel>()
+                .expect("checked event model")
+                .commit(prepared, source);
+        } else {
+            self.scheduled_model_mut().commit(prepared);
+        }
+        self.frame_poisoned = false;
+        Ok(ByteMessage::outcomes_builder()
+            .add_outcomes(&outcomes)
+            .build())
+    }
+
+    /// Current explicit host identity, if established.
+    #[must_use]
+    pub fn shot_context(&self) -> Option<ShotContext> {
+        self.shot_context
+    }
+
+    pub(crate) fn uses_runtime_frames(&self) -> bool {
+        self.noise_model.as_any().is::<RuntimeGeneralNoise>() || self.scheduled_model().is_some()
+    }
+    pub(crate) fn block_host(&mut self) {
+        self.host_blocked = true;
+    }
+    pub(crate) fn finish_host_reset(&mut self) {
+        self.host_blocked = false;
     }
 
     /// Create a new `QuantumSystem` with the given quantum engine and no noise
@@ -99,9 +416,16 @@ impl QuantumSystem {
         &*self.noise_model
     }
 
-    /// Returns a mutable reference to the noise model
+    /// Returns a mutable reference to the noise model.
+    ///
+    /// For runtime-enabled systems, this poisons execution and clears shot
+    /// authorization. Successful reset and a new shot context are required.
     #[must_use]
     pub fn noise_model_mut(&mut self) -> &mut dyn NoiseModel {
+        if self.uses_runtime_frames() {
+            self.frame_poisoned = true;
+        }
+        self.shot_context = None;
         &mut *self.noise_model
     }
 
@@ -111,9 +435,16 @@ impl QuantumSystem {
         &*self.quantum_engine
     }
 
-    /// Returns a mutable reference to the quantum engine
+    /// Returns a mutable reference to the quantum engine.
+    ///
+    /// For runtime-enabled systems, this poisons execution and clears shot
+    /// authorization. Successful reset and a new shot context are required.
     #[must_use]
     pub fn quantum_engine_mut(&mut self) -> &mut dyn QuantumEngine {
+        if self.uses_runtime_frames() {
+            self.frame_poisoned = true;
+        }
+        self.shot_context = None;
         &mut *self.quantum_engine
     }
 
@@ -133,17 +464,83 @@ impl Engine for QuantumSystem {
     type Output = ByteMessage;
 
     fn process(&mut self, input: Self::Input) -> Result<Self::Output, PecosError> {
-        // Delegate to process_as_system for the standard implementation
-        self.process_as_system(input)
+        let scheduled = matches!(input.as_bytes().get(4), Some(6 | 7));
+        if self.scheduled_model().is_some() {
+            return self.process_scheduled(&input);
+        }
+        if scheduled {
+            return Err(runtime_frame::error("scheduled idle capability required"));
+        }
+        let framed = input.as_bytes().get(4) == Some(&2);
+        if !self.uses_runtime_frames() {
+            // Ordinary consumers reject v2 through their existing parser.
+            if framed {
+                return Err(runtime_frame::error("runtime frame capability required"));
+            }
+            return self.drive_legacy(input);
+        }
+        if self.frame_poisoned || self.host_blocked {
+            return Err(runtime_frame::processing_error(
+                "execution owner poisoned; reset required",
+            ));
+        }
+        if self.shot_context.is_none() {
+            return Err(runtime_frame::processing_error(
+                "explicit shot context required",
+            ));
+        }
+        let model = self
+            .noise_model
+            .as_any_mut()
+            .downcast_mut::<RuntimeGeneralNoise>()
+            .expect("checked private compiled model");
+        // Legacy inputs share this persistent simulator with later frames.
+        // The frame profile requires its full configured capacity before either
+        // route can mutate the model, simulator, or RNG.
+        if let Some(sim) = self
+            .quantum_engine
+            .as_any()
+            .downcast_ref::<crate::StateVecEngine>()
+            && sim.simulator().num_qubits() < model.qubits
+        {
+            return Err(runtime_frame::error(
+                "simulator capacity below frame profile",
+            ));
+        }
+        if framed {
+            let records = runtime_frame::decode(&input, model)?;
+            // Only the tested built-in state-vector consumer is admitted initially.
+            if !self.quantum_engine.as_any().is::<crate::StateVecEngine>() {
+                return Err(runtime_frame::error("unsupported frame simulator"));
+            }
+            // Latch before mutation; errors and unwinding leave this set.
+            self.frame_poisoned = true;
+            let result = FrameExecutor {
+                model,
+                simulator: &mut *self.quantum_engine,
+            }
+            .execute(records)?;
+            self.frame_poisoned = false;
+            Ok(result)
+        } else {
+            model.preflight_legacy(&input)?;
+            self.frame_poisoned = true;
+            let stage = model.start_validated(input)?;
+            let result = self.drive_stage(stage)?;
+            self.frame_poisoned = false;
+            Ok(result)
+        }
     }
 
     fn reset(&mut self) -> Result<(), PecosError> {
-        // Reset the noise model using the ControlEngine trait
+        self.frame_poisoned = true;
+        self.shot_context = None;
+        // Clear poison only after both resets succeed.
         self.noise_model.reset()?;
 
         // Reset the quantum engine
         self.quantum_engine.reset()?;
-
+        self.frame_poisoned = false;
         Ok(())
     }
 }
@@ -156,11 +553,21 @@ impl EngineSystem for QuantumSystem {
     type EngineInput = ByteMessage;
     type EngineOutput = ByteMessage;
 
+    fn process_as_system(&mut self, input: ByteMessage) -> Result<ByteMessage, PecosError> {
+        self.process(input)
+    }
+
     fn controller(&self) -> &Self::Controller {
         &self.noise_model
     }
 
+    /// Mutable access invalidates runtime shot authorization and poisons execution.
+    /// Reset successfully and establish a new context before reuse.
     fn controller_mut(&mut self) -> &mut Self::Controller {
+        if self.uses_runtime_frames() {
+            self.frame_poisoned = true;
+        }
+        self.shot_context = None;
         &mut self.noise_model
     }
 
@@ -168,7 +575,13 @@ impl EngineSystem for QuantumSystem {
         &self.quantum_engine
     }
 
+    /// Mutable access invalidates runtime shot authorization and poisons execution.
+    /// Reset successfully and establish a new context before reuse.
     fn engine_mut(&mut self) -> &mut Self::ControlledEngine {
+        if self.uses_runtime_frames() {
+            self.frame_poisoned = true;
+        }
+        self.shot_context = None;
         &mut self.quantum_engine
     }
 }
@@ -178,6 +591,10 @@ impl Clone for QuantumSystem {
         Self {
             noise_model: dyn_clone::clone_box(&*self.noise_model),
             quantum_engine: dyn_clone::clone_box(&*self.quantum_engine),
+            shot_context: None,
+            frame_poisoned: self.frame_poisoned
+                || (self.shot_context.is_some() && self.scheduled_model().is_some()),
+            host_blocked: self.host_blocked,
         }
     }
 }
@@ -188,6 +605,9 @@ impl Debug for QuantumSystem {
         f.debug_struct("QuantumSystem")
             .field("noise_model", &format!("{:p}", &self.noise_model))
             .field("quantum_engine", &format!("{:p}", &self.quantum_engine))
+            .field("shot_context", &self.shot_context)
+            .field("frame_poisoned", &self.frame_poisoned)
+            .field("host_blocked", &self.host_blocked)
             .finish()
     }
 }
@@ -466,3 +886,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod scheduled_driver;

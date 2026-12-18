@@ -8,8 +8,12 @@
 //! GPU density matrix simulator via Choi-Jamiolkowski isomorphism.
 //!
 //! Represents an N-qubit density matrix as a 2N-qubit state vector on the GPU.
-//! Each physical-qubit gate G becomes two state-vector gates: G on qubit q
-//! (system) and G-dagger on qubit q+N (environment).
+//! Each physical-qubit gate G becomes two state-vector gates: G on high qubit
+//! q+N (the physical system) and elementwise-conjugate G* on low qubit q (the
+//! traced environment).
+//! Environment-side conjugate gates retain the chosen `L = psi * delta`/Cholesky-shaped
+//! purification representative; because reconstruction is invariant under any unitary on the
+//! low register, these gates are a representation choice rather than a physics requirement.
 //!
 //! Generic over the backing GPU state vector (f32 or f64). Use the
 //! [`GpuDensityMatrix64`] alias for f64 precision (canonical) or
@@ -113,6 +117,10 @@ pub type GpuDensityMatrix32 = GpuDensityMatrix<GpuStateVec32>;
 pub type GpuDensityMatrix64 = GpuDensityMatrix<GpuStateVec64>;
 
 impl<SV: GpuStateVecBackend> GpuDensityMatrix<SV> {
+    fn check_qubit(&self, index: usize) {
+        crate::qubit_validation::check_qubit(index, self.num_physical_qubits, "GpuDensityMatrix");
+    }
+
     /// Create a density matrix for `n` physical qubits, initialized to |0..0><0..0|.
     ///
     /// # Errors
@@ -233,9 +241,10 @@ impl<SV: GpuStateVecBackend> GpuDensityMatrix<SV> {
     }
 
     /// Returns true if the state is pure (purity within `tol` of 1.0).
-    /// The default `is_pure` uses `1e-5`, reflecting the f32-precision gate
-    /// constants in the backing state vectors. Pass a tighter tolerance if
-    /// you need stricter purity checks on known-noise-free states.
+    /// The default `is_pure` uses `1e-5`, which the f32 backend
+    /// (`GpuDensityMatrix32`, about 1e-7 per gate) needs. The f64 backend is
+    /// accurate to f64 roundoff, so pass a much tighter tolerance there if you
+    /// need strict purity checks on known-noise-free states.
     #[must_use]
     pub fn is_pure_with_tol(&mut self, tol: f64) -> bool {
         (self.purity() - 1.0).abs() < tol
@@ -298,7 +307,11 @@ impl<SV: GpuStateVecBackend> GpuDensityMatrix<SV> {
     /// `E_0 = |0><0| + sqrt(1-gamma)|1><1|`, `E_1 = sqrt(gamma)|0><1|`. Applies
     /// the channel on the density matrix then Cholesky-re-purifies the Choi
     /// state so `probability()` / `purity()` stay consistent.
+    ///
+    /// # Panics
+    /// Panics if any qubit is outside this simulator's register.
     pub fn apply_amplitude_damping(&mut self, qubit: usize, gamma: f64) -> &mut Self {
+        self.check_qubit(qubit);
         let gamma = gamma.clamp(0.0, 1.0);
         if gamma < f64::EPSILON {
             return self;
@@ -332,7 +345,11 @@ impl<SV: GpuStateVecBackend> GpuDensityMatrix<SV> {
     /// Phase damping (pure dephasing): diagonals preserved, off-diagonals
     /// (w.r.t. the target qubit) scaled by sqrt(1-lambda). Applies the channel
     /// on the density matrix then Cholesky-re-purifies the Choi state.
+    ///
+    /// # Panics
+    /// Panics if any qubit is outside this simulator's register.
     pub fn apply_phase_damping(&mut self, qubit: usize, lambda: f64) -> &mut Self {
+        self.check_qubit(qubit);
         let lambda = lambda.clamp(0.0, 1.0);
         if lambda < f64::EPSILON {
             return self;
@@ -362,7 +379,11 @@ impl<SV: GpuStateVecBackend> GpuDensityMatrix<SV> {
     /// Depolarizing: `rho -> (1-p) rho + (p/3)(X rho X + Y rho Y + Z rho Z)`.
     /// Uses Cholesky re-purification of the transformed density matrix, so has
     /// a readback + O(dim^3) CPU cost + writeback round trip.
+    ///
+    /// # Panics
+    /// Panics if any qubit is outside this simulator's register.
     pub fn apply_depolarizing_noise(&mut self, qubit: usize, probability: f64) -> &mut Self {
+        self.check_qubit(qubit);
         let p = probability.clamp(0.0, 1.0);
         if p < f64::EPSILON {
             return self;
@@ -392,7 +413,11 @@ impl<SV: GpuStateVecBackend> GpuDensityMatrix<SV> {
     }
 
     /// Bit flip: `rho -> (1-p) rho + p X rho X`.
+    ///
+    /// # Panics
+    /// Panics if any qubit is outside this simulator's register.
     pub fn apply_bit_flip(&mut self, qubit: usize, probability: f64) -> &mut Self {
+        self.check_qubit(qubit);
         let p = probability.clamp(0.0, 1.0);
         if p < f64::EPSILON {
             return self;
@@ -415,7 +440,11 @@ impl<SV: GpuStateVecBackend> GpuDensityMatrix<SV> {
     }
 
     /// Phase flip: `rho -> (1-p) rho + p Z rho Z`.
+    ///
+    /// # Panics
+    /// Panics if any qubit is outside this simulator's register.
     pub fn apply_phase_flip(&mut self, qubit: usize, probability: f64) -> &mut Self {
+        self.check_qubit(qubit);
         let p = probability.clamp(0.0, 1.0);
         if p < f64::EPSILON {
             return self;
@@ -503,7 +532,7 @@ impl<SV: GpuStateVecBackend> GpuDensityMatrix<SV> {
     // Internal gate helpers
     // -------------------------------------------------------------------------
 
-    fn apply_1q_sys_env<F, G>(&mut self, qubits: &[QubitId], sys_op: F, env_op: G)
+    fn apply_1q_sys_env<F, G>(&mut self, qubits: &[QubitId], physical_op: F, environment_op: G)
     where
         F: Fn(&mut SV, &[QubitId]),
         G: Fn(&mut SV, &[QubitId]),
@@ -511,13 +540,17 @@ impl<SV: GpuStateVecBackend> GpuDensityMatrix<SV> {
         let n = self.num_physical_qubits;
         for &q in qubits {
             let qi = q.index();
-            sys_op(&mut self.state_vector, &[QubitId(qi)]);
-            env_op(&mut self.state_vector, &[QubitId(qi + n)]);
+            physical_op(&mut self.state_vector, &[QubitId(qi + n)]);
+            environment_op(&mut self.state_vector, &[QubitId(qi)]);
         }
     }
 
-    fn apply_2q_sys_env<F, G>(&mut self, pairs: &[(QubitId, QubitId)], sys_op: F, env_op: G)
-    where
+    fn apply_2q_sys_env<F, G>(
+        &mut self,
+        pairs: &[(QubitId, QubitId)],
+        physical_op: F,
+        environment_op: G,
+    ) where
         F: Fn(&mut SV, &[(QubitId, QubitId)]),
         G: Fn(&mut SV, &[(QubitId, QubitId)]),
     {
@@ -525,11 +558,11 @@ impl<SV: GpuStateVecBackend> GpuDensityMatrix<SV> {
         for &(c, t) in pairs {
             let ci = c.index();
             let ti = t.index();
-            sys_op(&mut self.state_vector, &[(QubitId(ci), QubitId(ti))]);
-            env_op(
+            physical_op(
                 &mut self.state_vector,
                 &[(QubitId(ci + n), QubitId(ti + n))],
             );
+            environment_op(&mut self.state_vector, &[(QubitId(ci), QubitId(ti))]);
         }
     }
 }
@@ -561,10 +594,20 @@ impl<SV: GpuStateVecBackend> RngManageable for GpuDensityMatrix<SV> {
     }
 }
 
+/// # Panics
+/// Qubit operands outside the simulator register panic before GPU work.
 impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
-    // --- Hermitian 1q: apply identically on system and environment ---
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
+    }
+    // --- Real 1q: apply identically on physical system and environment ---
 
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         self.apply_1q_sys_env(
             qubits,
             |s, q| {
@@ -578,6 +621,9 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
     }
 
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         self.apply_1q_sys_env(
             qubits,
             |s, q| {
@@ -591,19 +637,28 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
     }
 
     fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         self.apply_1q_sys_env(
             qubits,
             |s, q| {
                 s.y(q);
             },
             |s, q| {
+                // Y* = -Y = X Y X.
+                s.x(q);
                 s.y(q);
+                s.x(q);
             },
         );
         self
     }
 
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         self.apply_1q_sys_env(
             qubits,
             |s, q| {
@@ -616,9 +671,12 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
         self
     }
 
-    // --- Non-Hermitian 1q: env gets the dagger ---
+    // --- Complex 1q: environment gets the elementwise conjugate ---
 
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         self.apply_1q_sys_env(
             qubits,
             |s, q| {
@@ -632,6 +690,9 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
     }
 
     fn szdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         self.apply_1q_sys_env(
             qubits,
             |s, q| {
@@ -645,6 +706,9 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
     }
 
     fn sx(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         self.apply_1q_sys_env(
             qubits,
             |s, q| {
@@ -658,6 +722,9 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
     }
 
     fn sxdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         self.apply_1q_sys_env(
             qubits,
             |s, q| {
@@ -671,26 +738,38 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
     }
 
     fn sy(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         self.apply_1q_sys_env(
             qubits,
             |s, q| {
                 s.sy(q);
             },
             |s, q| {
+                // SY* = X SYdg X.
+                s.x(q);
                 s.sydg(q);
+                s.x(q);
             },
         );
         self
     }
 
     fn sydg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         self.apply_1q_sys_env(
             qubits,
             |s, q| {
                 s.sydg(q);
             },
             |s, q| {
+                // SYdg* = X SY X.
+                s.x(q);
                 s.sy(q);
+                s.x(q);
             },
         );
         self
@@ -699,6 +778,10 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
     // --- 2q gates ---
 
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        for (a, b) in pairs {
+            self.check_qubit(a.index());
+            self.check_qubit(b.index());
+        }
         self.apply_2q_sys_env(
             pairs,
             |s, p| {
@@ -712,19 +795,29 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
     }
 
     fn cy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        for (a, b) in pairs {
+            self.check_qubit(a.index());
+            self.check_qubit(b.index());
+        }
         self.apply_2q_sys_env(
             pairs,
             |s, p| {
                 s.cy(p);
             },
             |s, p| {
+                // CY* = (Z on control) CY.
                 s.cy(p);
+                s.z(&[p[0].0]);
             },
         );
         self
     }
 
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        for (a, b) in pairs {
+            self.check_qubit(a.index());
+            self.check_qubit(b.index());
+        }
         self.apply_2q_sys_env(
             pairs,
             |s, p| {
@@ -738,6 +831,10 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
     }
 
     fn swap(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        for (a, b) in pairs {
+            self.check_qubit(a.index());
+            self.check_qubit(b.index());
+        }
         self.apply_2q_sys_env(
             pairs,
             |s, p| {
@@ -750,9 +847,13 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
         self
     }
 
-    // SZZ/SXX/SYY family: non-Hermitian, env gets dagger
+    // SZZ/SXX/SYY are symmetric, so their conjugates are their daggers.
 
     fn szz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        for (a, b) in pairs {
+            self.check_qubit(a.index());
+            self.check_qubit(b.index());
+        }
         self.apply_2q_sys_env(
             pairs,
             |s, p| {
@@ -766,6 +867,10 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
     }
 
     fn szzdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        for (a, b) in pairs {
+            self.check_qubit(a.index());
+            self.check_qubit(b.index());
+        }
         self.apply_2q_sys_env(
             pairs,
             |s, p| {
@@ -779,6 +884,10 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
     }
 
     fn sxx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        for (a, b) in pairs {
+            self.check_qubit(a.index());
+            self.check_qubit(b.index());
+        }
         self.apply_2q_sys_env(
             pairs,
             |s, p| {
@@ -792,6 +901,10 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
     }
 
     fn sxxdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        for (a, b) in pairs {
+            self.check_qubit(a.index());
+            self.check_qubit(b.index());
+        }
         self.apply_2q_sys_env(
             pairs,
             |s, p| {
@@ -805,6 +918,10 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
     }
 
     fn syy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        for (a, b) in pairs {
+            self.check_qubit(a.index());
+            self.check_qubit(b.index());
+        }
         self.apply_2q_sys_env(
             pairs,
             |s, p| {
@@ -818,6 +935,10 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
     }
 
     fn syydg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        for (a, b) in pairs {
+            self.check_qubit(a.index());
+            self.check_qubit(b.index());
+        }
         self.apply_2q_sys_env(
             pairs,
             |s, p| {
@@ -833,6 +954,9 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
     /// Z-basis projective measurement. Reads state back, samples + projects on
     /// the CPU, writes collapsed state back. O(2^(2N)) per measurement.
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         let n = self.num_physical_qubits;
         let sv_size = 1usize << (2 * n);
         let mut results = Vec::with_capacity(qubits.len());
@@ -841,22 +965,33 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
             let qubit = q.index();
             let state = self.state_vector.state_f64();
 
-            // P(qubit = 1) = sum_k rho_{k,k} over k with bit_q(k) = 1.
-            // In the purification convention, rho_{k,k} = sum_i |psi[(k<<n)|i]|^2,
-            // so we sum over every Choi index whose system-row has bit_q set.
+            // In the purification convention, each branch weight is the sum of
+            // |psi[(k<<n)|i]|^2 over physical rows in that branch. Normalize the weights before
+            // applying probability-scale thresholds or sampling because f32 gate arithmetic can
+            // make the total drift slightly from one without changing the represented state.
             let qubit_mask = 1usize << qubit;
-            let prob_one: f64 = state
-                .iter()
-                .enumerate()
-                .filter(|(idx, _)| ((idx >> n) & qubit_mask) != 0)
-                .map(|(_, [re, im])| re * re + im * im)
-                .sum();
+            let (zero_weight, one_weight) = state.iter().enumerate().fold(
+                (0.0, 0.0),
+                |(zero_weight, one_weight), (idx, [re, im])| {
+                    let weight = re * re + im * im;
+                    if ((idx >> n) & qubit_mask) == 0 {
+                        (zero_weight + weight, one_weight)
+                    } else {
+                        (zero_weight, one_weight + weight)
+                    }
+                },
+            );
+            let total_weight = zero_weight + one_weight;
+            let prob_one = one_weight / total_weight;
 
             let is_deterministic = !(1e-10..=1.0 - 1e-10).contains(&prob_one);
+            // Keep RNG advancement transactional with the projected-state write. If the
+            // invariant below fails, a caught panic must not perturb seeded replay.
+            let mut next_rng = self.rng.clone();
             let outcome = if is_deterministic {
                 prob_one > 0.5
             } else {
-                self.rng.random_range(0.0..1.0) < prob_one
+                next_rng.random_range(0.0..1.0) < prob_one
             };
 
             let target_bit = if outcome { qubit_mask } else { 0 };
@@ -865,23 +1000,29 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
 
             for idx in 0..sv_size {
                 let row = idx >> n;
-                let col = idx & ((1 << n) - 1);
-                if (row & qubit_mask) == target_bit && (col & qubit_mask) == target_bit {
+                if (row & qubit_mask) == target_bit {
                     new_state[idx] = state[idx];
                     let [re, im] = state[idx];
                     norm_sq += re * re + im * im;
                 }
             }
 
-            if norm_sq > 1e-15 {
-                let norm = norm_sq.sqrt();
-                for amp in &mut new_state {
-                    amp[0] /= norm;
-                    amp[1] /= norm;
-                }
+            assert!(
+                norm_sq > 1e-15,
+                "GPU density-matrix measurement projected to zero norm; sampler and projector \
+                 disagree: qubit={qubit}, outcome={}, projected_weight={norm_sq:.17e}, \
+                 zero_weight={zero_weight:.17e}, one_weight={one_weight:.17e}, \
+                 total_norm={total_weight:.17e}",
+                u8::from(outcome)
+            );
+            let norm = norm_sq.sqrt();
+            for amp in &mut new_state {
+                amp[0] /= norm;
+                amp[1] /= norm;
             }
 
             self.state_vector.write_state_f64(&new_state);
+            self.rng = next_rng;
 
             results.push(MeasurementResult {
                 outcome,
@@ -893,45 +1034,59 @@ impl<SV: GpuStateVecBackend> CliffordGateable for GpuDensityMatrix<SV> {
     }
 }
 
+/// # Panics
+/// Qubit operands outside the simulator register panic before GPU work.
 impl<SV: GpuStateVecBackend> ArbitraryRotationGateable for GpuDensityMatrix<SV> {
     fn rx(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         // RX(-theta) = Z * RX(theta) * Z
         let n = self.num_physical_qubits;
         for &q in qubits {
             let qi = q.index();
-            self.state_vector.rx(theta, &[QubitId(qi)]);
-            self.state_vector.z(&[QubitId(qi + n)]);
             self.state_vector.rx(theta, &[QubitId(qi + n)]);
-            self.state_vector.z(&[QubitId(qi + n)]);
+            self.state_vector.z(&[QubitId(qi)]);
+            self.state_vector.rx(theta, &[QubitId(qi)]);
+            self.state_vector.z(&[QubitId(qi)]);
         }
         self
     }
 
     fn ry(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         // RY is real, RY* = RY
         let n = self.num_physical_qubits;
         for &q in qubits {
             let qi = q.index();
-            self.state_vector.ry(theta, &[QubitId(qi)]);
             self.state_vector.ry(theta, &[QubitId(qi + n)]);
+            self.state_vector.ry(theta, &[QubitId(qi)]);
         }
         self
     }
 
     fn rz(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         // RZ(-theta) = X * RZ(theta) * X
         let n = self.num_physical_qubits;
         for &q in qubits {
             let qi = q.index();
-            self.state_vector.rz(theta, &[QubitId(qi)]);
-            self.state_vector.x(&[QubitId(qi + n)]);
             self.state_vector.rz(theta, &[QubitId(qi + n)]);
-            self.state_vector.x(&[QubitId(qi + n)]);
+            self.state_vector.x(&[QubitId(qi)]);
+            self.state_vector.rz(theta, &[QubitId(qi)]);
+            self.state_vector.x(&[QubitId(qi)]);
         }
         self
     }
 
     fn t(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         // T* = Tdg
         self.apply_1q_sys_env(
             qubits,
@@ -946,6 +1101,9 @@ impl<SV: GpuStateVecBackend> ArbitraryRotationGateable for GpuDensityMatrix<SV> 
     }
 
     fn tdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        for q in qubits {
+            self.check_qubit(q.index());
+        }
         self.apply_1q_sys_env(
             qubits,
             |s, q| {
@@ -958,25 +1116,27 @@ impl<SV: GpuStateVecBackend> ArbitraryRotationGateable for GpuDensityMatrix<SV> 
         self
     }
 
-    // NOTE: we deliberately do NOT override rxx/ryy here. The default trait
-    // impls decompose them into H-RZZ-H and SX-RZZ-SXdg sequences, which route
-    // through our overridden h/sx/rzz (correct sys/env handling per gate).
-    // The raw GpuStateVec RXX/RYY shaders have a pre-existing correctness bug
-    // (only half the basis pairs updated) -- keeping this decomposition until
-    // that's fixed.
+    // NOTE: we deliberately do not override rxx/ryy here. Their default
+    // decompositions route each component through this density simulator's
+    // system/environment-aware h/sx/rzz overrides. Calling the raw state-vector
+    // rotations here would omit the conjugate action on the environment copy.
 
     fn rzz(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        for (a, b) in pairs {
+            self.check_qubit(a.index());
+            self.check_qubit(b.index());
+        }
         // RZZ(-theta) = (X tensor I) RZZ(theta) (X tensor I). X on just one
         // qubit anticommutes with Z (x) Z; X on both commutes and doesn't flip.
         let n = self.num_physical_qubits;
         for &(c, t) in pairs {
             let ci = c.index();
             let ti = t.index();
-            self.state_vector.rzz(theta, &[(QubitId(ci), QubitId(ti))]);
-            self.state_vector.x(&[QubitId(ci + n)]);
             self.state_vector
                 .rzz(theta, &[(QubitId(ci + n), QubitId(ti + n))]);
-            self.state_vector.x(&[QubitId(ci + n)]);
+            self.state_vector.x(&[QubitId(ci)]);
+            self.state_vector.rzz(theta, &[(QubitId(ci), QubitId(ti))]);
+            self.state_vector.x(&[QubitId(ci)]);
         }
         self
     }
@@ -989,12 +1149,442 @@ impl<SV: GpuStateVecBackend> ArbitraryRotationGateable for GpuDensityMatrix<SV> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pecos_simulators::DensityMatrix;
+    use pecos_simulators::density_matrix_test_utils::{
+        apply_oracle_gate, assert_complex_close, seeded_oracle_circuit,
+    };
+    use pecos_simulators::{DensityMatrix, StateVecSoA};
 
-    // Primary tests run on the f32 backend (GpuDensityMatrix32), because the
-    // f64 backend has pre-existing shader bugs in RZZ/RXX/RYY we haven't
-    // fixed yet. Tolerance ~1e-3 reflects f32 precision for f64 comparisons.
+    impl GpuStateVecBackend for StateVecSoA {
+        fn new_backend(num_qubits: u32) -> Result<Self, GpuError> {
+            Ok(Self::new(
+                usize::try_from(num_qubits).expect("u32 qubit count must fit usize"),
+            ))
+        }
+
+        fn state_f64(&mut self) -> Vec<[f64; 2]> {
+            self.state()
+                .into_iter()
+                .map(|amplitude| [amplitude.re, amplitude.im])
+                .collect()
+        }
+
+        fn write_state_f64(&mut self, amplitudes: &[[f64; 2]]) {
+            let amplitudes: Vec<Complex64> = amplitudes
+                .iter()
+                .map(|[re, im]| Complex64::new(*re, *im))
+                .collect();
+            let rng = self.rng().clone();
+            *self = Self::from_state(&amplitudes, rng);
+        }
+
+        fn sync_backend(&mut self) {}
+    }
+
+    #[test]
+    fn gpu_free_bounds_checked_on_physical_register_without_gpu() {
+        let mut sim = GpuDensityMatrix::<StateVecSoA>::new(2).expect("CPU backend is available");
+        crate::qubit_bounds_tests::check_clifford_bounds(&mut sim, "GpuDensityMatrix");
+        crate::qubit_bounds_tests::check_rotation_bounds(&mut sim, "GpuDensityMatrix");
+        for bad in [2, 16383, 16384, usize::MAX] {
+            for probability in [0.0, 0.5] {
+                crate::qubit_validation::gpu_free_tests::assert_bounds_panic(
+                    "GpuDensityMatrix",
+                    bad,
+                    2,
+                    || {
+                        sim.apply_amplitude_damping(bad, probability);
+                    },
+                );
+                crate::qubit_validation::gpu_free_tests::assert_bounds_panic(
+                    "GpuDensityMatrix",
+                    bad,
+                    2,
+                    || {
+                        sim.apply_phase_damping(bad, probability);
+                    },
+                );
+                crate::qubit_validation::gpu_free_tests::assert_bounds_panic(
+                    "GpuDensityMatrix",
+                    bad,
+                    2,
+                    || {
+                        sim.apply_depolarizing_noise(bad, probability);
+                    },
+                );
+                crate::qubit_validation::gpu_free_tests::assert_bounds_panic(
+                    "GpuDensityMatrix",
+                    bad,
+                    2,
+                    || {
+                        sim.apply_bit_flip(bad, probability);
+                    },
+                );
+                crate::qubit_validation::gpu_free_tests::assert_bounds_panic(
+                    "GpuDensityMatrix",
+                    bad,
+                    2,
+                    || {
+                        sim.apply_phase_flip(bad, probability);
+                    },
+                );
+            }
+        }
+    }
+
+    /// CPU-backed adapter that uses the GPU's f32 Hadamard coefficients. It exercises the real
+    /// generic density-wrapper logic on hosts where a hardware GPU is unavailable while retaining
+    /// the norm drift that exposed the f32 measurement bug.
+    struct RoundedF32StateVec(StateVecSoA);
+
+    impl QuantumSimulator for RoundedF32StateVec {
+        fn reset(&mut self) -> &mut Self {
+            self.0.reset();
+            self
+        }
+
+        fn num_qubits(&self) -> usize {
+            self.0.num_qubits()
+        }
+    }
+
+    impl CliffordGateable for RoundedF32StateVec {
+        fn apply_global_phase(&mut self, phase: Angle64, qubits: &[QubitId]) -> &mut Self {
+            self.0.apply_global_phase(phase, qubits);
+            self
+        }
+
+        fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
+            self.0.x(qubits);
+            self
+        }
+
+        fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+            self.0.sz(qubits);
+            self
+        }
+
+        fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+            let gate = crate::gates::H;
+            for &qubit in qubits {
+                self.0.single_qubit_unitary(
+                    qubit.index(),
+                    Complex64::new(f64::from(gate[0]), f64::from(gate[1])),
+                    Complex64::new(f64::from(gate[2]), f64::from(gate[3])),
+                    Complex64::new(f64::from(gate[4]), f64::from(gate[5])),
+                    Complex64::new(f64::from(gate[6]), f64::from(gate[7])),
+                );
+            }
+            self
+        }
+
+        fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+            self.0.cx(pairs);
+            self
+        }
+
+        fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+            self.0.mz(qubits)
+        }
+    }
+
+    impl ArbitraryRotationGateable for RoundedF32StateVec {
+        fn rx(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+            self.0.rx(theta, qubits);
+            self
+        }
+
+        fn rz(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+            self.0.rz(theta, qubits);
+            self
+        }
+
+        fn rzz(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+            self.0.rzz(theta, pairs);
+            self
+        }
+    }
+
+    impl GpuStateVecBackend for RoundedF32StateVec {
+        fn new_backend(num_qubits: u32) -> Result<Self, GpuError> {
+            let mut state = StateVecSoA::new(
+                usize::try_from(num_qubits).expect("u32 qubit count must fit usize"),
+            );
+            state.set_fusion(false);
+            Ok(Self(state))
+        }
+
+        fn state_f64(&mut self) -> Vec<[f64; 2]> {
+            self.0
+                .state()
+                .into_iter()
+                .map(|amplitude| [amplitude.re, amplitude.im])
+                .collect()
+        }
+
+        fn write_state_f64(&mut self, amplitudes: &[[f64; 2]]) {
+            let amplitudes: Vec<Complex64> = amplitudes
+                .iter()
+                .map(|[re, im]| Complex64::new(*re, *im))
+                .collect();
+            let rng = self.0.rng().clone();
+            self.0 = StateVecSoA::from_state(&amplitudes, rng);
+            self.0.set_fusion(false);
+        }
+
+        fn sync_backend(&mut self) {}
+    }
+
+    // `TOL` is for the f32 backend (`GpuDensityMatrix32`, about 1e-7 per gate).
     const TOL: f64 = 1e-3;
+    // f64 roundoff only. An f32 value leaking into the f64 path shows up at 1e-8
+    // or worse, so a looser bound would hide exactly that defect.
+    const GPU_F64_TOLERANCE: f64 = 1e-10;
+    const CONJUGATION_TOLERANCE: f64 = 1e-12;
+    const UPPER_TAIL_SEED: u64 = 6_327_882;
+
+    fn check_rounded_deterministic_measurement<SV: GpuStateVecBackend>() -> Result<(), GpuError> {
+        let q0 = QubitId(0);
+        let mut density = GpuDensityMatrix::<SV>::with_seed(1, UPPER_TAIL_SEED)?;
+        density.x(&[q0]).h(&[q0]).h(&[q0]);
+
+        let state = density.state_vector.state_f64();
+        let (zero_weight, one_weight) = state.iter().enumerate().fold(
+            (0.0, 0.0),
+            |(zero_weight, one_weight), (idx, [re, im])| {
+                let weight = re * re + im * im;
+                if (idx >> 1) & 1 == 0 {
+                    (zero_weight + weight, one_weight)
+                } else {
+                    (zero_weight, one_weight + weight)
+                }
+            },
+        );
+        assert!(
+            (1e-10..=1.0 - 1e-10).contains(&one_weight),
+            "the rounded deterministic branch weight must expose the old absolute-threshold bug: \
+             {one_weight:.17e}"
+        );
+        assert!(zero_weight <= 1e-15);
+
+        let initial_rng = PecosRng::seed_from_u64(UPPER_TAIL_SEED);
+        let mut preview_rng = initial_rng.clone();
+        let upper_tail_draw = preview_rng.random_range(0.0..1.0);
+        assert!(
+            upper_tail_draw > one_weight,
+            "the forced draw {upper_tail_draw:.17e} must exceed the raw one-branch weight \
+             {one_weight:.17e}"
+        );
+        density.set_rng(initial_rng.clone());
+
+        let result = density.mz(&[q0]);
+        assert!(result[0].outcome);
+        assert!(result[0].is_deterministic);
+        assert_eq!(
+            density.rng(),
+            &initial_rng,
+            "deterministic measurement drew RNG"
+        );
+        assert!((density.probability(1) - 1.0).abs() < 1e-12);
+        assert!(density.probability(0) < 1e-15);
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_free_rounded_f32_deterministic_measurement_ignores_upper_tail_draw() {
+        check_rounded_deterministic_measurement::<RoundedF32StateVec>().unwrap();
+    }
+
+    #[test]
+    fn gpu_f32_deterministic_measurement_ignores_upper_tail_draw() {
+        let Ok(()) = check_rounded_deterministic_measurement::<GpuStateVec32>() else {
+            return;
+        };
+    }
+
+    fn assert_density_diagonal(rho: &[Vec<Complex64>], expected_diagonal: &[f64], tolerance: f64) {
+        assert_eq!(rho.len(), expected_diagonal.len());
+        for (row, rho_row) in rho.iter().enumerate() {
+            assert_eq!(rho_row.len(), expected_diagonal.len());
+            for (col, &actual) in rho_row.iter().enumerate() {
+                let expected = if row == col {
+                    Complex64::new(expected_diagonal[row], 0.0)
+                } else {
+                    Complex64::new(0.0, 0.0)
+                };
+                assert_complex_close(actual, expected, tolerance, &format!("rho[{row}][{col}]"));
+            }
+        }
+    }
+
+    fn check_mixed_bit_flip_measurement<SV: GpuStateVecBackend>(
+        tolerance: f64,
+    ) -> Result<(), GpuError> {
+        let mut density = GpuDensityMatrix::<SV>::with_seed(2, 2)?;
+        density
+            .h(&[QubitId(0)])
+            .cx(&[(QubitId(0), QubitId(1))])
+            .apply_bit_flip(1, 0.3);
+
+        let result = density.mz(&[QubitId(0)]);
+        assert!(!result[0].outcome);
+        assert_density_diagonal(
+            &density.get_density_matrix(),
+            &[0.7, 0.0, 0.3, 0.0],
+            tolerance,
+        );
+        Ok(())
+    }
+
+    fn check_mixed_amplitude_damping_measurement<SV: GpuStateVecBackend>(
+        tolerance: f64,
+    ) -> Result<(), GpuError> {
+        let mut density = GpuDensityMatrix::<SV>::with_seed(2, 1)?;
+        density
+            .h(&[QubitId(0)])
+            .cx(&[(QubitId(0), QubitId(1))])
+            .apply_amplitude_damping(0, 0.3);
+
+        let result = density.mz(&[QubitId(1)]);
+        assert!(result[0].outcome);
+        assert_density_diagonal(
+            &density.get_density_matrix(),
+            &[0.0, 0.0, 0.3, 0.7],
+            tolerance,
+        );
+        Ok(())
+    }
+
+    fn check_complex_unitary_analytics<SV: GpuStateVecBackend>(
+        tolerance: f64,
+    ) -> Result<(), GpuError> {
+        let mut density = GpuDensityMatrix::<SV>::new(1)?;
+        let q0 = QubitId(0);
+
+        density.h(&[q0]).t(&[q0]);
+        let expected_t = Complex64::from_polar(0.5, -std::f64::consts::FRAC_PI_4);
+        assert_complex_close(
+            density.get_density_matrix()[0][1],
+            expected_t,
+            tolerance,
+            "T(H|0>) rho_01",
+        );
+
+        density
+            .reset()
+            .h(&[q0])
+            .rz(Angle64::QUARTER_TURN / 2_u64, &[q0]);
+        assert_complex_close(
+            density.get_density_matrix()[0][1],
+            expected_t,
+            tolerance,
+            "RZ(pi/4)(H|0>) rho_01",
+        );
+
+        density.reset().h(&[q0]).sz(&[q0]);
+        assert_complex_close(
+            density.get_density_matrix()[0][1],
+            Complex64::new(0.0, -0.5),
+            tolerance,
+            "S(H|0>) rho_01",
+        );
+
+        density.reset().rx(Angle64::QUARTER_TURN, &[q0]);
+        // RX(pi/2)|0> = (|0> - i|1>)/sqrt(2), so
+        // rho_01 = (1/sqrt(2)) * conj(-i/sqrt(2)) = +i/2.
+        assert_complex_close(
+            density.get_density_matrix()[0][1],
+            Complex64::new(0.0, 0.5),
+            tolerance,
+            "RX(pi/2)|0> rho_01",
+        );
+
+        let mut rzz_density = GpuDensityMatrix::<SV>::new(2)?;
+        rzz_density
+            .h(&[QubitId(0), QubitId(1)])
+            .rzz(Angle64::QUARTER_TURN, &[(QubitId(0), QubitId(1))]);
+        assert_complex_close(
+            rzz_density.get_density_matrix()[0][1],
+            Complex64::new(0.0, -0.25),
+            tolerance,
+            "RZZ(pi/2)|++> rho_00,01",
+        );
+        Ok(())
+    }
+
+    fn check_seeded_state_vector_oracle<SV: GpuStateVecBackend>(
+        tolerance: f64,
+    ) -> Result<(), GpuError> {
+        let mut density = GpuDensityMatrix::<SV>::new(3)?;
+        let mut state_vector = StateVecSoA::new(3);
+
+        for gate in seeded_oracle_circuit() {
+            apply_oracle_gate(&mut density, gate);
+            apply_oracle_gate(&mut state_vector, gate);
+        }
+
+        let rho = density.get_density_matrix();
+        let amplitudes = state_vector.state();
+        for (row, amplitude_row) in amplitudes.iter().enumerate() {
+            for (col, amplitude_col) in amplitudes.iter().enumerate() {
+                assert_complex_close(
+                    rho[row][col],
+                    amplitude_row * amplitude_col.conj(),
+                    tolerance,
+                    &format!("seeded oracle rho[{row}][{col}]"),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_free_complex_unitaries_have_analytic_off_diagonals() {
+        check_complex_unitary_analytics::<StateVecSoA>(CONJUGATION_TOLERANCE).unwrap();
+    }
+
+    #[test]
+    fn gpu_free_seeded_complex_circuit_matches_state_vector_outer_product() {
+        check_seeded_state_vector_oracle::<StateVecSoA>(1e-10).unwrap();
+    }
+
+    #[test]
+    fn gpu_free_mixed_bit_flip_measurement_preserves_environment_information() {
+        check_mixed_bit_flip_measurement::<StateVecSoA>(CONJUGATION_TOLERANCE).unwrap();
+    }
+
+    #[test]
+    fn gpu_free_mixed_amplitude_damping_measurement_preserves_environment_information() {
+        check_mixed_amplitude_damping_measurement::<StateVecSoA>(CONJUGATION_TOLERANCE).unwrap();
+    }
+
+    #[test]
+    fn gpu_f64_complex_unitaries_have_analytic_off_diagonals() {
+        let Ok(()) = check_complex_unitary_analytics::<GpuStateVec64>(GPU_F64_TOLERANCE) else {
+            return;
+        };
+    }
+
+    #[test]
+    fn gpu_f64_seeded_complex_circuit_matches_state_vector_outer_product() {
+        let Ok(()) = check_seeded_state_vector_oracle::<GpuStateVec64>(GPU_F64_TOLERANCE) else {
+            return;
+        };
+    }
+
+    #[test]
+    fn gpu_f64_mixed_bit_flip_measurement_preserves_environment_information() {
+        let Ok(()) = check_mixed_bit_flip_measurement::<GpuStateVec64>(GPU_F64_TOLERANCE) else {
+            return;
+        };
+    }
+
+    #[test]
+    fn gpu_f64_mixed_amplitude_damping_measurement_preserves_environment_information() {
+        let Ok(()) = check_mixed_amplitude_damping_measurement::<GpuStateVec64>(GPU_F64_TOLERANCE)
+        else {
+            return;
+        };
+    }
 
     fn gpu_dm_matrix<SV: GpuStateVecBackend>(sim: &mut GpuDensityMatrix<SV>) -> Vec<Complex64> {
         let rho = sim.get_density_matrix();
@@ -1021,7 +1611,7 @@ mod tests {
         let Ok(mut sv) = GpuStateVec64::new(4) else {
             return;
         };
-        let t = Angle64::from_radians(0.37);
+        let t = pecos_core::radians!(0.37);
         sv.rzz(t, &[(QubitId(0), QubitId(1))]);
         let state = sv.state();
         let t_rad = t.to_radians_signed();
@@ -1058,7 +1648,7 @@ mod tests {
             return;
         };
         let mut cpu = DensityMatrix::new(2);
-        let t = Angle64::from_radians(0.37);
+        let t = pecos_core::radians!(0.37);
         gpu.h(&[QubitId(0), QubitId(1)])
             .rzz(t, &[(QubitId(0), QubitId(1))]);
         cpu.h(&[QubitId(0), QubitId(1)])
@@ -1079,7 +1669,7 @@ mod tests {
             return;
         };
         let mut cpu = DensityMatrix::new(3);
-        let t = Angle64::from_radians(0.37);
+        let t = pecos_core::radians!(0.37);
         gpu.h(&[QubitId(0), QubitId(1), QubitId(2)])
             .rz(t, &[QubitId(0)])
             .rxx(t, &[(QubitId(0), QubitId(1))])

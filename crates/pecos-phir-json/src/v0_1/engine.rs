@@ -1,14 +1,12 @@
 use crate::v0_1::ast::{Operation, PHIRProgram, infer_size};
-use crate::v0_1::environment::DataType;
 use crate::v0_1::foreign_objects::ForeignObject;
 use crate::v0_1::operations::OperationProcessor;
 use log::debug;
 use pecos_core::errors::PecosError;
 use pecos_engines::byte_message::{ByteMessage, builder::ByteMessageBuilder};
-use pecos_engines::shot_results::{Data, Shot};
+use pecos_engines::shot_results::Shot;
 use pecos_engines::{ClassicalEngine, ControlEngine, Engine, EngineStage};
 use std::any::Any;
-use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// A frame of the execution stack: a slice of operations and the index of the
@@ -42,7 +40,13 @@ impl PhirJsonEngine {
     fn initial_stack(program: Option<&PHIRProgram>) -> Vec<ExecFrame> {
         program.map_or_else(Vec::new, |p| {
             vec![ExecFrame {
-                ops: p.ops.clone(),
+                // Declarations are registered once when the program is loaded.
+                ops: p
+                    .ops
+                    .iter()
+                    .filter(|op| !matches!(op, Operation::VariableDefinition { .. }))
+                    .cloned()
+                    .collect(),
                 idx: 0,
             }]
         })
@@ -120,11 +124,7 @@ impl PhirJsonEngine {
     /// }
     /// ```
     pub fn from_json(json_str: &str) -> Result<Self, PecosError> {
-        let program: PHIRProgram = serde_json::from_str(json_str).map_err(|e| {
-            PecosError::Input(format!(
-                "Failed to parse PHIR program: Invalid JSON format: {e}"
-            ))
-        })?;
+        let program = PHIRProgram::from_json(json_str)?;
 
         if program.format != "PHIR/JSON" {
             return Err(PecosError::Input(format!(
@@ -142,33 +142,7 @@ impl PhirJsonEngine {
 
         log::debug!("Loading PHIR program with metadata: {:?}", program.metadata);
 
-        // Initialize operation processor and extract variable definitions
-        let mut processor = OperationProcessor::new();
-
-        // Process variable definitions
-        for op in &program.ops {
-            if let Operation::VariableDefinition {
-                data,
-                data_type,
-                variable,
-                size,
-            } = op
-            {
-                processor.handle_variable_definition(
-                    data,
-                    data_type,
-                    variable,
-                    infer_size(data_type, *size),
-                )?;
-            }
-        }
-
-        Ok(Self {
-            exec_stack: Self::initial_stack(Some(&program)),
-            program: Some(program),
-            processor,
-            message_builder: ByteMessageBuilder::new(),
-        })
+        Self::from_program(program)
     }
 
     /// Creates a new instance of `PhirJsonEngine` from a parsed `PHIRProgram`.
@@ -182,10 +156,14 @@ impl PhirJsonEngine {
     /// # Errors
     /// - Returns an error if variable definitions cannot be processed.
     pub fn from_program(program: PHIRProgram) -> Result<Self, PecosError> {
+        super::declarations::validate_operations(&program.ops)?;
         let mut processor = OperationProcessor::new();
+        processor.environment.exports = super::exports::collect(&program.ops)?;
 
         // Process variable definitions
-        for op in &program.ops {
+        let definitions =
+            super::exports::declarations(&program.ops, processor.environment.exports.is_some());
+        for op in definitions {
             if let Operation::VariableDefinition {
                 data,
                 data_type,
@@ -197,11 +175,12 @@ impl PhirJsonEngine {
                     data,
                     data_type,
                     variable,
-                    infer_size(data_type, *size),
+                    super::ast::declaration_size(data, data_type, variable, *size)?,
                 )?;
             }
         }
 
+        super::exports::prepare_results(&program.ops, &mut processor.environment)?;
         Ok(Self {
             exec_stack: Self::initial_stack(Some(&program)),
             program: Some(program),
@@ -281,12 +260,15 @@ impl PhirJsonEngine {
                     variable,
                     size,
                 } => {
-                    self.processor.handle_variable_definition(
-                        data,
-                        data_type,
-                        variable,
-                        infer_size(data_type, *size),
-                    )?;
+                    // Exporting programs registered even branch-local declarations at load time.
+                    if self.processor.environment.exports.is_none() {
+                        self.processor.handle_variable_definition(
+                            data,
+                            data_type,
+                            variable,
+                            super::ast::declaration_size(data, data_type, variable, *size)?,
+                        )?;
+                    }
                     self.advance_cursor();
                 }
                 Operation::QuantumOp {
@@ -334,7 +316,7 @@ impl PhirJsonEngine {
                         return Ok(Some(self.message_builder.build()));
                     }
                     // Pass the op itself so an ffcall can find its function name.
-                    let ended = self.processor.handle_classical_op(
+                    self.processor.handle_classical_op(
                         cop,
                         args,
                         returns,
@@ -342,9 +324,6 @@ impl PhirJsonEngine {
                         0,
                     )?;
                     self.advance_cursor();
-                    if ended {
-                        return Ok(Some(self.message_builder.build()));
-                    }
                 }
                 Operation::Block {
                     block,
@@ -541,32 +520,7 @@ impl ClassicalEngine for PhirJsonEngine {
     }
 
     fn num_qubits(&self) -> usize {
-        // First check if environment has quantum variables
-        let sum = self.processor.environment.count_qubits();
-        if sum > 0 {
-            return sum;
-        }
-
-        // If no quantum variables in environment, directly scan the program ops
-        if let Some(program) = &self.program {
-            let mut total = 0;
-            for op in &program.ops {
-                if let Operation::VariableDefinition {
-                    data,
-                    data_type,
-                    variable: _,
-                    size,
-                } = op
-                    && data == "qvar_define"
-                    && data_type == "qubits"
-                {
-                    total += infer_size(data_type, *size);
-                }
-            }
-            return total;
-        }
-
-        0 // If no program is loaded, return 0
+        self.processor.environment.count_qubits()
     }
 
     fn handle_measurements(&mut self, message: ByteMessage) -> Result<(), PecosError> {
@@ -579,164 +533,19 @@ impl ClassicalEngine for PhirJsonEngine {
             .handle_measurements(&measurement_outcomes, &ops)
     }
 
-    #[allow(clippy::too_many_lines)]
     fn get_results(&self) -> Result<Shot, PecosError> {
         let mut results = Shot::default();
-
-        // First process all export mappings to get properly processed values
-        let mut exported_values = self.processor.process_export_mappings();
-
-        // Determine which registers to include in the results based on environment mappings
-        let mappings = self.processor.environment.get_mappings();
-        if mappings.is_empty() {
-            // No explicit export mappings - include all environment variables
-            log::debug!(
-                "PHIR: No explicit export mappings - adding all variables from environment"
-            );
-
-            for info in self.processor.environment.get_all_variables() {
-                // Skip quantum variables and internal measurement variables
-                if info.data_type == DataType::Qubits {
-                    continue;
-                }
-                if info.name.starts_with("measurement_") {
-                    continue;
-                }
-                if let Some(value) = self.processor.environment.get(&info.name) {
-                    exported_values
-                        .entry(info.name.clone())
-                        .or_insert(value.as_u64());
-                }
-            }
-        } else {
-            log::debug!("PHIR: Using environment mappings to determine which registers to include");
-
-            // Keep only the registers that are explicitly mapped as destinations
-            // This provides a general approach that works for all tests including Bell state tests
-            let destination_registers: BTreeSet<String> =
-                mappings.iter().map(|(_, dest)| dest.clone()).collect();
-
-            // Keep only the explicitly mapped destination registers if we have any
-            if !destination_registers.is_empty() {
-                let mut filtered_values = BTreeMap::new();
-
-                for dest in destination_registers {
-                    if exported_values.contains_key(&dest) {
-                        let value = exported_values[&dest];
-                        log::debug!("PHIR: Keeping explicitly mapped register: {dest} = {value}");
-                        filtered_values.insert(dest, value);
-                    }
-                }
-
-                // Replace with filtered values
-                exported_values = filtered_values;
-            }
+        let environment = &self.processor.environment;
+        for (output, source) in environment.output_sources() {
+            let info = environment.classical_info(&source)?;
+            let value = environment.get(&source).ok_or_else(|| {
+                PecosError::Input(format!(
+                    "Result source {source:?} has no value; declare it with cvar_define"
+                ))
+            })?;
+            let width = info.size + usize::from(info.data_type.is_signed());
+            results.add_register_u64(&output, value.as_u64(), width);
         }
-
-        // Add the processed values to the results
-        log::debug!(
-            "PHIR: Adding {} exported values to results",
-            exported_values.len()
-        );
-
-        for (key, value) in &exported_values {
-            // Use add_register with proper width from variable metadata. A
-            // signed size-S register is an i(S+1) integer, so it renders S+1
-            // bits (the extra sign bit); unsigned registers render S bits.
-            let width = self
-                .processor
-                .environment
-                .get_variable_info_opt(key)
-                .map_or(32, |info| {
-                    if info.data_type.is_signed() {
-                        info.size + 1
-                    } else {
-                        info.size
-                    }
-                });
-            results.add_register_u64(key, *value, width);
-            log::debug!("PHIR: Adding mapped register {key} = {value} (width={width})");
-        }
-
-        // If nothing has been exported so far, use all available variables
-        // This general approach works for all types of programs
-        if results.data.is_empty() {
-            log::debug!("PHIR: No exported values found - using all available variables");
-
-            // Add all variables from environment with proper widths
-            for info in self.processor.environment.get_all_variables() {
-                if let Some(value) = self.processor.environment.get(&info.name) {
-                    log::debug!("PHIR: Adding variable {} = {} to results", info.name, value);
-                    let width = if info.data_type.is_signed() {
-                        info.size + 1
-                    } else {
-                        info.size
-                    };
-                    results.add_register_u64(&info.name, value.as_u64(), width);
-                }
-            }
-
-            // Process all mappings from environment for any variables not previously handled
-            for (source, dest) in self.processor.environment.get_mappings() {
-                // Skip if this destination is already in the results
-                if results.data.contains_key(dest) {
-                    continue;
-                }
-
-                // Try to get the value from the environment
-                if let Some(value) = self.processor.environment.get(source) {
-                    log::debug!("PHIR: Exporting {source} -> {dest} = {value}");
-                    results.data.insert(dest.clone(), Data::U64(value.as_u64()));
-                } else {
-                    // If not found in environment, try the exported_values directly
-                    // Try to get the value directly from environment if not already found
-                    if let Some(value) = self.processor.environment.get(source) {
-                        log::debug!(
-                            "PHIR: Exporting from environment {source} -> {dest} = {value}"
-                        );
-                        results.data.insert(dest.clone(), Data::U64(value.as_u64()));
-                    }
-                    // Note: We no longer fall back to measurement_results as primary source
-                }
-            }
-
-            // If there are no registers in the results, add all variables from environment
-            if results.data.is_empty() {
-                for info in self.processor.environment.get_all_variables() {
-                    if let Some(value) = self.processor.environment.get(&info.name) {
-                        log::debug!("PHIR: Adding all variables: {} = {}", info.name, value);
-                        results
-                            .data
-                            .insert(info.name.clone(), Data::U64(value.as_u64()));
-                    }
-                }
-            }
-
-            // No legacy fallback needed anymore since the environment is the single source of truth
-            if results.data.is_empty() {
-                log::debug!(
-                    "PHIR: No register values found in environment, returning empty results"
-                );
-            }
-        }
-
-        // Since the environment is now the single source of truth for all variable data,
-        // we don't need to maintain consistency between bit-indexed variables and composite variables.
-        // All variables should already have the correct values directly from the environment.
-        //
-        // We're removing the complex bit variable reconstruction code since:
-        // 1. We no longer create or manage separate bit-indexed variables
-        // 2. All bit values are stored directly in integer variables
-        // 3. The environment handles all bit operations transparently
-
-        // Just log the final state of the registers for debugging
-        log::debug!("PHIR: Final register values from environment - no reconstruction needed");
-        for (key, value) in &results.data {
-            log::debug!("PHIR: Register {key} = {value:?}");
-        }
-
-        log::debug!("PHIR: Exported {} registers", results.data.len());
-        log::debug!("PHIR: Final registers: {:?}", results.data);
         Ok(results)
     }
 
@@ -785,117 +594,30 @@ impl Engine for PhirJsonEngine {
     type Input = ();
     type Output = Shot;
 
-    #[allow(clippy::too_many_lines)]
-    fn process(&mut self, _input: Self::Input) -> Result<Self::Output, PecosError> {
-        // Print out operations for debugging
-        if let Some(program) = &self.program {
-            log::debug!(
-                "Process() called, processing {} operations",
-                program.ops.len()
-            );
-            for (i, op) in program.ops.iter().enumerate() {
-                log::debug!("Process: Operation {i}: {op:?}");
-            }
-        }
-
-        // Reset state to ensure we start fresh
+    /// Executes classical control without a quantum backend.
+    ///
+    /// Empty command batches resume the execution cursor. If execution generates
+    /// quantum commands, use `start()`/`continue_processing()` with a quantum
+    /// engine, or the simulation builder instead.
+    ///
+    /// # Errors
+    /// Returns an error if execution generates quantum commands or processing fails.
+    fn process(&mut self, input: Self::Input) -> Result<Self::Output, PecosError> {
         self.reset_state();
-
-        // Start the engine and check its state
-        match self.start(())? {
-            EngineStage::Complete(result) => {
-                log::debug!("Shot completed directly in start()");
-                Ok(result)
-            }
-            EngineStage::NeedsProcessing(_cmds) => {
-                log::debug!("PhirJsonEngine cannot process quantum operations directly");
-                log::debug!("Falling back to manual direct execution for integration testing");
-
-                // For integration tests, manually execute the operations
-                if let Some(program) = &self.program {
-                    log::debug!("Process: processing all operations in order");
-
-                    // Process operations in order (like a real execution)
-                    for (i, op) in program.ops.iter().enumerate() {
-                        log::debug!("Processing operation {i}: {op:?}");
-
-                        match op {
-                            Operation::VariableDefinition {
-                                data,
-                                data_type,
-                                variable,
-                                size,
-                            } => {
-                                log::debug!(
-                                    "Processing variable definition: {data_type} {variable}"
-                                );
-                                let _ = self.processor.handle_variable_definition(
-                                    data,
-                                    data_type,
-                                    variable,
-                                    infer_size(data_type, *size),
-                                );
-                            }
-                            Operation::ClassicalOp {
-                                cop,
-                                args,
-                                returns,
-                                function: _,
-                                metadata: _,
-                            } => {
-                                log::debug!("Processing classical operation {i}: {cop}");
-                                if let Err(e) = self.processor.handle_classical_op(
-                                    cop,
-                                    args,
-                                    returns,
-                                    &program.ops,
-                                    i,
-                                ) {
-                                    log::error!("Failed to process classical operation: {e}");
-                                    return Err(e);
-                                }
-                            }
-                            Operation::QuantumOp {
-                                qop,
-                                args,
-                                returns: _,
-                                angles: _,
-                                metadata: _,
-                            } => {
-                                log::debug!("Processing quantum operation {i}: {qop}");
-                                log::debug!("Simulating quantum gate: {qop} on qubits: {args:?}");
-                            }
-                            // Handle other operation types as needed
-                            _ => log::debug!("Skipping operation type for direct execution"),
-                        }
+        let mut stage = self.start(input)?;
+        loop {
+            match stage {
+                EngineStage::Complete(result) => return Ok(result),
+                EngineStage::NeedsProcessing(commands) => {
+                    if !commands.is_empty()? {
+                        return Err(PecosError::Processing(
+                            "PhirJsonEngine::process(()) cannot execute quantum commands; use \
+                             start()/continue_processing() with a quantum engine, or the simulation builder."
+                                .to_string(),
+                        ));
                     }
-
-                    // Process all Result commands to ensure outputs are generated
-                    let mut result_ops = Vec::new();
-                    for (i, op) in program.ops.iter().enumerate() {
-                        if let Operation::ClassicalOp {
-                            cop, args, returns, ..
-                        } = op
-                            && cop == "Result"
-                        {
-                            result_ops.push((i, args.clone(), returns.clone()));
-                        }
-                    }
-
-                    log::debug!("Processing {} Result commands", result_ops.len());
-                    for (i, args, returns) in result_ops {
-                        self.processor.handle_classical_op(
-                            "Result",
-                            &args,
-                            &returns,
-                            &program.ops,
-                            i,
-                        )?;
-                    }
+                    stage = self.continue_processing(ByteMessage::outcomes_builder().build())?;
                 }
-
-                // Return results from the processed state
-                Ok(self.get_results()?)
             }
         }
     }

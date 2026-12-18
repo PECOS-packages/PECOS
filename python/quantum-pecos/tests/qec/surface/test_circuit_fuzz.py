@@ -19,75 +19,9 @@ import random
 import pytest
 from pecos.decoders import bp_osd, pecos_uf, pymatching
 from pecos.qec.surface import LogicalCircuitBuilder, SurfacePatch
+from pecos.testing import simulate_tick_circuit
 from pecos_rslib import SparseStab
 from pecos_rslib.quantum import TickCircuit
-
-# ---------------------------------------------------------------------------
-# TickCircuit simulation on SparseStab
-# ---------------------------------------------------------------------------
-
-
-def simulate_tick_circuit(tc: TickCircuit, seed: int = 0) -> tuple[list[int], int, dict[int, int]]:
-    """Simulate a TickCircuit on PECOS SparseStab.
-
-    Returns (flat_measurements, det_fired, observable_values).
-    """
-    max_q = 0
-    for i in range(tc.num_ticks()):
-        for g in tc.get_tick(i).gate_batches():
-            for q in g.qubits:
-                max_q = max(max_q, int(q))
-
-    sim = SparseStab(max_q + 1)
-    sim.set_seed(seed)
-    flat = []
-
-    for i in range(tc.num_ticks()):
-        for g in tc.get_tick(i).gate_batches():
-            name = g.gate_type.name
-            qs = [int(q) for q in g.qubits]
-            if name == "QAlloc":
-                pass
-            elif name == "PZ":
-                sim.run_gate("PZ", set(qs))
-            elif name == "MZ":
-                for q in qs:
-                    r = sim.run_gate("MZ", {q})
-                    flat.append(r.get(q, 0))
-            elif name in ("CX", "CZ"):
-                pairs = {(qs[j], qs[j + 1]) for j in range(0, len(qs), 2)}
-                sim.run_gate(name, pairs)
-            else:
-                sim.run_gate(name, set(qs))
-
-    num_meas = int(tc.get_meta("num_measurements"))
-
-    # Check detectors
-    det_fired = 0
-    det_json = tc.get_meta("detectors")
-    if det_json:
-        for det in json.loads(det_json):
-            val = 0
-            for rec in det["records"]:
-                idx = num_meas + rec
-                if 0 <= idx < len(flat):
-                    val ^= flat[idx]
-            if val != 0:
-                det_fired += 1
-
-    # Extract observables
-    obs_vals = {}
-    obs_json = tc.get_meta("observables")
-    if obs_json:
-        for obs in json.loads(obs_json):
-            val = 0
-            for rec in obs["records"]:
-                idx = num_meas + rec
-                if 0 <= idx < len(flat):
-                    val ^= flat[idx]
-            obs_vals[obs["id"]] = val
-
-    return flat, det_fired, obs_vals
 
 
 def physical_sim_1q(gates: list[str], init_basis: str, meas_basis: str) -> int:
@@ -400,8 +334,8 @@ class TestDistanceScaling:
         b = LogicalCircuitBuilder()
         b.add_patch(patch5, "A")
         b.add_memory("A", 2, "Z")
-        dem_str = b.build_dem(p1=0.001, p2=0.001, p_meas=0.001)
-        errors = [line for line in dem_str.split("\n") if line.startswith("error(")]
+        dem = b.build_dem(p1=0.001, p2=0.001, p_meas=0.001)
+        errors = [line for line in str(dem).split("\n") if line.startswith("error(")]
         assert len(errors) > 0
 
 
@@ -485,10 +419,10 @@ class TestSZTeleportation:
     def test_sz_phase_single_qubit(self):
         """Verify SZ teleportation protocol at the single-qubit level.
 
-        The phase test (SZ^2|+> = Z|+> = |->) cannot be verified at the
-        logical level because the |+Y> injection is non-fault-tolerant
-        (distance-1 error). But we CAN verify the protocol works on a
-        single physical qubit, confirming the circuit structure is correct.
+        The logical phase test (SZ^2|+> = Z|+> = |->) is covered by
+        test_multiple_teleportations_x_readout in test_teleported_sz_readout.py.
+        This test checks the protocol on a single physical qubit, confirming
+        the circuit structure.
         """
         sim = SparseStab(3)
         # Qubit 0: data (|+>), Qubit 1: ancilla 1 (|+Y>), Qubit 2: ancilla 2 (|+Y>)
@@ -585,12 +519,12 @@ class TestDecoderPipeline:
         b = LogicalCircuitBuilder()
         b.add_patch(patch, "A")
         b.add_memory("A", 3, "Z")
-        dem_str = b.build_dem(p1=0.001, p2=0.001, p_meas=0.001)
+        dem = b.build_dem(p1=0.001, p2=0.001, p_meas=0.001)
 
-        parsed = ParsedDem.from_string(dem_str)
+        parsed = ParsedDem.from_string(str(dem))
         rust_sampler = parsed.to_dem_sampler()
         batch = rust_sampler.sample_batch(5000, seed=42)
-        errors = batch.decode(dem_str, bp_osd()).num_errors
+        errors = batch.decode(dem, bp_osd()).num_errors
         ler = errors / 5000
         # At d=3 p=0.001, LER should be very low
         assert ler < 0.05, f"LER too high: {ler}"
@@ -606,9 +540,9 @@ class TestDecoderPipeline:
         b.add_transversal_cx("C", "T")
         b.add_memory(["C", "T"], 3, "Z")
 
-        dem_str = b.build_dem(p1=0.001, p2=0.001, p_meas=0.001)
+        dem = b.build_dem(p1=0.001, p2=0.001, p_meas=0.001)
         sc = b.stab_coords()
-        decoder = LogicalSubgraphDecoder(dem_str, sc, "pecos_uf:fast")
+        decoder = LogicalSubgraphDecoder(str(dem), sc, "pecos_uf:fast")
         assert decoder.num_observables() == 2
 
         sizes = decoder.subgraph_sizes()
@@ -626,11 +560,11 @@ class TestDecoderPipeline:
         b.add_transversal_cx("C", "T")
         b.add_memory(["C", "T"], 3, "Z")
 
-        dem_str = b.build_dem(p1=0.001, p2=0.001, p_meas=0.001)
-        parsed = ParsedDem.from_string(dem_str)
+        dem = b.build_dem(p1=0.001, p2=0.001, p_meas=0.001)
+        parsed = ParsedDem.from_string(str(dem))
         rust_sampler = parsed.to_dem_sampler()
         batch = rust_sampler.sample_batch(5000, seed=42)
-        errors = batch.decode(dem_str, bp_osd()).num_errors
+        errors = batch.decode(dem, bp_osd()).num_errors
         ler = errors / 5000
         assert ler < 0.1, f"CX LER too high: {ler}"
 
@@ -883,21 +817,21 @@ class TestPecosDemWithLogicalSubgraph:
         b.add_transversal_cx("C", "T")
         b.add_memory(["C", "T"], 3, "Z")
 
-        dem_str = b.build_dem(p1=0.001, p2=0.001, p_meas=0.001)
+        dem = b.build_dem(p1=0.001, p2=0.001, p_meas=0.001)
 
         # Verify DEM has content
-        errors = [line for line in dem_str.split("\n") if line.startswith("error(")]
+        errors = [line for line in str(dem).split("\n") if line.startswith("error(")]
         assert len(errors) > 0
 
         # Build logical-subgraph decoder decoder from PECOS DEM
         sc = b.stab_coords()
-        decoder = LogicalSubgraphDecoder(dem_str, sc, "pecos_uf:fast")
+        decoder = LogicalSubgraphDecoder(str(dem), sc, "pecos_uf:fast")
         assert decoder.num_observables() == 2
 
         # Sample and decode
-        parsed = ParsedDem.from_string(dem_str)
+        parsed = ParsedDem.from_string(str(dem))
         batch = parsed.to_dem_sampler().sample_batch(5000, seed=42)
-        errors = batch.decode(dem_str, bp_osd()).num_errors
+        errors = batch.decode(dem, bp_osd()).num_errors
         ler = errors / 5000
         assert ler < 0.1, f"PECOS DEM + logical-subgraph decoder CX LER too high: {ler}"
 

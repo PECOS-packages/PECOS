@@ -1,4 +1,4 @@
-// Copyright 2024 The PECOS Developers
+// Copyright 2026 The PECOS Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
 // in compliance with the License.You may obtain a copy of the License at
@@ -11,7 +11,7 @@
 // the License.
 
 use super::quantum_simulator::QuantumSimulator;
-use pecos_core::QubitId;
+use pecos_core::{Angle64, QubitId};
 use smallvec::SmallVec;
 
 /// Stack-allocated qubit buffer for small batches (up to 8 qubits).
@@ -25,6 +25,20 @@ type PairBuf = SmallVec<[(QubitId, QubitId); 4]>;
 pub struct MeasurementResult {
     pub outcome: bool,
     pub is_deterministic: bool,
+}
+
+/// Reject repeated operands throughout a batch before any gate mutates the simulator.
+/// Reuse of a qubit across different pairs is not checked here.
+#[inline]
+pub(crate) fn validate_distinct_pairs(pairs: &[(QubitId, QubitId)], gate: &str) {
+    for &(a, b) in pairs {
+        assert_ne!(
+            a,
+            b,
+            "{gate} requires distinct qubits; repeated qubit {} appears twice in a pair",
+            a.index()
+        );
+    }
 }
 
 /// A simulator trait for quantum systems that implement Clifford operations.
@@ -110,11 +124,52 @@ pub struct MeasurementResult {
 /// All other operations have default implementations in terms of these basic gates.
 /// Implementors may override any default implementation for efficiency.
 ///
+/// # Batched-target precondition
+///
+/// Qubits within one batch must be distinct, including across all pairs in a
+/// two-qubit batch. Several default decompositions collect one side of every
+/// pair into a single-qubit batch, so overlapping pairs would collapse into
+/// repeated applications. Validated [`pecos_core::Gate`] commands enforce this
+/// precondition before dispatch.
+///
 /// # References
 /// - Gottesman, "The Heisenberg Representation of Quantum Computers"
 ///   <https://arxiv.org/abs/quant-ph/9807006>
 #[expect(clippy::min_ident_chars)]
 pub trait CliffordGateable: QuantumSimulator {
+    /// Validate operand bounds before a default gate decomposition applies any operations.
+    ///
+    /// Fixed-register backends override this hook. The default imposes no bound,
+    /// preserving the support-growing behavior of Pauli trackers. Repeated operands
+    /// are permitted by this bounds hook; pair distinctness is checked at gate entry.
+    ///
+    /// # Panics
+    /// Backends that override this hook panic if an operand is outside their register.
+    fn validate_qubits(&self, _qubits: &[QubitId]) {}
+
+    /// Applies the scalar `exp(i * phase)` once for every target qubit.
+    ///
+    /// The default is a no-op, which is correct for representations where global
+    /// phase is unobservable, such as density matrices, measurement-only mocks,
+    /// foreign interfaces without a global-phase operation, and compile-only
+    /// resource analyzers. Simulators exposing exact amplitudes must override
+    /// this hook; projective backends with `*_up_to_phase` reads keep the no-op.
+    ///
+    /// # Parameters
+    /// - `phase`: The phase angle for one scalar application.
+    /// - `qubits`: The targets whose gate applications each contribute the scalar.
+    ///
+    /// # Returns
+    /// A mutable reference to `Self` for method chaining.
+    ///
+    /// # Panics
+    /// Backends that override the bounds hook panic if any operand is outside their register.
+    #[inline]
+    fn apply_global_phase(&mut self, _phase: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
+        self
+    }
+
     /// Applies the identity gate (I) to the specified qubits.
     ///
     /// The identity gate leaves the state unchanged.
@@ -124,8 +179,12 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// Backends that override the bounds hook panic if any operand is outside their register.
     #[inline]
-    fn identity(&mut self, _qubits: &[QubitId]) -> &mut Self {
+    fn identity(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self
     }
 
@@ -151,8 +210,12 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self.h(qubits).z(qubits).h(qubits)
     }
 
@@ -178,9 +241,18 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// The default `Z`-then-`X` decomposition evaluates to `X * Z = -i Y`;
+    /// [`Self::apply_global_phase`] supplies the compensating `i`.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.z(qubits).x(qubits)
+        self.validate_qubits(qubits);
+        self.z(qubits)
+            .x(qubits)
+            .apply_global_phase(Angle64::QUARTER_TURN, qubits)
     }
 
     /// Applies a Pauli Z gate to the specified qubits.
@@ -205,43 +277,19 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self.sz(qubits).sz(qubits)
     }
 
     /// Applies a square root of X (SX) gate to the specified qubits.
     ///
-    /// The SX gate is equivalent to a rotation by π/2 radians around the X axis
-    /// of the Bloch sphere.
-    ///
-    /// # Arguments
-    /// * `qubits` - Target qubit indices.
-    ///
-    /// # Pauli Transformation
-    /// ```text
-    /// X → X
-    /// Y → -Z
-    /// Z → Y
-    /// ```
-    ///
-    /// # Matrix Representation
-    /// ```text
-    /// SX = 1/2 [[1+i, 1-i],
-    ///           [1-i, 1+i]]
-    /// ```
-    ///
-    /// # Returns
-    /// * `&mut Self` - Returns the simulator for method chaining.
-    #[inline]
-    fn sx(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.h(qubits).sz(qubits).h(qubits)
-    }
-
-    /// Applies the adjoint (inverse) of the square root of X gate.
-    ///
-    /// The SX† gate is equivalent to a rotation by -π/2 radians around the X axis
-    /// of the Bloch sphere.
+    /// The conventional phase-fixed named gate is
+    /// `SX = exp(i*pi/4) RX(pi/2)`.
     ///
     /// # Arguments
     /// * `qubits` - Target qubit indices.
@@ -255,21 +303,57 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
+    /// SX = 1/2 [[1+i, 1-i],
+    ///           [1-i, 1+i]]
+    /// ```
+    ///
+    /// # Returns
+    /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
+    #[inline]
+    fn sx(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
+        self.h(qubits).sz(qubits).h(qubits)
+    }
+
+    /// Applies the adjoint (inverse) of the square root of X gate.
+    ///
+    /// The conventional phase-fixed named gate is
+    /// `SX† = exp(-i*pi/4) RX(-pi/2)`.
+    ///
+    /// # Arguments
+    /// * `qubits` - Target qubit indices.
+    ///
+    /// # Pauli Transformation
+    /// ```text
+    /// X → X
+    /// Y → -Z
+    /// Z → Y
+    /// ```
+    ///
+    /// # Matrix Representation
+    /// ```text
     /// SX† = 1/2 [[1-i, 1+i],
     ///            [1+i, 1-i]]
     /// ```
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn sxdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self.h(qubits).szdg(qubits).h(qubits)
     }
 
     /// Applies a square root of Y (SY) gate to the specified qubits.
     ///
-    /// The SY gate is equivalent to a rotation by π/2 radians around the Y axis
-    /// of the Bloch sphere.
+    /// The conventional phase-fixed named gate is
+    /// `SY = exp(i*pi/4) RY(pi/2)`.
     ///
     /// # Arguments
     /// * `qubits` - Target qubit indices.
@@ -283,21 +367,30 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// SY = 1/√2 [[1,  -1],
-    ///            [1,   1]]
+    /// SY = 1/2 [[1+i, -1-i],
+    ///           [1+i,  1+i]]
     /// ```
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// The default `Z`-then-`H` decomposition evaluates to `RY(pi/2)`;
+    /// [`Self::apply_global_phase`] supplies the named gate's `exp(i*pi/4)`.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn sy(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.z(qubits).h(qubits)
+        self.validate_qubits(qubits);
+        self.z(qubits)
+            .h(qubits)
+            .apply_global_phase(Angle64::QUARTER_TURN / 2u64, qubits)
     }
 
     /// Applies the adjoint (inverse) of the square root of Y gate.
     ///
-    /// The SY† gate is equivalent to a rotation by -π/2 radians around the Y axis
-    /// of the Bloch sphere.
+    /// The conventional phase-fixed named gate is
+    /// `SY† = exp(-i*pi/4) RY(-pi/2)`.
     ///
     /// # Arguments
     /// * `qubits` - Target qubit indices.
@@ -311,21 +404,30 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// SY† = 1/√2 [[ 1,  1],
-    ///            [-1,  1]]
+    /// SY† = 1/2 [[ 1-i, 1-i],
+    ///            [-1+i, 1-i]]
     /// ```
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// The default `H`-then-`Z` decomposition evaluates to `RY(-pi/2)`;
+    /// [`Self::apply_global_phase`] supplies the named gate's `exp(-i*pi/4)`.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn sydg(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.h(qubits).z(qubits)
+        self.validate_qubits(qubits);
+        self.h(qubits)
+            .z(qubits)
+            .apply_global_phase(-(Angle64::QUARTER_TURN / 2u64), qubits)
     }
 
     /// Applies a square root of Z (SZ) gate to the specified qubits.
     ///
-    /// The SZ gate (also known as the S gate) is equivalent to a rotation by π/2 radians
-    /// around the Z axis of the Bloch sphere.
+    /// The conventional phase-fixed named gate (also known as S) is
+    /// `SZ = exp(i*pi/4) RZ(pi/2)`.
     ///
     /// # Arguments
     /// * `qubits` - Target qubit indices.
@@ -345,12 +447,15 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self;
 
     /// Applies the adjoint (inverse) of the square root of Z gate.
     ///
-    /// The SZ† gate is equivalent to a rotation by -π/2 radians around the Z axis
-    /// of the Bloch sphere.
+    /// The conventional phase-fixed named gate is
+    /// `SZ† = exp(-i*pi/4) RZ(-pi/2)`.
     ///
     /// # Arguments
     /// * `qubits` - Target qubit indices.
@@ -370,8 +475,12 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn szdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self.z(qubits).sz(qubits)
     }
 
@@ -398,6 +507,9 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self;
 
     /// Applies the H2 variant of the Hadamard gate to the specified qubits.
@@ -417,14 +529,22 @@ pub trait CliffordGateable: QuantumSimulator {
     /// # Matrix Representation
     /// ```text
     /// H2 = 1/√2 [[ 1, -1],
-    ///            [-1,  1]]
+    ///            [-1, -1]]
     /// ```
+    /// Equivalently, `H2 = exp(-i*pi/4) * Z * SY`; the default carries that
+    /// scalar through [`Self::apply_global_phase`].
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn h2(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.sy(qubits).z(qubits)
+        self.validate_qubits(qubits);
+        self.sy(qubits)
+            .z(qubits)
+            .apply_global_phase(-(Angle64::QUARTER_TURN / 2u64), qubits)
     }
 
     /// Applies the H3 variant of the Hadamard gate to the specified qubits.
@@ -443,15 +563,23 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// H3 = 1/√2 [[1,  i],
-    ///            [i,  1]]
+    /// H3 = [[0, (1-i)/√2],
+    ///       [(1+i)/√2, 0]]
     /// ```
+    /// Equivalently, `H3 = exp(-i*pi/4) * Y * SZ`; the default carries that
+    /// scalar through [`Self::apply_global_phase`].
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn h3(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.sz(qubits).y(qubits)
+        self.validate_qubits(qubits);
+        self.sz(qubits)
+            .y(qubits)
+            .apply_global_phase(-(Angle64::QUARTER_TURN / 2u64), qubits)
     }
 
     /// Applies the H4 variant of the Hadamard gate to the specified qubits.
@@ -470,15 +598,23 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// H4 = 1/√2 [[ 1, -i],
-    ///            [-i,  1]]
+    /// H4 = [[0, (1+i)/√2],
+    ///       [(1-i)/√2, 0]]
     /// ```
+    /// Equivalently, `H4 = exp(-i*pi/4) * X * SZ`; the default carries that
+    /// scalar through [`Self::apply_global_phase`].
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn h4(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.sz(qubits).x(qubits)
+        self.validate_qubits(qubits);
+        self.sz(qubits)
+            .x(qubits)
+            .apply_global_phase(-(Angle64::QUARTER_TURN / 2u64), qubits)
     }
 
     /// Applies the H5 variant of the Hadamard gate to the specified qubits.
@@ -497,15 +633,23 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// H5 = 1/√2 [[-1,  1],
-    ///            [ 1,  1]]
+    /// H5 = 1/√2 [[ 1, -i],
+    ///            [ i, -1]]
     /// ```
+    /// Equivalently, `H5 = exp(-i*pi/4) * Z * SX`; the default carries that
+    /// scalar through [`Self::apply_global_phase`].
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn h5(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.sx(qubits).z(qubits)
+        self.validate_qubits(qubits);
+        self.sx(qubits)
+            .z(qubits)
+            .apply_global_phase(-(Angle64::QUARTER_TURN / 2u64), qubits)
     }
 
     /// Applies the H6 variant of the Hadamard gate to the specified qubits.
@@ -524,15 +668,23 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// H6 = 1/√2 [[-1, -1],
-    ///            [-1,  1]]
+    /// H6 = 1/√2 [[-1, -i],
+    ///            [ i,  1]]
     /// ```
+    /// Equivalently, `H6 = exp(-i*pi/4) * Y * SX`; the default carries that
+    /// scalar through [`Self::apply_global_phase`].
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn h6(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.sx(qubits).y(qubits)
+        self.validate_qubits(qubits);
+        self.sx(qubits)
+            .y(qubits)
+            .apply_global_phase(-(Angle64::QUARTER_TURN / 2u64), qubits)
     }
 
     /// Applies the Face gate (F or F1) to the specified qubits.
@@ -551,15 +703,23 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// F = 1/√2 [[1,  -i],
-    ///           [i,   1]]
+    /// F = 1/2 [[-1+i,  1+i],
+    ///          [-1+i, -1-i]]
     /// ```
+    /// Equivalently, `F = i * SZ * SX`; the default carries that scalar through
+    /// [`Self::apply_global_phase`].
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn f(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.sx(qubits).sz(qubits)
+        self.validate_qubits(qubits);
+        self.sx(qubits)
+            .sz(qubits)
+            .apply_global_phase(Angle64::QUARTER_TURN, qubits)
     }
 
     /// Applies the adjoint of the Face gate (F† or F1†) to the specified qubits.
@@ -578,15 +738,23 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// F† = 1/√2 [[1,   i],
-    ///            [-i,  1]]
+    /// F† = 1/2 [[-1-i, -1-i],
+    ///           [ 1-i, -1+i]]
     /// ```
+    /// Equivalently, `Fdg = -i * SXdg * SZdg`; the default carries that scalar
+    /// through [`Self::apply_global_phase`].
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn fdg(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.szdg(qubits).sxdg(qubits)
+        self.validate_qubits(qubits);
+        self.szdg(qubits)
+            .sxdg(qubits)
+            .apply_global_phase(-Angle64::QUARTER_TURN, qubits)
     }
 
     /// Applies the F2 variant of the Face gate to the specified qubits.
@@ -605,15 +773,23 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// F2 = 1/√2 [[-1,  -i],
-    ///            [-i,   1]]
+    /// F2 = 1/2 [[-1+i,  1-i],
+    ///           [-1-i, -1-i]]
     /// ```
+    /// Equivalently, `F2 = -SY * SXdg`; the default carries that scalar through
+    /// [`Self::apply_global_phase`].
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn f2(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.sxdg(qubits).sy(qubits)
+        self.validate_qubits(qubits);
+        self.sxdg(qubits)
+            .sy(qubits)
+            .apply_global_phase(Angle64::HALF_TURN, qubits)
     }
 
     /// Applies the adjoint of the F2 gate (F2†) to the specified qubits.
@@ -632,15 +808,23 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// F2† = 1/√2 [[-1,   i],
-    ///            [ i,   1]]
+    /// F2† = 1/2 [[-1-i, -1+i],
+    ///           [ 1+i, -1+i]]
     /// ```
+    /// Equivalently, `F2dg = -SX * SYdg`; the default carries that scalar
+    /// through [`Self::apply_global_phase`].
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn f2dg(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.sydg(qubits).sx(qubits)
+        self.validate_qubits(qubits);
+        self.sydg(qubits)
+            .sx(qubits)
+            .apply_global_phase(Angle64::HALF_TURN, qubits)
     }
 
     /// Applies the F3 variant of the Face gate to the specified qubits.
@@ -659,15 +843,23 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// F3 = 1/√2 [[ 1,  -i],
-    ///            [-i,  -1]]
+    /// F3 = 1/2 [[-1+i, -1-i],
+    ///           [ 1-i, -1-i]]
     /// ```
+    /// Equivalently, `F3 = -SZ * SXdg`; the default carries that scalar through
+    /// [`Self::apply_global_phase`].
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn f3(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.sxdg(qubits).sz(qubits)
+        self.validate_qubits(qubits);
+        self.sxdg(qubits)
+            .sz(qubits)
+            .apply_global_phase(Angle64::HALF_TURN, qubits)
     }
 
     /// Applies the adjoint of the F3 gate (F3†) to the specified qubits.
@@ -686,15 +878,23 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// F3† = 1/√2 [[ 1,   i],
-    ///            [ i,  -1]]
+    /// F3† = 1/2 [[-1-i,  1+i],
+    ///           [-1+i, -1+i]]
     /// ```
+    /// Equivalently, `F3dg = -SX * SZdg`; the default carries that scalar
+    /// through [`Self::apply_global_phase`].
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn f3dg(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.szdg(qubits).sx(qubits)
+        self.validate_qubits(qubits);
+        self.szdg(qubits)
+            .sx(qubits)
+            .apply_global_phase(Angle64::HALF_TURN, qubits)
     }
 
     /// Applies the F4 variant of the Face gate to the specified qubits.
@@ -713,15 +913,23 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// F4 = 1/√2 [[-i,  -1],
-    ///            [ 1,  -i]]
+    /// F4 = 1/2 [[-1+i, -1+i],
+    ///           [ 1+i, -1-i]]
     /// ```
+    /// Equivalently, `F4 = i * SX * SZ`; the default carries that scalar through
+    /// [`Self::apply_global_phase`].
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn f4(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.sz(qubits).sx(qubits)
+        self.validate_qubits(qubits);
+        self.sz(qubits)
+            .sx(qubits)
+            .apply_global_phase(Angle64::QUARTER_TURN, qubits)
     }
 
     /// Applies the adjoint of the F4 gate (F4†) to the specified qubits.
@@ -740,15 +948,23 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// F4† = 1/√2 [[ i,   1],
-    ///            [-1,   i]]
+    /// F4† = 1/2 [[-1-i,  1-i],
+    ///           [-1-i, -1+i]]
     /// ```
+    /// Equivalently, `F4dg = -i * SZdg * SXdg`; the default carries that scalar
+    /// through [`Self::apply_global_phase`].
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn f4dg(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.sxdg(qubits).szdg(qubits)
+        self.validate_qubits(qubits);
+        self.sxdg(qubits)
+            .szdg(qubits)
+            .apply_global_phase(-Angle64::QUARTER_TURN, qubits)
     }
 
     /// Applies a controlled-X (CNOT) operation between qubit pairs.
@@ -778,6 +994,11 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// Pairs must name two distinct qubits. The simulators in this crate panic before
+    /// applying any gates if a pair repeats a qubit.
+    /// GPU backends panic if any operand is outside their register.
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self;
 
     /// Applies a controlled-Y operation between qubit pairs.
@@ -800,15 +1021,23 @@ pub trait CliffordGateable: QuantumSimulator {
     /// # Matrix Representation
     /// ```text
     /// CY = [[1,  0,  0,  0],
+    ///       [0,  1,  0,  0],
     ///       [0,  0,  0, -i],
-    ///       [0,  0,  1,  0],
-    ///       [0, +i,  0,  0]]
+    ///       [0,  0, +i,  0]]
     /// ```
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// The default implementation panics before applying any gates if a pair repeats a qubit.
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn cy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "CY");
+        for &(a, b) in pairs {
+            self.validate_qubits(&[a, b]);
+        }
         let targets: QubitBuf = pairs.iter().map(|&(_, q2)| q2).collect();
         // CY = (I ⊗ S†) CX (I ⊗ S) because S†XS = Y
         // Circuit order: S† on target, then CX, then S on target
@@ -842,15 +1071,23 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// The default implementation panics before applying any gates if a pair repeats a qubit.
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "CZ");
+        for &(a, b) in pairs {
+            self.validate_qubits(&[a, b]);
+        }
         let targets: QubitBuf = pairs.iter().map(|&(_, q2)| q2).collect();
         self.h(&targets).cx(pairs).h(&targets)
     }
 
     /// Applies a square root of XX (SXX) operation between qubit pairs.
     ///
-    /// The SXX gate implements evolution under XX coupling for time π/4.
+    /// This is the conventional phase-fixed root `((1+i)I + (1-i)XX)/2`.
     ///
     /// # Arguments
     /// * `pairs` - Pairs of qubit indices: `[(q0, q1), (q2, q3), ...]`
@@ -865,16 +1102,26 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// SXX = 1/√2 [[1,  0,  0, -i],
-    ///             [0,  1, -i,  0],
-    ///             [0, -i,  1,  0],
-    ///             [-i, 0,  0,  1]]
+    /// SXX = 1/2 [[1+i,   0,   0, 1-i],
+    ///              [  0, 1+i, 1-i,   0],
+    ///              [  0, 1-i, 1+i,   0],
+    ///              [1-i,   0,   0, 1+i]]
     /// ```
+    /// The default Clifford decomposition evaluates to this phase-fixed matrix exactly.
+    /// See the [`CliffordGateable`] trait-level batched-target precondition.
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// The default implementation panics before applying any gates if a pair repeats a qubit.
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn sxx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SXX");
+        for &(a, b) in pairs {
+            self.validate_qubits(&[a, b]);
+        }
         let q1s: QubitBuf = pairs.iter().map(|&(q1, _)| q1).collect();
         let q2s: QubitBuf = pairs.iter().map(|&(_, q2)| q2).collect();
         self.sx(&q1s).sx(&q2s).sydg(&q1s).cx(pairs).sy(&q1s)
@@ -882,7 +1129,7 @@ pub trait CliffordGateable: QuantumSimulator {
 
     /// Applies the adjoint of the square root of XX operation.
     ///
-    /// The SXX† gate implements reverse evolution under XX coupling.
+    /// This is the exact adjoint of the conventional phase-fixed SXX.
     ///
     /// # Arguments
     /// * `pairs` - Pairs of qubit indices: `[(q0, q1), (q2, q3), ...]`
@@ -897,16 +1144,26 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// SXX† = 1/√2 [[1,  0,  0,  i],
-    ///              [0,  1,  i,  0],
-    ///              [0,  i,  1,  0],
-    ///              [i,  0,  0,  1]]
+    /// SXX† = 1/2 [[1-i,   0,   0, 1+i],
+    ///               [  0, 1-i, 1+i,   0],
+    ///               [  0, 1+i, 1-i,   0],
+    ///               [1+i,   0,   0, 1-i]]
     /// ```
+    /// Multiplying the phase-fixed `SXX` by `XX` swaps its `I` and `XX`
+    /// coefficients, producing this adjoint exactly.
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// The default implementation panics before applying any gates if a pair repeats a qubit.
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn sxxdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SXXDG");
+        for &(a, b) in pairs {
+            self.validate_qubits(&[a, b]);
+        }
         let q1s: QubitBuf = pairs.iter().map(|&(q1, _)| q1).collect();
         let q2s: QubitBuf = pairs.iter().map(|&(_, q2)| q2).collect();
         self.x(&q1s).x(&q2s).sxx(pairs)
@@ -914,7 +1171,7 @@ pub trait CliffordGateable: QuantumSimulator {
 
     /// Applies a square root of YY (SYY) operation between qubit pairs.
     ///
-    /// The SYY gate implements evolution under YY coupling for time π/4.
+    /// This is the conventional phase-fixed root `((1+i)I + (1-i)YY)/2`.
     ///
     /// # Arguments
     /// * `pairs` - Pairs of qubit indices: `[(q0, q1), (q2, q3), ...]`
@@ -929,16 +1186,25 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// SYY = 1/√2 [[1,  0,   0, -i],
-    ///             [0, -i,   1,  0],
-    ///             [0,  1,  -i,  0],
-    ///             [-i, 0,   0,  1]]
+    /// SYY = 1/2 [[ 1+i,   0,   0, -1+i],
+    ///              [   0, 1+i, 1-i,    0],
+    ///              [   0, 1-i, 1+i,    0],
+    ///              [-1+i,   0,   0,  1+i]]
     /// ```
+    /// The default is an exact conjugation of the phase-corrected `SXX`.
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// The default implementation panics before applying any gates if a pair repeats a qubit.
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn syy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SYY");
+        for &(a, b) in pairs {
+            self.validate_qubits(&[a, b]);
+        }
         let q1s: QubitBuf = pairs.iter().map(|&(q1, _)| q1).collect();
         let q2s: QubitBuf = pairs.iter().map(|&(_, q2)| q2).collect();
         self.szdg(&q1s).szdg(&q2s).sxx(pairs).sz(&q1s).sz(&q2s)
@@ -946,7 +1212,7 @@ pub trait CliffordGateable: QuantumSimulator {
 
     /// Applies the adjoint of the square root of YY operation.
     ///
-    /// The SYY† gate implements reverse evolution under YY coupling.
+    /// This is the exact adjoint of the conventional phase-fixed SYY.
     ///
     /// # Arguments
     /// * `pairs` - Pairs of qubit indices: `[(q0, q1), (q2, q3), ...]`
@@ -961,16 +1227,26 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// SYY† = 1/√2 [[1,  0,  0,  i],
-    ///              [0,  i,  1,  0],
-    ///              [0,  1,  i,  0],
-    ///              [i,  0,  0,  1]]
+    /// SYY† = 1/2 [[ 1-i,   0,   0, -1-i],
+    ///               [   0, 1-i, 1+i,    0],
+    ///               [   0, 1+i, 1-i,    0],
+    ///               [-1-i,   0,   0,  1-i]]
     /// ```
+    /// Multiplying the phase-fixed `SYY` by `YY` swaps its `I` and `YY`
+    /// coefficients, producing this adjoint exactly.
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// The default implementation panics before applying any gates if a pair repeats a qubit.
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn syydg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SYYDG");
+        for &(a, b) in pairs {
+            self.validate_qubits(&[a, b]);
+        }
         let q1s: QubitBuf = pairs.iter().map(|&(q1, _)| q1).collect();
         let q2s: QubitBuf = pairs.iter().map(|&(_, q2)| q2).collect();
         self.y(&q1s).y(&q2s).syy(pairs)
@@ -978,7 +1254,7 @@ pub trait CliffordGateable: QuantumSimulator {
 
     /// Applies a square root of ZZ (SZZ) operation between qubit pairs.
     ///
-    /// The SZZ gate implements evolution under ZZ coupling for time π/4.
+    /// This is the conventional phase-fixed root `((1+i)I + (1-i)ZZ)/2`.
     ///
     /// # Arguments
     /// * `pairs` - Pairs of qubit indices: `[(q0, q1), (q2, q3), ...]`
@@ -993,16 +1269,26 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// SZZ = e^(-iπ/4) [[1,  0,  0,  0],
-    ///                  [0, -i,  0,  0],
-    ///                  [0,  0, -i,  0],
-    ///                  [0,  0,  0,  1]]
+    /// SZZ = [[1, 0, 0, 0],
+    ///        [0, i, 0, 0],
+    ///        [0, 0, i, 0],
+    ///        [0, 0, 0, 1]]
     /// ```
+    /// The default is an exact Hadamard conjugation of the phase-corrected
+    /// `SXX`.
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// The default implementation panics before applying any gates if a pair repeats a qubit.
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn szz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SZZ");
+        for &(a, b) in pairs {
+            self.validate_qubits(&[a, b]);
+        }
         let q1s: QubitBuf = pairs.iter().map(|&(q1, _)| q1).collect();
         let q2s: QubitBuf = pairs.iter().map(|&(_, q2)| q2).collect();
         self.h(&q1s).h(&q2s).sxx(pairs).h(&q1s).h(&q2s)
@@ -1010,7 +1296,7 @@ pub trait CliffordGateable: QuantumSimulator {
 
     /// Applies the adjoint of the square root of ZZ operation.
     ///
-    /// The SZZ† gate implements reverse evolution under ZZ coupling.
+    /// This is the exact adjoint of the conventional phase-fixed SZZ.
     ///
     /// # Arguments
     /// * `pairs` - Pairs of qubit indices: `[(q0, q1), (q2, q3), ...]`
@@ -1025,16 +1311,26 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Matrix Representation
     /// ```text
-    /// SZZ† = e^(iπ/4) [[1,  0,  0,  0],
-    ///                  [0,  i,  0,  0],
-    ///                  [0,  0,  i,  0],
-    ///                  [0,  0,  0,  1]]
+    /// SZZ† = [[1,  0,  0, 0],
+    ///         [0, -i,  0, 0],
+    ///         [0,  0, -i, 0],
+    ///         [0,  0,  0, 1]]
     /// ```
+    /// Multiplying the phase-fixed `SZZ` by `ZZ` swaps its `I` and `ZZ`
+    /// coefficients, producing this adjoint exactly.
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// The default implementation panics before applying any gates if a pair repeats a qubit.
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn szzdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SZZDG");
+        for &(a, b) in pairs {
+            self.validate_qubits(&[a, b]);
+        }
         let q1s: QubitBuf = pairs.iter().map(|&(q1, _)| q1).collect();
         let q2s: QubitBuf = pairs.iter().map(|&(_, q2)| q2).collect();
         self.z(&q1s).z(&q2s).szz(pairs)
@@ -1065,8 +1361,16 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// The default implementation panics before applying any gates if a pair repeats a qubit.
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn swap(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "SWAP");
+        for &(a, b) in pairs {
+            self.validate_qubits(&[a, b]);
+        }
         // For SWAP, we need to apply cx in both directions
         // SWAP = CX(a,b) CX(b,a) CX(a,b)
         let reversed: PairBuf = pairs.iter().map(|&(a, b)| (b, a)).collect();
@@ -1098,7 +1402,15 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// The default implementation panics before applying any gates if a pair repeats a qubit.
+    /// GPU backends panic if any operand is outside their register.
     fn iswap(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "ISWAP");
+        for &(a, b) in pairs {
+            self.validate_qubits(&[a, b]);
+        }
         let q1s: QubitBuf = pairs.iter().map(|&(q1, _)| q1).collect();
         let q2s: QubitBuf = pairs.iter().map(|&(_, q2)| q2).collect();
         let reversed: PairBuf = pairs.iter().map(|&(a, b)| (b, a)).collect();
@@ -1136,8 +1448,16 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// The default implementation panics before applying any gates if a pair repeats a qubit.
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn g(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "G");
+        for &(a, b) in pairs {
+            self.validate_qubits(&[a, b]);
+        }
         let q1s: QubitBuf = pairs.iter().map(|&(q1, _)| q1).collect();
         let q2s: QubitBuf = pairs.iter().map(|&(_, q2)| q2).collect();
         self.cz(pairs).h(&q1s).h(&q2s).cz(pairs)
@@ -1152,8 +1472,16 @@ pub trait CliffordGateable: QuantumSimulator {
     /// ZI → IZ     (same as iSWAP)
     /// IZ → ZI     (same as iSWAP)
     /// ```
+    ///
+    /// # Panics
+    /// The default implementation panics before applying any gates if a pair repeats a qubit.
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn iswapdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "ISWAPDG");
+        for &(a, b) in pairs {
+            self.validate_qubits(&[a, b]);
+        }
         let q1s: QubitBuf = pairs.iter().map(|&(q1, _)| q1).collect();
         let q2s: QubitBuf = pairs.iter().map(|&(_, q2)| q2).collect();
         let reversed: PairBuf = pairs.iter().map(|&(a, b)| (b, a)).collect();
@@ -1166,8 +1494,16 @@ pub trait CliffordGateable: QuantumSimulator {
     }
 
     /// Applies the dagger of the G gate. G is Hermitian (self-inverse), so Gdg = G.
+    ///
+    /// # Panics
+    /// The default implementation panics before applying any gates if a pair repeats a qubit.
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn gdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "GDG");
+        for &(a, b) in pairs {
+            self.validate_qubits(&[a, b]);
+        }
         self.g(pairs)
     }
 
@@ -1183,8 +1519,12 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `Vec<MeasurementResult>` - One result per qubit containing:
     ///   - `outcome`: true if projected to |-⟩, false if projected to |+⟩
     ///   - `is_deterministic`: true if state was already in an X eigenstate
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn mx(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         self.h(qubits);
         let results = self.mz(qubits);
         self.h(qubits);
@@ -1203,8 +1543,12 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `Vec<MeasurementResult>` - One result per qubit containing:
     ///   - `outcome`: true if projected to |+⟩, false if projected to |-⟩
     ///   - `is_deterministic`: true if state was already in an X eigenstate
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn mnx(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         self.h(qubits).x(qubits);
         let results = self.mz(qubits);
         self.x(qubits).h(qubits);
@@ -1223,8 +1567,12 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `Vec<MeasurementResult>` - One result per qubit containing:
     ///   - `outcome`: true if projected to |-i⟩, false if projected to |+i⟩
     ///   - `is_deterministic`: true if state was already in a Y eigenstate
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn my(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         self.sx(qubits);
         let results = self.mz(qubits);
         self.sxdg(qubits);
@@ -1243,8 +1591,12 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `Vec<MeasurementResult>` - One result per qubit containing:
     ///   - `outcome`: true if projected to |+i⟩, false if projected to |-i⟩
     ///   - `is_deterministic`: true if state was already in a Y eigenstate
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn mny(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         self.sxdg(qubits);
         let results = self.mz(qubits);
         self.sx(qubits);
@@ -1263,6 +1615,9 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `Vec<MeasurementResult>` - One result per qubit containing:
     ///   - `outcome`: true if projected to |1⟩, false if projected to |0⟩
     ///   - `is_deterministic`: true if state was already in a Z eigenstate
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult>;
 
     /// Measures the -Z Pauli operator, projecting to the measured eigenstate.
@@ -1277,8 +1632,12 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `Vec<MeasurementResult>` - One result per qubit containing:
     ///   - `outcome`: true if projected to |0⟩, false if projected to |1⟩
     ///   - `is_deterministic`: true if state was already in a Z eigenstate
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn mnz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         self.x(qubits);
         let results = self.mz(qubits);
         self.x(qubits);
@@ -1294,8 +1653,12 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn px(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self.mpx(qubits);
         self
     }
@@ -1309,8 +1672,12 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn pnx(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self.mpnx(qubits);
         self
     }
@@ -1324,8 +1691,12 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn py(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self.mpy(qubits);
         self
     }
@@ -1339,8 +1710,12 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn pny(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self.mpny(qubits);
         self
     }
@@ -1354,8 +1729,12 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn pz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self.mpz(qubits);
         self
     }
@@ -1369,8 +1748,12 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Returns
     /// * `&mut Self` - Returns the simulator for method chaining.
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn pnz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self.mpnz(qubits);
         self
     }
@@ -1387,8 +1770,12 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `Vec<MeasurementResult>` - One result per qubit containing:
     ///   - `outcome`: true if Z correction was needed
     ///   - `is_deterministic`: true if state was already |+⟩
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn mpx(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         let results = self.mx(qubits);
         let corrections: QubitBuf = qubits
             .iter()
@@ -1414,8 +1801,12 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `Vec<MeasurementResult>` - One result per qubit containing:
     ///   - `outcome`: true if Z correction was needed
     ///   - `is_deterministic`: true if state was already |-⟩
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn mpnx(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         let results = self.mnx(qubits);
         let corrections: QubitBuf = qubits
             .iter()
@@ -1441,8 +1832,12 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `Vec<MeasurementResult>` - One result per qubit containing:
     ///   - `outcome`: true if Z correction was needed
     ///   - `is_deterministic`: true if state was already |+i⟩
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn mpy(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         let results = self.my(qubits);
         let corrections: QubitBuf = qubits
             .iter()
@@ -1468,8 +1863,12 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `Vec<MeasurementResult>` - One result per qubit containing:
     ///   - `outcome`: true if Z correction was needed
     ///   - `is_deterministic`: true if state was already |-i⟩
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn mpny(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         let results = self.mny(qubits);
         let corrections: QubitBuf = qubits
             .iter()
@@ -1495,8 +1894,12 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `Vec<MeasurementResult>` - One result per qubit containing:
     ///   - `outcome`: true if X correction was needed
     ///   - `is_deterministic`: true if state was already |0⟩
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn mpz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         let results = self.mz(qubits);
         let corrections: QubitBuf = qubits
             .iter()
@@ -1522,8 +1925,12 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `Vec<MeasurementResult>` - One result per qubit containing:
     ///   - `outcome`: true if X correction was needed
     ///   - `is_deterministic`: true if state was already |1⟩
+    ///
+    /// # Panics
+    /// GPU backends panic if any operand is outside their register.
     #[inline]
     fn mpnz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         let results = self.mnz(qubits);
         let corrections: QubitBuf = qubits
             .iter()

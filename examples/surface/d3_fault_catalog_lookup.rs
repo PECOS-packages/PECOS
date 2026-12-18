@@ -141,8 +141,7 @@ fn choose_most_likely_logicals(weights: &LookupWeights) -> BTreeMap<Syndrome, Lo
             let best_logical = logical_weights
                 .iter()
                 .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                .map(|(logical, _)| logical.clone())
-                .unwrap_or_default();
+                .map_or_else(Vec::new, |(logical, _)| logical.clone());
             (syndrome.clone(), best_logical)
         })
         .collect()
@@ -306,13 +305,14 @@ fn ref_meas_ids(refs: &[TickMeasRef]) -> Vec<usize> {
 fn meas_ids_json(annotations: &[Vec<usize>]) -> String {
     let entries: Vec<String> = annotations
         .iter()
-        .map(|ids| {
+        .enumerate()
+        .map(|(id, ids)| {
             let values = ids
                 .iter()
                 .map(usize::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
-            format!(r#"{{"meas_ids":[{values}]}}"#)
+            format!(r#"{{"id":{id},"meas_ids":[{values}]}}"#)
         })
         .collect();
     format!("[{}]", entries.join(","))
@@ -359,11 +359,11 @@ mod tests {
         circuit.set_meta("num_measurements", Attribute::String("1".to_string()));
         circuit.set_meta(
             "detectors",
-            Attribute::String(r#"[{"records":[-1]}]"#.to_string()),
+            Attribute::String(r#"[{"records":[-1],"id":0}]"#.to_string()),
         );
         circuit.set_meta(
             "observables",
-            Attribute::String(r#"[{"records":[-1]}]"#.to_string()),
+            Attribute::String(r#"[{"records":[-1],"id":0}]"#.to_string()),
         );
 
         let noise = StochasticNoiseParams {
@@ -399,11 +399,11 @@ mod tests {
         circuit.set_meta("num_measurements", Attribute::String("1".to_string()));
         circuit.set_meta(
             "detectors",
-            Attribute::String(r#"[{"records":[-1]}]"#.to_string()),
+            Attribute::String(r#"[{"records":[-1],"id":0}]"#.to_string()),
         );
         circuit.set_meta(
             "observables",
-            Attribute::String(r#"[{"records":[-1]}]"#.to_string()),
+            Attribute::String(r#"[{"records":[-1],"id":0}]"#.to_string()),
         );
 
         let noise = StochasticNoiseParams {
@@ -537,8 +537,7 @@ mod tests {
             let expected_best = expected
                 .iter()
                 .max_by(|(_, a), (_, b)| a.total_cmp(b))
-                .map(|(logical, _)| logical.clone())
-                .unwrap_or_default();
+                .map_or_else(Vec::new, |(logical, _)| logical.clone());
             assert_eq!(result.best_logical, expected_best);
         }
     }

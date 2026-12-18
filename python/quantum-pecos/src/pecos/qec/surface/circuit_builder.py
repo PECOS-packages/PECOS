@@ -17,11 +17,12 @@ ensuring consistency across representations.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
-from enum import Enum, auto
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, TypedDict
 
 import pecos._traced_circuit as _traced_circuit
+from pecos.qec._replay import _replay_measurements
+from pecos.qec.circuit_steps import CircuitStep, OpType
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -82,6 +83,7 @@ class SurfaceDetectorDescriptor(TypedDict):
 
     id: int
     detector_id: int
+    fault_sector: str | None
     stabilizer_kind: str
     stabilizer_index: int
     round: int
@@ -126,55 +128,6 @@ class SurfaceMemoryExperimentDescriptor(TypedDict):
     logicals: list[LogicalDescriptor]
     detectors: list[SurfaceDetectorDescriptor]
     observables: list[SurfaceObservableDescriptor]
-
-
-class OpType(Enum):
-    """Circuit operation types."""
-
-    # Qubit management
-    ALLOC = auto()  # Allocate qubit
-    PREP = auto()  # Prepare qubit in |0>
-
-    # Single-qubit gates
-    H = auto()  # Hadamard
-    F = auto()  # face Clifford
-    FDG = auto()  # face Clifford dagger
-    SX = auto()  # sqrt X
-    SXDG = auto()  # sqrt X dagger
-    SY = auto()  # sqrt Y
-    SYDG = auto()  # sqrt Y dagger
-    SZ = auto()  # sqrt Z / phase
-    SZDG = auto()  # sqrt Z dagger
-    X = auto()  # Pauli X
-    Z = auto()  # Pauli Z
-
-    # Two-qubit gates
-    CX = auto()  # CNOT
-    SZZ = auto()  # sqrt ZZ
-    SZZDG = auto()  # sqrt ZZ dagger
-
-    # Measurement
-    MEASURE = auto()  # Destructive measurement
-
-    # Structural
-    TICK = auto()  # Layer separator
-    COMMENT = auto()  # Comment/annotation
-
-    # Annotation: declares a candidate tracked Pauli at this circuit position.
-    # The propagator records its forward propagation to detectors and
-    # observables; per-shot "did this Pauli fire?" is consumed at sampling
-    # time. ``qubits`` is the single data qubit the Pauli acts on; ``label``
-    # carries the Pauli kind and site as ``"{X|Y|Z}@s<site_idx>"``.
-    TRACKED_PAULI = auto()
-
-
-@dataclass
-class SurfaceCircuitStep:
-    """A surface-code circuit builder step."""
-
-    op_type: OpType
-    qubits: list[int] = field(default_factory=list)
-    label: str = ""  # For comments, variable names, etc.
 
 
 @dataclass
@@ -549,15 +502,6 @@ _SIGNED_PAULI_NAMES = {
     -3: "-Z",
 }
 _SZZ_FLOW_IDENTITY: tuple[int, int] = (1, 3)
-_SZZ_FLOW_SINGLE_QUBIT_GATES = {
-    OpType.H,
-    OpType.SX,
-    OpType.SXDG,
-    OpType.SZ,
-    OpType.SZDG,
-    OpType.X,
-    OpType.Z,
-}
 _SZZ_FLOW_GATE_ACTIONS: dict[OpType, dict[int, int]] = {
     OpType.H: {1: 3, 2: -2, 3: 1},
     OpType.F: {1: 2, 2: 3, 3: 1},
@@ -595,7 +539,7 @@ def _szz_flow_clifford_name(pending: tuple[int, int]) -> str:
     return f"X->{_SIGNED_PAULI_NAMES[pending[0]]},Z->{_SIGNED_PAULI_NAMES[pending[1]]}"
 
 
-def _analyze_szz_forward_flow(ops: list[SurfaceCircuitStep]) -> SzzForwardFlowSummary:
+def _analyze_szz_forward_flow(ops: list[CircuitStep]) -> SzzForwardFlowSummary:
     """Analyze SZZ pending-Clifford forward-flow pulse accounting.
 
     The abstract SZZ template intentionally contains free-standing 1q
@@ -621,7 +565,7 @@ def _analyze_szz_forward_flow(ops: list[SurfaceCircuitStep]) -> SzzForwardFlowSu
     def pulse_event(
         *,
         host_index: int,
-        op: SurfaceCircuitStep,
+        op: CircuitStep,
         qubit: int,
         kind: str,
         pending: tuple[int, int],
@@ -635,7 +579,7 @@ def _analyze_szz_forward_flow(ops: list[SurfaceCircuitStep]) -> SzzForwardFlowSu
             pending_clifford=_szz_flow_clifford_name(pending),
         )
 
-    def reset_for_prep(q: int, op: SurfaceCircuitStep) -> None:
+    def reset_for_prep(q: int, op: CircuitStep) -> None:
         current = pending_for(q)
         if current != _SZZ_FLOW_IDENTITY:
             msg = (
@@ -646,7 +590,7 @@ def _analyze_szz_forward_flow(ops: list[SurfaceCircuitStep]) -> SzzForwardFlowSu
             raise ValueError(msg)
         pending_by_qubit[q] = _SZZ_FLOW_IDENTITY
 
-    def discharge_for_two_qubit(q: int, host_index: int, op: SurfaceCircuitStep) -> None:
+    def discharge_for_two_qubit(q: int, host_index: int, op: CircuitStep) -> None:
         nonlocal physical_prefix_pulses, two_qubit_prefix_pulses, virtual_z_two_qubit_carries
         current = pending_for(q)
         if current == _SZZ_FLOW_IDENTITY:
@@ -676,7 +620,7 @@ def _analyze_szz_forward_flow(ops: list[SurfaceCircuitStep]) -> SzzForwardFlowSu
         )
         pending_by_qubit[q] = _SZZ_FLOW_IDENTITY
 
-    def discharge_for_measurement(q: int, host_index: int, op: SurfaceCircuitStep) -> None:
+    def discharge_for_measurement(q: int, host_index: int, op: CircuitStep) -> None:
         nonlocal physical_prefix_pulses, measurement_prefix_pulses, virtual_z_measure_discards
         current = pending_for(q)
         if current == _SZZ_FLOW_IDENTITY:
@@ -708,13 +652,16 @@ def _analyze_szz_forward_flow(ops: list[SurfaceCircuitStep]) -> SzzForwardFlowSu
         pending_by_qubit[q] = _SZZ_FLOW_IDENTITY
 
     for host_index, op in enumerate(ops):
+        if op.op_type == OpType.RELABEL:
+            msg = f"_analyze_szz_forward_flow does not support RELABEL step {op!r}; use pecos.qec.helix.lower_steps"
+            raise ValueError(msg)
         if op.op_type in {OpType.COMMENT, OpType.TICK, OpType.TRACKED_PAULI}:
             continue
         if op.op_type in {OpType.ALLOC, OpType.PREP}:
             prep_events += 1
             reset_for_prep(op.qubits[0], op)
             continue
-        if op.op_type in _SZZ_FLOW_SINGLE_QUBIT_GATES:
+        if op.op_type in _SZZ_FLOW_GATE_ACTIONS:
             q = op.qubits[0]
             abstract_single_qubit_ops += 1
             pending_by_qubit[q] = _szz_flow_compose_pending_gate(pending_for(q), op.op_type)
@@ -724,13 +671,18 @@ def _analyze_szz_forward_flow(ops: list[SurfaceCircuitStep]) -> SzzForwardFlowSu
             for q in op.qubits:
                 discharge_for_two_qubit(q, host_index, op)
             continue
-        if op.op_type == OpType.CX:
+        if op.op_type in {OpType.CX, OpType.CZ}:
             msg = "SZZ forward-flow analysis only supports SZZ/SZZdg two-qubit gates"
             raise ValueError(msg)
         if op.op_type == OpType.MEASURE:
             measurements += 1
             discharge_for_measurement(op.qubits[0], host_index, op)
             continue
+        msg = (
+            f"SZZ forward-flow analysis does not support {op.op_type.name} steps: "
+            f"q={op.qubits}, label={op.label!r}; it handles only Clifford, SZZ/SZZdg, preparation and measurement steps"
+        )
+        raise ValueError(msg)
 
     remaining = {q: pending for q, pending in pending_by_qubit.items() if pending != _SZZ_FLOW_IDENTITY}
     if remaining:
@@ -765,7 +717,7 @@ _SZZ_FLOW_PHYSICAL_PREFIX_BY_PENDING: dict[tuple[int, int], tuple[OpType | None,
 }
 
 
-def _lower_szz_forward_flow_ops(ops: list[SurfaceCircuitStep]) -> list[SurfaceCircuitStep]:
+def _lower_szz_forward_flow_ops(ops: list[CircuitStep]) -> list[CircuitStep]:
     """Return an SZZ physical-prefix TickCircuit op stream.
 
     Free-standing single-qubit Cliffords in the abstract SZZ template are
@@ -775,12 +727,12 @@ def _lower_szz_forward_flow_ops(ops: list[SurfaceCircuitStep]) -> list[SurfaceCi
     physical prefix pulse.
     """
     pending_by_qubit: dict[int, tuple[int, int]] = {}
-    lowered: list[SurfaceCircuitStep] = []
+    lowered: list[CircuitStep] = []
 
     def pending_for(q: int) -> tuple[int, int]:
         return pending_by_qubit.setdefault(q, _SZZ_FLOW_IDENTITY)
 
-    def reset_for_prep(q: int, op: SurfaceCircuitStep) -> None:
+    def reset_for_prep(q: int, op: CircuitStep) -> None:
         current = pending_for(q)
         if current != _SZZ_FLOW_IDENTITY:
             msg = (
@@ -791,7 +743,7 @@ def _lower_szz_forward_flow_ops(ops: list[SurfaceCircuitStep]) -> list[SurfaceCi
             raise ValueError(msg)
         pending_by_qubit[q] = _SZZ_FLOW_IDENTITY
 
-    def discharge(q: int, host: SurfaceCircuitStep) -> tuple[SurfaceCircuitStep | None, SurfaceCircuitStep | None]:
+    def discharge(q: int, host: CircuitStep) -> tuple[CircuitStep | None, CircuitStep | None]:
         current = pending_for(q)
         if current == _SZZ_FLOW_IDENTITY:
             return None, None
@@ -809,12 +761,12 @@ def _lower_szz_forward_flow_ops(ops: list[SurfaceCircuitStep]) -> list[SurfaceCi
             raise ValueError(msg) from exc
         virtual_step = None
         if virtual_gate is not None:
-            virtual_step = SurfaceCircuitStep(
+            virtual_step = CircuitStep(
                 virtual_gate,
                 [q],
                 f"szz_virtual_prefix:{virtual_gate.name}:{host.label}:q{q}",
             )
-        physical_step = SurfaceCircuitStep(
+        physical_step = CircuitStep(
             physical_gate,
             [q],
             f"szz_physical_prefix:{physical_gate.name}:{host.label}:q{q}",
@@ -822,17 +774,20 @@ def _lower_szz_forward_flow_ops(ops: list[SurfaceCircuitStep]) -> list[SurfaceCi
         pending_by_qubit[q] = _SZZ_FLOW_IDENTITY
         return virtual_step, physical_step
 
-    def append_prefix_ticks(virtual_steps: list[SurfaceCircuitStep], physical_steps: list[SurfaceCircuitStep]) -> None:
+    def append_prefix_ticks(virtual_steps: list[CircuitStep], physical_steps: list[CircuitStep]) -> None:
         if virtual_steps:
-            lowered.append(SurfaceCircuitStep(OpType.TICK))
+            lowered.append(CircuitStep(OpType.TICK))
             lowered.extend(virtual_steps)
-            lowered.append(SurfaceCircuitStep(OpType.TICK))
+            lowered.append(CircuitStep(OpType.TICK))
         if physical_steps:
-            lowered.append(SurfaceCircuitStep(OpType.TICK))
+            lowered.append(CircuitStep(OpType.TICK))
             lowered.extend(physical_steps)
-            lowered.append(SurfaceCircuitStep(OpType.TICK))
+            lowered.append(CircuitStep(OpType.TICK))
 
     for op in ops:
+        if op.op_type == OpType.RELABEL:
+            msg = f"_lower_szz_forward_flow_ops does not support RELABEL step {op!r}; use pecos.qec.helix.lower_steps"
+            raise ValueError(msg)
         if op.op_type in {OpType.COMMENT, OpType.TICK, OpType.TRACKED_PAULI}:
             lowered.append(op)
             continue
@@ -840,13 +795,13 @@ def _lower_szz_forward_flow_ops(ops: list[SurfaceCircuitStep]) -> list[SurfaceCi
             reset_for_prep(op.qubits[0], op)
             lowered.append(op)
             continue
-        if op.op_type in _SZZ_FLOW_SINGLE_QUBIT_GATES:
+        if op.op_type in _SZZ_FLOW_GATE_ACTIONS:
             q = op.qubits[0]
             pending_by_qubit[q] = _szz_flow_compose_pending_gate(pending_for(q), op.op_type)
             continue
         if op.op_type in {OpType.SZZ, OpType.SZZDG}:
-            virtual_steps: list[SurfaceCircuitStep] = []
-            physical_steps: list[SurfaceCircuitStep] = []
+            virtual_steps: list[CircuitStep] = []
+            physical_steps: list[CircuitStep] = []
             for q in op.qubits:
                 virtual_step, physical_step = discharge(q, op)
                 if virtual_step is not None:
@@ -856,7 +811,7 @@ def _lower_szz_forward_flow_ops(ops: list[SurfaceCircuitStep]) -> list[SurfaceCi
             append_prefix_ticks(virtual_steps, physical_steps)
             lowered.append(op)
             continue
-        if op.op_type == OpType.CX:
+        if op.op_type in {OpType.CX, OpType.CZ}:
             msg = "SZZ forward-flow lowering only supports SZZ/SZZdg two-qubit gates"
             raise ValueError(msg)
         if op.op_type == OpType.MEASURE:
@@ -867,7 +822,11 @@ def _lower_szz_forward_flow_ops(ops: list[SurfaceCircuitStep]) -> list[SurfaceCi
             )
             lowered.append(op)
             continue
-        lowered.append(op)
+        msg = (
+            f"SZZ forward-flow lowering does not support {op.op_type.name} steps: "
+            f"q={op.qubits}, label={op.label!r}; it handles only Clifford, SZZ/SZZdg, preparation and measurement steps"
+        )
+        raise ValueError(msg)
 
     remaining = {q: pending for q, pending in pending_by_qubit.items() if pending != _SZZ_FLOW_IDENTITY}
     if remaining:
@@ -887,7 +846,7 @@ def build_surface_code_circuit(
     interaction_basis: str | None = None,
     check_plan: str | None = None,
     clifford_frame_policy: str | None = None,
-) -> tuple[list[SurfaceCircuitStep], QubitAllocation]:
+) -> tuple[list[CircuitStep], QubitAllocation]:
     """Build abstract circuit operations for a surface code memory experiment.
 
     This generates the circuit structure matching the Guppy implementation:
@@ -952,6 +911,19 @@ def build_surface_code_circuit(
         twirl.validate_runtime_supported()
     twirl_site_schedule = None if twirl is None else twirl.site_schedule
 
+    if resolved_plan.interaction_basis == "cx" and twirl is None and clifford_frame_policy is None:
+        from pecos.qec.surface.gadgets import memory_gadgets
+
+        gadgets = memory_gadgets(
+            patch,
+            num_rounds,
+            basis,
+            round_order=cnot_round_order,
+            ancilla_budget=ancilla_budget,
+            ancilla_schedule=ancilla_schedule,
+        )
+        return [step for gadget in gadgets for step in gadget.steps], gadgets[0].allocations[0]
+
     # Qubit allocation layout. Under ancilla reuse, stabilizers map onto a
     # shared ancilla pool and different stabilizers can intentionally share the
     # same physical qubit id at different times.
@@ -993,10 +965,10 @@ def build_surface_code_circuit(
     def z_anc_q(stab_idx: int) -> int:
         return allocation.z_ancilla_qubits[stab_idx]
 
-    def emit_between_round_twirl_site(target_ops: list[SurfaceCircuitStep], site_idx: int) -> None:
+    def emit_between_round_twirl_site(target_ops: list[CircuitStep], site_idx: int) -> None:
         """Append 3 * num_data candidate tracked-Pauli annotations."""
         target_ops.extend(
-            SurfaceCircuitStep(OpType.TRACKED_PAULI, [data_q(i)], f"{kind}@s{site_idx}")
+            CircuitStep(OpType.TRACKED_PAULI, [data_q(i)], f"{kind}@s{site_idx}")
             for i in range(num_data)
             for kind in ("X", "Y", "Z")
         )
@@ -1004,7 +976,7 @@ def build_surface_code_circuit(
     gate_twirl_site_idx = 0
 
     def emit_gate_local_twirl_site(
-        target_ops: list[SurfaceCircuitStep],
+        target_ops: list[CircuitStep],
         site_idx: int,
         control_q: int,
         target_q: int,
@@ -1012,7 +984,7 @@ def build_surface_code_circuit(
         """Append tracked-Pauli annotations for one two-qubit-gate site."""
         for operand_idx, q in enumerate((control_q, target_q)):
             target_ops.extend(
-                SurfaceCircuitStep(
+                CircuitStep(
                     OpType.TRACKED_PAULI,
                     [q],
                     f"{kind}@g{site_idx}o{operand_idx}",
@@ -1021,7 +993,7 @@ def build_surface_code_circuit(
             )
 
     def emit_gate_local_twirl_layer(
-        target_ops: list[SurfaceCircuitStep],
+        target_ops: list[CircuitStep],
         cx_ops: list[tuple[int, int, str]],
     ) -> None:
         """Append all gate-local twirl annotations before a parallel CX layer."""
@@ -1058,21 +1030,21 @@ def build_surface_code_circuit(
             allocation,
         )
 
-    ops: list[SurfaceCircuitStep] = []
+    ops: list[CircuitStep] = []
 
     # =========================================================================
     # prep_z_basis / prep_x_basis
     # =========================================================================
-    ops.append(SurfaceCircuitStep(OpType.COMMENT, label=f"prep_{basis.lower()}_basis"))
+    ops.append(CircuitStep(OpType.COMMENT, label=f"prep_{basis.lower()}_basis"))
 
     # Allocate and reset data qubits
-    ops.extend(SurfaceCircuitStep(OpType.ALLOC, [data_q(i)], f"data[{i}]") for i in range(num_data))
+    ops.extend(CircuitStep(OpType.ALLOC, [data_q(i)], f"data[{i}]") for i in range(num_data))
 
     # For X-basis: H on each data qubit
     if basis.upper() == "X":
-        ops.extend(SurfaceCircuitStep(OpType.H, [data_q(i)]) for i in range(num_data))
+        ops.extend(CircuitStep(OpType.H, [data_q(i)]) for i in range(num_data))
 
-    ops.append(SurfaceCircuitStep(OpType.TICK))
+    ops.append(CircuitStep(OpType.TICK))
 
     # =========================================================================
     # init_{basis}_basis syndrome establishment
@@ -1083,7 +1055,7 @@ def build_surface_code_circuit(
     # `num_rounds`.
     init_stabilizer_type = "X" if basis.upper() == "Z" else "Z"
     ops.append(
-        SurfaceCircuitStep(
+        CircuitStep(
             OpType.COMMENT,
             label=f"init_{init_stabilizer_type.lower()}_syndrome",
         ),
@@ -1093,7 +1065,7 @@ def build_surface_code_circuit(
         init_anc_q = x_anc_q if init_stabilizer_type == "X" else z_anc_q
 
         ops.extend(
-            SurfaceCircuitStep(
+            CircuitStep(
                 OpType.ALLOC,
                 [init_anc_q(s.index)],
                 f"a{init_stabilizer_type.lower()}{s.index}",
@@ -1102,13 +1074,13 @@ def build_surface_code_circuit(
         )
 
         if init_stabilizer_type == "X":
-            ops.append(SurfaceCircuitStep(OpType.COMMENT, label="Hadamard on X ancillas"))
-            ops.extend(SurfaceCircuitStep(OpType.H, [x_anc_q(s.index)], f"ax{s.index}") for s in init_stabilizers)
+            ops.append(CircuitStep(OpType.COMMENT, label="Hadamard on X ancillas"))
+            ops.extend(CircuitStep(OpType.H, [x_anc_q(s.index)], f"ax{s.index}") for s in init_stabilizers)
 
-        ops.append(SurfaceCircuitStep(OpType.TICK))
+        ops.append(CircuitStep(OpType.TICK))
 
         for rnd_idx, cx_round in enumerate(cnot_rounds):
-            ops.append(SurfaceCircuitStep(OpType.COMMENT, label=f"CX round {rnd_idx + 1}"))
+            ops.append(CircuitStep(OpType.COMMENT, label=f"CX round {rnd_idx + 1}"))
             cx_ops: list[tuple[int, int, str]] = []
             for stab_type, stab_idx, data_idx in cx_round:
                 if stab_type != init_stabilizer_type:
@@ -1118,17 +1090,17 @@ def build_surface_code_circuit(
                 else:
                     cx_ops.append((data_q(data_idx), z_anc_q(stab_idx), f"Z{stab_idx}"))
             emit_gate_local_twirl_layer(ops, cx_ops)
-            ops.extend(SurfaceCircuitStep(OpType.CX, [control, target], label) for control, target, label in cx_ops)
-            ops.append(SurfaceCircuitStep(OpType.TICK))
+            ops.extend(CircuitStep(OpType.CX, [control, target], label) for control, target, label in cx_ops)
+            ops.append(CircuitStep(OpType.TICK))
 
         if init_stabilizer_type == "X":
-            ops.append(SurfaceCircuitStep(OpType.COMMENT, label="Hadamard on X ancillas"))
-            ops.extend(SurfaceCircuitStep(OpType.H, [x_anc_q(s.index)], f"ax{s.index}") for s in init_stabilizers)
+            ops.append(CircuitStep(OpType.COMMENT, label="Hadamard on X ancillas"))
+            ops.extend(CircuitStep(OpType.H, [x_anc_q(s.index)], f"ax{s.index}") for s in init_stabilizers)
 
-        ops.append(SurfaceCircuitStep(OpType.COMMENT, label="Measure ancillas"))
+        ops.append(CircuitStep(OpType.COMMENT, label="Measure ancillas"))
         init_label_prefix = "sx" if init_stabilizer_type == "X" else "sz"
         ops.extend(
-            SurfaceCircuitStep(
+            CircuitStep(
                 OpType.MEASURE,
                 [init_anc_q(s.index)],
                 f"{init_label_prefix}{s.index}",
@@ -1136,7 +1108,7 @@ def build_surface_code_circuit(
             for s in init_stabilizers
         )
 
-        ops.append(SurfaceCircuitStep(OpType.TICK))
+        ops.append(CircuitStep(OpType.TICK))
     else:
         stabilizer_batches = _batched_stabilizers(
             patch,
@@ -1147,7 +1119,7 @@ def build_surface_code_circuit(
             init_batch = [(stab_type, stab_idx) for stab_type, stab_idx in batch if stab_type == init_stabilizer_type]
             if not init_batch:
                 continue
-            ops.append(SurfaceCircuitStep(OpType.COMMENT, label="Prepare ancillas"))
+            ops.append(CircuitStep(OpType.COMMENT, label="Prepare ancillas"))
             batch_ancillas = {
                 (stab_type, stab_idx): x_anc_q(stab_idx) if stab_type == "X" else z_anc_q(stab_idx)
                 for stab_type, stab_idx in init_batch
@@ -1155,7 +1127,7 @@ def build_surface_code_circuit(
 
             for stab_type, stab_idx in init_batch:
                 ops.append(
-                    SurfaceCircuitStep(
+                    CircuitStep(
                         OpType.ALLOC,
                         [batch_ancillas[(stab_type, stab_idx)]],
                         f"a{stab_type.lower()}{stab_idx}",
@@ -1163,16 +1135,16 @@ def build_surface_code_circuit(
                 )
 
             if init_stabilizer_type == "X":
-                ops.append(SurfaceCircuitStep(OpType.COMMENT, label="Hadamard on X ancillas"))
+                ops.append(CircuitStep(OpType.COMMENT, label="Hadamard on X ancillas"))
                 ops.extend(
-                    SurfaceCircuitStep(OpType.H, [batch_ancillas[("X", stab_idx)]], f"ax{stab_idx}")
+                    CircuitStep(OpType.H, [batch_ancillas[("X", stab_idx)]], f"ax{stab_idx}")
                     for _stab_type, stab_idx in init_batch
                 )
 
-            ops.append(SurfaceCircuitStep(OpType.TICK))
+            ops.append(CircuitStep(OpType.TICK))
 
             for rnd_idx, cx_round in enumerate(cnot_rounds):
-                ops.append(SurfaceCircuitStep(OpType.COMMENT, label=f"CX round {rnd_idx + 1}"))
+                ops.append(CircuitStep(OpType.COMMENT, label=f"CX round {rnd_idx + 1}"))
                 cx_ops: list[tuple[int, int, str]] = []
                 for stab_type, stab_idx, data_idx in cx_round:
                     ancilla_q = batch_ancillas.get((stab_type, stab_idx))
@@ -1183,47 +1155,47 @@ def build_surface_code_circuit(
                     else:
                         cx_ops.append((data_q(data_idx), ancilla_q, f"Z{stab_idx}"))
                 emit_gate_local_twirl_layer(ops, cx_ops)
-                ops.extend(SurfaceCircuitStep(OpType.CX, [control, target], label) for control, target, label in cx_ops)
-                ops.append(SurfaceCircuitStep(OpType.TICK))
+                ops.extend(CircuitStep(OpType.CX, [control, target], label) for control, target, label in cx_ops)
+                ops.append(CircuitStep(OpType.TICK))
 
             if init_stabilizer_type == "X":
-                ops.append(SurfaceCircuitStep(OpType.COMMENT, label="Hadamard on X ancillas"))
+                ops.append(CircuitStep(OpType.COMMENT, label="Hadamard on X ancillas"))
                 ops.extend(
-                    SurfaceCircuitStep(OpType.H, [batch_ancillas[("X", stab_idx)]], f"ax{stab_idx}")
+                    CircuitStep(OpType.H, [batch_ancillas[("X", stab_idx)]], f"ax{stab_idx}")
                     for _stab_type, stab_idx in init_batch
                 )
 
-            ops.append(SurfaceCircuitStep(OpType.COMMENT, label="Measure ancillas"))
+            ops.append(CircuitStep(OpType.COMMENT, label="Measure ancillas"))
             for stab_type, stab_idx in init_batch:
                 measure_label = f"sx{stab_idx}" if stab_type == "X" else f"sz{stab_idx}"
                 ops.append(
-                    SurfaceCircuitStep(
+                    CircuitStep(
                         OpType.MEASURE,
                         [batch_ancillas[(stab_type, stab_idx)]],
                         measure_label,
                     ),
                 )
 
-            ops.append(SurfaceCircuitStep(OpType.TICK))
+            ops.append(CircuitStep(OpType.TICK))
 
     # =========================================================================
     # syndrome_extraction (called num_rounds times)
     # =========================================================================
     for rnd in range(num_rounds):
         ops.append(
-            SurfaceCircuitStep(OpType.COMMENT, label=f"syndrome_extraction round {rnd + 1}"),
+            CircuitStep(OpType.COMMENT, label=f"syndrome_extraction round {rnd + 1}"),
         )
         if effective_ancilla_budget == total_ancilla:
-            ops.extend(SurfaceCircuitStep(OpType.ALLOC, [x_anc_q(s.index)], f"ax{s.index}") for s in geom.x_stabilizers)
-            ops.extend(SurfaceCircuitStep(OpType.ALLOC, [z_anc_q(s.index)], f"az{s.index}") for s in geom.z_stabilizers)
+            ops.extend(CircuitStep(OpType.ALLOC, [x_anc_q(s.index)], f"ax{s.index}") for s in geom.x_stabilizers)
+            ops.extend(CircuitStep(OpType.ALLOC, [z_anc_q(s.index)], f"az{s.index}") for s in geom.z_stabilizers)
 
-            ops.append(SurfaceCircuitStep(OpType.COMMENT, label="Hadamard on X ancillas"))
-            ops.extend(SurfaceCircuitStep(OpType.H, [x_anc_q(s.index)], f"ax{s.index}") for s in geom.x_stabilizers)
+            ops.append(CircuitStep(OpType.COMMENT, label="Hadamard on X ancillas"))
+            ops.extend(CircuitStep(OpType.H, [x_anc_q(s.index)], f"ax{s.index}") for s in geom.x_stabilizers)
 
-            ops.append(SurfaceCircuitStep(OpType.TICK))
+            ops.append(CircuitStep(OpType.TICK))
 
             for rnd_idx, cx_round in enumerate(cnot_rounds):
-                ops.append(SurfaceCircuitStep(OpType.COMMENT, label=f"CX round {rnd_idx + 1}"))
+                ops.append(CircuitStep(OpType.COMMENT, label=f"CX round {rnd_idx + 1}"))
                 cx_ops: list[tuple[int, int, str]] = []
                 for stab_type, stab_idx, data_idx in cx_round:
                     if stab_type == "X":
@@ -1231,21 +1203,17 @@ def build_surface_code_circuit(
                     else:
                         cx_ops.append((data_q(data_idx), z_anc_q(stab_idx), f"Z{stab_idx}"))
                 emit_gate_local_twirl_layer(ops, cx_ops)
-                ops.extend(SurfaceCircuitStep(OpType.CX, [control, target], label) for control, target, label in cx_ops)
-                ops.append(SurfaceCircuitStep(OpType.TICK))
+                ops.extend(CircuitStep(OpType.CX, [control, target], label) for control, target, label in cx_ops)
+                ops.append(CircuitStep(OpType.TICK))
 
-            ops.append(SurfaceCircuitStep(OpType.COMMENT, label="Hadamard on X ancillas"))
-            ops.extend(SurfaceCircuitStep(OpType.H, [x_anc_q(s.index)], f"ax{s.index}") for s in geom.x_stabilizers)
+            ops.append(CircuitStep(OpType.COMMENT, label="Hadamard on X ancillas"))
+            ops.extend(CircuitStep(OpType.H, [x_anc_q(s.index)], f"ax{s.index}") for s in geom.x_stabilizers)
 
-            ops.append(SurfaceCircuitStep(OpType.COMMENT, label="Measure ancillas"))
-            ops.extend(
-                SurfaceCircuitStep(OpType.MEASURE, [x_anc_q(s.index)], f"sx{s.index}") for s in geom.x_stabilizers
-            )
-            ops.extend(
-                SurfaceCircuitStep(OpType.MEASURE, [z_anc_q(s.index)], f"sz{s.index}") for s in geom.z_stabilizers
-            )
+            ops.append(CircuitStep(OpType.COMMENT, label="Measure ancillas"))
+            ops.extend(CircuitStep(OpType.MEASURE, [x_anc_q(s.index)], f"sx{s.index}") for s in geom.x_stabilizers)
+            ops.extend(CircuitStep(OpType.MEASURE, [z_anc_q(s.index)], f"sz{s.index}") for s in geom.z_stabilizers)
 
-            ops.append(SurfaceCircuitStep(OpType.TICK))
+            ops.append(CircuitStep(OpType.TICK))
         else:
             stabilizer_batches = _batched_stabilizers(
                 patch,
@@ -1253,7 +1221,7 @@ def build_surface_code_circuit(
                 ancilla_schedule=ancilla_schedule,
             )
             for batch in stabilizer_batches:
-                ops.append(SurfaceCircuitStep(OpType.COMMENT, label="Prepare ancillas"))
+                ops.append(CircuitStep(OpType.COMMENT, label="Prepare ancillas"))
                 batch_ancillas = {
                     (stab_type, stab_idx): x_anc_q(stab_idx) if stab_type == "X" else z_anc_q(stab_idx)
                     for stab_type, stab_idx in batch
@@ -1261,7 +1229,7 @@ def build_surface_code_circuit(
 
                 for stab_type, stab_idx in batch:
                     ops.append(
-                        SurfaceCircuitStep(
+                        CircuitStep(
                             OpType.ALLOC,
                             [batch_ancillas[(stab_type, stab_idx)]],
                             f"a{stab_type.lower()}{stab_idx}",
@@ -1270,16 +1238,16 @@ def build_surface_code_circuit(
 
                 x_stabilizers_in_batch = [stab_idx for stab_type, stab_idx in batch if stab_type == "X"]
                 if x_stabilizers_in_batch:
-                    ops.append(SurfaceCircuitStep(OpType.COMMENT, label="Hadamard on X ancillas"))
+                    ops.append(CircuitStep(OpType.COMMENT, label="Hadamard on X ancillas"))
                     ops.extend(
-                        SurfaceCircuitStep(OpType.H, [batch_ancillas[("X", stab_idx)]], f"ax{stab_idx}")
+                        CircuitStep(OpType.H, [batch_ancillas[("X", stab_idx)]], f"ax{stab_idx}")
                         for stab_idx in x_stabilizers_in_batch
                     )
 
-                ops.append(SurfaceCircuitStep(OpType.TICK))
+                ops.append(CircuitStep(OpType.TICK))
 
                 for rnd_idx, cx_round in enumerate(cnot_rounds):
-                    ops.append(SurfaceCircuitStep(OpType.COMMENT, label=f"CX round {rnd_idx + 1}"))
+                    ops.append(CircuitStep(OpType.COMMENT, label=f"CX round {rnd_idx + 1}"))
                     cx_ops: list[tuple[int, int, str]] = []
                     for stab_type, stab_idx, data_idx in cx_round:
                         ancilla_q = batch_ancillas.get((stab_type, stab_idx))
@@ -1290,30 +1258,28 @@ def build_surface_code_circuit(
                         else:
                             cx_ops.append((data_q(data_idx), ancilla_q, f"Z{stab_idx}"))
                     emit_gate_local_twirl_layer(ops, cx_ops)
-                    ops.extend(
-                        SurfaceCircuitStep(OpType.CX, [control, target], label) for control, target, label in cx_ops
-                    )
-                    ops.append(SurfaceCircuitStep(OpType.TICK))
+                    ops.extend(CircuitStep(OpType.CX, [control, target], label) for control, target, label in cx_ops)
+                    ops.append(CircuitStep(OpType.TICK))
 
                 if x_stabilizers_in_batch:
-                    ops.append(SurfaceCircuitStep(OpType.COMMENT, label="Hadamard on X ancillas"))
+                    ops.append(CircuitStep(OpType.COMMENT, label="Hadamard on X ancillas"))
                     ops.extend(
-                        SurfaceCircuitStep(OpType.H, [batch_ancillas[("X", stab_idx)]], f"ax{stab_idx}")
+                        CircuitStep(OpType.H, [batch_ancillas[("X", stab_idx)]], f"ax{stab_idx}")
                         for stab_idx in x_stabilizers_in_batch
                     )
 
-                ops.append(SurfaceCircuitStep(OpType.COMMENT, label="Measure ancillas"))
+                ops.append(CircuitStep(OpType.COMMENT, label="Measure ancillas"))
                 for stab_type, stab_idx in batch:
                     measure_label = f"sx{stab_idx}" if stab_type == "X" else f"sz{stab_idx}"
                     ops.append(
-                        SurfaceCircuitStep(
+                        CircuitStep(
                             OpType.MEASURE,
                             [batch_ancillas[(stab_type, stab_idx)]],
                             measure_label,
                         ),
                     )
 
-                ops.append(SurfaceCircuitStep(OpType.TICK))
+                ops.append(CircuitStep(OpType.TICK))
 
         if twirl_site_schedule == "between_rounds" and rnd < num_rounds - 1:
             emit_between_round_twirl_site(ops, rnd)
@@ -1321,14 +1287,14 @@ def build_surface_code_circuit(
     # =========================================================================
     # measure_z_basis / measure_x_basis
     # =========================================================================
-    ops.append(SurfaceCircuitStep(OpType.COMMENT, label=f"measure_{basis.lower()}_basis"))
+    ops.append(CircuitStep(OpType.COMMENT, label=f"measure_{basis.lower()}_basis"))
 
     # For X-basis: H on each data qubit first
     if basis.upper() == "X":
-        ops.extend(SurfaceCircuitStep(OpType.H, [data_q(i)]) for i in range(num_data))
+        ops.extend(CircuitStep(OpType.H, [data_q(i)]) for i in range(num_data))
 
     # Measure all data qubits
-    ops.extend(SurfaceCircuitStep(OpType.MEASURE, [data_q(i)], f"final[{i}]") for i in range(num_data))
+    ops.extend(CircuitStep(OpType.MEASURE, [data_q(i)], f"final[{i}]") for i in range(num_data))
 
     return ops, allocation
 
@@ -1342,7 +1308,7 @@ def _build_surface_code_circuit_szz(
     residual_plan: SzzResidualPlan,
     ancilla_schedule: str,
     resolved_clifford_frame: ResolvedSurfaceCliffordFrame | None = None,
-) -> list[SurfaceCircuitStep]:
+) -> list[CircuitStep]:
     """Build the abstract SZZ/SZZdg surface-memory template."""
     geom = patch.geometry
     num_data = geom.num_data
@@ -1393,7 +1359,7 @@ def _build_surface_code_circuit_szz(
         )
 
     def append_axis_rotation_to_z(
-        target_ops: list[SurfaceCircuitStep],
+        target_ops: list[CircuitStep],
         axis: PauliAxis,
         qubit: int,
         label_prefix: str,
@@ -1404,10 +1370,10 @@ def _build_surface_code_circuit_szz(
             "Z": None,
         }[axis]
         if gate is not None:
-            target_ops.append(SurfaceCircuitStep(gate, [qubit], f"{label_prefix}:to_z"))
+            target_ops.append(CircuitStep(gate, [qubit], f"{label_prefix}:to_z"))
 
     def append_axis_rotation_from_z(
-        target_ops: list[SurfaceCircuitStep],
+        target_ops: list[CircuitStep],
         axis: PauliAxis,
         qubit: int,
         label_prefix: str,
@@ -1418,7 +1384,7 @@ def _build_surface_code_circuit_szz(
             "Z": None,
         }[axis]
         if gate is not None:
-            target_ops.append(SurfaceCircuitStep(gate, [qubit], f"{label_prefix}:from_z"))
+            target_ops.append(CircuitStep(gate, [qubit], f"{label_prefix}:from_z"))
 
     def szz_touch_compensation(axis: PauliAxis, sign: int) -> OpType:
         return {
@@ -1453,18 +1419,18 @@ def _build_surface_code_circuit_szz(
             if any(stab_type == selected_type for stab_type, _stab_idx in batch)
         ]
 
-    def append_prepare_szz_ancillas(target_ops: list[SurfaceCircuitStep], batch: list[tuple[str, int]]) -> None:
+    def append_prepare_szz_ancillas(target_ops: list[CircuitStep], batch: list[tuple[str, int]]) -> None:
         target_ops.extend(
-            SurfaceCircuitStep(
+            CircuitStep(
                 OpType.ALLOC,
                 [anc_q(stab_type, stab_idx)],
                 f"a{stab_type.lower()}{stab_idx}",
             )
             for stab_type, stab_idx in batch
         )
-        target_ops.append(SurfaceCircuitStep(OpType.COMMENT, label="Hadamard on SZZ ancillas"))
+        target_ops.append(CircuitStep(OpType.COMMENT, label="Hadamard on SZZ ancillas"))
         target_ops.extend(
-            SurfaceCircuitStep(
+            CircuitStep(
                 OpType.H,
                 [anc_q(stab_type, stab_idx)],
                 f"a{stab_type.lower()}{stab_idx}",
@@ -1472,10 +1438,10 @@ def _build_surface_code_circuit_szz(
             for stab_type, stab_idx in batch
         )
 
-    def append_measure_szz_ancillas(target_ops: list[SurfaceCircuitStep], batch: list[tuple[str, int]]) -> None:
-        target_ops.append(SurfaceCircuitStep(OpType.COMMENT, label="Hadamard on SZZ ancillas"))
+    def append_measure_szz_ancillas(target_ops: list[CircuitStep], batch: list[tuple[str, int]]) -> None:
+        target_ops.append(CircuitStep(OpType.COMMENT, label="Hadamard on SZZ ancillas"))
         target_ops.extend(
-            SurfaceCircuitStep(
+            CircuitStep(
                 OpType.H,
                 [anc_q(stab_type, stab_idx)],
                 f"a{stab_type.lower()}{stab_idx}",
@@ -1483,9 +1449,9 @@ def _build_surface_code_circuit_szz(
             for stab_type, stab_idx in batch
         )
 
-        target_ops.append(SurfaceCircuitStep(OpType.COMMENT, label="Measure ancillas"))
+        target_ops.append(CircuitStep(OpType.COMMENT, label="Measure ancillas"))
         target_ops.extend(
-            SurfaceCircuitStep(
+            CircuitStep(
                 OpType.MEASURE,
                 [anc_q(stab_type, stab_idx)],
                 f"{'sx' if stab_type == 'X' else 'sz'}{stab_idx}",
@@ -1494,11 +1460,11 @@ def _build_surface_code_circuit_szz(
         )
 
     def append_szz_layer(
-        target_ops: list[SurfaceCircuitStep],
+        target_ops: list[CircuitStep],
         rnd_idx: int,
         layer_gates: list[tuple[str, int, int]],
     ) -> None:
-        target_ops.append(SurfaceCircuitStep(OpType.COMMENT, label=f"SZZ round {rnd_idx + 1}"))
+        target_ops.append(CircuitStep(OpType.COMMENT, label=f"SZZ round {rnd_idx + 1}"))
         for stab_type, stab_idx, data_idx in layer_gates:
             axis = physical_axis_for_touch(stab_type, stab_idx, data_idx)
             append_axis_rotation_to_z(
@@ -1512,7 +1478,7 @@ def _build_surface_code_circuit_szz(
             sign = sign_by_touch[(stab_type, stab_idx, data_idx)]
             op_type = OpType.SZZ if sign > 0 else OpType.SZZDG
             target_ops.append(
-                SurfaceCircuitStep(
+                CircuitStep(
                     op_type,
                     [anc_q(stab_type, stab_idx), data_q(data_idx)],
                     f"{stab_type}{stab_idx}",
@@ -1533,20 +1499,20 @@ def _build_surface_code_circuit_szz(
             sign = sign_by_touch[(stab_type, stab_idx, data_idx)]
             compensation = szz_touch_compensation(axis, sign)
             target_ops.append(
-                SurfaceCircuitStep(
+                CircuitStep(
                     compensation,
                     [data_q(data_idx)],
                     f"szz_touch_comp:{gate_name_by_type[compensation]}:{axis}:{stab_type}{stab_idx}:d{data_idx}",
                 ),
             )
 
-    ops: list[SurfaceCircuitStep] = []
+    ops: list[CircuitStep] = []
 
     # =========================================================================
     # prep_z_basis / prep_x_basis
     # =========================================================================
-    ops.append(SurfaceCircuitStep(OpType.COMMENT, label=f"prep_{basis.lower()}_basis"))
-    ops.extend(SurfaceCircuitStep(OpType.ALLOC, [data_q(i)], f"data[{i}]") for i in range(num_data))
+    ops.append(CircuitStep(OpType.COMMENT, label=f"prep_{basis.lower()}_basis"))
+    ops.extend(CircuitStep(OpType.ALLOC, [data_q(i)], f"data[{i}]") for i in range(num_data))
     for i in range(num_data):
         basis_axis = physical_axis_for_memory_data(i)
         append_axis_rotation_to_z(
@@ -1555,21 +1521,21 @@ def _build_surface_code_circuit_szz(
             data_q(i),
             f"prep_{basis_axis.lower()}_basis_d{i}",
         )
-    ops.append(SurfaceCircuitStep(OpType.TICK))
+    ops.append(CircuitStep(OpType.TICK))
 
     # =========================================================================
     # init_{basis}_basis syndrome establishment
     # =========================================================================
     init_stabilizer_type = "X" if basis.upper() == "Z" else "Z"
     ops.append(
-        SurfaceCircuitStep(
+        CircuitStep(
             OpType.COMMENT,
             label=f"init_{init_stabilizer_type.lower()}_syndrome",
         ),
     )
     for init_batch in stabilizer_batches_for(init_stabilizer_type):
         append_prepare_szz_ancillas(ops, init_batch)
-        ops.append(SurfaceCircuitStep(OpType.TICK))
+        ops.append(CircuitStep(OpType.TICK))
 
         init_keys = set(init_batch)
         for rnd_idx, cnot_round in enumerate(cnot_rounds):
@@ -1579,10 +1545,10 @@ def _build_surface_code_circuit_szz(
                 if (stab_type, stab_idx) in init_keys
             ]
             append_szz_layer(ops, rnd_idx, layer_gates)
-            ops.append(SurfaceCircuitStep(OpType.TICK))
+            ops.append(CircuitStep(OpType.TICK))
 
         append_measure_szz_ancillas(ops, init_batch)
-        ops.append(SurfaceCircuitStep(OpType.TICK))
+        ops.append(CircuitStep(OpType.TICK))
 
     # =========================================================================
     # syndrome_extraction
@@ -1590,12 +1556,12 @@ def _build_surface_code_circuit_szz(
     stabilizer_batches = stabilizer_batches_for()
     for rnd in range(num_rounds):
         ops.append(
-            SurfaceCircuitStep(OpType.COMMENT, label=f"syndrome_extraction round {rnd + 1}"),
+            CircuitStep(OpType.COMMENT, label=f"syndrome_extraction round {rnd + 1}"),
         )
 
         for batch in stabilizer_batches:
             append_prepare_szz_ancillas(ops, batch)
-            ops.append(SurfaceCircuitStep(OpType.TICK))
+            ops.append(CircuitStep(OpType.TICK))
 
             batch_keys = set(batch)
             for rnd_idx, cnot_round in enumerate(cnot_rounds):
@@ -1605,15 +1571,15 @@ def _build_surface_code_circuit_szz(
                     if (stab_type, stab_idx) in batch_keys
                 ]
                 append_szz_layer(ops, rnd_idx, layer_gates)
-                ops.append(SurfaceCircuitStep(OpType.TICK))
+                ops.append(CircuitStep(OpType.TICK))
 
             append_measure_szz_ancillas(ops, batch)
-            ops.append(SurfaceCircuitStep(OpType.TICK))
+            ops.append(CircuitStep(OpType.TICK))
 
     # =========================================================================
     # measure_z_basis / measure_x_basis
     # =========================================================================
-    ops.append(SurfaceCircuitStep(OpType.COMMENT, label=f"measure_{basis.lower()}_basis"))
+    ops.append(CircuitStep(OpType.COMMENT, label=f"measure_{basis.lower()}_basis"))
     for i in range(num_data):
         basis_axis = physical_axis_for_memory_data(i)
         append_axis_rotation_from_z(
@@ -1622,7 +1588,7 @@ def _build_surface_code_circuit_szz(
             data_q(i),
             f"measure_{basis_axis.lower()}_basis_d{i}",
         )
-    ops.extend(SurfaceCircuitStep(OpType.MEASURE, [data_q(i)], f"final[{i}]") for i in range(num_data))
+    ops.extend(CircuitStep(OpType.MEASURE, [data_q(i)], f"final[{i}]") for i in range(num_data))
 
     _analyze_szz_forward_flow(ops)
     return ops
@@ -1640,15 +1606,20 @@ def classify_stabilizer_boundary(stab_type: str, data_qubits: tuple[int, ...], d
 def _build_detector_descriptors(
     detectors: list[dict[str, object]],
     patch: SurfacePatch,
+    num_measurements: int,
 ) -> list[SurfaceDetectorDescriptor]:
-    """Build enriched detector descriptors from TickCircuit detector metadata."""
+    """Build enriched detector descriptors from resolved circuit definitions."""
+    for det in detectors:
+        if det["coords"] is None:
+            msg = f"Detector {det['id']} requires coordinates for a surface descriptor"
+            raise ValueError(msg)
     num_x_anc = len(patch.x_stabilizers)
     final_round = max((int(det["coords"][2]) for det in detectors), default=-1)
     descriptors: list[SurfaceDetectorDescriptor] = []
 
     for det in detectors:
         coords = [int(value) for value in det["coords"]]
-        records = [int(value) for value in det["records"]]
+        records = [position - num_measurements for position in det["measurements"]]
         raw_index = coords[0]
         if coords[1] == 0:
             stab_kind = "X"
@@ -1662,6 +1633,7 @@ def _build_detector_descriptors(
             {
                 "id": int(det["id"]),
                 "detector_id": int(det["id"]),
+                "fault_sector": det["fault_sector"],
                 "stabilizer_kind": descriptor["stabilizer_kind"],
                 "stabilizer_index": descriptor["stabilizer_index"],
                 "round": coords[2],
@@ -1687,15 +1659,16 @@ def _build_observable_descriptors(
     observables: list[dict[str, object]],
     patch: SurfacePatch,
     basis: str,
+    num_measurements: int,
 ) -> list[SurfaceObservableDescriptor]:
-    """Build enriched logical observable descriptors from TickCircuit metadata."""
+    """Build enriched logical observable descriptors from resolved circuit definitions."""
     logical = patch.get_logical_descriptor(basis.upper())
     return [
         {
             "id": int(obs["id"]),
             "observable_id": int(obs["id"]),
             "basis": basis.upper(),
-            "records": [int(value) for value in obs["records"]],
+            "records": [position - num_measurements for position in obs["measurements"]],
             "logical_type": logical["logical_type"],
             "data_qubits": logical["data_qubits"],
             "data_qubit_positions": logical["data_qubit_positions"],
@@ -1712,7 +1685,7 @@ class CircuitRenderer(ABC):
     @abstractmethod
     def render(
         self,
-        ops: list[SurfaceCircuitStep],
+        ops: list[CircuitStep],
         allocation: QubitAllocation,
         patch: SurfacePatch,
         num_rounds: int,
@@ -1750,13 +1723,27 @@ class StimRenderer(CircuitRenderer):
 
     def render(
         self,
-        ops: list[SurfaceCircuitStep],
+        ops: list[CircuitStep],
         allocation: QubitAllocation,
         patch: SurfacePatch,
         num_rounds: int,
         basis: str,
     ) -> str:
         """Render to Stim circuit string."""
+        for op in ops:
+            if op.op_type == OpType.RELABEL:
+                msg = f"StimRenderer does not support RELABEL step {op!r}; use pecos.qec.helix.lower_steps"
+                raise ValueError(msg)
+
+        if any(op.op_type in {OpType.T, OpType.TDG} for op in ops):
+            msg = "Stim cannot represent non-Clifford T/TDG injection; use Guppy or TickCircuit"
+            raise ValueError(msg)
+        if self.add_detectors and any(op.op_type == OpType.CZ for op in ops):
+            msg = (
+                "StimRenderer: detector annotation is unsupported for step lists with CZ "
+                "(the fold-transversal SZ layer)"
+            )
+            raise ValueError(msg)
         geom = patch.geometry
         num_x_anc = len(geom.x_stabilizers)
 
@@ -1809,9 +1796,9 @@ class StimRenderer(CircuitRenderer):
                 if self.p1 > 0:
                     lines.append(f"DEPOLARIZE1({self.p1}) {op.qubits[0]}")
 
-            elif op.op_type == OpType.CX:
+            elif op.op_type in {OpType.CX, OpType.CZ}:
                 c, t = op.qubits
-                lines.append(f"CX {c} {t}")
+                lines.append(f"{op.op_type.name} {c} {t}")
                 if self.p2 > 0:
                     lines.append(f"DEPOLARIZE2({self.p2}) {c} {t}")
 
@@ -1854,6 +1841,10 @@ class StimRenderer(CircuitRenderer):
                     "use TickCircuit / PauliFrameLookup path for twirled DEMs"
                 )
                 raise NotImplementedError(msg)
+
+            else:
+                msg = f"StimRenderer does not support {op.op_type.name} steps; use TickCircuitRenderer"
+                raise ValueError(msg)
 
         # Add detector annotations if requested
         if self.add_detectors:
@@ -1954,16 +1945,16 @@ class StimRenderer(CircuitRenderer):
 
 
 class GuppyRenderer(CircuitRenderer):
-    """Render circuit operations to Guppy source code.
+    """Generate a reusable Guppy module for the patch, independent of the input op list.
 
-    This renderer produces the same modular Guppy code structure as
-    pecos.guppy_gen.surface.generate_guppy_source(), ensuring consistency.
+    Default CX functions are rendered from physical gadgets. The module provides
+    both bases and factories accepting the desired number of rounds.
     """
 
     def render(
         self,
-        _ops: list[SurfaceCircuitStep],
-        _allocation: QubitAllocation,
+        _ops: list[CircuitStep],
+        allocation: QubitAllocation,
         patch: SurfacePatch,
         _num_rounds: int,
         _basis: str,
@@ -1980,9 +1971,26 @@ class GuppyRenderer(CircuitRenderer):
         - Logical operator functions
         - Memory experiment factories (make_memory_z, make_memory_x)
         """
+        from pecos.guppy_gen.gadget_render import render_surface_gadget_module
         from pecos.guppy_gen.surface import generate_guppy_source
 
-        # Use the canonical Guppy generator to ensure identical output
+        for op in _ops:
+            if op.op_type == OpType.RELABEL:
+                msg = f"GuppyRenderer does not support RELABEL step {op!r}; use pecos.qec.helix.lower_steps"
+                raise ValueError(msg)
+
+        if any(op.op_type in {OpType.T, OpType.TDG} for op in _ops):
+            msg = "GuppyRenderer generates memory modules; use render_gadget_function for a magic injection seed"
+            raise ValueError(msg)
+        ancillas = allocation.x_ancilla_qubits + allocation.z_ancilla_qubits
+        if len(set(ancillas)) < len(ancillas):
+            msg = "GuppyRenderer cannot honour ancilla_budget; use render_surface_gadget_module with ancilla_budget"
+            raise ValueError(msg)
+
+        resolved_plan = resolve_surface_check_plan(interaction_basis=interaction_basis)
+        if resolved_plan.interaction_basis == "cx":
+            return render_surface_gadget_module(patch)
+        # Other interaction configurations migrate to gadgets in a later slice.
         return generate_guppy_source(patch, interaction_basis=interaction_basis)
 
 
@@ -1991,14 +1999,19 @@ class DagCircuitRenderer(CircuitRenderer):
 
     def render(
         self,
-        ops: list[SurfaceCircuitStep],
+        ops: list[CircuitStep],
         _allocation: QubitAllocation,
         _patch: SurfacePatch,
         _num_rounds: int,
         _basis: str,
     ) -> DagCircuit:
         """Render to PECOS DagCircuit."""
-        from pecos_rslib import DagCircuit, Gate, GateType
+        from pecos_rslib import DagCircuit
+
+        for op in ops:
+            if op.op_type == OpType.RELABEL:
+                msg = f"DagCircuitRenderer does not support RELABEL step {op!r}; use pecos.qec.helix.lower_steps"
+                raise ValueError(msg)
 
         circuit = DagCircuit()
         allocated: set[int] = set()
@@ -2023,10 +2036,10 @@ class DagCircuitRenderer(CircuitRenderer):
                 circuit.h([op.qubits[0]])
 
             elif op.op_type == OpType.SX:
-                circuit.add_gate(Gate(GateType.SX, qubits=[op.qubits[0]]))
+                circuit.sx([op.qubits[0]])
 
             elif op.op_type == OpType.SXDG:
-                circuit.add_gate(Gate(GateType.SXdg, qubits=[op.qubits[0]]))
+                circuit.sxdg([op.qubits[0]])
 
             elif op.op_type == OpType.SZ:
                 circuit.sz([op.qubits[0]])
@@ -2040,8 +2053,17 @@ class DagCircuitRenderer(CircuitRenderer):
             elif op.op_type == OpType.Z:
                 circuit.z([op.qubits[0]])
 
+            elif op.op_type == OpType.T:
+                circuit.t(op.qubits)
+
+            elif op.op_type == OpType.TDG:
+                circuit.tdg(op.qubits)
+
             elif op.op_type == OpType.CX:
                 circuit.cx([(op.qubits[0], op.qubits[1])])
+
+            elif op.op_type == OpType.CZ:
+                circuit.cz([(op.qubits[0], op.qubits[1])])
 
             elif op.op_type == OpType.SZZ:
                 circuit.szz([(op.qubits[0], op.qubits[1])])
@@ -2067,6 +2089,10 @@ class DagCircuitRenderer(CircuitRenderer):
                 )
                 raise NotImplementedError(msg)
 
+            else:
+                msg = f"Unsupported DagCircuit operation: {op.op_type.name}"
+                raise ValueError(msg)
+
         return circuit
 
 
@@ -2079,9 +2105,17 @@ class TickCircuitRenderer(CircuitRenderer):
 
     When qubit conflicts occur within a tick (same qubit used twice),
     a new tick is automatically created to maintain valid parallel structure.
+    Unlike logical_circuit._CircuitGenerator._emit_steps, this silent same-type
+    split is retained until the non-rotated schedule is fixed.
 
     Detector annotations (similar to Stim's DETECTOR and OBSERVABLE_INCLUDE)
     are stored as circuit metadata and preserved when converting to DagCircuit.
+
+    This renderer computes a reference for the observable it is given and trusts
+    the caller to establish determinism. ``build_surface_code_circuit`` supplies
+    a pure memory experiment whose logical readout is deterministic by construction.
+    A hand-assembled step list with an undetermined terminal readout gets a
+    reference for a quantity that has none; validation belongs at that boundary.
     """
 
     def __init__(
@@ -2101,7 +2135,7 @@ class TickCircuitRenderer(CircuitRenderer):
 
     def render(
         self,
-        ops: list[SurfaceCircuitStep],
+        ops: list[CircuitStep],
         allocation: QubitAllocation,
         patch: SurfacePatch,
         num_rounds: int,
@@ -2127,11 +2161,22 @@ class TickCircuitRenderer(CircuitRenderer):
         Metadata is stored at three levels:
         - Circuit-level (preserved in DagCircuit):
             - 'detectors': JSON list of {id, coords, records}
-            - 'observables': JSON list of {id, records}
+            - 'observables': JSON list of {id, records, reference}
             - 'num_measurements', 'num_detectors', 'basis'
         - Tick-level: 'phase', 'syndrome_round', 'cx_round'
         - Gate-level: 'label', 'role'
         """
+        for op in ops:
+            if op.op_type == OpType.RELABEL:
+                msg = f"TickCircuitRenderer does not support RELABEL step {op!r}; use pecos.qec.helix.lower_steps"
+                raise ValueError(msg)
+
+        if self.add_detectors and any(op.op_type in {OpType.T, OpType.TDG} for op in ops):
+            msg = "TickCircuitRenderer: memory detector annotations are invalid for magic-state injection"
+            raise ValueError(msg)
+        if self.add_detectors and any(op.op_type == OpType.CZ for op in ops):
+            msg = "TickCircuitRenderer: detector annotation is unsupported for step lists with CZ (fold-transversal SZ)"
+            raise ValueError(msg)
         import json
 
         from pecos_rslib.quantum import TickCircuit
@@ -2237,7 +2282,7 @@ class TickCircuitRenderer(CircuitRenderer):
                 metadata["touch_label"] = get_stabilizer_touch_label(
                     stabilizer_by_label[stab_label],
                     patch,
-                    data_qubit,
+                    allocation.data_qubits.index(data_qubit),
                 )
             if current_cx_round > 0:
                 metadata["cx_round_0based"] = current_cx_round - 1
@@ -2334,6 +2379,9 @@ class TickCircuitRenderer(CircuitRenderer):
                 elif "CX round" in op.label:
                     current_cx_round = int(op.label.split()[-1])
                     current_phase = f"cx_round_{current_cx_round}"
+                elif op.label in {"fold-transversal SZ layer", "fold-transversal SZdg layer"}:
+                    current_phase = "fold_sdg" if "SZdg" in op.label else "fold_s"
+                    current_cx_round = 0
                 elif "SZZ round" in op.label:
                     current_cx_round = int(op.label.split()[-1])
                     current_phase = f"szz_round_{current_cx_round}"
@@ -2376,6 +2424,13 @@ class TickCircuitRenderer(CircuitRenderer):
                 if op.label:
                     meta["label"] = op.label
                 apply_gate_metadata(tick, meta or None)
+
+            elif op.op_type in {OpType.T, OpType.TDG}:
+                q = op.qubits[0]
+                tick = get_tick_for_qubits([q])
+                tick = tick.t([q]) if op.op_type == OpType.T else tick.tdg([q])
+                mark_qubits_used([q])
+                apply_gate_metadata(tick, get_ancilla_gate_metadata(q, op.label) or None)
 
             elif op.op_type == OpType.F:
                 q = op.qubits[0]
@@ -2478,6 +2533,13 @@ class TickCircuitRenderer(CircuitRenderer):
                     meta["label"] = op.label
                 apply_gate_metadata(tick, meta or None)
 
+            elif op.op_type == OpType.CZ:
+                qubits = op.qubits
+                tick = get_tick_for_qubits(qubits).cz([(qubits[0], qubits[1])])
+                mark_qubits_used(qubits)
+                # Fold pairs join data to data or ancilla to ancilla, not check touches.
+                apply_gate_metadata(tick, {"label": op.label} if op.label else None)
+
             elif op.op_type == OpType.SZZ:
                 qubits = op.qubits
                 tick = get_tick_for_qubits(qubits).szz([(qubits[0], qubits[1])])
@@ -2522,8 +2584,8 @@ class TickCircuitRenderer(CircuitRenderer):
                 elif op.label.startswith("final"):
                     if "final[0]" in op.label:
                         final_meas_start = meas_count
-                    # Track all final measurement refs by data qubit
-                    final_meas_refs_by_qubit[q] = meas_refs
+                    # Geometry and typed annotation supports use register indices.
+                    final_meas_refs_by_qubit[allocation.data_qubits.index(q)] = meas_refs
                 meas_count += 1
 
             elif op.op_type == OpType.TICK:
@@ -2551,6 +2613,10 @@ class TickCircuitRenderer(CircuitRenderer):
                     pauli_ctor(q),
                     label=f"twirl_{site_suffix}_q{q}_{kind}",
                 )
+
+            else:
+                msg = f"Unsupported TickCircuit operation: {op.op_type.name}"
+                raise ValueError(msg)
 
         # Apply tick-level metadata in place. Gate metadata is attached as each
         # gate is emitted so batching decisions can account for it immediately.
@@ -2587,6 +2653,7 @@ class TickCircuitRenderer(CircuitRenderer):
                             detectors.append(
                                 {
                                     "id": detector_id,
+                                    "fault_sector": "X",
                                     "coords": [s.index, 0, rnd],
                                     "records": [-curr_offset, -init_offset],
                                 },
@@ -2596,6 +2663,7 @@ class TickCircuitRenderer(CircuitRenderer):
                             detectors.append(
                                 {
                                     "id": detector_id,
+                                    "fault_sector": "X",
                                     "coords": [s.index, 0, rnd],
                                     "records": [-curr_offset],
                                 },
@@ -2607,6 +2675,7 @@ class TickCircuitRenderer(CircuitRenderer):
                         detectors.append(
                             {
                                 "id": detector_id,
+                                "fault_sector": "X",
                                 "coords": [s.index, 0, rnd],
                                 "records": [-curr_offset, -prev_offset],
                             },
@@ -2629,6 +2698,7 @@ class TickCircuitRenderer(CircuitRenderer):
                             detectors.append(
                                 {
                                     "id": detector_id,
+                                    "fault_sector": "Z",
                                     "coords": [det_x, 1, rnd],
                                     "records": [-curr_offset, -init_offset],
                                 },
@@ -2638,6 +2708,7 @@ class TickCircuitRenderer(CircuitRenderer):
                             detectors.append(
                                 {
                                     "id": detector_id,
+                                    "fault_sector": "Z",
                                     "coords": [det_x, 1, rnd],
                                     "records": [-curr_offset],
                                 },
@@ -2649,6 +2720,7 @@ class TickCircuitRenderer(CircuitRenderer):
                         detectors.append(
                             {
                                 "id": detector_id,
+                                "fault_sector": "Z",
                                 "coords": [det_x, 1, rnd],
                                 "records": [-curr_offset, -prev_offset],
                             },
@@ -2676,6 +2748,7 @@ class TickCircuitRenderer(CircuitRenderer):
                 detectors.append(
                     {
                         "id": detector_id,
+                        "fault_sector": stab_type,
                         "coords": [det_x, det_y, num_rounds],
                         "records": records,
                     },
@@ -2684,10 +2757,12 @@ class TickCircuitRenderer(CircuitRenderer):
 
             # Logical observable
             logical_rec_offsets = [-(meas_count - (final_meas_start + q)) for q in logical_qubits]
+            reference_measurements = _replay_measurements(circuit, meas_count) if logical_rec_offsets else []
             observables = [
                 {
                     "id": 0,
                     "records": logical_rec_offsets,
+                    "reference": sum(reference_measurements[rec] for rec in logical_rec_offsets) % 2,
                 },
             ]
 
@@ -2947,7 +3022,7 @@ def generate_tick_circuit_from_patch(
     Detector annotations (similar to Stim's DETECTOR and OBSERVABLE_INCLUDE)
     are stored as circuit metadata:
     - 'detectors': JSON list of {id, coords, records}
-    - 'observables': JSON list of {id, records}
+    - 'observables': JSON list of {id, records, reference}
     - 'num_measurements': total measurement count
     - 'num_detectors': number of detectors
 
@@ -3029,8 +3104,8 @@ def get_detector_descriptors_from_tick_circuit(
     if cached:
         return json.loads(cached)
 
-    detectors = json.loads(tick_circuit.get_meta("detectors") or "[]")
-    descriptors = _build_detector_descriptors(detectors, patch)
+    definitions = tick_circuit.circuit_definitions()
+    descriptors = _build_detector_descriptors(definitions["detectors"], patch, definitions["num_measurements"])
     tick_circuit.set_meta("detector_descriptors", json.dumps(descriptors))
     return descriptors
 
@@ -3040,6 +3115,8 @@ def get_observable_descriptors_from_tick_circuit(
     patch: SurfacePatch,
 ) -> list[SurfaceObservableDescriptor]:
     """Return structured logical observable descriptors for a TickCircuit.
+
+    The reference belongs to the observable definition in ``circuit_definitions()``, not to descriptors.
 
     Example:
         >>> from pecos.qec.surface import SurfacePatch, generate_tick_circuit_from_patch
@@ -3054,9 +3131,14 @@ def get_observable_descriptors_from_tick_circuit(
     if cached:
         return json.loads(cached)
 
-    observables = json.loads(tick_circuit.get_meta("observables") or "[]")
+    definitions = tick_circuit.circuit_definitions()
     basis = tick_circuit.get_meta("basis") or "Z"
-    descriptors = _build_observable_descriptors(observables, patch, basis)
+    descriptors = _build_observable_descriptors(
+        definitions["observables"],
+        patch,
+        basis,
+        definitions["num_measurements"],
+    )
     tick_circuit.set_meta("observable_descriptors", json.dumps(descriptors))
     return descriptors
 
@@ -3112,6 +3194,35 @@ def describe_surface_memory_experiment(
     }
 
 
+def _gate_batch_noiseless(tc: TickCircuit, tick_idx: int, gate_idx: int, gate_name: str) -> bool:
+    """Resolve stored batch metadata; suppression changes only noise emission."""
+    value = tc.get_gate_meta(tick_idx, gate_idx, "noiseless")
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    msg = (
+        f"attribute 'noiseless' on gate {gate_name} at tick {tick_idx} gate {gate_idx} must be a boolean, "
+        f"got {value!r}; set it to true or false"
+    )
+    raise ValueError(msg)
+
+
+def _noiseless_tick_batches(tc: TickCircuit) -> list[tuple[int, int]]:
+    """Resolve all batches before selecting a noise consumer."""
+    return [
+        (tick_idx, gate_idx)
+        for tick_idx in range(tc.num_ticks())
+        for gate_idx, gate in enumerate(tc.get_tick(tick_idx).gate_batches())
+        if _gate_batch_noiseless(tc, tick_idx, gate_idx, gate.gate_type.name)
+    ]
+
+
+def _validate_tick_noise_attributes(tc: TickCircuit) -> None:
+    """Validate stored batches before DAG conversion loses tick provenance."""
+    _noiseless_tick_batches(tc)
+
+
 def tick_circuit_to_stim(
     tc: TickCircuit,
     *,
@@ -3126,6 +3237,12 @@ def tick_circuit_to_stim(
     This makes TickCircuit the source of truth for circuit structure,
     with Stim circuit being derived from it for DEM generation.
 
+    Inline Pauli channels on one or two qubits are exported from their actual
+    categorical payloads, without approximation. Extra nonzero gate/readout noise
+    is rejected for inline circuits, including explicitly marked zero-noise ones.
+    Other channel types raise ValueError. TICKs retain execution-step boundaries;
+    they do not imply additional physical time. Affine constants use MPAD.
+
     Args:
         tc: TickCircuit instance with detector/observable metadata
         p1: Single-qubit error rate
@@ -3134,6 +3251,9 @@ def tick_circuit_to_stim(
             ``"SZ"``, and ``"SZdg"``. The surface SZZ reference path uses
             this to mirror the staged PECOS device model where Z/SZ/SZdg frame
             updates are virtual and p1-free.
+            Keys name the gate as scheduled; runtime-traced circuits schedule
+            rotations such as ``RZZ`` and ``RXY1Q``, so key by those or lower
+            the circuit first.
         p2: Two-qubit error rate
         p_meas: Measurement error rate
         p_prep: Initialization error rate
@@ -3141,8 +3261,18 @@ def tick_circuit_to_stim(
     Returns:
         Stim circuit string
     """
-    import json
     import math
+
+    from pecos_rslib import is_supported_noop_or_metadata_gate
+
+    from pecos.qec._stim_channels import channel_to_stim, has_inline_noise
+    from pecos.qec.dem_spec import parity_constants
+
+    _validate_tick_noise_attributes(tc)
+
+    if has_inline_noise(tc) and any(rate != 0 for rate in (p1, p2, p_meas, p_prep, *(p1_gate_rates or {}).values())):
+        msg = "Inline channels cannot be combined with external gate/readout noise during Stim export"
+        raise ValueError(msg)
 
     lines = []
 
@@ -3209,20 +3339,24 @@ def tick_circuit_to_stim(
         if gate_name == "Fdg":
             return [("H", qubits), ("S", qubits)], "single"
 
-        if gate_name == "RZZ":
+        if gate_name in ("RXX", "RYY", "RZZ"):
             if not gate.angles:
                 return [], None
             angle = float(gate.angles[0])
+            axis = gate_name[-1]
             if _is_close_turn(angle, 0.0):
-                return [], None
+                return [("I", qubits)], "two"
+            if _is_close_turn(angle, math.pi):
+                # The ideal action factors, but this was one physical 2q gate.
+                return [(axis, qubits)], "two"
             if _is_close_turn(angle, math.pi / 2):
-                return [("SQRT_ZZ", qubits)], "two"
+                return [(f"SQRT_{axis}{axis}", qubits)], "two"
             if _is_close_turn(angle, 3 * math.pi / 2):
-                return [("SQRT_ZZ_DAG", qubits)], "two"
-            msg = f"Unsupported traced Clifford RZZ angle: {angle!r}"
+                return [(f"SQRT_{axis}{axis}_DAG", qubits)], "two"
+            msg = f"Unsupported traced Clifford {gate_name} angle: {angle!r}"
             raise ValueError(msg)
 
-        if gate_name == "R1XY":
+        if gate_name == "RXY1Q":
             if len(gate.angles) < 2:
                 return [], None
             theta = float(gate.angles[0])
@@ -3252,14 +3386,52 @@ def tick_circuit_to_stim(
                     return [("SQRT_X", qubits)], "single"
                 if _is_close_turn(phi, 3 * math.pi / 2):
                     return [("SQRT_Y", qubits)], "single"
-            msg = f"Unsupported traced Clifford R1XY angles: theta={theta!r}, phi={phi!r}"
+            msg = f"Unsupported traced Clifford RXY1Q angles: theta={theta!r}, phi={phi!r}"
             raise ValueError(msg)
 
-        return [], None
+        if gate_name == "RXYXY2Q":
+            if len(gate.angles) < 2:
+                return [], None
+            theta = float(gate.angles[0])
+            phi = float(gate.angles[1])
+            if _is_close_turn(theta, 0.0):
+                return [], None
+            axis = None
+            if _is_close_turn(phi, 0.0) or _is_close_turn(phi, math.pi):
+                axis = "X"
+            elif _is_close_turn(phi, math.pi / 2) or _is_close_turn(phi, 3 * math.pi / 2):
+                axis = "Y"
+            if axis is not None:
+                if _is_close_turn(theta, math.pi / 2):
+                    return [(f"SQRT_{axis}{axis}", qubits)], "two"
+                if _is_close_turn(theta, 3 * math.pi / 2):
+                    return [(f"SQRT_{axis}{axis}_DAG", qubits)], "two"
+                if _is_close_turn(theta, math.pi):
+                    return [(axis, qubits)], "two"
+            msg = f"Unsupported traced Clifford RXYXY2Q angles: theta={theta!r}, phi={phi!r}"
+            raise ValueError(msg)
+
+        if gate.gate_type.is_detection():
+            msg = f"{gate_name} has no Stim form; remove it"
+            raise ValueError(msg)
+        if is_supported_noop_or_metadata_gate(gate.gate_type):
+            return [], None
+        msg = f"Unsupported gate for Stim export: {gate_name}"
+        raise ValueError(msg)
 
     for tick_idx in range(tc.num_ticks()):
         tick = tc.get_tick(tick_idx)
-        for gate in tick.gate_batches():
+        for gate_idx, gate in enumerate(tick.gate_batches()):
+            noiseless = _gate_batch_noiseless(tc, tick_idx, gate_idx, gate.gate_type.name)
+            if gate.is_channel():
+                try:
+                    instruction = channel_to_stim(gate)
+                except ValueError as error:
+                    msg = f"Unsupported inline channel at tick {tick_idx}: {error}"
+                    raise ValueError(msg) from error
+                if instruction is not None and not noiseless:
+                    lines.append(instruction)
+                continue
             instructions, noise_kind = _gate_to_stim(gate)
             if not instructions:
                 continue
@@ -3267,7 +3439,7 @@ def tick_circuit_to_stim(
             qubits = [int(q) for q in gate.qubits]
             qubit_str = " ".join(str(q) for q in qubits)
 
-            if noise_kind == "measure" and p_meas > 0:
+            if noise_kind == "measure" and p_meas > 0 and not noiseless:
                 lines.append(f"X_ERROR({p_meas}) {qubit_str}")
 
             for stim_name, op_qubits in instructions:
@@ -3275,39 +3447,37 @@ def tick_circuit_to_stim(
                 lines.append(f"{stim_name} {op_qubit_str}")
 
             p1_for_gate = p1 if p1_gate_rates is None else float(p1_gate_rates.get(gate.gate_type.name, p1))
-            if noise_kind == "single" and p1_for_gate > 0:
+            if noise_kind == "single" and p1_for_gate > 0 and not noiseless:
                 lines.append(f"DEPOLARIZE1({p1_for_gate}) {qubit_str}")
-            elif noise_kind == "two" and p2 > 0:
+            elif noise_kind == "two" and p2 > 0 and not noiseless:
                 lines.append(f"DEPOLARIZE2({p2}) {qubit_str}")
-            elif noise_kind == "prep" and p_prep > 0:
+            elif noise_kind == "prep" and p_prep > 0 and not noiseless:
                 lines.append(f"X_ERROR({p_prep}) {qubit_str}")
 
         # Add TICK after each tick (except the last)
         if tick_idx < tc.num_ticks() - 1:
             lines.append("TICK")
 
-    # Add DETECTOR annotations from TickCircuit metadata
-    detectors_json = tc.get_meta("detectors")
-    if detectors_json:
-        detectors = json.loads(detectors_json)
-        num_measurements = int(tc.get_meta("num_measurements") or "0")
-        for det in detectors:
-            coords = det["coords"]
-            records = _metadata_record_offsets(det, num_measurements)
-            coord_str = ", ".join(str(c) for c in coords)
-            record_str = " ".join(f"rec[{r}]" for r in records)
-            lines.append(f"DETECTOR({coord_str}) {record_str}")
+    definitions = tc.circuit_definitions()
+    num_measurements = definitions["num_measurements"]
+    constants = {key: parity_constants(tc.get_meta(key), key[:-1]) for key in ("detectors", "observables")}
+    if any(value for group in constants.values() for value in group.values()):
+        lines.append("MPAD 1")
+        num_measurements += 1
+    for det in definitions["detectors"]:
+        coords = det["coords"]
+        coord_str = "" if not coords else "(" + ", ".join(str(c) for c in coords) + ")"
+        record_str = " ".join(f"rec[{position - num_measurements}]" for position in det["measurements"])
+        if constants["detectors"].get(det["id"], 0):
+            record_str += " rec[-1]"
+        lines.append(f"DETECTOR{coord_str} {record_str}")
 
-    # Add OBSERVABLE_INCLUDE from metadata
-    observables_json = tc.get_meta("observables")
-    if observables_json:
-        observables = json.loads(observables_json)
-        num_measurements = int(tc.get_meta("num_measurements") or "0")
-        for obs in observables:
-            obs_id = obs["id"]
-            records = _metadata_record_offsets(obs, num_measurements)
-            record_str = " ".join(f"rec[{r}]" for r in records)
-            lines.append(f"OBSERVABLE_INCLUDE({obs_id}) {record_str}")
+    for obs in definitions["observables"]:
+        obs_id = obs["id"]
+        record_str = " ".join(f"rec[{position - num_measurements}]" for position in obs["measurements"])
+        if constants["observables"].get(obs_id, 0):
+            record_str += " rec[-1]"
+        lines.append(f"OBSERVABLE_INCLUDE({obs_id}) {record_str}")
 
     return "\n".join(lines)
 
@@ -3349,7 +3519,7 @@ def generate_dem_from_patch(
         p_prep=p,
     )
     circuit = stim.Circuit(circuit_str)
-    return str(circuit.detector_error_model())
+    return str(circuit.detector_error_model().flattened())
 
 
 def generate_dem_from_tick_circuit_via_pauli_frame(
@@ -3362,6 +3532,8 @@ def generate_dem_from_tick_circuit_via_pauli_frame(
     p_prep: float = 0.01,
 ) -> str:
     """Generate DEM from TickCircuit using pure Python Pauli frame simulation.
+
+    Deprecated: will be removed; use ``DetectorErrorModel.from_circuit``.
 
     This is a PECOS-native DEM generator that does not depend on Stim or Rust.
     It uses Pauli frame simulation to track error propagation through
@@ -3376,7 +3548,9 @@ def generate_dem_from_tick_circuit_via_pauli_frame(
         p2: Two-qubit depolarizing error rate
         p2_weights: Optional relative probabilities over the 15 non-identity
             two-qubit Pauli errors (``IX`` through ``ZZ``). Values must sum to
-            1.0; ``p2`` remains the total two-qubit error rate.
+            1.0; ``p2`` remains the total two-qubit error rate. In a label
+            ``"AB"``, ``A`` acts on the gate's first operand and ``B`` on its
+            second, whatever their qubit indices.
         p_meas: Measurement error rate
         p_prep: Initialization (prep) error rate
 
@@ -3384,7 +3558,15 @@ def generate_dem_from_tick_circuit_via_pauli_frame(
         DEM string in Stim-compatible format
     """
     import json
+    import warnings
     from collections import defaultdict
+
+    warnings.warn(
+        "generate_dem_from_tick_circuit_via_pauli_frame is deprecated and will be removed; "
+        "use DetectorErrorModel.from_circuit instead",
+        DeprecationWarning,
+        stacklevel=2,
+    )
 
     # Parse detector and observable annotations from metadata
     detectors_json = tc.get_meta("detectors")
@@ -3415,20 +3597,21 @@ def generate_dem_from_tick_circuit_via_pauli_frame(
             meas_to_observables[abs_meas].append(obs_id)
 
     # Build circuit structure for simulation
-    # We need: list of (tick_idx, gate_type, qubits, meas_idx_if_applicable)
-    circuit_ops: list[tuple[int, str, list[int], int | None]] = []
+    # We need: list of (tick_idx, gate_type, qubits, meas_idx_if_applicable, noiseless)
+    circuit_ops: list[tuple[int, str, list[int], int | None, bool]] = []
     meas_counter = 0
 
     for tick_idx in range(tc.num_ticks()):
         tick = tc.get_tick(tick_idx)
-        for gate in tick.gate_batches():
+        for gate_idx, gate in enumerate(tick.gate_batches()):
             gate_name = gate.gate_type.name
+            noiseless = _gate_batch_noiseless(tc, tick_idx, gate_idx, gate_name)
             qubits = list(gate.qubits)
             meas_idx = None
             if gate_name == "MZ":
                 meas_idx = meas_counter
                 meas_counter += 1
-            circuit_ops.append((tick_idx, gate_name, qubits, meas_idx))
+            circuit_ops.append((tick_idx, gate_name, qubits, meas_idx, noiseless))
 
     def simulate_error(
         start_op_idx: int,
@@ -3447,7 +3630,7 @@ def generate_dem_from_tick_circuit_via_pauli_frame(
         flipped_measurements: set[int] = set()
 
         for op_idx in range(start_op_idx, len(circuit_ops)):
-            _, gate_name, qubits, meas_idx = circuit_ops[op_idx]
+            _, gate_name, qubits, meas_idx, _ = circuit_ops[op_idx]
 
             if gate_name in ("QAlloc", "PZ"):
                 # Reset clears any error on this qubit
@@ -3574,8 +3757,8 @@ def generate_dem_from_tick_circuit_via_pauli_frame(
         two_paulis = tuple((label[0], label[1], weight) for label, weight in sorted(weights.items()) if weight > 0.0)
 
     # Process each gate as a potential error location
-    for op_idx, (_tick_idx, gate_name, qubits, meas_idx) in enumerate(circuit_ops):
-        if gate_name in ("QAlloc", "PZ") and p_prep > 0:
+    for op_idx, (_tick_idx, gate_name, qubits, meas_idx, noiseless) in enumerate(circuit_ops):
+        if gate_name in ("QAlloc", "PZ") and p_prep > 0 and not noiseless:
             # Initialization error: X error after prep
             q = qubits[0]
             dets, obs = simulate_error(op_idx + 1, {q: "X"})
@@ -3583,7 +3766,7 @@ def generate_dem_from_tick_circuit_via_pauli_frame(
                 key = (frozenset(dets), frozenset(obs))
                 error_mechanisms[key] += p_prep
 
-        elif gate_name == "H" and p1 > 0:
+        elif gate_name == "H" and p1 > 0 and not noiseless:
             # Single-qubit gate error: depolarizing (each Pauli with prob p1/3)
             q = qubits[0]
             for pauli in single_paulis:
@@ -3592,7 +3775,7 @@ def generate_dem_from_tick_circuit_via_pauli_frame(
                     key = (frozenset(dets), frozenset(obs))
                     error_mechanisms[key] += p1 / 3
 
-        elif gate_name == "CX" and p2 > 0:
+        elif gate_name == "CX" and p2 > 0 and not noiseless:
             # Two-qubit gate error: depolarizing (each Pauli pair with prob p2/15)
             ctrl, targ = qubits[0], qubits[1]
             for p_ctrl, p_targ, relative_probability in two_paulis:
@@ -3606,7 +3789,7 @@ def generate_dem_from_tick_circuit_via_pauli_frame(
                     key = (frozenset(dets), frozenset(obs))
                     error_mechanisms[key] += p2 * relative_probability
 
-        elif gate_name == "MZ" and p_meas > 0:
+        elif gate_name == "MZ" and p_meas > 0 and not noiseless:
             # Measurement error: bit flip (affects this measurement directly)
             # This is before the measurement is taken, so we track it as X error
             # that is immediately measured
@@ -3643,7 +3826,7 @@ def generate_dem_from_tick_circuit_via_pauli_frame(
             det_str = " ".join(f"D{d}" for d in sorted(dets))
             obs_str = " ".join(f"L{o}" for o in sorted(obs))
             targets = f"{det_str} {obs_str}".strip()
-            lines.append(f"error({prob:.6g}) {targets}")
+            lines.append(f"error({prob}) {targets}")
 
     return "\n".join(lines)
 
@@ -3651,11 +3834,11 @@ def generate_dem_from_tick_circuit_via_pauli_frame(
 def generate_dem_from_tick_circuit_via_stim(
     tc: TickCircuit,
     *,
-    p1: float = 0.01,
+    p1: float | None = None,
     p1_gate_rates: Mapping[str, float] | None = None,
-    p2: float = 0.01,
-    p_meas: float = 0.01,
-    p_prep: float = 0.01,
+    p2: float | None = None,
+    p_meas: float | None = None,
+    p_prep: float | None = None,
     decompose_errors: bool = True,
     maximal_decomposition: bool = False,
 ) -> str:
@@ -3665,6 +3848,10 @@ def generate_dem_from_tick_circuit_via_stim(
     converts to Stim format, and uses Stim's DEM generator for full
     circuit-level noise analysis.
 
+    Omitted rates are zero for inline-noise circuits and retain the legacy 0.01
+    defaults for ideal circuits. Stim may reject categorical channels that it
+    cannot convert to a DEM exactly; no disjoint-error approximation is enabled.
+
     Args:
         tc: TickCircuit with detector/observable metadata
         p1: Single-qubit depolarizing error rate
@@ -3672,6 +3859,9 @@ def generate_dem_from_tick_circuit_via_stim(
             depolarizing rates. Gate names are PECOS ``GateType`` names. The
             surface SZZ reference path uses this to mirror the staged PECOS
             device model where Z/SZ/SZdg frame updates are virtual and p1-free.
+            Keys name the gate as scheduled; runtime-traced circuits schedule
+            rotations such as ``RZZ`` and ``RXY1Q``, so key by those or lower
+            the circuit first.
         p2: Two-qubit depolarizing error rate
         p_meas: Measurement error rate
         p_prep: Initialization (prep) error rate
@@ -3691,6 +3881,10 @@ def generate_dem_from_tick_circuit_via_stim(
         msg = "Stim is required for this function. Install with: pip install stim"
         raise ImportError(msg) from e
 
+    from pecos.qec._stim_channels import has_inline_noise
+
+    default = 0.0 if has_inline_noise(tc) else 0.01
+    p1, p2, p_meas, p_prep = (default if p is None else p for p in (p1, p2, p_meas, p_prep))
     stim_str = tick_circuit_to_stim(
         tc,
         p1=p1,
@@ -3700,51 +3894,15 @@ def generate_dem_from_tick_circuit_via_stim(
         p_prep=p_prep,
     )
     circuit = stim.Circuit(stim_str)
-    dem = circuit.detector_error_model(decompose_errors=decompose_errors or maximal_decomposition)
+    dem = circuit.detector_error_model(decompose_errors=decompose_errors or maximal_decomposition).flattened()
     if maximal_decomposition:
         return _maximally_decompose_graphlike_dem(str(dem))
     return str(dem)
 
 
-def _extract_measurement_order(tc: TickCircuit) -> list[int]:
-    """Extract the measurement order from a TickCircuit.
-
-    Returns a list of qubit indices in the order they were measured.
-    measurement_order[i] is the qubit measured at TickCircuit measurement index i.
-
-    This allows proper mapping between record offsets (which use TickCircuit
-    measurement order) and influence map indices (which use DAG topological order).
-
-    Args:
-        tc: TickCircuit to extract measurement order from.
-
-    Returns:
-        List of qubit indices in measurement execution order.
-    """
-    measurement_order = []
-
-    for tick_idx in range(tc.num_ticks()):
-        tick = tc.get_tick(tick_idx)
-        if tick is None:
-            continue
-        gates = tick.gate_batches()
-        for gate in gates:
-            gate_type = str(gate.gate_type)
-            if "MZ" in gate_type or "MeasureFree" in gate_type:
-                # Add each measured qubit to the order
-                for qubit in gate.qubits:
-                    # Qubit might be an int or a QubitId object
-                    if hasattr(qubit, "index"):
-                        measurement_order.append(qubit.index())
-                    else:
-                        measurement_order.append(int(qubit))
-
-    return measurement_order
-
-
 def get_measurement_order_from_tick_circuit(tc: TickCircuit) -> list[int]:
-    """Public wrapper returning the TickCircuit measurement execution order."""
-    return _extract_measurement_order(tc)
+    """Return one qubit per emitted measurement, retaining repeated measurements."""
+    return [qubit for qubit, _ in tc.measurement_emission()]
 
 
 def _maximally_decompose_graphlike_dem(dem_text: str) -> str:
@@ -3825,19 +3983,6 @@ def _build_canonical_dem_influence_map(
     return influence_map
 
 
-def _metadata_uses_record_offsets(*metadata_jsons: str | None) -> bool:
-    """Return whether detector/observable metadata uses positional records."""
-    import json
-
-    for metadata_json in metadata_jsons:
-        if not metadata_json:
-            continue
-        for entry in json.loads(metadata_json):
-            if entry.get("records"):
-                return True
-    return False
-
-
 def _metadata_record_offsets(entry: dict[str, object], num_measurements: int) -> list[int]:
     """Return Stim-style negative record offsets for a metadata entry."""
     records = entry.get("records")
@@ -3906,7 +4051,9 @@ def generate_dem_from_tick_circuit(
         p2: Two-qubit depolarizing error rate
         p2_weights: Optional relative probabilities over the 15 non-identity
             two-qubit Pauli errors (``IX`` through ``ZZ``). Values must sum to
-            1.0; ``p2`` remains the total two-qubit error rate.
+            1.0; ``p2`` remains the total two-qubit error rate. In a label
+            ``"AB"``, ``A`` acts on the gate's first operand and ``B`` on its
+            second, whatever their qubit indices.
         p_meas: Measurement error rate
         p_prep: Initialization (prep) error rate
         p_idle: Optional idle noise rate per explicit idle-gate time unit.
@@ -3942,21 +4089,16 @@ def generate_dem_from_tick_circuit(
 
     # Get detector and observable metadata
     detectors_json = tc.get_meta("detectors")
-    observables_json = tc.get_meta("observables")
 
-    if not detectors_json:
-        msg = "TickCircuit must have detector metadata for DEM generation"
+    if not detectors_json or (isinstance(detectors_json, str) and not detectors_json.strip()):
+        msg = (
+            "TickCircuit must have detector metadata for DEM generation; "
+            "use DetectorErrorModel.from_circuit for a circuit defined by annotations"
+        )
         raise ValueError(msg)
 
-    num_measurements = int(tc.get_meta("num_measurements") or "0")
-
-    # Extract measurement order from TickCircuit: list of qubits in measurement execution order
-    # This allows proper mapping between record offsets (TickCircuit order) and
-    # influence map indices (DAG topological order).
-    measurement_order = _extract_measurement_order(tc)
-    metadata_uses_records = _metadata_uses_record_offsets(detectors_json, observables_json)
-
     # Convert TickCircuit to DagCircuit and build influence map
+    _validate_tick_noise_attributes(tc)
     dag = tc.to_dag_circuit()
     influence_map = _build_canonical_dem_influence_map(dag)
 
@@ -3987,12 +4129,7 @@ def generate_dem_from_tick_circuit(
     )
     if hasattr(builder, "with_exact_branch_replay_circuit"):
         builder = builder.with_exact_branch_replay_circuit(dag)
-    builder.with_num_measurements(num_measurements)
-    if metadata_uses_records:
-        builder.with_measurement_order(measurement_order)
-    builder.with_detectors_json(detectors_json)
-    if observables_json:
-        builder.with_observables_json(observables_json)
+    builder.with_circuit_metadata(tc)
 
     dem = builder.build_with_source_tracking()
 
@@ -4046,6 +4183,7 @@ def generate_dem_from_tick_circuit_via_autodetection(
     from pecos.qec import PAULI_X, PAULI_Y, PAULI_Z, InfluenceBuilder
 
     # Convert TickCircuit to DagCircuit
+    _validate_tick_noise_attributes(tc)
     dag = tc.to_dag_circuit()
 
     # Build influence map with auto-discovered detectors
@@ -4067,6 +4205,8 @@ def generate_dem_from_tick_circuit_via_autodetection(
 
     # Process each fault location
     for loc_idx, loc in enumerate(locations):
+        if loc.noiseless:
+            continue
         gate_type = loc.gate_type
 
         if "PZ" in gate_type or "QAlloc" in gate_type:
@@ -4150,6 +4290,6 @@ def generate_dem_from_tick_circuit_via_autodetection(
             det_str = " ".join(f"D{d}" for d in sorted(dets))
             dem_output_str = " ".join(f"L{idx}" for idx in sorted(dem_outputs))
             targets = f"{det_str} {dem_output_str}".strip()
-            lines.append(f"error({prob:.6g}) {targets}")
+            lines.append(f"error({prob}) {targets}")
 
     return "\n".join(lines)

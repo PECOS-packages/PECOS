@@ -31,7 +31,8 @@
 //! let model = ComposableNoiseModel::new()
 //!     .add_plugin(&CorePlugin)           // Fundamental state tracking
 //!     .add_plugin(&LeakagePlugin::new()) // Leakage handling
-//!     .add_plugin(&DepolarizingPlugin::new(0.01, 0.02));
+//!     .add_plugin(&DepolarizingPlugin::new(0.01, 0.02)?);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
 use super::{NoiseChannel, NoiseContext, NoiseEvent, NoiseResponse};
@@ -102,6 +103,14 @@ impl NoiseModelConfig {
 /// - Marking qubits as prepared/active
 /// - Marking qubits as measured/inactive
 pub trait EventHandler: Send + Sync {
+    /// Declare every kind this handler can handle.
+    ///
+    /// This must depend only on construction-time configuration and remain
+    /// unchanged after insertion: the model caches it. Extra kinds are safe.
+    fn event_kinds(&self) -> super::EventKinds {
+        super::EventKinds::ALL
+    }
+
     /// Check if this handler should process the event.
     fn handles(&self, event: &NoiseEvent<'_>) -> bool;
 
@@ -181,6 +190,7 @@ pub trait ContextObserver: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::GateType;
 
     #[derive(Clone, Copy)]
     struct TestHandler;
@@ -191,7 +201,7 @@ mod tests {
         }
 
         fn handle(&self, event: &NoiseEvent<'_>, ctx: &mut NoiseContext) {
-            if let NoiseEvent::AfterPreparation { qubits } = event {
+            if let NoiseEvent::AfterPreparation { qubits, .. } = event {
                 for &qubit in *qubits {
                     ctx.mark_prepared(qubit);
                 }
@@ -232,7 +242,10 @@ mod tests {
     fn test_event_handler() {
         let handler = TestHandler;
         let qubits = [QubitId(0)];
-        let event = NoiseEvent::AfterPreparation { qubits: &qubits };
+        let event = NoiseEvent::AfterPreparation {
+            gate_type: GateType::PZ,
+            qubits: &qubits,
+        };
 
         assert!(handler.handles(&event));
 

@@ -12,9 +12,7 @@
 
 use crate::Engine;
 use crate::byte_message::ByteMessage;
-use crate::engine_system::{
-    ClassicalControlEngine, ClassicalEngine, ControlEngine, EngineStage, EngineSystem,
-};
+use crate::engine_system::{ClassicalControlEngine, ClassicalEngine, EngineSystem};
 use crate::quantum_system::QuantumSystem;
 use crate::shot_results::Shot;
 use dyn_clone;
@@ -45,8 +43,8 @@ use pecos_core::rng::rng_manageable::derive_seed;
 ///
 /// In the `MonteCarloEngine`, this engine is:
 /// - Cloned for each worker thread
-/// - Assigned a unique derived seed
-/// - Reset between shots to ensure clean state
+/// - Reseeded for each global shot index, independently of the worker count
+/// - Reset after reseeding to ensure clean state
 ///
 /// # Example
 ///
@@ -55,6 +53,7 @@ use pecos_core::rng::rng_manageable::derive_seed;
 /// use pecos_engines::monte_carlo::engine::ExternalClassicalEngine;
 /// use pecos_engines::quantum::StateVecEngine;
 ///
+/// # fn main() -> Result<(), pecos_core::errors::PecosError> {
 /// // Create sample engines
 /// let classical_engine = Box::new(ExternalClassicalEngine::new());
 /// let quantum_engine = Box::new(StateVecEngine::new(2));
@@ -62,11 +61,13 @@ use pecos_core::rng::rng_manageable::derive_seed;
 /// let mut engine = HybridEngineBuilder::new()
 ///     .with_classical_engine(classical_engine)
 ///     .with_quantum_engine(quantum_engine)
-///     .with_depolarizing_noise(0.01)
+///     .with_depolarizing_noise(0.01)?
 ///     .build();
 ///
 /// // This would run a single shot but we won't actually run it in the doctest
-/// # let _result = engine.run_shot();
+/// # let _result = engine.run_shot()?;
+/// # Ok(())
+/// # }
 /// ```
 pub struct HybridEngine {
     /// The classical engine component responsible for program flow and measurement processing
@@ -107,9 +108,11 @@ impl HybridEngine {
     /// - Resetting the engine fails.
     pub fn reset(&mut self) -> Result<(), PecosError> {
         debug!("HybridEngine::reset() being called!");
-        // Use the fully qualified path to disambiguate which reset to call
+        self.quantum_system.block_host();
         ClassicalEngine::reset(&mut *self.classical_engine)?;
-        self.quantum_system.reset()
+        self.quantum_system.reset()?;
+        self.quantum_system.finish_host_reset();
+        Ok(())
     }
 
     /// Executes a single quantum circuit shot and returns the result.
@@ -121,60 +124,102 @@ impl HybridEngine {
     /// - Processing commands through the quantum engine fails.
     /// - Handling measurements through the classical engine fails.
     pub fn run_shot(&mut self) -> Result<Shot, PecosError> {
+        if !self.quantum_system.uses_runtime_frames() {
+            return self.run_shot_inner();
+        }
+        let context = crate::runtime_frame::ShotContext {
+            run: crate::runtime_frame::next_run().inspect_err(|_| {
+                self.quantum_system.block_host();
+            })?,
+            worker: 0,
+            shot: 0,
+        };
+        self.run_shot_with_context(context)
+    }
+
+    /// Execute one shot with scheduler-provided identity. Reset before reuse.
+    ///
+    /// # Errors
+    /// Propagates admission/execution errors; failures block reuse until reset.
+    pub fn run_shot_with_context(
+        &mut self,
+        context: crate::runtime_frame::ShotContext,
+    ) -> Result<Shot, PecosError> {
+        struct Guard<'a> {
+            engine: &'a mut HybridEngine,
+            complete: bool,
+        }
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if !self.complete {
+                    self.engine.quantum_system.block_host();
+                }
+            }
+        }
+        let mut guard = Guard {
+            engine: self,
+            complete: false,
+        };
+        if guard.engine.quantum_system.uses_runtime_frames() {
+            guard.engine.quantum_system.begin_shot(context)?;
+        }
+        let result = guard.engine.run_shot_inner();
+        guard.complete = result.is_ok();
+        result
+    }
+
+    fn run_shot_inner(&mut self) -> Result<Shot, PecosError> {
+        enum Failure {
+            Error(PecosError),
+            Panic(Box<dyn std::any::Any + Send>),
+        }
         debug!(
             "HybridEngine::run_shot() starting - Thread {:?}",
             std::thread::current().id()
         );
-        let mut stage = self.classical_engine.start(())?;
-
-        // Handle the case where the engine immediately completes with no processing needed
-        if let EngineStage::Complete(results) = stage {
-            debug!(
-                "HybridEngine::run_shot() completed immediately (no commands) - Thread {:?}",
-                std::thread::current().id()
-            );
-            self.quantum_system.noise_model_mut().validate_replay_completion()?;
-            return Ok(results);
-        }
-
-        let mut iteration_count = 0;
-        while let EngineStage::NeedsProcessing(command_message) = stage {
-            iteration_count += 1;
-            debug!(
-                "HybridEngine::run_shot() iteration {} - Thread {:?}",
-                iteration_count,
-                std::thread::current().id()
-            );
-            debug!("Processing quantum commands, iteration {iteration_count}");
-
-            // Process through engine (could be QuantumEngine or EngineSystem)
-            let measurement_message = self.quantum_system.process(command_message)?;
-
-            debug!("Calling continue_processing with measurements");
-            // Continue classical processing with measurements
-            stage = self
-                .classical_engine
-                .continue_processing(measurement_message)?;
-            debug!(
-                "continue_processing returned stage: {:?}",
-                match &stage {
-                    EngineStage::Complete(_) => "Complete",
-                    EngineStage::NeedsProcessing(_) => "NeedsProcessing",
-                }
-            );
-        }
-
-        match stage {
-            EngineStage::Complete(results) => {
-                debug!(
-                    "HybridEngine::run_shot() completed after {} iterations - Thread {:?}",
-                    iteration_count,
-                    std::thread::current().id()
-                );
-                self.quantum_system.noise_model_mut().validate_replay_completion()?;
-                Ok(results)
+        // Keep the controlled engine on this worker, including its inner noise /
+        // simulator exchanges. The callback cannot escape this invocation.
+        let mut failure = None;
+        let mut calls = 0;
+        let quantum_system = &mut self.quantum_system;
+        let result = self.classical_engine.run_with((), &mut |commands| {
+            if failure.is_some() {
+                return Err(PecosError::Processing(
+                    "controlled engine already failed in this invocation".into(),
+                ));
             }
-            EngineStage::NeedsProcessing(_) => unreachable!(),
+            calls += 1;
+            debug!("Processing quantum commands, invocation {calls}");
+            // An override must not hide a backend failure or retry partially
+            // executed work. Preserve the original error/panic for the caller;
+            // no controlled-engine access is allowed after either failure.
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                quantum_system.process(commands)
+            })) {
+                Ok(Ok(reply)) => Ok(reply),
+                Ok(Err(error)) => {
+                    failure = Some(Failure::Error(error));
+                    Err(PecosError::Processing("controlled engine failed".into()))
+                }
+                Err(payload) => {
+                    failure = Some(Failure::Panic(payload));
+                    Err(PecosError::Processing("controlled engine panicked".into()))
+                }
+            }
+        });
+        match failure {
+            Some(Failure::Error(error)) => Err(error),
+            Some(Failure::Panic(payload)) => std::panic::resume_unwind(payload),
+            None => {
+                // Preserve execution errors; validate replay only after a successful
+                // full shot, including shots that issue no quantum commands.
+                let shot = result?;
+                // Read-only validation must preserve the runtime shot context.
+                self.quantum_system
+                    .noise_model()
+                    .validate_replay_completion()?;
+                Ok(shot)
+            }
         }
     }
 }
@@ -184,14 +229,12 @@ impl Engine for HybridEngine {
     type Output = Shot;
 
     fn process(&mut self, input: Self::Input) -> Result<Self::Output, PecosError> {
-        // Delegate to process_as_system for standard implementation
-        self.process_as_system(input)
+        let () = input;
+        self.run_shot()
     }
 
     fn reset(&mut self) -> Result<(), PecosError> {
-        // Reset both controller and engine components by using fully qualified path
-        ClassicalEngine::reset(&mut *self.classical_engine)?;
-        self.quantum_system.reset()
+        HybridEngine::reset(self)
     }
 }
 
@@ -200,6 +243,10 @@ impl EngineSystem for HybridEngine {
     type ControlledEngine = QuantumSystem;
     type EngineInput = ByteMessage;
     type EngineOutput = ByteMessage;
+
+    fn process_as_system(&mut self, (): ()) -> Result<Shot, PecosError> {
+        self.run_shot()
+    }
 
     fn controller(&self) -> &Self::Controller {
         &self.classical_engine

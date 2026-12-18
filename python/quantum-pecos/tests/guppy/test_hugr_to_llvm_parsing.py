@@ -1,16 +1,15 @@
-"""Test HUGR 0.13 to LLVM parsing in pecos-selene-engine."""
+"""Test HUGR to LLVM lowering at the PECOS Python boundary."""
+
+import sys
 
 import pytest
 
 
 def test_hugr_to_llvm_compilation() -> None:
-    """Test actual HUGR to LLVM compilation in Rust."""
-    try:
-        from guppylang import guppy
-        from guppylang.std.quantum import cx, h, measure, qubit
-        from pecos_rslib import compile_hugr_to_qis
-    except ImportError as e:
-        pytest.skip(f"Required imports not available: {e}")
+    """Test actual HUGR to LLVM compilation through Selene."""
+    from guppylang import guppy
+    from guppylang.std.quantum import cx, h, measure, qubit
+    from pecos.compilation_pipeline import compile_hugr_to_qis
 
     @guppy
     def bell_state() -> tuple[bool, bool]:
@@ -23,7 +22,7 @@ def test_hugr_to_llvm_compilation() -> None:
     hugr = bell_state.compile()
     hugr_bytes = hugr.to_bytes()
 
-    # Compile HUGR to LLVM using pecos-selene-engine
+    # Compile HUGR to LLVM through the Python boundary
     llvm_ir = compile_hugr_to_qis(hugr_bytes)
 
     # Verify basic structure - check for Selene QIS patterns
@@ -37,12 +36,9 @@ def test_hugr_to_llvm_compilation() -> None:
 
 def test_simple_hadamard_circuit() -> None:
     """Test simple Hadamard circuit compilation."""
-    try:
-        from guppylang import guppy
-        from guppylang.std.quantum import h, measure, qubit
-        from pecos_rslib import compile_hugr_to_qis
-    except ImportError as e:
-        pytest.skip(f"Required imports not available: {e}")
+    from guppylang import guppy
+    from guppylang.std.quantum import h, measure, qubit
+    from pecos.compilation_pipeline import compile_hugr_to_qis
 
     @guppy
     def hadamard_test() -> bool:
@@ -65,13 +61,10 @@ def test_simple_hadamard_circuit() -> None:
 
 def test_trace_metadata_helper_uses_public_symbol() -> None:
     """Test that declared trace metadata helpers compile to the public FFI symbol."""
-    try:
-        from guppylang import guppy
-        from guppylang.std.builtins import owned
-        from guppylang.std.quantum import h, measure, qubit
-        from pecos_rslib import compile_hugr_to_qis
-    except ImportError as e:
-        pytest.skip(f"Required imports not available: {e}")
+    from guppylang import guppy
+    from guppylang.std.builtins import owned
+    from guppylang.std.quantum import h, measure, qubit
+    from pecos.compilation_pipeline import compile_hugr_to_qis
 
     @guppy.declare
     def pecos_qis_trace_metadata_qubit_hugr(q: qubit @ owned, key: str, value: str) -> qubit: ...
@@ -91,13 +84,10 @@ def test_trace_metadata_helper_uses_public_symbol() -> None:
 
 def test_runtime_barrier_pair_helper_uses_public_symbol() -> None:
     """Test that two-qubit runtime-barrier helpers compile to the public FFI symbol."""
-    try:
-        from guppylang import guppy
-        from guppylang.std.builtins import owned
-        from guppylang.std.quantum import cx, h, measure, qubit
-        from pecos_rslib import compile_hugr_to_qis
-    except ImportError as e:
-        pytest.skip(f"Required imports not available: {e}")
+    from guppylang import guppy
+    from guppylang.std.builtins import owned
+    from guppylang.std.quantum import cx, h, measure, qubit
+    from pecos.compilation_pipeline import compile_hugr_to_qis
 
     @guppy.declare
     def pecos_qis_runtime_barrier_qubits2_hugr(
@@ -114,6 +104,10 @@ def test_runtime_barrier_pair_helper_uses_public_symbol() -> None:
         cx(q0, q1)
         return measure(q0).read(), measure(q1).read()
 
+    if sys.platform == "win32":
+        with pytest.raises(ValueError, match="Windows aggregate-return ABI adapter"):
+            compile_hugr_to_qis(barrier_pair_probe.compile().to_bytes())
+        return
     llvm_ir = compile_hugr_to_qis(barrier_pair_probe.compile().to_bytes())
 
     assert "@pecos_qis_runtime_barrier_qubits2_hugr" in llvm_ir

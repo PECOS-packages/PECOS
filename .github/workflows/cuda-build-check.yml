@@ -13,11 +13,17 @@ env:
 
 on:
   push:
+    tags: [ "py-*", "jl-*", "rs-*" ]
     branches: [ "main", "master", "development", "dev" ]
     paths:
       - 'crates/pecos-cuquantum/**'
       - 'crates/pecos-cuquantum-sys/**'
       - 'python/pecos-rslib-cuda/**'
+      # `import pecos` imports much of the package eagerly (pecos.engines and more), so
+      # an eager CUDA import anywhere here could break the import-laziness contract.
+      - 'python/quantum-pecos/src/pecos/**'
+      - 'python/pecos-rslib/pecos_rslib/**'
+      - 'python/quantum-pecos/tests/pecos/test_native_extension_import_laziness.py'
       - '.github/workflows/cuda-build-check.yml'
   pull_request:
     branches: [ "main", "master", "development", "dev" ]
@@ -25,15 +31,28 @@ on:
       - 'crates/pecos-cuquantum/**'
       - 'crates/pecos-cuquantum-sys/**'
       - 'python/pecos-rslib-cuda/**'
+      # `import pecos` imports much of the package eagerly (pecos.engines and more), so
+      # an eager CUDA import anywhere here could break the import-laziness contract.
+      - 'python/quantum-pecos/src/pecos/**'
+      - 'python/pecos-rslib/pecos_rslib/**'
+      - 'python/quantum-pecos/tests/pecos/test_native_extension_import_laziness.py'
       - '.github/workflows/cuda-build-check.yml'
+  workflow_dispatch:
+  schedule:
+    - cron: "23 4 * * *"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  # Pull requests cancel superseded runs. Every other event (a push to a main
+  # branch, a schedule, a dispatch) gets its own group so no trunk commit loses
+  # its validation or cache save to a later merge.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 jobs:
   cuda-build-check:
     runs-on: ubuntu-latest
+    env:
+      CARGO_NET_RETRY: "10"
     steps:
       - name: Harden the runner (egress audit)
         uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
@@ -58,21 +77,21 @@ jobs:
           rustup show
 
       - name: Cache Rust
-        uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           cache-bin: false
           prefix-key: v1-rust-no-bin
           save-if: ${{ github.event_name == 'push' && (github.ref_name == 'main' || github.ref_name == 'master' || github.ref_name == 'development' || github.ref_name == 'dev') }}
 
       - name: Install CUDA Toolkit
-        uses: Jimver/cuda-toolkit@3d45d157f327c09c04b50ee6ccdea2d9d017ec76 # v0.2.35
+        uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
         id: cuda-toolkit
         # This step downloads from an external host and normally finishes in a couple of
         # minutes. Without a bound, a stalled download hangs the job indefinitely -- one did
         # so for four hours on 2026-08-18, and every dependent job waits behind it.
         timeout-minutes: 15
         with:
-          cuda: '12.6.3'
+          cuda: '13.3.1'
           method: 'network'
           sub-packages: '["nvcc", "cudart-dev"]'
           non-cuda-sub-packages: '["libcublas", "libcublas-dev"]'
@@ -107,6 +126,106 @@ jobs:
           # in stub mode means the detection is working
 
   # Documentation for setting up GPU testing
+  # The Python CUDA package in its no-SDK form. No CUDA toolkit is installed, so the
+  # cuQuantum crates take their stub path and pecos-cuquantum does not auto-install
+  # the SDK. This runs the import-level contracts (import laziness, module surface,
+  # "not available" errors) that otherwise run in no CI lane (#1061).
+  cuda-python-stub:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    env:
+      LLVM_VERSION: "21.1"
+      LLVM_RELEASE_VERSION: "21.1.8"
+      PYTHONUTF8: 1
+      # rust-cache hashes these into its keys; match python-test.yml so the shared
+      # `python-core` cache it saves is found here.
+      CARGO_HTTP_MULTIPLEXING: "false"
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_NET_RETRY: "10"
+    steps:
+      - name: Harden the runner (egress audit)
+        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        with:
+          python-version: "3.12"
+
+      - name: Install the latest version of uv
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version-file: ".github/uv.toml"
+          enable-cache: true
+          save-cache: false
+
+      - name: Set up Rust
+        run: |
+          bash scripts/ci/ensure-rust.sh stable minimal
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup show
+
+      - name: Install just
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: just@1.59.0
+          fallback: none
+
+      - name: Cache Rust
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          cache-bin: false
+          prefix-key: v1-rust-no-bin
+          save-if: false
+          shared-key: python-core
+
+      - name: Identify the runner image for the LLVM cache key
+        # The managed LLVM is built for one OS release; ImageOS (for example ubuntu24
+        # or ubuntu26) keeps a copy from one image from being restored onto another.
+        id: runner-image
+        shell: bash
+        run: echo "id=${ImageOS:?ImageOS is not set on this runner}" >> "$GITHUB_OUTPUT"
+
+      - name: Cache LLVM ${{ env.LLVM_VERSION }}
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5
+        with:
+          path: ~/.pecos/deps/llvm-21.1
+          key: llvm-${{ env.LLVM_RELEASE_VERSION }}-${{ steps.runner-image.outputs.id }}-${{ runner.arch }}-v3
+
+      - name: Ensure LLVM ${{ env.LLVM_VERSION }}
+        run: just ci-env
+
+      - name: Build the Python test environment
+        run: just python-ci-build-test
+
+      - name: Build pecos-rslib-cuda without the CUDA SDK
+        # --no-sync: uv would otherwise build and install a release copy of this
+        # workspace member first, which maturin then rebuilds and replaces.
+        run: uv run --frozen --no-sync maturin develop --uv --locked --manifest-path python/pecos-rslib-cuda/Cargo.toml
+
+      - name: Require the stub build
+        # If the SDK ever appeared on this runner, the tests below would take the
+        # available-SDK branch and skip; fail instead so the lane keeps testing the stub.
+        run: |
+          uv run --frozen python - <<'PY'
+          import pecos_rslib_cuda as cuda
+          probes = {name: getattr(cuda, name)() for name in dir(cuda) if name.startswith("is_")}
+          print(probes)
+          if any(probes.values()):
+              raise SystemExit(f"expected a stub build with no cuQuantum SDK, got {probes}")
+          PY
+
+      - name: Run the CUDA import-level tests
+        run: >-
+          uv run --frozen pytest -rs -p no:cacheprovider
+          python/quantum-pecos/tests/pecos/test_native_extension_import_laziness.py
+          python/pecos-rslib-cuda/tests
+
   cuda-testing-info:
     runs-on: ubuntu-latest
     steps:

@@ -1,5 +1,6 @@
 //! Builder for `QisEngine` that integrates with PECOS `sim()` API
 
+use crate::scheduled_transport::ScheduledTransport;
 use crate::{IntoQisInterface, OperationTraceStore, QisEngine};
 use pecos_core::errors::PecosError;
 use pecos_engines::ClassicalControlEngineBuilder;
@@ -9,19 +10,26 @@ use std::path::{Path, PathBuf};
 /// Builder for creating `QisEngine` instances
 pub struct QisEngineBuilder {
     runtime: Option<Box<dyn crate::runtime::QisRuntime>>,
+    decoder_factory: Option<crate::runtime_decoder::RuntimeDecoderFactory>,
+    decoder_batch_capture: bool,
+    decoder_control_capture: bool,
+    scheduled_transport: ScheduledTransport,
+    scoped_execution: bool,
     interface: Option<OperationCollector>,
     interface_builder: Option<Box<dyn crate::program::QisInterfaceBuilder>>,
     program_source: Option<String>, // Store original program source for loading
     operation_trace_dir: Option<PathBuf>,
     operation_trace_collector: Option<OperationTraceStore>,
-    /// `QSystem` platform used when lowering HUGR programs (defaults to Helios).
-    #[cfg(feature = "hugr")]
-    platform: pecos_hugr_qis::QSystemPlatform,
 }
 
 impl Clone for QisEngineBuilder {
     fn clone(&self) -> Self {
         Self {
+            decoder_factory: self.decoder_factory.clone(),
+            decoder_batch_capture: self.decoder_batch_capture,
+            decoder_control_capture: self.decoder_control_capture,
+            scheduled_transport: self.scheduled_transport,
+            scoped_execution: self.scoped_execution,
             runtime: self.runtime.as_ref().map(|r| dyn_clone::clone_box(&**r)),
             interface: self.interface.clone(),
             // Clone the interface builder if present
@@ -32,8 +40,6 @@ impl Clone for QisEngineBuilder {
             program_source: self.program_source.clone(),
             operation_trace_dir: self.operation_trace_dir.clone(),
             operation_trace_collector: self.operation_trace_collector.clone(),
-            #[cfg(feature = "hugr")]
-            platform: self.platform,
         }
     }
 }
@@ -44,27 +50,44 @@ impl QisEngineBuilder {
     pub fn new() -> Self {
         Self {
             runtime: None,
+            decoder_factory: None,
+            decoder_batch_capture: false,
+            decoder_control_capture: false,
+            scheduled_transport: ScheduledTransport::Off,
+            scoped_execution: false,
             interface: None,
             interface_builder: None,
             program_source: None,
             operation_trace_dir: None,
             operation_trace_collector: None,
-            // PECOS targets the Selene Helios QIS runtime by default.
-            #[cfg(feature = "hugr")]
-            platform: pecos_hugr_qis::QSystemPlatform::Helios,
         }
     }
 
-    /// Select the `QSystem` platform used when lowering HUGR programs.
-    ///
-    /// Defaults to [`pecos_hugr_qis::QSystemPlatform::Helios`]. Selecting another
-    /// supported platform (e.g. `Sol`) lowers both the executed QIS and the
-    /// interface for that platform; a matching Selene runtime is required to
-    /// execute the result.
-    #[cfg(feature = "hugr")]
+    /// Configure fresh host decoder sessions for each shot. The factory receives
+    /// no simulator, noise state, seed, or logical truth.
     #[must_use]
-    pub fn platform(mut self, platform: pecos_hugr_qis::QSystemPlatform) -> Self {
-        self.platform = platform;
+    pub fn runtime_decoder(
+        mut self,
+        factory: crate::runtime_decoder::RuntimeDecoderFactory,
+    ) -> Self {
+        self.decoder_factory = Some(factory);
+        self
+    }
+
+    /// Give observed decoder sessions a bounded runtime-emitted prefix.
+    /// Only the ordinary dynamic native path is supported; scheduled transport
+    /// has its own batch execution contract and is rejected here.
+    #[must_use]
+    pub fn decoder_batch_capture(mut self, enabled: bool) -> Self {
+        self.decoder_batch_capture = enabled;
+        self
+    }
+
+    /// Instrument the supported LLVM subset for compiler-owned control provenance.
+    /// Requires batch capture and observed decoding; unsupported programs reject.
+    #[must_use]
+    pub fn decoder_control_capture(mut self, enabled: bool) -> Self {
+        self.decoder_control_capture = enabled;
         self
     }
 
@@ -83,6 +106,18 @@ impl QisEngineBuilder {
     #[must_use]
     pub fn trace_operations_in_memory_to(mut self, collector: OperationTraceStore) -> Self {
         self.operation_trace_collector = Some(collector);
+        self
+    }
+
+    /// Store LLVM IR for dynamic execution without eagerly collecting operations.
+    ///
+    /// The selected `.interface(...)` compiles this source when the engine is
+    /// built. This avoids an unused preliminary execution for trace consumers.
+    /// A runtime and a dynamic-capable interface builder must also be supplied.
+    #[must_use]
+    pub fn program_ir(mut self, source: impl Into<String>) -> Self {
+        self.program_source = Some(source.into());
+        self.interface = None;
         self
     }
 
@@ -121,7 +156,7 @@ impl QisEngineBuilder {
     /// Set the program to use from any supported program type
     ///
     /// This method accepts any type that can be converted to `QisInterface`,
-    /// including `Qis`, `Hugr`, etc. Panics on conversion errors.
+    /// including `Qis`. Panics on conversion errors.
     /// For error handling, use `try_program()` instead.
     ///
     /// # Example
@@ -173,7 +208,7 @@ impl QisEngineBuilder {
     /// Set the program to use from any supported program type (error handling version)
     ///
     /// This method accepts any type that can be converted to `QisInterface`,
-    /// including `Qis`, `Hugr`, etc. Returns a Result because
+    /// including `Qis`. Returns a Result because
     /// some conversions may fail (e.g., compilation errors).
     ///
     /// # Example
@@ -217,40 +252,24 @@ impl QisEngineBuilder {
             // Use the provided interface directly
             self.interface = Some(interface.clone());
         } else {
-            // For other program types (Qis, Hugr), use the builder
+            // For other program types (Qis), use the builder
             // Also store the original program source for loading into interface implementations
             if let Some(qis_prog) = any_program.downcast_ref::<pecos_programs::Qis>() {
                 // Store the LLVM IR source for later loading
                 match &qis_prog.content {
                     pecos_programs::QisContent::Ir(ir_string) => {
+                        // QisEngine executes dynamically. Static collection would
+                        // run custom calls without their configured runtime and
+                        // is never used by the dynamic engine built below.
                         self.program_source = Some(ir_string.clone());
+                        self.interface = None;
+                        return Ok(self);
                     }
                     pecos_programs::QisContent::Bitcode(_bitcode) => {
                         // For bitcode, we'll need to convert or handle differently
                         // For now, skip storing source for bitcode programs
                         log::warn!("Bitcode programs not yet supported for interface loading");
                     }
-                }
-            } else if let Some(hugr_prog) = any_program.downcast_ref::<pecos_programs::Hugr>() {
-                #[cfg(feature = "hugr")]
-                {
-                    let args = pecos_hugr_qis::CompileArgs {
-                        platform: self.platform,
-                        ..Default::default()
-                    };
-                    self.program_source =
-                        Some(pecos_hugr_qis::compile_hugr_bytes_to_string_with_options(
-                            &hugr_prog.hugr,
-                            &args,
-                        )?);
-                }
-                #[cfg(not(feature = "hugr"))]
-                {
-                    let _ = hugr_prog;
-                    return Err(PecosError::Processing(
-                        "HUGR programs require the 'hugr' feature to enable HUGR-to-QIS lowering"
-                            .to_string(),
-                    ));
                 }
             }
 
@@ -260,16 +279,6 @@ impl QisEngineBuilder {
                 if let Some(qis_prog) = any_program.downcast_ref::<pecos_programs::Qis>() {
                     log::debug!("Building interface from QIS program");
                     builder.build_from_qis_program(qis_prog.clone())?
-                } else if any_program.is::<pecos_programs::Hugr>() {
-                    // `program_source` already holds the QIS lowered with the
-                    // selected platform above; build the interface from it
-                    // instead of re-compiling, so the interface and the executed
-                    // QIS stay on the same platform.
-                    log::debug!("Building interface from compiled HUGR program source");
-                    let source = self.program_source.clone().ok_or_else(|| {
-                        PecosError::Processing("HUGR program produced no QIS source".to_string())
-                    })?;
-                    builder.build_from_qis_program(pecos_programs::Qis::from_string(&source))?
                 } else {
                     // Unknown type, use default conversion with the default backend (Helios)
                     log::debug!("Unknown program type, using into_qis_interface");
@@ -284,6 +293,49 @@ impl QisEngineBuilder {
         }
 
         Ok(self)
+    }
+
+    /// Run the program synchronously on its Monte Carlo worker through the
+    /// existing noise/quantum engine feedback loop. Staged execution is the default.
+    ///
+    /// Requires an interface supporting scoped execution (checked at build time).
+    /// Scoped execution cannot detach an unresponsive native program; it requires
+    /// cooperative cancellation checkpoints. Direct `start`/`continue_processing`
+    /// driving is unavailable in this mode. Runtime scheduling is unchanged.
+    #[must_use]
+    pub fn scoped_execution(mut self, enabled: bool) -> Self {
+        self.scoped_execution = enabled;
+        self
+    }
+
+    /// Preserve original native batches in mandatory transport. Requires the
+    /// matching scheduled noise capability and an admitted state-vector or stabilizer simulator.
+    /// Enabling preserves v7 if selected; disabling turns all scheduled transport off.
+    #[must_use]
+    pub fn scheduled_batches(mut self, enabled: bool) -> Self {
+        self.scheduled_transport = if !enabled {
+            ScheduledTransport::Off
+        } else if self.scheduled_transport == ScheduledTransport::V7 {
+            ScheduledTransport::V7
+        } else {
+            ScheduledTransport::V6
+        };
+        self
+    }
+
+    /// Preserve opaque events in mandatory v7 batches. Requires an explicitly
+    /// configured `ScheduledEventIdleZ` consumer; existing v6 consumers reject it.
+    /// Disabling events downgrades v7 to v6; an already-disabled transport stays off.
+    #[must_use]
+    pub fn scheduled_event_batches(mut self, enabled: bool) -> Self {
+        self.scheduled_transport = if enabled {
+            ScheduledTransport::V7
+        } else if self.scheduled_transport.enabled() {
+            ScheduledTransport::V6
+        } else {
+            ScheduledTransport::Off
+        };
+        self
     }
 
     /// Set the runtime to use
@@ -318,7 +370,7 @@ impl ClassicalControlEngineBuilder for QisEngineBuilder {
         log::debug!("QisEngineBuilder::build() called");
 
         // Check that a runtime was provided
-        let runtime = self.runtime.ok_or_else(|| {
+        let mut runtime = self.runtime.ok_or_else(|| {
             PecosError::Processing(
                 "No runtime specified. Please provide a runtime using .runtime().\n\
                 Reference runtime:\n\
@@ -328,6 +380,24 @@ impl ClassicalControlEngineBuilder for QisEngineBuilder {
             )
         })?;
 
+        if self.decoder_control_capture && !self.decoder_batch_capture {
+            return Err(PecosError::Input(
+                "compiler control provenance requires batch capture".into(),
+            ));
+        }
+        if self.decoder_batch_capture {
+            if self.decoder_factory.is_none()
+                || self.scheduled_transport.enabled()
+                || self.program_source.is_none()
+                || self.interface_builder.is_none()
+                || !runtime.uses_native_runtime_protocol()
+            {
+                return Err(PecosError::Input("decoder batch provenance requires a decoder and ordinary dynamic native execution".into()));
+            }
+            runtime
+                .enable_decoder_batch_capture()
+                .map_err(|e| PecosError::Input(e.to_string()))?;
+        }
         // Dynamic execution: when we have a program source and interface builder,
         // always use dynamic execution which properly handles measurement-dependent conditionals
         if let Some(program_source) = &self.program_source
@@ -337,11 +407,25 @@ impl ClassicalControlEngineBuilder for QisEngineBuilder {
                 "Creating dynamic interface from program source ({} bytes)",
                 program_source.len()
             );
-            let qis_prog = pecos_programs::Qis::from_string(program_source);
+            let (compiled_source, manifest) = prepare_program(
+                program_source,
+                self.decoder_control_capture,
+                self.operation_trace_collector.is_some() || self.operation_trace_dir.is_some(),
+            )
+            .map_err(|error| PecosError::Input(error.to_string()))?;
+            let qis_prog = pecos_programs::Qis::from_string(&compiled_source);
             let dynamic_interface = builder.create_dynamic_interface_from_qis(qis_prog)?;
             log::debug!("Dynamic interface created successfully");
 
             let mut engine = QisEngine::new(dynamic_interface, runtime);
+            engine.scheduled_transport = self.scheduled_transport;
+            engine.decoder_factory = self.decoder_factory;
+            engine.control_state = manifest.map(crate::control_provenance::ControlState::new);
+            engine.decoder_input_mode = if self.decoder_batch_capture {
+                crate::runtime_decoder::DecoderInputMode::RuntimeBatches
+            } else {
+                crate::runtime_decoder::DecoderInputMode::Program
+            };
             if let Some(trace_dir) = self.operation_trace_dir {
                 engine.set_operation_trace_dir(trace_dir);
             }
@@ -350,7 +434,8 @@ impl ClassicalControlEngineBuilder for QisEngineBuilder {
             }
 
             // Store the builder and program source so clones can recreate their interfaces
-            engine.set_dynamic_config(dyn_clone::clone_box(&**builder), program_source);
+            engine.set_dynamic_config(dyn_clone::clone_box(&**builder), &compiled_source);
+            engine.set_scoped_execution(self.scoped_execution)?;
 
             log::debug!(
                 "Dynamic engine created, interface present: {}",
@@ -401,6 +486,25 @@ impl ClassicalControlEngineBuilder for QisEngineBuilder {
     }
 }
 
+pub(crate) fn prepare_program(
+    original: &str,
+    control: bool,
+    trace: bool,
+) -> Result<(String, Option<crate::control_provenance::ControlManifest>), crate::InterfaceError> {
+    let (source, manifest) = if control {
+        let (source, manifest) = crate::control_provenance::instrument(original)?;
+        (source, Some(manifest))
+    } else {
+        (original.to_string(), None)
+    };
+    let source = if trace {
+        crate::measurement_provenance::instrument(&source)?
+    } else {
+        source
+    };
+    Ok((source, manifest))
+}
+
 /// Convenience function to create a `QisEngineBuilder`
 ///
 /// Creates a builder that requires you to specify both a runtime and a program.
@@ -429,6 +533,93 @@ mod tests {
     fn test_builder_creation() {
         // Basic builder creation - doesn't require a runtime
         let _builder = qis_engine();
+    }
+
+    #[test]
+    #[cfg(feature = "selene")]
+    fn attaching_dynamic_program_does_not_execute_feedback_with_placeholder_results() {
+        let program = pecos_programs::Qis::from_string(include_str!(
+            "../../pecos-selene-runtime/tests/fixtures/feedback.ll"
+        ));
+        let builder = qis_engine()
+            .interface(crate::helios_interface_builder())
+            .runtime(crate::selene_runtimes::pecos_test_runtime(&[]))
+            .try_program(program)
+            .unwrap();
+        assert!(builder.interface.is_none());
+        builder.build().unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "selene")]
+    fn attaching_dynamic_program_still_rejects_invalid_ir() {
+        let error = qis_engine()
+            .interface(crate::helios_interface_builder())
+            .runtime(crate::selene_runtimes::pecos_test_runtime(&[]))
+            .try_program(pecos_programs::Qis::from_string("not LLVM IR"))
+            .unwrap()
+            .build()
+            .err()
+            .expect("building must validate IR before execution");
+        assert!(error.to_string().contains("Failed to load QIS program"));
+    }
+
+    #[test]
+    fn scheduled_modes_do_not_silently_disable_each_other() {
+        use ScheduledTransport::{Off, V6, V7};
+        let cases = [
+            (
+                qis_engine()
+                    .scheduled_event_batches(true)
+                    .scheduled_batches(true),
+                V7,
+            ),
+            (
+                qis_engine()
+                    .scheduled_batches(true)
+                    .scheduled_event_batches(true),
+                V7,
+            ),
+            (
+                qis_engine()
+                    .scheduled_batches(true)
+                    .scheduled_event_batches(false),
+                V6,
+            ),
+            (
+                qis_engine()
+                    .scheduled_event_batches(false)
+                    .scheduled_batches(true),
+                V6,
+            ),
+            (
+                qis_engine()
+                    .scheduled_event_batches(true)
+                    .scheduled_event_batches(false),
+                V6,
+            ),
+            (
+                qis_engine()
+                    .scheduled_event_batches(true)
+                    .scheduled_batches(false),
+                Off,
+            ),
+            (qis_engine().scheduled_event_batches(false), Off),
+        ];
+        for (builder, expected) in cases {
+            assert_eq!(builder.scheduled_transport, expected);
+            assert_eq!(builder.clone().scheduled_transport, expected);
+        }
+    }
+
+    #[test]
+    fn program_ir_is_lazy_and_survives_cloning() {
+        let builder = qis_engine().program_ir("not yet compiled");
+        assert!(builder.interface.is_none());
+        assert_eq!(
+            builder.clone().program_source.as_deref(),
+            Some("not yet compiled")
+        );
     }
 
     // Note: Full builder tests with runtime and interface are in integration tests

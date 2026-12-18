@@ -15,6 +15,7 @@ from guppylang.std.quantum import cx, h, measure, qubit, x
 from pecos._qis_trace_replay import (
     _reject_partially_lowered_trace,
     _replay_lowered_qis_trace_into_tick_circuit,
+    _replay_qis_trace_chunks_into_tick_circuit,
     _replay_qis_trace_into_tick_circuit,
     named_result_traces_from_operation_trace,
 )
@@ -165,7 +166,7 @@ def test_qubit_trace_metadata_stays_ordered_before_gate() -> None:
     chunks = capture_guppy_operation_trace(_metadata_before_h_gate, num_qubits=1, seed=0)
     lowered_ops = [op for chunk in chunks for op in chunk.get("lowered_quantum_ops", [])]
 
-    assert lowered_ops[1]["gate_type"] == "R1XY"
+    assert lowered_ops[1]["gate_type"] == "RXY1Q"
     assert lowered_ops[1]["metadata"] == {
         "host_id": "probe:host",
         "local_role": "basis_prefix",
@@ -193,6 +194,9 @@ def _dem_text(*, detectors_json: str = "[]", observables_json: str = "[]") -> st
 
 _TWO_QUBIT_DETECTORS_JSON = '[{"id":0,"records":[-2]}]'
 _TWO_QUBIT_OBSERVABLES_JSON = '[{"id":0,"records":[-1]}]'
+# p_idle_linear scales each axis by its model multiplier, and the default model's
+# multiplier is the float 1/3. rate * (1/3) can differ from rate / 3 in the last bit.
+_DEFAULT_LINEAR_MULTIPLIER = 1.0 / 3.0
 _NO_GATE_NOISE = {"p1": 0.0, "p2": 0.0, "p_meas": 0.0, "p_prep": 0.0}
 _DEV_ZERO_RZ_STRIPPED_CONTRIBUTIONS = 0
 
@@ -248,7 +252,9 @@ def test_all_idle_laws_match_pre_rust_family_dem_bytes() -> None:
         p_idle_z_quadratic_sine_rate=0.03,
     ).to_string()
 
-    assert actual == "detector D0\nlogical_observable L0\nerror(0.013129) L0\nerror(0.019423) D0"
+    assert actual == (
+        "detector D0\nlogical_observable L0\nerror(0.013128534530520248) L0\nerror(0.01942281078199452) D0"
+    )
 
 
 def test_z_linear_family_matches_pre_removed_axis_dem_bytes() -> None:
@@ -404,9 +410,9 @@ def test_structured_idle_linear_default_matches_axis_primitives(entrypoint: str)
     primitive = _structured_idle_dem(
         entrypoint,
         idle_after_2q_duration=1.0,
-        p_idle_x_linear_rate=rate / 3.0,
-        p_idle_y_linear_rate=rate / 3.0,
-        p_idle_z_linear_rate=rate / 3.0,
+        p_idle_x_linear_rate=rate * _DEFAULT_LINEAR_MULTIPLIER,
+        p_idle_y_linear_rate=rate * _DEFAULT_LINEAR_MULTIPLIER,
+        p_idle_z_linear_rate=rate * _DEFAULT_LINEAR_MULTIPLIER,
     )
 
     assert structured.to_string() == primitive.to_string()
@@ -709,16 +715,20 @@ def test_from_guppy_idle_insertion_matches_manual_pass_pipeline() -> None:
 
     rate = 0.01
     reference_circuit = trace_program_to_tick_circuit(_two_qubit_idle_target, 2, seed=0)
-    normalize_traced_tick_circuit(reference_circuit, context="from_guppy idle insertion reference")
+    normalize_traced_tick_circuit(
+        reference_circuit,
+        context="from_guppy idle insertion reference",
+        simplify_single_qubit_clifford_chains=False,
+    )
     reference_circuit.insert_idle_after_two_qubit_gates(1.0)
     reference_circuit.set_meta("detectors", _TWO_QUBIT_DETECTORS_JSON)
     reference_circuit.set_meta("observables", _TWO_QUBIT_OBSERVABLES_JSON)
     reference_circuit.set_meta("num_measurements", "2")
     reference = DetectorErrorModel.from_circuit(
         reference_circuit,
-        p_idle_x_linear_rate=rate / 3.0,
-        p_idle_y_linear_rate=rate / 3.0,
-        p_idle_z_linear_rate=rate / 3.0,
+        p_idle_x_linear_rate=rate * _DEFAULT_LINEAR_MULTIPLIER,
+        p_idle_y_linear_rate=rate * _DEFAULT_LINEAR_MULTIPLIER,
+        p_idle_z_linear_rate=rate * _DEFAULT_LINEAR_MULTIPLIER,
         **_NO_GATE_NOISE,
     )
 
@@ -759,8 +769,21 @@ _ALL_IDLE_NOISE_PARAMS = {
 
 @pytest.mark.parametrize("idle_param", sorted(_ALL_IDLE_NOISE_PARAMS))
 def test_from_guppy_rejects_idle_noise_without_idle_gates(idle_param: str) -> None:
-    with pytest.raises(ValueError, match=r"idle-noise parameters have no idle gates"):
+    with pytest.raises(ValueError, match=rf"idle-noise parameters have no idle gates .*requested: {idle_param}="):
         _two_qubit_dem(**{idle_param: _ALL_IDLE_NOISE_PARAMS[idle_param]})
+
+
+@pytest.mark.parametrize("idle_param", sorted(set(_ALL_IDLE_NOISE_PARAMS) - {"t1", "t2"}))
+def test_from_guppy_accepts_zero_idle_rate_without_idle_gates(idle_param: str) -> None:
+    # A zero rate is a valid sweep endpoint and drops nothing.
+    assert _two_qubit_dem(**{idle_param: 0.0}).to_string() == _two_qubit_dem().to_string()
+
+
+@pytest.mark.parametrize("time_param", ["t1", "t2"])
+def test_from_guppy_zero_relaxation_time_still_requests_idle_noise(time_param: str) -> None:
+    # T1/T2 are times, not rates: zero is not "off", so it still needs idle gates.
+    with pytest.raises(ValueError, match=rf"requested: {time_param}=0\.0"):
+        _two_qubit_dem(**{time_param: 0.0})
 
 
 @pytest.mark.parametrize("bad_duration", [0.0, -1.0, float("nan"), float("inf")])
@@ -1419,24 +1442,29 @@ def test_reject_partially_lowered_trace_fails_on_mixed_format() -> None:
         _reject_partially_lowered_trace(chunks)
 
 
-def test_reject_partially_lowered_trace_fails_on_unlowered_allocation() -> None:
-    """``AllocateQubit`` lowers to a prep (PZ), so an unlowered chunk that
-    carries only an allocation alongside a lowered chunk would silently drop
-    that prep -- it must fail loud too, not just chunks with raw gate ops."""
+@pytest.mark.parametrize("complete", [False, True])
+@pytest.mark.parametrize(
+    "operations",
+    [
+        [{"AllocateQubit": {"id": 1}}],
+        [{"AllocateQubit": {"id": 1}}, {"ReleaseQubit": {"id": 1}}],
+    ],
+)
+def test_reject_partially_lowered_trace_accepts_unused_allocation(operations, complete) -> None:
+    """Red/green: unused allocations emit no gates, including in a final chunk."""
     chunks = [
         {
             "operations": [{"Quantum": {"H": 0}}],
             "lowered_quantum_ops": [{"gate_type": "H", "qubits": [0], "angles": []}],
             "lowered_quantum_ops_complete": True,
         },
-        {  # allocation present (lowers to PZ) but not lowered -> would be dropped
-            "operations": [{"AllocateQubit": {"id": 1}}],
+        {
+            "operations": operations,
             "lowered_quantum_ops": [],
-            "lowered_quantum_ops_complete": False,
+            "lowered_quantum_ops_complete": complete,
         },
     ]
-    with pytest.raises(ValueError, match=r"does not attest|mixed/partially-lowered|incomplete gate stream"):
-        _reject_partially_lowered_trace(chunks)
+    _reject_partially_lowered_trace(chunks)
 
 
 def test_reject_partially_lowered_trace_fails_within_one_chunk() -> None:
@@ -1505,6 +1533,97 @@ def test_non_lowered_replay_preserves_idle_ops() -> None:
     assert _flat_idle_gates(tc) == [([0], 20.0)]
 
 
+def _raw_replay_qubit_gates(chunks, qubit=0):
+    circuit = _replay_qis_trace_chunks_into_tick_circuit(chunks, allow_raw_measurement_id_fallback=True)
+    dag = circuit.to_dag_circuit()
+    return [
+        gate.gate_type.name for node in dag.nodes() if (gate := dag.gate(node)) is not None and qubit in gate.qubits
+    ]
+
+
+@pytest.mark.parametrize("first_op", ["Reset", "H"])
+def test_raw_replay_defers_prep_to_first_use(first_op) -> None:
+    """Red/green: prep is deferred across chunks; a first Reset counts as that prep."""
+    allocated = [{"AllocateQubit": {"id": 7}}]
+    assert _raw_replay_qubit_gates(
+        [{"operations": allocated}, {"operations": [{"Quantum": {first_op: 7}}, {"Quantum": {"X": 7}}]}],
+    ) == (["PZ", "X"] if first_op == "Reset" else ["PZ", "H", "X"])
+    assert _raw_replay_qubit_gates([{"operations": allocated}]) == []
+
+
+def test_raw_replay_legacy_multi_qubit_first_use() -> None:
+    """Red/green: every fresh legacy operand receives one prep, then stays prepared."""
+    chunks = [{"operations": [{"Quantum": {"CX": [7, 3]}}, {"Quantum": {"H": 7}}]}]
+    assert _raw_replay_qubit_gates(chunks, 0) == ["PZ", "CX", "H"]
+    assert _raw_replay_qubit_gates(chunks, 1) == ["PZ", "CX"]
+
+
+def test_raw_replay_unused_and_reallocated_lifetimes() -> None:
+    """Red/green: unused lifetimes have no prep; reused slots get one at first use."""
+    chunks = [
+        {
+            "operations": [
+                {"AllocateQubit": {"id": 7}},
+                {"ReleaseQubit": {"id": 7}},
+                {"AllocateQubit": {"id": 7}},
+                {"Quantum": {"Reset": 7}},
+                {"Quantum": {"X": 7}},
+                {"ReleaseQubit": {"id": 7}},
+                {"AllocateQubit": {"id": 7}},
+                {"Quantum": {"H": 7}},
+                {"Quantum": {"Reset": 7}},
+            ],
+        },
+    ]
+    assert _raw_replay_qubit_gates(chunks) == ["PZ", "X", "PZ", "H", "PZ"]
+
+
+def test_raw_replay_unknown_release_preserves_legacy_prep() -> None:
+    """Red/green: releasing an unknown handle cannot suppress its first-use prep."""
+    chunks = [
+        {
+            "operations": [
+                {"AllocateQubit": {"id": 0}},
+                {"Quantum": {"X": 0}},
+                {"ReleaseQubit": {"id": 0}},
+                {"ReleaseQubit": {"id": 9}},
+                {"Quantum": {"Measure": [9, 0]}},
+            ],
+        },
+    ]
+    assert _raw_replay_qubit_gates(chunks) == ["PZ", "X", "PZ", "MZ"]
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        [{"AllocateQubit": {"id": 7}}, {"Quantum": {"H": 7}}],
+        [{"Quantum": {"Measure": [7, 0]}}],
+    ],
+)
+def test_raw_replay_rejects_duplicate_live_allocation(prefix) -> None:
+    """Red/green: explicit and legacy live handles cannot be allocated again."""
+    with pytest.raises(ValueError, match="already allocated"):
+        _raw_replay_qubit_gates([{"operations": [*prefix, {"AllocateQubit": {"id": 7}}]}])
+
+
+def test_raw_replay_rejects_use_after_release() -> None:
+    """Compatibility: raw replay still rejects use of an explicitly released handle."""
+    with pytest.raises(ValueError, match="program qubit 7"):
+        _raw_replay_qubit_gates(
+            [
+                {
+                    "operations": [
+                        {"AllocateQubit": {"id": 7}},
+                        {"Quantum": {"X": 7}},
+                        {"ReleaseQubit": {"id": 7}},
+                        {"Quantum": {"Measure": [7, 0]}},
+                    ],
+                },
+            ],
+        )
+
+
 def test_from_guppy_surface_code_is_byte_identical_to_reference() -> None:
     """Regression: from_guppy(make_surface_code(...)) must work and match the
     traced_qis reference DEM. A reverted dynamic-control guard had broken this
@@ -1518,7 +1637,11 @@ def test_from_guppy_surface_code_is_byte_identical_to_reference() -> None:
             basis,
             circuit_source="traced_qis",
         )
-        normalize_traced_tick_circuit(ref, context="from_guppy surface reference")
+        normalize_traced_tick_circuit(
+            ref,
+            context="from_guppy surface reference",
+            simplify_single_qubit_clifford_chains=False,
+        )
         ref_dem = DetectorErrorModel.from_circuit(ref, **p).to_string()
         got = DetectorErrorModel.from_guppy(
             make_surface_code(distance=3, num_rounds=3, basis=basis),
@@ -1531,11 +1654,6 @@ def test_from_guppy_surface_code_is_byte_identical_to_reference() -> None:
         assert got == ref_dem, f"surface from_guppy not byte-identical ({basis})"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=ValueError,
-    reason="#498: SZZ final provenance reversed",
-)
 @pytest.mark.parametrize("distance", [3, 5])
 def test_from_guppy_szz_surface_code_is_byte_identical_to_reference(distance: int) -> None:
     """SZZ-basis surface Guppy generation must match the traced-QIS reference DEM."""
@@ -1549,7 +1667,11 @@ def test_from_guppy_szz_surface_code_is_byte_identical_to_reference(distance: in
             circuit_source="traced_qis",
             interaction_basis="szz",
         )
-        normalize_traced_tick_circuit(ref, context="from_guppy SZZ surface reference")
+        normalize_traced_tick_circuit(
+            ref,
+            context="from_guppy SZZ surface reference",
+            simplify_single_qubit_clifford_chains=False,
+        )
         ref_dem = DetectorErrorModel.from_circuit(ref, **p).to_string()
         got = DetectorErrorModel.from_guppy(
             make_surface_code(
@@ -1630,7 +1752,11 @@ def _constrained_surface_via_guppy(*, d, basis, rounds, budget, noise, check_pla
         circuit_source="traced_qis",
         check_plan=check_plan,
     )
-    normalize_traced_tick_circuit(ref, context="from_guppy constrained surface reference")
+    normalize_traced_tick_circuit(
+        ref,
+        context="from_guppy constrained surface reference",
+        simplify_single_qubit_clifford_chains=False,
+    )
     ref_dem = DetectorErrorModel.from_circuit(ref, **noise).to_string()
 
     got = DetectorErrorModel.from_guppy(
@@ -1685,22 +1811,8 @@ def test_from_guppy_constrained_surface_dem_byte_identical(
 @pytest.mark.parametrize(
     "check_plan",
     [
-        pytest.param(
-            "szz_balanced_data_round_order_1032_v1",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=ValueError,
-                reason="#498: SZZ final provenance reversed",
-            ),
-        ),
-        pytest.param(
-            "szz_balanced_data_round_order_3102_v1",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=ValueError,
-                reason="#498: SZZ final provenance reversed",
-            ),
-        ),
+        "szz_balanced_data_round_order_1032_v1",
+        "szz_balanced_data_round_order_3102_v1",
     ],
 )
 def test_from_guppy_round_order_szz_surface_dem_byte_identical(check_plan: str) -> None:
@@ -1722,22 +1834,8 @@ def test_from_guppy_round_order_szz_surface_dem_byte_identical(check_plan: str) 
     "check_plan",
     [
         None,
-        pytest.param(
-            "szz_balanced_data_round_order_1032_v1",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=ValueError,
-                reason="#498: SZZ final provenance reversed",
-            ),
-        ),
-        pytest.param(
-            "szz_balanced_data_round_order_3102_v1",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=ValueError,
-                reason="#498: SZZ final provenance reversed",
-            ),
-        ),
+        "szz_balanced_data_round_order_1032_v1",
+        "szz_balanced_data_round_order_3102_v1",
     ],
 )
 def test_constrained_surface_traced_metadata_matches_abstract(check_plan: str | None) -> None:
@@ -2067,40 +2165,96 @@ def test_copy_surface_metadata_propagates_descriptors() -> None:
     assert len(obs_desc) > 0
 
 
-def test_surface_metadata_records_bind_to_runtime_meas_ids() -> None:
-    remap = _measurement_index_remap_for_orders(
-        [0, 1, 0, 2],
-        [1, 0, 2, 0],
-    )
-    assert remap == {0: 1, 1: 0, 2: 3, 3: 2}
+@pytest.mark.parametrize("kind", ["detectors", "observables"])
+def test_surface_metadata_records_bind_to_runtime_meas_ids(kind) -> None:
+    from pecos_rslib.quantum import TickCircuit
 
-    metadata = json.dumps(
-        [
-            {"id": 0, "records": [-4, -2]},
-            {"id": 1, "records": [-3]},
-        ],
+    source = generate_tick_circuit_from_patch(
+        SurfacePatch.create(distance=3),
+        num_rounds=2,
+        basis="Z",
+        ancilla_budget=2,
+        add_typed_annotations=False,
     )
-    remapped = json.loads(
-        _remap_surface_record_metadata_json(
-            metadata,
-            measurement_index_remap=remap,
-            num_measurements=4,
+    # 4 prep checks + 2 * 8 counted checks + 9 data readouts = 29.
+    # Absolute record 0 and relative record -29 name position 0; -1 names 28.
+    entries = [
+        {"id": 3, "records": [0, 28], "label": "absolute", "extra": {"keep": True}},
+        {"id": 0, "meas_ids": [1, 27], "label": "ids"},
+        {"id": 1, "records": [-29, -1], "meas_ids": [0, 28], "label": "dual"},
+    ]
+    source.set_meta(kind, json.dumps(entries))
+    descriptor_key = "detector_descriptors" if kind == "detectors" else "observable_descriptors"
+    # Deliberately stale refs and a different entry order: only the id binds a descriptor.
+    source.set_meta(
+        descriptor_key,
+        json.dumps(
+            [
+                {"id": 1, "records": [999], "weight": 2},
+                {"id": 3, "meas_ids": [999], "weight": 3},
+                {"id": 0, "records": [], "extra": "cached"},
+            ],
         ),
     )
-    assert remapped == [
+    remap = {position: 100 + 2 * position for position in range(29)}
+    expected = [
+        {"id": 3, "meas_ids": [100, 156], "label": "absolute", "extra": {"keep": True}},
+        {"id": 0, "meas_ids": [102, 154], "label": "ids"},
+        {"id": 1, "meas_ids": [100, 156], "label": "dual"},
+    ]
+    assert (
+        json.loads(
+            _remap_surface_record_metadata_json(
+                source.get_meta(kind),
+                source_tc=source,
+                definition_kind=kind,
+                measurement_index_remap=remap,
+            ),
+        )
+        == expected
+    )
+    target = TickCircuit()
+    _copy_surface_tick_circuit_metadata(source, target, measurement_index_remap=remap)
+    assert json.loads(target.get_meta(kind)) == expected
+    assert json.loads(target.get_meta(descriptor_key)) == [
+        {"id": 1, "meas_ids": [100, 156], "weight": 2},
+        {"id": 3, "meas_ids": [100, 156], "weight": 3},
+        {"id": 0, "meas_ids": [102, 154], "extra": "cached"},
+    ]
+    assert json.loads(source.get_meta(kind)) == entries
+    assert target.get_meta("ancilla_budget") == source.get_meta("ancilla_budget")
+
+
+def test_surface_metadata_remap_preserves_qubit_occurrences() -> None:
+    from pecos_rslib.quantum import TickCircuit
+
+    remap = _measurement_index_remap_for_orders([0, 1, 0, 2], [1, 0, 2, 0])
+    assert remap == {0: 1, 1: 0, 2: 3, 3: 2}
+    source = TickCircuit()
+    source.tick().mz_with_ids([0, 1], [17, 9])
+    source.tick().mz_with_ids([0, 2], [31, 8])
+    source.set_meta(
+        "detectors",
+        json.dumps(
+            [
+                {"id": 0, "records": [-4, -2]},
+                {"id": 1, "records": [-3]},
+                {"id": 2, "meas_ids": [17, 8]},
+            ],
+        ),
+    )
+    assert json.loads(
+        _remap_surface_record_metadata_json(
+            source.get_meta("detectors"),
+            source_tc=source,
+            definition_kind="detectors",
+            measurement_index_remap=remap,
+        ),
+    ) == [
         {"id": 0, "meas_ids": [1, 3]},
         {"id": 1, "meas_ids": [0]},
+        {"id": 2, "meas_ids": [1, 2]},
     ]
-
-    existing_meas_ids = json.dumps([{"id": 2, "meas_ids": [0, 3]}])
-    rebound = json.loads(
-        _remap_surface_record_metadata_json(
-            existing_meas_ids,
-            measurement_index_remap=remap,
-            num_measurements=4,
-        ),
-    )
-    assert rebound == [{"id": 2, "meas_ids": [1, 2]}]
 
 
 def test_surface_metadata_records_remap_to_runtime_result_tags() -> None:
@@ -2172,7 +2326,7 @@ def test_runtime_result_tags_bind_metadata_when_lowered_measurements_reorder() -
     assert all("meas_ids" in entry for entry in detectors + observables)
 
     logical_z_qubits = list(patch.geometry.logical_z.data_qubits)
-    assert observables == [{"id": 0, "meas_ids": [4 + q for q in logical_z_qubits]}]
+    assert observables == [{"id": 0, "meas_ids": [4 + q for q in logical_z_qubits], "reference": 0}]
 
 
 def test_surface_result_tags_reject_permuted_runtime_ids() -> None:
@@ -2264,28 +2418,15 @@ def test_result_tag_remap_validation_accepts_exact_traced_meas_ids() -> None:
 
 
 def test_result_tag_remap_validation_rejects_duplicate_traced_meas_ids() -> None:
-    # `mz_with_ids` rejects a repeated id, so a duplicate has to be supplied
-    # directly to reach this validator.
-    class FakeGate:
-        gate_type = "MZ"
-        qubits: ClassVar[list[int]] = [0, 1]
-        meas_ids: ClassVar[list[int]] = [7, 7]
+    from pecos_rslib.quantum import TickCircuit
 
-    class FakeTick:
-        def gate_batches(self):
-            return [FakeGate()]
-
-    class FakeCircuit:
-        def num_ticks(self) -> int:
-            return 1
-
-        def get_tick(self, tick_idx: int):
-            assert tick_idx == 0
-            return FakeTick()
+    tc = TickCircuit()
+    tc.tick().mz_with_ids([0], [7])
+    tc.tick().mz_with_ids([1], [7])
 
     with pytest.raises(ValueError, match="duplicate measured MeasId"):
         _validate_result_tag_remap_against_traced_measurements(
-            FakeCircuit(),
+            tc,
             {0: 7, 1: 8},
             expected_measurements=2,
         )
@@ -2306,26 +2447,14 @@ def test_result_tag_remap_validation_rejects_unbound_traced_meas_ids() -> None:
 
 
 def test_result_tag_remap_validation_rejects_unstamped_measurements() -> None:
-    class FakeGate:
-        gate_type = "MZ"
-        qubits: ClassVar[list[int]] = [0]
-        meas_ids: ClassVar[list[int]] = []
+    from pecos_rslib.quantum import TickCircuit
 
-    class FakeTick:
-        def gate_batches(self):
-            return [FakeGate()]
+    tc = TickCircuit()
+    tc.tick().add_gate("MZ", [0])
 
-    class FakeCircuit:
-        def num_ticks(self) -> int:
-            return 1
-
-        def get_tick(self, tick_idx: int):
-            assert tick_idx == 0
-            return FakeTick()
-
-    with pytest.raises(ValueError, match="carries 0 MeasId"):
+    with pytest.raises(ValueError, match="emission position 0 carries no MeasId"):
         _validate_result_tag_remap_against_traced_measurements(
-            FakeCircuit(),
+            tc,
             {0: 0},
             expected_measurements=1,
         )
@@ -2599,7 +2728,7 @@ def test_two_qubit_gate_channel_is_converted_not_emitted_naively() -> None:
     text = build.dem.to_string()
 
     # The converted probability, not the summed-but-unconverted 0.005333.
-    assert text.count("error(0.005362)") == 3, text
+    assert text.count("error(0.005362085292012153)") == 3, text
     assert "0.005333" not in text, text
 
     # Fifteen Paulis, three surviving signatures: the Z-type ones are undetectable.
@@ -2637,3 +2766,94 @@ def test_prep_and_measurement_channels_stay_exact() -> None:
         text = build.dem.to_string()
         assert f"error({probability})" in text, f"{setter}: {text}"
         assert build.dem.idle_noise_residuals == [], setter
+
+
+@pytest.mark.parametrize("p2_weights", [None, {"XX": 0.5, "~XX": 0.5}])
+def test_raw_surface_trace_sampler_matches_lowered_dem(p2_weights: dict[str, float] | None) -> None:
+    """The sampler accepts runtime-lowered Clifford rotations directly and produces the model of their named forms."""
+    from pecos_rslib.qec import DemSampler
+    from pecos_rslib.quantum import GateType
+
+    raw_tc = _build_surface_tick_circuit_for_native_model(
+        SurfacePatch.create(distance=3),
+        num_rounds=2,
+        basis="Z",
+        ancilla_budget=2,
+        circuit_source="traced_qis",
+    )
+    assert any(
+        gate.gate_type == GateType.RXY1Q
+        for tick_index in range(raw_tc.num_ticks())
+        for gate in raw_tc.get_tick(tick_index).gate_batches()
+    )
+    noise = {"p1": 0.005, "p2": 0.005, "p_meas": 0.005, "p_prep": 0.005}
+    raw_dem = DemSampler.from_circuit(raw_tc, p2_weights=p2_weights, **noise).to_detector_error_model().to_string()
+    assert "error(" in raw_dem
+    raw_tc.lower_clifford_rotations()
+    assert not any(
+        gate.gate_type == GateType.RXY1Q
+        for tick_index in range(raw_tc.num_ticks())
+        for gate in raw_tc.get_tick(tick_index).gate_batches()
+    )
+    lowered_dem = DemSampler.from_circuit(raw_tc, p2_weights=p2_weights, **noise).to_detector_error_model().to_string()
+    assert raw_dem == lowered_dem
+
+
+def test_raw_surface_trace_gate_rate_keys_name_scheduled_gates() -> None:
+    """Per-gate rates reject action names until the traced rotations are lowered."""
+    from pecos_rslib.qec import DemSampler
+
+    raw_tc = _build_surface_tick_circuit_for_native_model(
+        SurfacePatch.create(distance=3),
+        num_rounds=2,
+        basis="Z",
+        ancilla_budget=2,
+        circuit_source="traced_qis",
+    )
+    noise = {"p1": 0.005, "p2": 0.005, "p_meas": 0.005, "p_prep": 0.005}
+    with pytest.raises(ValueError, match=r"p2_gate_rates key SZZ.*RZZ in p2_gate_rates.*lower_clifford_rotations"):
+        DemSampler.from_circuit(raw_tc, p2_gate_rates={"SZZ": 0.05}, **noise)
+    with pytest.raises(ValueError, match=r"p2_gate_rates key SZZ.*RZZ in p2_gate_rates.*lower_clifford_rotations"):
+        DetectorErrorModel.from_circuit(raw_tc, p2_gate_rates={"SZZ": 0.05}, **noise)
+    scalar = DemSampler.from_circuit(raw_tc, **noise).to_detector_error_model().to_string()
+    keyed = DemSampler.from_circuit(raw_tc, p2_gate_rates={"RZZ": 0.05}, **noise).to_detector_error_model().to_string()
+    assert "error(" in keyed
+    assert scalar != keyed
+    raw_tc.lower_clifford_rotations()
+    DemSampler.from_circuit(raw_tc, p2_gate_rates={"SZZ": 0.05}, **noise)
+
+
+def test_deferred_runtime_trace_requires_complete_framing() -> None:
+    """Deferred work is valid only with an explicit marker and final drain."""
+    chunks = [
+        {
+            "operations": [{"Quantum": {"Measure": [0, 7]}}],
+            "lowered_quantum_ops": [],
+            "lowered_quantum_ops_complete": True,
+            "runtime_lowering_deferred": True,
+            "stage": "waiting_for_result",
+        },
+        {
+            "operations": [],
+            "stage": "result_read",
+            "lowered_quantum_ops": [
+                {"gate_type": "MZ", "qubits": [0], "angles": [], "measurement_result_ids": [7]},
+            ],
+            "lowered_quantum_ops_complete": True,
+        },
+        {"operations": [], "lowered_quantum_ops": [], "stage": "trace_complete"},
+    ]
+    for index, chunk in enumerate(chunks):
+        chunk.update(
+            format="pecos_qis_operation_trace_v1",
+            engine_trace_id=0,
+            shot_index=0,
+            chunk_index=index,
+            num_operations=len(chunk["operations"]),
+        )
+    _reject_partially_lowered_trace(chunks)
+    with pytest.raises(ValueError, match="terminal trace_complete"):
+        _reject_partially_lowered_trace(chunks[:-1])
+    chunks[0]["runtime_lowering_deferred"] = False
+    with pytest.raises(ValueError, match="mixed/partially-lowered"):
+        _reject_partially_lowered_trace(chunks)

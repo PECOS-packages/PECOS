@@ -4,11 +4,11 @@ use std::fmt::Write;
 
 use crate::ast::{GateDefinition, Operation};
 use crate::parser::errors::{
-    invalid_operation, register_size_mismatch, undefined_gate, unknown_register, wrong_param_count,
-    wrong_qubit_count,
+    invalid_operation, register_size_mismatch, undefined_gate, unknown_classical_register,
+    unknown_register, wrong_param_count, wrong_qubit_count,
 };
 use crate::parser::gates::evaluate_param_expr;
-use crate::parser::native_gates::{canonical_gate_name, is_native_operation, parse_native_gate};
+use crate::parser::native_gates::{is_native_operation, parse_native_gate};
 use crate::parser::{Program, QASMParser};
 use pecos_core::Angle64;
 use pecos_core::GateQubits;
@@ -16,17 +16,20 @@ use pecos_core::prelude::{Gate, GateType, QubitId};
 
 /// Convert parsed parameters (radians) into angles and other params based on gate type.
 ///
-/// For rotation gates (RX, RY, RZ, RZZ, R1XY, U), parameters are angles in radians.
+/// For rotation gates (RX, RY, RZ, RZZ, RXY1Q, RXYXY2Q, U), parameters are angles in radians.
 /// For other parameterized gates (like Idle), parameters are not angles.
-fn split_parameters(gate_type: GateType, parameters: &[f64]) -> (Vec<Angle64>, Vec<f64>) {
+fn split_parameters(
+    gate_type: GateType,
+    parameters: &[f64],
+) -> Result<(Vec<Angle64>, Vec<f64>), PecosError> {
     let angle_count = gate_type.angle_arity();
     let angles: Vec<Angle64> = parameters
         .iter()
         .take(angle_count)
-        .map(|&r| Angle64::from_radians(r))
-        .collect();
+        .map(|&r| Angle64::try_from_radians(r))
+        .collect::<Result<Vec<_>, _>>()?;
     let other_params: Vec<f64> = parameters.iter().skip(angle_count).copied().collect();
-    (angles, other_params)
+    Ok((angles, other_params))
 }
 
 /// Expand all gate operations in the program to native gates
@@ -35,6 +38,18 @@ fn split_parameters(gate_type: GateType, parameters: &[f64]) -> (Vec<Angle64>, V
 ///
 /// Returns an error if gate expansion fails (e.g., circular dependencies)
 pub fn expand_gates(program: &mut Program) -> Result<(), PecosError> {
+    expand_gates_with_parameters(program, false)
+}
+
+/// Expand for a float-based interchange format without quantizing its source parameters.
+pub(crate) fn expand_gates_for_export(program: &mut Program) -> Result<(), PecosError> {
+    expand_gates_with_parameters(program, true)
+}
+
+fn expand_gates_with_parameters(
+    program: &mut Program,
+    preserve_parameters: bool,
+) -> Result<(), PecosError> {
     let mut expanded_operations = Vec::new();
 
     for operation in &program.operations {
@@ -44,8 +59,13 @@ pub fn expand_gates(program: &mut Program) -> Result<(), PecosError> {
                 parameters,
                 qubits,
             } => {
-                let expanded =
-                    expand_gate_operation(name, parameters, qubits, &program.gate_definitions)?;
+                let expanded = expand_gate_operation(
+                    name,
+                    parameters,
+                    qubits,
+                    &program.gate_definitions,
+                    preserve_parameters,
+                )?;
                 expanded_operations.extend(expanded);
             }
             Operation::RegMeasure { q_reg, c_reg } => {
@@ -74,6 +94,7 @@ pub fn expand_gates(program: &mut Program) -> Result<(), PecosError> {
                             parameters,
                             qubits,
                             &program.gate_definitions,
+                            preserve_parameters,
                         )?;
                         // Create separate If operations for each expanded gate
                         for expanded_op in expanded_inner {
@@ -82,6 +103,21 @@ pub fn expand_gates(program: &mut Program) -> Result<(), PecosError> {
                                 operation: Box::new(expanded_op),
                             });
                         }
+                    }
+                    Operation::RegMeasure { q_reg, c_reg } => {
+                        // A conditional register measurement stays whole (its
+                        // condition is evaluated once by the engine), so it skips
+                        // the expansion that would otherwise validate it here.
+                        check_register_measure(
+                            q_reg,
+                            c_reg,
+                            &program.quantum_registers,
+                            &program.classical_registers,
+                        )?;
+                        expanded_operations.push(Operation::If {
+                            condition: condition.clone(),
+                            operation: operation.clone(),
+                        });
                     }
                     _ => {
                         // For non-gate operations inside If, just clone
@@ -105,134 +141,142 @@ fn expand_gate_operation(
     parameters: &[f64],
     qubits: &[usize],
     gate_definitions: &BTreeMap<String, GateDefinition>,
+    preserve_parameters: bool,
 ) -> Result<Vec<Operation>, PecosError> {
     // First check if it's a user-defined gate - prioritize user-defined over native
     if let Some(gate_def) = gate_definitions.get(name) {
         // Use the existing expand_gate_call function
-        expand_gate_call(gate_def, parameters, qubits, gate_definitions)
+        expand_gate_call(
+            gate_def,
+            parameters,
+            qubits,
+            gate_definitions,
+            preserve_parameters,
+        )
     } else if let Some(gate_type) = parse_native_gate(name) {
-        // Native gates can be uppercase or lowercase - we'll use them as native either way
-
-        // Validate parameter count
-        let expected_params = gate_type.classical_arity();
-        if parameters.len() != expected_params {
-            return Err(wrong_param_count(name, expected_params, parameters.len()));
-        }
-
-        // Use uppercase name for native gates (no longer needed since we create Gate structs)
-        let _native_name = canonical_gate_name(name);
-
-        // Handle register expansion for native gates
-        match (gate_type.quantum_arity(), qubits.len()) {
-            (1, n) if n > 1 => {
-                // Single-qubit gate applied to multiple qubits
-                let (angles, params) = split_parameters(gate_type, parameters);
-                Ok(qubits
-                    .iter()
-                    .map(|&qubit| {
-                        let gate = Gate::new(
-                            gate_type,
-                            angles.clone(),
-                            params.clone(),
-                            vec![QubitId(qubit)],
-                        );
-                        Operation::NativeGate(gate)
-                    })
-                    .collect())
-            }
-            (2, n) if n > 2 => {
-                // Two-qubit gate applied to multiple qubits
-                if n % 2 != 0 {
-                    return Err(invalid_operation(format!(
-                        "Two-qubit gate '{name}' applied to {n} qubits (must be even number)"
-                    )));
-                }
-                let (angles, params) = split_parameters(gate_type, parameters);
-                Ok((0..n)
-                    .step_by(2)
-                    .map(|i| {
-                        let gate = Gate::new(
-                            gate_type,
-                            angles.clone(),
-                            params.clone(),
-                            vec![QubitId(qubits[i]), QubitId(qubits[i + 1])],
-                        );
-                        Operation::NativeGate(gate)
-                    })
-                    .collect())
-            }
-            (expected, actual) if expected != actual => {
-                // Wrong number of qubits
-                Err(wrong_qubit_count(name, expected, actual))
-            }
-            _ => {
-                // Correct number of qubits, no expansion needed
-                let (angles, params) = split_parameters(gate_type, parameters);
-                let gate = Gate::new(
-                    gate_type,
-                    angles,
-                    params,
-                    qubits.iter().map(|&q| QubitId(q)).collect::<GateQubits>(),
-                );
-                Ok(vec![Operation::NativeGate(gate)])
-            }
-        }
+        lower_native_gate(name, gate_type, parameters, qubits, preserve_parameters)
     } else if is_native_operation(name) {
-        // Other native operations (barrier, reset) - these are handled differently from gates
-        match name.to_lowercase().as_str() {
-            "barrier" => Ok(vec![Operation::Barrier {
-                qubits: qubits.to_vec(),
-            }]),
-            "reset" => {
-                // Create reset operations for each qubit
-                Ok(qubits
-                    .iter()
-                    .map(|&qubit| {
-                        let gate = Gate::new(GateType::PZ, vec![], vec![], vec![QubitId(qubit)]);
-                        Operation::NativeGate(gate)
-                    })
-                    .collect())
-            }
-            "measure" => {
-                // Measurement operations need classical register mapping, so this should
-                // not happen in gate expansion - measurements should be parsed directly
-                Err(invalid_operation(
-                    "Measure operations require classical register mapping and should not appear in gate expansion".to_string()
-                ))
-            }
-            "opaque" => {
-                // Opaque operations are declarations, not executable operations
-                Err(invalid_operation(
-                    "Opaque is a declaration, not an executable operation".to_string(),
-                ))
-            }
-            _ => {
-                // Other native operations should already be handled
-                Err(invalid_operation(format!(
-                    "Native operation '{name}' should have been handled earlier"
-                )))
-            }
-        }
+        lower_special_operation(name, qubits)
     } else {
         // Unknown gate
         Err(undefined_gate(name))
     }
 }
 
-fn expand_register_measure(
+/// Lower a native token before its spelling can be confused with a gate definition.
+fn lower_native_gate(
+    name: &str,
+    gate_type: GateType,
+    parameters: &[f64],
+    qubits: &[usize],
+    preserve_parameters: bool,
+) -> Result<Vec<Operation>, PecosError> {
+    let expected_params = gate_type.classical_arity();
+    if parameters.len() != expected_params {
+        return Err(wrong_param_count(name, expected_params, parameters.len()));
+    }
+    let arity = gate_type.quantum_arity();
+    match (arity, qubits.len()) {
+        (1, n) if n > 1 => {}
+        (2, n) if n > 2 => {
+            if !n.is_multiple_of(2) {
+                return Err(invalid_operation(format!(
+                    "Two-qubit gate '{name}' applied to {n} qubits (must be even number); supply complete qubit pairs"
+                )));
+            }
+        }
+        (expected, actual) if expected != actual => {
+            return Err(wrong_qubit_count(name, expected, actual));
+        }
+        _ => {}
+    }
+    // JSON owns its float representation. Keep evaluated source values intact
+    // until the receiving engine converts them to angles exactly once.
+    if preserve_parameters {
+        for &value in parameters.iter().take(gate_type.angle_arity()) {
+            if !value.is_finite() {
+                return Err(invalid_operation(format!(
+                    "gate {name} angle {value} is not finite; use finite radians"
+                )));
+            }
+        }
+        return Ok(qubits
+            .chunks(arity)
+            .map(|chunk| Operation::Gate {
+                name: gate_type.to_string(),
+                parameters: parameters.to_vec(),
+                qubits: chunk.to_vec(),
+            })
+            .collect());
+    }
+    let (angles, params) = split_parameters(gate_type, parameters)?;
+    Ok(qubits
+        .chunks(arity)
+        .map(|chunk| {
+            Operation::NativeGate(Gate::new(
+                gate_type,
+                angles.clone(),
+                params.clone(),
+                chunk.iter().copied().map(QubitId).collect::<GateQubits>(),
+            ))
+        })
+        .collect())
+}
+
+/// Lower special operations consistently at top level and within gate bodies.
+fn lower_special_operation(name: &str, qubits: &[usize]) -> Result<Vec<Operation>, PecosError> {
+    // Other native operations (barrier, reset) - these are handled differently from gates
+    match name.to_lowercase().as_str() {
+        "barrier" => Ok(vec![Operation::Barrier {
+            qubits: qubits.to_vec(),
+        }]),
+        "reset" => {
+            // Create reset operations for each qubit
+            Ok(qubits
+                .iter()
+                .map(|&qubit| {
+                    let gate = Gate::new(GateType::PZ, vec![], vec![], vec![QubitId(qubit)]);
+                    Operation::NativeGate(gate)
+                })
+                .collect())
+        }
+        "measure" => {
+            // Measurement operations need classical register mapping, so this should
+            // not happen in gate expansion - measurements should be parsed directly
+            Err(invalid_operation(
+                "Measure operations require classical register mapping and should not appear in gate expansion".to_string()
+            ))
+        }
+        "opaque" => {
+            // Opaque operations are declarations, not executable operations
+            Err(invalid_operation(
+                "Opaque is a declaration, not an executable operation".to_string(),
+            ))
+        }
+        _ => {
+            // Other native operations should already be handled
+            Err(invalid_operation(format!(
+                "Native operation '{name}' should have been handled earlier"
+            )))
+        }
+    }
+}
+
+/// Check that `measure q_reg -> c_reg` names two existing registers of equal
+/// size, returning the qubits of `q_reg`.
+fn check_register_measure<'a>(
     q_reg: &str,
     c_reg: &str,
-    quantum_registers: &BTreeMap<String, Vec<usize>>,
+    quantum_registers: &'a BTreeMap<String, Vec<usize>>,
     classical_registers: &BTreeMap<String, usize>,
-    expanded_operations: &mut Vec<Operation>,
-) -> Result<(), PecosError> {
+) -> Result<&'a [usize], PecosError> {
     let q_qubits = quantum_registers
         .get(q_reg)
         .ok_or_else(|| unknown_register("quantum", q_reg))?;
 
     let c_size = classical_registers
         .get(c_reg)
-        .ok_or_else(|| unknown_register("classical", c_reg))?;
+        .ok_or_else(|| unknown_classical_register(c_reg))?;
 
     if q_qubits.len() != *c_size {
         return Err(register_size_mismatch(
@@ -246,6 +290,17 @@ fn expand_register_measure(
             ),
         ));
     }
+    Ok(q_qubits)
+}
+
+fn expand_register_measure(
+    q_reg: &str,
+    c_reg: &str,
+    quantum_registers: &BTreeMap<String, Vec<usize>>,
+    classical_registers: &BTreeMap<String, usize>,
+    expanded_operations: &mut Vec<Operation>,
+) -> Result<(), PecosError> {
+    let q_qubits = check_register_measure(q_reg, c_reg, quantum_registers, classical_registers)?;
 
     // Expand to individual measurements
     for (i, &qubit) in q_qubits.iter().enumerate() {
@@ -272,6 +327,7 @@ fn expand_gate_call(
     parameters: &[f64],
     qubits: &[usize],
     all_definitions: &BTreeMap<String, GateDefinition>,
+    preserve_parameters: bool,
 ) -> Result<Vec<Operation>, PecosError> {
     // Check if this is a single-qubit gate being applied to multiple qubits
     if gate_def.qargs.len() == 1 && qubits.len() > 1 {
@@ -285,6 +341,7 @@ fn expand_gate_call(
                 &single_qubit,
                 all_definitions,
                 &mut vec![gate_def.name.clone()],
+                preserve_parameters,
             )?;
             expanded.extend(gate_expanded);
         }
@@ -310,6 +367,7 @@ fn expand_gate_call(
                 &pair,
                 all_definitions,
                 &mut vec![gate_def.name.clone()],
+                preserve_parameters,
             )?;
             expanded.extend(gate_expanded);
         }
@@ -322,6 +380,7 @@ fn expand_gate_call(
             qubits,
             all_definitions,
             &mut vec![gate_def.name.clone()],
+            preserve_parameters,
         )
     }
 }
@@ -332,8 +391,17 @@ fn expand_gate_call_with_stack(
     qubits: &[usize],
     all_definitions: &BTreeMap<String, GateDefinition>,
     expansion_stack: &mut Vec<String>,
+    preserve_parameters: bool,
 ) -> Result<Vec<Operation>, PecosError> {
     let mut expanded = Vec::new();
+
+    if parameters.len() != gate_def.params.len() {
+        return Err(wrong_param_count(
+            &gate_def.name,
+            gate_def.params.len(),
+            parameters.len(),
+        ));
+    }
 
     // Create parameter mapping
     let mut param_map = BTreeMap::new();
@@ -369,12 +437,6 @@ fn expand_gate_call_with_stack(
                 new_qubits.push(mapped_qubit);
             }
         }
-
-        let new_op = Operation::Gate {
-            name: mapped_name.clone(),
-            parameters: new_params.clone(),
-            qubits: new_qubits.clone(),
-        };
 
         // Check if this is a user-defined gate first
         if let Some(nested_def) = all_definitions.get(&mapped_name) {
@@ -417,21 +479,21 @@ fn expand_gate_call_with_stack(
                 &new_qubits,
                 all_definitions,
                 expansion_stack,
+                preserve_parameters,
             )?;
 
             expansion_stack.pop();
             expanded.extend(nested_expanded);
-        } else if parse_native_gate(&mapped_name).is_some() {
-            // Native gate - convert to uppercase
-            let native_op = Operation::Gate {
-                name: mapped_name.to_uppercase(),
-                parameters: new_params.clone(),
-                qubits: new_qubits.clone(),
-            };
-            expanded.push(native_op);
+        } else if let Some(gate_type) = parse_native_gate(&mapped_name) {
+            expanded.extend(lower_native_gate(
+                &mapped_name,
+                gate_type,
+                &new_params,
+                &new_qubits,
+                preserve_parameters,
+            )?);
         } else if is_native_operation(&mapped_name) {
-            // Other native operations (barrier, reset, etc.) - add directly
-            expanded.push(new_op);
+            expanded.extend(lower_special_operation(&mapped_name, &new_qubits)?);
         } else {
             // Unknown gate
             return Err(PecosError::CompileInvalidOperation {

@@ -47,7 +47,7 @@
 //! dag.mz(&[2]);
 //!
 //! let analyzer = DagFaultAnalyzer::new(&dag);
-//! let influence_map = analyzer.build_influence_map();
+//! let influence_map = analyzer.build_influence_map().unwrap();
 //!
 //! // Build sampler with detector definitions
 //! let sampler = DemSamplerBuilder::new(&influence_map)
@@ -62,9 +62,11 @@
 //! let (det_events, dem_output_flips) = sampler.sample_batch(100, &mut rng);
 //! ```
 
-use crate::fault_tolerance::propagator::{DagFaultInfluenceMap, Pauli};
+use crate::fault_tolerance::propagator::{
+    DagFaultInfluenceMap, GateFaultLocation, GateNoiseKind, Pauli, gate_noise_kind,
+};
 use pecos_core::prelude::GateType;
-use pecos_random::{PecosRng, RngProbabilityExt};
+use pecos_random::{PecosRng, RngProbabilityExt, nth_derived_seed};
 use rand_core::Rng;
 use rayon::prelude::*;
 use smallvec::SmallVec;
@@ -72,9 +74,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use wide::u64x4;
 
 use super::types::{
-    FaultMechanism, IdleChannelFamilies, NoiseChannelKind, NoiseChannelResidual, NoiseConfig,
-    PauliProbs, PauliWeights, PerGateTypeNoise, ReplacementBranchApproximation,
-    combine_probabilities, fit_exclusive_signatures, validate_exclusive_probabilities,
+    ContributionProbabilities, FaultMechanism, IdleChannelFamilies, MeasurementNoiseKind,
+    NoiseChannelKind, NoiseChannelResidual, NoiseConfig, PauliProbs, PauliWeights,
+    PerGateTypeNoise, ReplacementBranchApproximation, combine_independent_prob_set,
+    fit_exclusive_signatures, is_two_qubit_noise_gate, validate_exclusive_probabilities,
     validate_idle_probabilities,
 };
 
@@ -449,48 +452,118 @@ impl SamplingEngine {
     ///
     /// # Panics
     ///
-    /// Panics if a noise input or signature channel is invalid, or if a gate
-    /// event has no corresponding fault location.
-    #[must_use]
+    /// Panics if a noise-channel residual's location index exceeds `u32::MAX`,
+    /// the largest index representable in residual metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns the structured unsupported-gate diagnostic retained by the
+    /// influence map, or a configuration error if the probability slice length differs
+    /// from `influence_map.locations.len()`, for an invalid replacement mode,
+    /// or an invalid noise or signature channel, including repeated qubits at a gate location.
     pub fn from_influence_map(
         influence_map: &DagFaultInfluenceMap,
         per_location_probs: &[f64],
         noise: &super::NoiseConfig,
-    ) -> Self {
+    ) -> Result<Self, super::DemBuilderError> {
         use pecos_core::gate_type::GateType;
 
-        let mut aggregated: BTreeMap<DemMechanism, f64> = BTreeMap::new();
+        influence_map
+            .validate_noise_attributes()
+            .map_err(super::DemBuilderError::ConfigurationError)?;
+        if per_location_probs.len() != influence_map.locations.len() {
+            return Err(super::DemBuilderError::ConfigurationError(format!(
+                "per-location probability length mismatch: received {}, expected {}; pass one probability per influence-map location",
+                per_location_probs.len(),
+                influence_map.locations.len(),
+            )));
+        }
+
+        let measurement_rate = influence_map
+            .locations
+            .iter()
+            .zip(per_location_probs)
+            .filter(|(loc, _)| loc.before && loc.gate_type.consumes_measurement_record())
+            .fold(noise.p_meas, |rate, (_, &probability)| {
+                rate.max(probability)
+            });
+        noise.measurement_noise_kind.reject_record_noise(
+            measurement_rate,
+            None,
+            "SamplingEngine::from_influence_map",
+        )?;
+
+        if let Some(error) = influence_map.unsupported_gate() {
+            return Err(super::DemBuilderError::UnsupportedGate(error.clone()));
+        }
+
+        noise
+            .validate_gate_rate_keys(&influence_map.locations)
+            .map_err(|error| super::DemBuilderError::ConfigurationError(error.to_string()))?;
+
+        if let Some(weights) = &noise.p2_weights {
+            weights
+                .validate_replacement_locations(
+                    &influence_map.locations,
+                    noise.p2_replacement_approximation,
+                )
+                .map_err(|error| super::DemBuilderError::ConfigurationError(error.to_string()))?;
+        }
+
+        if noise.p2_replacement_approximation == ReplacementBranchApproximation::ExactBranchReplay
+            && noise
+                .p2_weights
+                .as_ref()
+                .is_some_and(super::types::PauliWeights::has_replacement_entries)
+        {
+            return Err(super::DemBuilderError::ConfigurationError(
+                super::types::EXACT_BRANCH_REPLAY_REQUIRES_PROVIDER.to_string(),
+            ));
+        }
+        super::builder::validate_idle_noise_targets(influence_map, noise.idle_noise_request())?;
+
+        let mut aggregated: BTreeMap<DemMechanism, ContributionProbabilities> = BTreeMap::new();
         let mut idle_noise_residuals = Vec::new();
 
         let gate_locs = influence_map.gate_fault_locations();
 
         for loc in &gate_locs {
-            let p = super::sampler::gate_location_prob_from_locations(
-                loc,
-                per_location_probs,
-                &influence_map.locations,
-            );
+            let duplicates =
+                pecos_core::duplicate_qubits(loc.qubits.iter().map(pecos_core::QubitId::index));
+            if !duplicates.is_empty() {
+                return Err(super::DemBuilderError::ConfigurationError(format!(
+                    "gate location node {} qubits {:?} contains duplicate qubits {duplicates:?}; use distinct qubits within each gate",
+                    loc.node, loc.qubits
+                )));
+            }
+        }
+
+        for loc in gate_locs.iter().flat_map(GateFaultLocation::gate_instances) {
+            let loc_idx = loc.location_index();
+            let mut discarded = (BTreeMap::new(), Vec::new());
+            let (aggregated, idle_noise_residuals) = if influence_map.locations[loc_idx].noiseless {
+                (&mut discarded.0, &mut discarded.1)
+            } else {
+                (&mut aggregated, &mut idle_noise_residuals)
+            };
+            let p = super::sampler::gate_location_prob(&loc, per_location_probs);
             if p == 0.0 {
                 continue;
             }
 
-            let events = loc.all_events();
+            let events = loc
+                .all_events()
+                .map_err(|error| super::DemBuilderError::ConfigurationError(error.to_string()))?;
             if events.is_empty() {
                 continue;
             }
 
             let is_idle = loc.gate_type == GateType::Idle;
             if is_idle {
-                let duration = influence_map
-                    .locations
-                    .iter()
-                    .find(|l| l.node == loc.node && l.before == loc.before)
-                    .map_or(0.0, |l| l.idle_duration);
-                let families = noise
-                    .try_idle_channel_families(duration)
-                    .unwrap_or_else(|error| {
-                        panic!("invalid DEM idle-noise configuration: {error}")
-                    });
+                let duration = influence_map.locations[loc_idx].idle_duration;
+                let families = noise.try_idle_channel_families(duration).map_err(|error| {
+                    super::DemBuilderError::ConfigurationError(error.to_string())
+                })?;
                 let mut effects: [Option<DemMechanism>; 4] = [None, None, None, None];
                 for event in &events {
                     let pauli = event
@@ -522,13 +595,6 @@ impl SamplingEngine {
                     .clone()
                     .unwrap_or_else(DemMechanism::empty);
                 debug_assert_eq!(y, x.xor(&z));
-                let loc_idx = influence_map
-                    .locations
-                    .iter()
-                    .position(|candidate| {
-                        candidate.node == loc.node && candidate.before == loc.before
-                    })
-                    .expect("idle gate location must have a fault location");
 
                 for (family_index, probabilities) in families.exclusive.into_iter().enumerate() {
                     let channel_weight = probabilities.total();
@@ -545,16 +611,11 @@ impl SamplingEngine {
                     }
                     let context = format!("location {loc_idx} exclusive family {family_index}");
                     let fit = fit_exclusive_signatures(exclusive, DemMechanism::xor, &context)
-                        .unwrap_or_else(|error| {
-                            panic!("invalid DEM idle-noise configuration: {error}")
-                        });
+                        .map_err(|error| {
+                            super::DemBuilderError::ConfigurationError(error.to_string())
+                        })?;
                     for (mechanism, probability) in fit.mechanisms {
-                        aggregated
-                            .entry(mechanism)
-                            .and_modify(|held| {
-                                *held = combine_probabilities(*held, probability);
-                            })
-                            .or_insert(probability);
+                        aggregated.entry(mechanism).or_default().push(probability);
                     }
                     if let Some((mechanism, magnitude)) = fit.residual {
                         idle_noise_residuals.push(NoiseChannelResidual {
@@ -576,23 +637,18 @@ impl SamplingEngine {
                         if mechanism.is_empty() || probability == 0.0 {
                             continue;
                         }
-                        aggregated
-                            .entry(mechanism)
-                            .and_modify(|held| {
-                                *held = combine_probabilities(*held, probability);
-                            })
-                            .or_insert(probability);
+                        aggregated.entry(mechanism).or_default().push(probability);
                     }
                 }
                 continue;
             }
 
             // Get per-event probabilities based on gate type and noise config
-            let n_qubits = loc.num_qubits();
-            let custom_weights = if n_qubits == 1 {
-                noise.p1_weights.as_ref()
-            } else {
-                noise.p2_weights.as_ref()
+            let gate_kind = gate_noise_kind(loc.gate_type);
+            let custom_weights = match gate_kind {
+                GateNoiseKind::Single => noise.p1_weights.as_ref(),
+                GateNoiseKind::Two => noise.p2_weights.as_ref(),
+                _ => None,
             };
 
             let event_weights: Vec<f64> = if let Some(weights) = custom_weights {
@@ -600,10 +656,11 @@ impl SamplingEngine {
                 events
                     .iter()
                     .map(|event| {
-                        let weight = if n_qubits == 2 {
-                            weights.two_qubit_weight_for(
-                                loc.gate_type,
+                        let weight = if gate_kind == GateNoiseKind::Two {
+                            weights.two_qubit_weight_for_on(
+                                loc.clifford,
                                 &event.pauli,
+                                [loc.qubits[0], loc.qubits[1]],
                                 noise.p2_replacement_approximation,
                             )
                         } else {
@@ -620,12 +677,7 @@ impl SamplingEngine {
                 vec![per_event; events.len()]
             };
 
-            let loc_idx = influence_map
-                .locations
-                .iter()
-                .position(|candidate| candidate.node == loc.node && candidate.before == loc.before)
-                .expect("gate event must have a fault location");
-            let channel_kind = if n_qubits == 2 {
+            let channel_kind = if gate_kind == GateNoiseKind::Two {
                 NoiseChannelKind::TwoQubitGate
             } else {
                 NoiseChannelKind::SingleQubitGate
@@ -636,7 +688,7 @@ impl SamplingEngine {
                 loc.gate_type
             );
             validate_exclusive_probabilities(&event_weights, &context)
-                .unwrap_or_else(|error| panic!("invalid DEM noise configuration: {error}"));
+                .map_err(|error| super::DemBuilderError::ConfigurationError(error.to_string()))?;
             let channel_weight = event_weights.iter().sum();
             let mut exclusive = BTreeMap::new();
             for (event, &event_prob) in events.iter().zip(&event_weights) {
@@ -653,12 +705,9 @@ impl SamplingEngine {
                 }
             }
             let fit = fit_exclusive_signatures(exclusive, DemMechanism::xor, &context)
-                .unwrap_or_else(|error| panic!("invalid DEM noise configuration: {error}"));
+                .map_err(|error| super::DemBuilderError::ConfigurationError(error.to_string()))?;
             for (mechanism, probability) in fit.mechanisms {
-                aggregated
-                    .entry(mechanism)
-                    .and_modify(|held| *held = combine_probabilities(*held, probability))
-                    .or_insert(probability);
+                aggregated.entry(mechanism).or_default().push(probability);
             }
             if let Some((mechanism, magnitude)) = fit.residual {
                 idle_noise_residuals.push(NoiseChannelResidual {
@@ -675,13 +724,17 @@ impl SamplingEngine {
         let num_detectors = influence_map.detectors.len();
         let num_dem_outputs = influence_map.num_dem_outputs();
 
-        let mechanisms = aggregated
-            .into_iter()
-            .map(|(mech, prob)| (prob, mech.detectors.to_vec(), mech.dem_outputs.to_vec()));
+        let mechanisms = aggregated.into_iter().map(|(mech, mut probabilities)| {
+            (
+                combine_independent_prob_set(&mut probabilities),
+                mech.detectors.to_vec(),
+                mech.dem_outputs.to_vec(),
+            )
+        });
 
         let mut engine = Self::from_mechanisms(mechanisms, num_detectors, num_dem_outputs);
         engine.idle_noise_residuals = idle_noise_residuals;
-        engine
+        Ok(engine)
     }
 
     /// Sample a single shot.
@@ -808,7 +861,9 @@ impl SamplingEngine {
     ///
     /// # Arguments
     /// * `num_shots` - Number of shots to sample
-    /// * `seed` - Random seed for reproducibility
+    /// * `seed` - Random seed for reproducibility. Results reproduce for a fixed
+    ///   Rayon thread count: the parallel path splits shots into chunks sized by
+    ///   the thread count, so results can differ between thread counts.
     #[must_use]
     pub fn sample_statistics(&self, num_shots: usize, seed: u64) -> SamplingStatistics {
         if num_shots == 0 || self.thresholds.is_empty() {
@@ -1017,7 +1072,7 @@ impl SamplingEngine {
             SamplingStatistics::with_channels(num_shots, self.num_detectors, self.num_dem_outputs);
 
         // Per-channel counts (cheap -- data is already in cache from the OR passes above)
-        for det_idx in 0..self.num_detectors {
+        for (det_idx, detector_count) in stats.per_detector.iter_mut().enumerate() {
             let base = det_idx * num_words;
             let mut count = 0usize;
             for word_idx in 0..num_words {
@@ -1033,10 +1088,10 @@ impl SamplingEngine {
                 };
                 count += (det_data[base + word_idx] & valid_bits).count_ones() as usize;
             }
-            stats.per_detector[det_idx] = count;
+            *detector_count = count;
         }
 
-        for obs_idx in 0..self.num_dem_outputs {
+        for (obs_idx, output_count) in stats.per_dem_output.iter_mut().enumerate() {
             let base = obs_idx * num_words;
             let mut count = 0usize;
             for word_idx in 0..num_words {
@@ -1052,7 +1107,7 @@ impl SamplingEngine {
                 };
                 count += (obs_data[base + word_idx] & valid_bits).count_ones() as usize;
             }
-            stats.per_dem_output[obs_idx] = count;
+            *output_count = count;
         }
 
         // Aggregate counts
@@ -1747,6 +1802,13 @@ impl SamplingEngine {
         let shots_per_chunk = cache_optimal.min(thread_based).max(1_000);
         let num_chunks = num_shots.div_ceil(shots_per_chunk);
 
+        // Chunk seeds are indexed from a root mixed from `seed`, not from `seed` itself:
+        // `nth_derived_seed(s + increment, i)` equals `nth_derived_seed(s, i + 1)` for
+        // the SplitMix64 increment, so runs seeded that far apart would share chunks.
+        // The mix must be a bijection so distinct seeds keep distinct roots;
+        // `PecosRng`'s first output is not one (it maps two seeds to each value).
+        let chunk_root = nth_derived_seed(seed, 0);
+
         // Process shot chunks in parallel
         let partial_stats: Vec<SamplingStatistics> = (0..num_chunks)
             .into_par_iter()
@@ -1760,9 +1822,11 @@ impl SamplingEngine {
                     return SamplingStatistics::new(0);
                 }
 
-                // Create thread-local RNG with deterministic seed based on chunk
-                let chunk_seed =
-                    seed.wrapping_add((chunk_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                // Create thread-local RNG with deterministic seed based on chunk. The
+                // SplitMix64 mix leaves no systematic relation between chunk seeds;
+                // stepping seeds by its increment made neighbouring chunks share
+                // `PecosRng` lanes.
+                let chunk_seed = nth_derived_seed(chunk_root, chunk_idx as u64);
                 let mut rng = PecosRng::seed_from_u64(chunk_seed);
 
                 // Use geometric sampling for this chunk
@@ -2024,6 +2088,8 @@ pub(crate) struct SamplingEngineBuilder<'a> {
     p2: f64,
     p2_gate_rates: BTreeMap<GateType, f64>,
     p_meas: f64,
+    measurement_noise_kind: MeasurementNoiseKind,
+    noise_kind_explicit: bool,
     p_prep: f64,
     p1_weights: Option<PauliWeights>,
     p2_weights: Option<PauliWeights>,
@@ -2031,14 +2097,13 @@ pub(crate) struct SamplingEngineBuilder<'a> {
     idle_noise: Option<NoiseConfig>,
     detector_records: Vec<Vec<i32>>,
     observable_records: Vec<Vec<i32>>,
-    measurement_order: Option<Vec<usize>>,
-    num_tc_measurements: Option<usize>,
+    detectors_json: Option<String>,
+    observables_json: Option<String>,
 }
 
 struct FaultMechanismContext<'a> {
-    im_to_tc: Option<&'a [usize]>,
     influence_observable_ids: &'a BTreeSet<u32>,
-    num_tc_measurements: usize,
+    num_measurements: usize,
 }
 
 impl<'a> SamplingEngineBuilder<'a> {
@@ -2052,6 +2117,8 @@ impl<'a> SamplingEngineBuilder<'a> {
             p2: 0.01,
             p2_gate_rates: BTreeMap::new(),
             p_meas: 0.01,
+            measurement_noise_kind: MeasurementNoiseKind::default(),
+            noise_kind_explicit: false,
             p_prep: 0.01,
             p1_weights: None,
             p2_weights: None,
@@ -2060,12 +2127,16 @@ impl<'a> SamplingEngineBuilder<'a> {
             per_gate: None,
             detector_records: Vec::new(),
             observable_records: Vec::new(),
-            measurement_order: None,
-            num_tc_measurements: None,
+            detectors_json: None,
+            observables_json: None,
         }
     }
 
     /// Set uniform-depolarizing noise parameters.
+    ///
+    /// Replaces the scalar configuration, including any explicit measurement-noise
+    /// kind. An attached per-gate configuration supplies its base kind in either
+    /// setter order; without one, the kind defaults to `StateFlip`.
     #[must_use]
     pub fn with_noise(mut self, p1: f64, p2: f64, p_meas: f64, p_prep: f64) -> Self {
         self.p1 = p1;
@@ -2073,6 +2144,13 @@ impl<'a> SamplingEngineBuilder<'a> {
         self.p2 = p2;
         self.p2_gate_rates.clear();
         self.p_meas = p_meas;
+        self.measurement_noise_kind = self
+            .per_gate
+            .as_ref()
+            .map_or_else(MeasurementNoiseKind::default, |config| {
+                config.base.measurement_noise_kind
+            });
+        self.noise_kind_explicit = false;
         self.p_prep = p_prep;
         self.p1_weights = None;
         self.p2_weights = None;
@@ -2082,6 +2160,9 @@ impl<'a> SamplingEngineBuilder<'a> {
     }
 
     /// Set the full noise model, including biased Pauli weights.
+    ///
+    /// When combined with `with_per_gate_noise`, both configurations must use
+    /// the same `measurement_noise_kind`; build rejects a mismatch in either order.
     #[must_use]
     pub fn with_noise_config(mut self, noise: NoiseConfig) -> Self {
         self.p1 = noise.p1;
@@ -2089,11 +2170,13 @@ impl<'a> SamplingEngineBuilder<'a> {
         self.p2 = noise.p2;
         self.p2_gate_rates = noise.p2_gate_rates.clone();
         self.p_meas = noise.p_meas;
+        self.measurement_noise_kind = noise.measurement_noise_kind;
+        self.noise_kind_explicit = true;
         self.p_prep = noise.p_prep;
         self.p1_weights.clone_from(&noise.p1_weights);
         self.p2_weights.clone_from(&noise.p2_weights);
         self.p2_replacement_approximation = noise.p2_replacement_approximation;
-        self.idle_noise = noise.uses_dedicated_idle_noise().then_some(noise);
+        self.idle_noise = noise.idle_noise_request().is_some().then_some(noise);
         self
     }
 
@@ -2118,9 +2201,15 @@ impl<'a> SamplingEngineBuilder<'a> {
     ///
     /// Intended consumer: `pecos-lindblad::PauliLindbladModel` via
     /// per-gate-type adapter helpers.
+    ///
+    /// When combined with `with_noise_config`, both configurations must use
+    /// the same `measurement_noise_kind`; build rejects a mismatch in either order.
     #[must_use]
     pub fn with_per_gate_noise(mut self, cfg: PerGateTypeNoise) -> Self {
         self.p_meas = cfg.p_meas;
+        if !self.noise_kind_explicit {
+            self.measurement_noise_kind = cfg.base.measurement_noise_kind;
+        }
         self.p_prep = cfg.p_init;
         self.per_gate = Some(cfg);
         self
@@ -2131,11 +2220,13 @@ impl<'a> SamplingEngineBuilder<'a> {
     /// Format: `[{"id": 0, "records": [-1, -5]}, ...]`
     ///
     /// # Errors
-    /// Returns an error if the JSON is malformed or missing required fields.
+    /// Returns an error for malformed JSON, non-dense or duplicate ids, or invalid
+    /// references. Agreement between records and ids is checked at build time
+    /// using influence-map emission positions.
     pub fn with_detectors_json(mut self, json: &str) -> Result<Self, String> {
-        self.detector_records =
-            super::builder::parse_detector_record_vectors(json, self.influence_map)
-                .map_err(|err| err.to_string())?;
+        super::builder::validate_sampler_json(json, self.influence_map, true)
+            .map_err(|err| err.to_string())?;
+        self.detectors_json = Some(json.to_string());
         Ok(self)
     }
 
@@ -2144,12 +2235,13 @@ impl<'a> SamplingEngineBuilder<'a> {
     /// Format: `[{"id": 0, "records": [-1, -3, -5]}, ...]`
     ///
     /// # Errors
-    /// Returns an error if the JSON is malformed, fails schema validation, or
-    /// references measurements out of range for the circuit.
+    /// Returns an error for malformed JSON, non-dense or duplicate ids, or invalid
+    /// references. Agreement between records and ids is checked at build time
+    /// using influence-map emission positions.
     pub fn with_observables_json(mut self, json: &str) -> Result<Self, String> {
-        self.observable_records =
-            super::builder::parse_observable_record_vectors(json, self.influence_map)
-                .map_err(|err| err.to_string())?;
+        super::builder::validate_sampler_json(json, self.influence_map, false)
+            .map_err(|err| err.to_string())?;
+        self.observables_json = Some(json.to_string());
         Ok(self)
     }
 
@@ -2157,6 +2249,7 @@ impl<'a> SamplingEngineBuilder<'a> {
     #[must_use]
     pub fn with_detector_records(mut self, records: Vec<Vec<i32>>) -> Self {
         self.detector_records = records;
+        self.detectors_json = None;
         self
     }
 
@@ -2164,50 +2257,105 @@ impl<'a> SamplingEngineBuilder<'a> {
     #[must_use]
     pub fn with_observable_records(mut self, records: Vec<Vec<i32>>) -> Self {
         self.observable_records = records;
-        self
-    }
-
-    /// Set the measurement order mapping from `TickCircuit`.
-    ///
-    /// `measurement_order[tc_idx]` is the qubit measured at `TickCircuit` index `tc_idx`.
-    /// This is needed to map between `TickCircuit` record offsets and influence map indices.
-    #[must_use]
-    pub fn with_measurement_order(mut self, order: Vec<usize>) -> Self {
-        self.num_tc_measurements = Some(order.len());
-        self.measurement_order = Some(order);
+        self.observables_json = None;
         self
     }
 
     /// Build the [`SamplingEngine`].
-    #[must_use]
-    pub fn build(self) -> SamplingEngine {
+    ///
+    /// # Errors
+    ///
+    /// Returns the structured unsupported-gate diagnostic retained by the
+    /// influence map, or a configuration error for an invalid replacement mode
+    /// or an invalid noise or signature channel, including repeated qubits at a gate location. Invalid record ranges
+    /// are rejected for non-empty maps. On an
+    /// empty map, records remain opaque coordinates and bounds are not checked.
+    pub fn build(mut self) -> Result<SamplingEngine, super::DemBuilderError> {
+        self.measurement_noise_kind
+            .validate_per_gate_kind(self.per_gate.as_ref())?;
+        self.measurement_noise_kind.reject_record_noise(
+            self.p_meas,
+            self.per_gate.as_ref(),
+            "SamplingEngineBuilder",
+        )?;
+        super::builder::validate_sampler_measurements(self.influence_map)?;
+        if let Some(json) = &self.detectors_json {
+            self.detector_records =
+                super::builder::parse_detector_record_vectors(json, self.influence_map)?;
+        }
+        if let Some(json) = &self.observables_json {
+            self.observable_records =
+                super::builder::parse_observable_record_vectors(json, self.influence_map)?;
+        }
+        let num_measurements = self.influence_map.measurements.len();
+        super::builder::validate_sampler_records(
+            "Detector",
+            &self.detector_records,
+            num_measurements,
+        )?;
+        super::builder::validate_sampler_records(
+            "Observable",
+            &self.observable_records,
+            num_measurements,
+        )?;
+
+        if let Some(error) = self.influence_map.unsupported_gate() {
+            return Err(super::DemBuilderError::UnsupportedGate(error.clone()));
+        }
+        // Validate exactly what this path consumes: per-gate noise or scalar tables.
+        self.per_gate
+            .as_ref()
+            .map_or_else(
+                || {
+                    super::types::validate_scalar_gate_rate_tables(
+                        &self.p1_gate_rates,
+                        &self.p2_gate_rates,
+                        &self.influence_map.locations,
+                    )
+                },
+                |noise| noise.validate_gate_rate_keys(&self.influence_map.locations),
+            )
+            .map_err(|error| super::DemBuilderError::ConfigurationError(error.to_string()))?;
+        if let Some(weights) = &self.p2_weights {
+            weights
+                .validate_replacement_locations(
+                    &self.influence_map.locations,
+                    self.p2_replacement_approximation,
+                )
+                .map_err(|error| super::DemBuilderError::ConfigurationError(error.to_string()))?;
+        }
         if self.p2_replacement_approximation == ReplacementBranchApproximation::ExactBranchReplay
             && self
                 .p2_weights
                 .as_ref()
                 .is_some_and(super::types::PauliWeights::has_replacement_entries)
         {
-            panic!(
-                "exact_branch_replay for starred p2 replacement branches requires a circuit-aware exact branch provider; use branch_impact or pauli_twirl_omitted_gate for the current Pauli-projected approximations"
-            );
+            return Err(super::DemBuilderError::ConfigurationError(
+                super::types::EXACT_BRANCH_REPLAY_REQUIRES_PROVIDER.to_string(),
+            ));
         }
+        // Per-gate configuration owns idle resolution, as in idle_families.
+        let idle_noise_request = self.per_gate.as_ref().map_or_else(
+            || {
+                self.idle_noise
+                    .as_ref()
+                    .and_then(NoiseConfig::idle_noise_request)
+            },
+            PerGateTypeNoise::idle_noise_request,
+        );
+        super::builder::validate_idle_noise_targets(self.influence_map, idle_noise_request)?;
         let num_detectors = self.detector_records.len();
         let influence_observable_ids = self.influence_map.observable_ids();
         let num_influence_observables = self.influence_map.num_observables();
         let num_dem_outputs = num_influence_observables.max(self.observable_records.len());
-        let num_im_measurements = self.influence_map.measurements.len();
-        let num_tc_measurements = self.num_tc_measurements.unwrap_or(num_im_measurements);
 
-        // Build IM -> TC index mapping
-        let im_to_tc = self.build_im_to_tc_mapping();
         let mechanism_context = FaultMechanismContext {
-            im_to_tc: im_to_tc.as_deref(),
             influence_observable_ids: &influence_observable_ids,
-            num_tc_measurements,
+            num_measurements,
         };
 
         // Aggregation map: mechanism -> probability
-        let mut aggregated: BTreeMap<DemMechanism, f64> = BTreeMap::new();
+        let mut aggregated: BTreeMap<DemMechanism, ContributionProbabilities> = BTreeMap::new();
         let mut idle_noise_residuals = Vec::new();
 
         // Group two-qubit gate locations by node for paired processing
@@ -2215,6 +2363,12 @@ impl<'a> SamplingEngineBuilder<'a> {
 
         // Process each fault location
         for (loc_idx, loc) in self.influence_map.locations.iter().enumerate() {
+            let mut discarded = (BTreeMap::new(), Vec::new());
+            let (aggregated, idle_noise_residuals) = if loc.noiseless {
+                (&mut discarded.0, &mut discarded.1)
+            } else {
+                (&mut aggregated, &mut idle_noise_residuals)
+            };
             match loc.gate_type {
                 GateType::PZ | GateType::QAlloc
                     // Prep errors: only "after" locations (X error for Z-basis prep)
@@ -2227,7 +2381,7 @@ impl<'a> SamplingEngineBuilder<'a> {
                             Pauli::X,
                             p,
                             &mechanism_context,
-                            &mut aggregated,
+                            aggregated,
                         );
                     }
                 }
@@ -2239,13 +2393,15 @@ impl<'a> SamplingEngineBuilder<'a> {
                             Pauli::Z,
                             p,
                             &mechanism_context,
-                            &mut aggregated,
+                            aggregated,
                         );
                     }
                 }
-                GateType::MZ | GateType::MeasureFree | GateType::MPZ
+                gate_type
                     // Measurement errors: only "before" locations (X error = bit flip)
-                    if loc.before =>
+                    if gate_type != GateType::MX
+                        && gate_type.consumes_measurement_record()
+                        && loc.before =>
                 {
                     let p = self.measurement_rate_for_location(loc);
                     if p > 0.0 {
@@ -2254,7 +2410,7 @@ impl<'a> SamplingEngineBuilder<'a> {
                             Pauli::X,
                             p,
                             &mechanism_context,
-                            &mut aggregated,
+                            aggregated,
                         );
                     }
                 }
@@ -2266,25 +2422,13 @@ impl<'a> SamplingEngineBuilder<'a> {
                             Pauli::Z,
                             p,
                             &mechanism_context,
-                            &mut aggregated,
+                            aggregated,
                         );
                     }
                 }
-                GateType::CX
-                | GateType::CZ
-                | GateType::CY
-                | GateType::SZZ
-                | GateType::SZZdg
-                | GateType::SXX
-                | GateType::SXXdg
-                | GateType::SYY
-                | GateType::SYYdg
-                | GateType::SWAP
-                | GateType::RXX
-                | GateType::RYY
-                | GateType::RZZ
+                gate_type
                     // Two-qubit gate errors: only "after" locations, process as pairs
-                    if !loc.before => {
+                    if is_two_qubit_noise_gate(gate_type) && !loc.before => {
                         cx_groups.entry(loc.node).or_default().push(loc_idx);
                     }
                 GateType::H
@@ -2305,19 +2449,19 @@ impl<'a> SamplingEngineBuilder<'a> {
                 | GateType::RY
                 | GateType::RZ
                 | GateType::U
-                | GateType::R1XY
+                | GateType::RXY1Q
                     // Single-qubit gate errors: only "after" locations, depolarizing
                     if !loc.before =>
                 {
-                    let rates = self.rates_1q(loc.gate_type, &loc.qubits);
+                    let rates = self.rates_1q(loc);
                     if rates.iter().any(|r| *r != 0.0) {
                         self.process_depolarizing_fault_rates(
                             loc_idx,
                             rates,
                             &mechanism_context,
-                            &mut aggregated,
-                            &mut idle_noise_residuals,
-                        );
+                            aggregated,
+                            idle_noise_residuals,
+                        )?;
                     }
                 }
                 GateType::Idle
@@ -2326,15 +2470,15 @@ impl<'a> SamplingEngineBuilder<'a> {
                     // explicitly configured.
                     if !loc.before =>
                 {
-                    let families = self.idle_families(loc);
+                    let families = self.idle_families(loc)?;
                     if !families.exclusive.is_empty() || !families.independent.is_empty() {
                         self.process_idle_fault_families(
                             loc_idx,
                             families,
                             &mechanism_context,
-                            &mut aggregated,
-                            &mut idle_noise_residuals,
-                        );
+                            aggregated,
+                            idle_noise_residuals,
+                        )?;
                     }
                 }
                 _ => {}
@@ -2356,6 +2500,14 @@ impl<'a> SamplingEngineBuilder<'a> {
                     // ordered (control, target) pair.
                     let loc0 = &self.influence_map.locations[pair[0]];
                     let loc1 = &self.influence_map.locations[pair[1]];
+                    debug_assert_eq!(loc0.node, loc1.node);
+                    debug_assert_eq!(loc0.noiseless, loc1.noiseless);
+                    let mut discarded = (BTreeMap::new(), Vec::new());
+                    let (aggregated, idle_noise_residuals) = if loc0.noiseless {
+                        (&mut discarded.0, &mut discarded.1)
+                    } else {
+                        (&mut aggregated, &mut idle_noise_residuals)
+                    };
                     let gate_type = loc0.gate_type;
                     let pair_qubits: Vec<_> = loc0
                         .qubits
@@ -2363,16 +2515,16 @@ impl<'a> SamplingEngineBuilder<'a> {
                         .chain(loc1.qubits.iter())
                         .copied()
                         .collect();
-                    let rates = self.rates_2q(gate_type, &pair_qubits);
+                    let rates = self.rates_2q(gate_type, loc0.clifford, &pair_qubits);
                     if rates.iter().any(|r| *r != 0.0) {
                         self.process_two_qubit_fault_rates(
                             pair[0],
                             pair[1],
                             rates,
                             &mechanism_context,
-                            &mut aggregated,
-                            &mut idle_noise_residuals,
-                        );
+                            aggregated,
+                            idle_noise_residuals,
+                        )?;
                     }
                 }
             }
@@ -2391,7 +2543,8 @@ impl<'a> SamplingEngineBuilder<'a> {
 
         let mut inv_log_1_minus_p = Vec::with_capacity(num_mechanisms);
 
-        for (mech, prob) in aggregated {
+        for (mech, mut probabilities) in aggregated {
+            let prob = combine_independent_prob_set(&mut probabilities);
             // Precompute u64 threshold: p * u64::MAX
             // This avoids f64 comparison during sampling
             #[allow(
@@ -2421,7 +2574,7 @@ impl<'a> SamplingEngineBuilder<'a> {
             dem_output_offsets.push(dem_output_data.len() as u32);
         }
 
-        SamplingEngine {
+        Ok(SamplingEngine {
             thresholds,
             inv_log_1_minus_p,
             detector_offsets,
@@ -2431,40 +2584,7 @@ impl<'a> SamplingEngineBuilder<'a> {
             num_detectors,
             num_dem_outputs,
             idle_noise_residuals,
-        }
-    }
-
-    /// Build mapping from influence map measurement indices to `TickCircuit` indices.
-    fn build_im_to_tc_mapping(&self) -> Option<Vec<usize>> {
-        let tc_order = self.measurement_order.as_ref()?;
-
-        // Build (qubit, occurrence) -> TC index mapping
-        // Use BTreeMap for deterministic iteration order
-        let mut qubit_occurrences: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-        for (tc_idx, &qubit) in tc_order.iter().enumerate() {
-            qubit_occurrences.entry(qubit).or_default().push(tc_idx);
-        }
-
-        // Track how many times we've seen each qubit in the IM
-        let mut qubit_seen_count: BTreeMap<usize, usize> = BTreeMap::new();
-
-        // For each IM measurement, find corresponding TC index
-        let mapping: Vec<usize> = self
-            .influence_map
-            .measurements
-            .iter()
-            .map(|&(_node, qubit, _basis)| {
-                let occurrence = *qubit_seen_count.entry(qubit).or_insert(0);
-                qubit_seen_count.insert(qubit, occurrence + 1);
-
-                qubit_occurrences
-                    .get(&qubit)
-                    .and_then(|indices| indices.get(occurrence).copied())
-                    .unwrap_or(usize::MAX)
-            })
-            .collect();
-
-        Some(mapping)
+        })
     }
 
     /// Process a single Pauli fault (prep X error, measurement X error).
@@ -2474,18 +2594,16 @@ impl<'a> SamplingEngineBuilder<'a> {
         pauli: Pauli,
         prob: f64,
         context: &FaultMechanismContext<'_>,
-        aggregated: &mut BTreeMap<DemMechanism, f64>,
+        aggregated: &mut BTreeMap<DemMechanism, ContributionProbabilities>,
     ) {
         let mechanism = self.compute_mechanism(
             loc_idx,
             pauli,
-            context.im_to_tc,
             context.influence_observable_ids,
-            context.num_tc_measurements,
+            context.num_measurements,
         );
         if !mechanism.is_empty() {
-            let entry = aggregated.entry(mechanism).or_insert(0.0);
-            *entry = combine_probabilities(*entry, prob);
+            aggregated.entry(mechanism).or_default().push(prob);
         }
     }
 
@@ -2503,7 +2621,7 @@ impl<'a> SamplingEngineBuilder<'a> {
         self.p_prep
     }
 
-    /// Resolve the X-flip rate for a measurement location. Uses
+    /// Resolve the measurement-noise rate for a measurement location. Uses
     /// `per_gate`'s per-qubit `measurement_rates` if set, otherwise the
     /// scalar `self.p_meas`.
     fn measurement_rate_for_location(
@@ -2521,40 +2639,31 @@ impl<'a> SamplingEngineBuilder<'a> {
     /// Resolve per-Pauli rates for a 1Q gate on a specific qubit. Uses
     /// `per_gate`'s per-qubit map if set, falling back to per-gate-type,
     /// then uniform `p1 / 3`.
-    fn rates_1q(&self, gate: GateType, qubits: &[pecos_core::QubitId]) -> [f64; 3] {
+    fn rates_1q(
+        &self,
+        loc: &crate::fault_tolerance::propagator::dag::DagSpacetimeLocation,
+    ) -> [f64; 3] {
         if let Some(pg) = &self.per_gate {
-            if let Some(q) = qubits.first() {
-                [
-                    pg.rate_1q_on(gate, *q, 0),
-                    pg.rate_1q_on(gate, *q, 1),
-                    pg.rate_1q_on(gate, *q, 2),
-                ]
-            } else {
-                [
-                    pg.rate_1q(gate, 0),
-                    pg.rate_1q(gate, 1),
-                    pg.rate_1q(gate, 2),
-                ]
-            }
-        } else {
-            let p1_total = self.p1_gate_rates.get(&gate).copied().unwrap_or(self.p1);
-            if let Some(weights) = &self.p1_weights {
-                use pecos_core::pauli::{X, Y, Z};
-                return [
-                    p1_total * weights.weight_for(&X(0)),
-                    p1_total * weights.weight_for(&Y(0)),
-                    p1_total * weights.weight_for(&Z(0)),
-                ];
-            }
-            [p1_total / 3.0; 3]
+            return pg.rates_1q_for_operation(
+                loc.gate_type,
+                loc.noise_gate_type,
+                loc.qubits.first().copied(),
+            );
         }
+        super::types::resolve_1q_rates(
+            loc.gate_type,
+            loc.noise_gate_type,
+            self.p1,
+            &self.p1_gate_rates,
+            self.p1_weights.as_ref(),
+        )
     }
 
     /// Resolve categorical and independent families for an explicit idle location.
     fn idle_families(
         &self,
         loc: &crate::fault_tolerance::propagator::dag::DagSpacetimeLocation,
-    ) -> IdleChannelFamilies {
+    ) -> Result<IdleChannelFamilies, super::DemBuilderError> {
         if let Some(pg) = &self.per_gate {
             let explicit_rates = loc
                 .qubits
@@ -2567,23 +2676,23 @@ impl<'a> SamplingEngineBuilder<'a> {
                     py: rates[1],
                     pz: rates[2],
                 };
-                validate_idle_probabilities(probabilities, "per-gate").unwrap_or_else(|error| {
-                    panic!("invalid DEM idle-noise configuration: {error}")
-                });
-                return IdleChannelFamilies {
+                validate_idle_probabilities(probabilities, "per-gate").map_err(|error| {
+                    super::DemBuilderError::ConfigurationError(error.to_string())
+                })?;
+                return Ok(IdleChannelFamilies {
                     exclusive: smallvec::smallvec![probabilities],
                     independent: SmallVec::new(),
-                };
+                });
             }
             if pg.base.uses_dedicated_idle_noise() {
                 return pg
                     .base
                     .try_idle_channel_families(loc.idle_duration)
-                    .unwrap_or_else(|error| {
-                        panic!("invalid DEM idle-noise configuration: {error}")
+                    .map_err(|error| {
+                        super::DemBuilderError::ConfigurationError(error.to_string())
                     });
             }
-            return IdleChannelFamilies::default();
+            return Ok(IdleChannelFamilies::default());
         }
 
         if let Some(noise) = &self.idle_noise
@@ -2591,14 +2700,19 @@ impl<'a> SamplingEngineBuilder<'a> {
         {
             return noise
                 .try_idle_channel_families(loc.idle_duration)
-                .unwrap_or_else(|error| panic!("invalid DEM idle-noise configuration: {error}"));
+                .map_err(|error| super::DemBuilderError::ConfigurationError(error.to_string()));
         }
-        IdleChannelFamilies::default()
+        Ok(IdleChannelFamilies::default())
     }
 
     /// Resolve per-Pauli-pair rates for a 2Q gate (15 non-II pairs) on a
     /// specific ordered qubit pair.
-    fn rates_2q(&self, gate: GateType, qubits: &[pecos_core::QubitId]) -> [f64; 15] {
+    fn rates_2q(
+        &self,
+        gate: GateType,
+        clifford: pecos_core::CliffordLowering,
+        qubits: &[pecos_core::QubitId],
+    ) -> [f64; 15] {
         if let Some(pg) = &self.per_gate {
             if qubits.len() >= 2 {
                 let (qc, qt) = (qubits[0], qubits[1]);
@@ -2615,7 +2729,7 @@ impl<'a> SamplingEngineBuilder<'a> {
                     let p2 = flat % 4;
                     p2_total
                         * weights.two_qubit_weight_for(
-                            gate,
+                            clifford,
                             &pauli_pair_for_weight(p1, p2),
                             self.p2_replacement_approximation,
                         )
@@ -2631,22 +2745,21 @@ impl<'a> SamplingEngineBuilder<'a> {
         loc_idx: usize,
         rates: [f64; 3],
         context: &FaultMechanismContext<'_>,
-        aggregated: &mut BTreeMap<DemMechanism, f64>,
+        aggregated: &mut BTreeMap<DemMechanism, ContributionProbabilities>,
         residuals: &mut Vec<NoiseChannelResidual>,
-    ) {
+    ) -> Result<(), super::DemBuilderError> {
         let gate_type = self.influence_map.locations[loc_idx].gate_type;
         let fit_context = format!("one-qubit {gate_type} gate at location {loc_idx}");
         validate_exclusive_probabilities(&rates, &fit_context)
-            .unwrap_or_else(|error| panic!("invalid DEM noise configuration: {error}"));
+            .map_err(|error| super::DemBuilderError::ConfigurationError(error.to_string()))?;
         let channel_weight = rates.iter().sum();
         let mut exclusive = BTreeMap::new();
         for (pauli, &per_pauli_prob) in [Pauli::X, Pauli::Y, Pauli::Z].iter().zip(rates.iter()) {
             let mechanism = self.compute_mechanism(
                 loc_idx,
                 *pauli,
-                context.im_to_tc,
                 context.influence_observable_ids,
-                context.num_tc_measurements,
+                context.num_measurements,
             );
             if mechanism.is_empty() || per_pauli_prob == 0.0 {
                 continue;
@@ -2654,12 +2767,9 @@ impl<'a> SamplingEngineBuilder<'a> {
             *exclusive.entry(mechanism).or_insert(0.0) += per_pauli_prob;
         }
         let fit = fit_exclusive_signatures(exclusive, DemMechanism::xor, &fit_context)
-            .unwrap_or_else(|error| panic!("invalid DEM noise configuration: {error}"));
+            .map_err(|error| super::DemBuilderError::ConfigurationError(error.to_string()))?;
         for (mechanism, probability) in fit.mechanisms {
-            aggregated
-                .entry(mechanism)
-                .and_modify(|held| *held = combine_probabilities(*held, probability))
-                .or_insert(probability);
+            aggregated.entry(mechanism).or_default().push(probability);
         }
         if let Some((mechanism, magnitude)) = fit.residual {
             residuals.push(NoiseChannelResidual {
@@ -2671,6 +2781,7 @@ impl<'a> SamplingEngineBuilder<'a> {
                 channel_weight,
             });
         }
+        Ok(())
     }
 
     fn process_idle_fault_families(
@@ -2678,43 +2789,38 @@ impl<'a> SamplingEngineBuilder<'a> {
         loc_idx: usize,
         families: IdleChannelFamilies,
         context: &FaultMechanismContext<'_>,
-        aggregated: &mut BTreeMap<DemMechanism, f64>,
+        aggregated: &mut BTreeMap<DemMechanism, ContributionProbabilities>,
         residuals: &mut Vec<NoiseChannelResidual>,
-    ) {
+    ) -> Result<(), super::DemBuilderError> {
         let x_mechanism = self.compute_mechanism(
             loc_idx,
             Pauli::X,
-            context.im_to_tc,
             context.influence_observable_ids,
-            context.num_tc_measurements,
+            context.num_measurements,
         );
         let y_mechanism = self.compute_mechanism(
             loc_idx,
             Pauli::Y,
-            context.im_to_tc,
             context.influence_observable_ids,
-            context.num_tc_measurements,
+            context.num_measurements,
         );
         let z_mechanism = self.compute_mechanism(
             loc_idx,
             Pauli::Z,
-            context.im_to_tc,
             context.influence_observable_ids,
-            context.num_tc_measurements,
+            context.num_measurements,
         );
         debug_assert_eq!(y_mechanism, x_mechanism.xor(&z_mechanism));
 
-        let add = |mechanism: DemMechanism,
-                   probability: f64,
-                   aggregated: &mut BTreeMap<DemMechanism, f64>| {
-            if mechanism.is_empty() || probability == 0.0 {
-                return;
-            }
-            aggregated
-                .entry(mechanism)
-                .and_modify(|held| *held = combine_probabilities(*held, probability))
-                .or_insert(probability);
-        };
+        let add =
+            |mechanism: DemMechanism,
+             probability: f64,
+             aggregated: &mut BTreeMap<DemMechanism, ContributionProbabilities>| {
+                if mechanism.is_empty() || probability == 0.0 {
+                    return;
+                }
+                aggregated.entry(mechanism).or_default().push(probability);
+            };
 
         for (family_index, probabilities) in families.exclusive.into_iter().enumerate() {
             let channel_weight = probabilities.total();
@@ -2731,7 +2837,7 @@ impl<'a> SamplingEngineBuilder<'a> {
             }
             let fit_context = format!("location {loc_idx} exclusive family {family_index}");
             let fit = fit_exclusive_signatures(exclusive, DemMechanism::xor, &fit_context)
-                .unwrap_or_else(|error| panic!("invalid DEM idle-noise configuration: {error}"));
+                .map_err(|error| super::DemBuilderError::ConfigurationError(error.to_string()))?;
             for (mechanism, probability) in fit.mechanisms {
                 add(mechanism, probability, aggregated);
             }
@@ -2755,6 +2861,7 @@ impl<'a> SamplingEngineBuilder<'a> {
                 add(mechanism, probability, aggregated);
             }
         }
+        Ok(())
     }
 
     /// Process a two-qubit gate fault with explicit per-Pauli-pair rates.
@@ -2765,13 +2872,13 @@ impl<'a> SamplingEngineBuilder<'a> {
         loc2: usize,
         rates: [f64; 15],
         context: &FaultMechanismContext<'_>,
-        aggregated: &mut BTreeMap<DemMechanism, f64>,
+        aggregated: &mut BTreeMap<DemMechanism, ContributionProbabilities>,
         residuals: &mut Vec<NoiseChannelResidual>,
-    ) {
+    ) -> Result<(), super::DemBuilderError> {
         let gate_type = self.influence_map.locations[loc1].gate_type;
         let fit_context = format!("two-qubit {gate_type} gate at locations {loc1} and {loc2}");
         validate_exclusive_probabilities(&rates, &fit_context)
-            .unwrap_or_else(|error| panic!("invalid DEM noise configuration: {error}"));
+            .map_err(|error| super::DemBuilderError::ConfigurationError(error.to_string()))?;
         let channel_weight = rates.iter().sum();
         let paulis = [Pauli::I, Pauli::X, Pauli::Y, Pauli::Z];
 
@@ -2782,16 +2889,14 @@ impl<'a> SamplingEngineBuilder<'a> {
             effects1[p as usize] = Some(self.compute_mechanism(
                 loc1,
                 p,
-                context.im_to_tc,
                 context.influence_observable_ids,
-                context.num_tc_measurements,
+                context.num_measurements,
             ));
             effects2[p as usize] = Some(self.compute_mechanism(
                 loc2,
                 p,
-                context.im_to_tc,
                 context.influence_observable_ids,
-                context.num_tc_measurements,
+                context.num_measurements,
             ));
         }
 
@@ -2826,12 +2931,9 @@ impl<'a> SamplingEngineBuilder<'a> {
             }
         }
         let fit = fit_exclusive_signatures(exclusive, DemMechanism::xor, &fit_context)
-            .unwrap_or_else(|error| panic!("invalid DEM noise configuration: {error}"));
+            .map_err(|error| super::DemBuilderError::ConfigurationError(error.to_string()))?;
         for (mechanism, probability) in fit.mechanisms {
-            aggregated
-                .entry(mechanism)
-                .and_modify(|held| *held = combine_probabilities(*held, probability))
-                .or_insert(probability);
+            aggregated.entry(mechanism).or_default().push(probability);
         }
         if let Some((mechanism, magnitude)) = fit.residual {
             residuals.push(NoiseChannelResidual {
@@ -2843,6 +2945,7 @@ impl<'a> SamplingEngineBuilder<'a> {
                 channel_weight,
             });
         }
+        Ok(())
     }
 
     /// Compute the mechanism (detector/standard observable effects) for a fault.
@@ -2850,9 +2953,8 @@ impl<'a> SamplingEngineBuilder<'a> {
         &self,
         loc_idx: usize,
         pauli: Pauli,
-        im_to_tc: Option<&[usize]>,
         influence_observable_ids: &BTreeSet<u32>,
-        num_tc_measurements: usize,
+        num_measurements: usize,
     ) -> DemMechanism {
         // Get measurement indices that flip (in IM order)
         let im_meas_flips = self
@@ -2867,21 +2969,13 @@ impl<'a> SamplingEngineBuilder<'a> {
             xor_toggle_u32(&mut dem_outputs, dem_output_idx);
         }
 
-        // Convert to TC order measurement outcomes
-        let mut tc_outcomes = vec![false; num_tc_measurements];
+        // Measurement outcomes use influence-map emission positions
+        let mut outcomes = vec![false; num_measurements];
         for &im_idx in im_meas_flips {
-            let tc_idx = if let Some(mapping) = im_to_tc {
-                if (im_idx as usize) < mapping.len() {
-                    mapping[im_idx as usize]
-                } else {
-                    continue;
-                }
-            } else {
-                im_idx as usize
-            };
+            let measurement_idx = im_idx as usize;
 
-            if tc_idx < num_tc_measurements {
-                tc_outcomes[tc_idx] ^= true;
+            if measurement_idx < num_measurements {
+                outcomes[measurement_idx] ^= true;
             }
         }
 
@@ -2897,11 +2991,11 @@ impl<'a> SamplingEngineBuilder<'a> {
                     #[allow(clippy::cast_sign_loss)]
                     // negative offset + total count, or non-negative offset
                     let abs_idx = if offset < 0 {
-                        (num_tc_measurements as i32 + offset) as usize
+                        (num_measurements as i32 + offset) as usize
                     } else {
                         offset as usize
                     };
-                    if abs_idx < num_tc_measurements && tc_outcomes[abs_idx] {
+                    if abs_idx < num_measurements && outcomes[abs_idx] {
                         xor_result = !xor_result;
                     }
                 }
@@ -2927,11 +3021,11 @@ impl<'a> SamplingEngineBuilder<'a> {
                 #[allow(clippy::cast_sign_loss)]
                 // negative offset + total count, or non-negative offset
                 let abs_idx = if offset < 0 {
-                    (num_tc_measurements as i32 + offset) as usize
+                    (num_measurements as i32 + offset) as usize
                 } else {
                     offset as usize
                 };
-                if abs_idx < num_tc_measurements && tc_outcomes[abs_idx] {
+                if abs_idx < num_measurements && outcomes[abs_idx] {
                     xor_result = !xor_result;
                 }
             }
@@ -2976,6 +3070,7 @@ fn pauli_pair_for_weight(p1: usize, p2: usize) -> pecos_core::PauliString {
         paulis.push((pa2, pecos_core::QubitId::from(1usize)));
     }
     pecos_core::PauliString::with_phase_and_paulis(pecos_core::QuarterPhase::PlusOne, paulis)
+        .expect("pair weights use distinct fixed qubits 0 and 1")
 }
 
 /// XORs two [`DemMechanism`]s (symmetric difference of detectors and standard observables).
@@ -3029,6 +3124,36 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gate_rate_sampling_engine_builder_scalar_tables() {
+        use crate::fault_tolerance::propagator::DagFaultAnalyzer;
+        let mut circuit = pecos_quantum::DagCircuit::new();
+        circuit.pz(&[0, 1]);
+        circuit.add_gate_auto_wire(pecos_core::Gate::rzz(
+            pecos_core::Angle64::QUARTER_TURN,
+            &[(0, 1)],
+        ));
+        circuit.mz(&[0, 1]);
+        let map = DagFaultAnalyzer::new(&circuit)
+            .build_influence_map()
+            .unwrap();
+        let mut noise = NoiseConfig::uniform(0.001);
+        noise.p2_gate_rates.insert(GateType::SZZ, 0.05);
+        let error = SamplingEngineBuilder::new(&map)
+            .with_noise_config(noise.clone())
+            .build()
+            .unwrap_err();
+        assert!(
+            matches!(error, super::super::DemBuilderError::ConfigurationError(message)
+            if message.contains("p2_gate_rates key SZZ") && message.contains("RZZ"))
+        );
+        SamplingEngineBuilder::new(&map)
+            .with_noise_config(noise)
+            .with_per_gate_noise(PerGateTypeNoise::default())
+            .build()
+            .unwrap();
+    }
 
     #[test]
     fn test_dem_mechanism_ordering() {
@@ -3115,15 +3240,23 @@ mod tests {
             dag.pz(&[q]);
             dag.mz(&[q]);
         }
-        DagFaultAnalyzer::new(&dag).build_influence_map()
+        DagFaultAnalyzer::new(&dag).build_influence_map().unwrap()
     }
 
     #[test]
     fn test_record_vectors_empty() {
         use super::super::builder::parse_detector_record_vectors;
         let im = im_with_n_measurements(8);
-        assert!(parse_detector_record_vectors("[]", &im).unwrap().is_empty());
-        assert!(parse_detector_record_vectors("", &im).unwrap().is_empty());
+        let records = parse_detector_record_vectors("[]", &im).unwrap();
+        assert!(
+            records.is_empty(),
+            "expected no detector record vectors, got {records:?}"
+        );
+        let records = parse_detector_record_vectors("", &im).unwrap();
+        assert!(
+            records.is_empty(),
+            "expected no detector record vectors, got {records:?}"
+        );
     }
 
     #[test]
@@ -3195,12 +3328,13 @@ mod tests {
         dag.mz(&[0]);
 
         let analyzer = DagFaultAnalyzer::new(&dag);
-        let influence_map = analyzer.build_influence_map();
+        let influence_map = analyzer.build_influence_map().unwrap();
 
         // Zero noise should produce no errors
         let sampler = SamplingEngineBuilder::new(&influence_map)
             .with_noise(0.0, 0.0, 0.0, 0.0)
-            .build();
+            .build()
+            .unwrap();
 
         assert_eq!(sampler.num_mechanisms(), 0);
         assert_eq!(sampler.num_dem_outputs(), 0);
@@ -3224,7 +3358,7 @@ mod tests {
         dag.mz(&[2]);
 
         let analyzer = DagFaultAnalyzer::new(&dag);
-        let influence_map = analyzer.build_influence_map();
+        let influence_map = analyzer.build_influence_map().unwrap();
 
         // Define detector on the measurement
         let detectors_json = r#"[{"id": 0, "records": [-1]}]"#;
@@ -3236,7 +3370,8 @@ mod tests {
             .unwrap()
             .with_observables_json(observables_json)
             .unwrap()
-            .build();
+            .build()
+            .unwrap();
 
         assert_eq!(sampler.num_detectors(), 1);
         assert_eq!(sampler.num_observables(), 0);
@@ -3258,21 +3393,23 @@ mod tests {
         dag.mz(&[0]);
 
         let analyzer = DagFaultAnalyzer::new(&dag);
-        let influence_map = analyzer.build_influence_map();
+        let influence_map = analyzer.build_influence_map().unwrap();
 
         let json_sampler = SamplingEngineBuilder::new(&influence_map)
             .with_detectors_json(r#"[{"id": 0, "records": [-1]}]"#)
             .unwrap()
             .with_observables_json(r#"[{"id": 0, "records": [-1]}]"#)
             .unwrap()
-            .build();
+            .build()
+            .unwrap();
         assert_eq!(json_sampler.num_detectors(), 1);
         assert_eq!(json_sampler.num_dem_outputs(), 1);
 
         let record_sampler = SamplingEngineBuilder::new(&influence_map)
             .with_detector_records(vec![vec![-1]])
             .with_observable_records(vec![vec![-1]])
-            .build();
+            .build()
+            .unwrap();
         assert_eq!(record_sampler.num_detectors(), 1);
         assert_eq!(record_sampler.num_dem_outputs(), 1);
     }
@@ -3294,13 +3431,14 @@ mod tests {
         dag.mz(&[1]);
 
         let analyzer = DagFaultAnalyzer::new(&dag);
-        let influence_map = analyzer.build_influence_map();
+        let influence_map = analyzer.build_influence_map().unwrap();
 
         let sampler = SamplingEngineBuilder::new(&influence_map)
             .with_noise(0.01, 0.01, 0.01, 0.01)
             .with_detector_records(vec![vec![-1], vec![-2]])
             .with_observable_records(vec![])
-            .build();
+            .build()
+            .unwrap();
 
         // Sample with row-major method
         let mut rng1 = SmallRng::seed_from_u64(12345);
@@ -3338,13 +3476,14 @@ mod tests {
         dag.mz(&[0]);
 
         let analyzer = DagFaultAnalyzer::new(&dag);
-        let influence_map = analyzer.build_influence_map();
+        let influence_map = analyzer.build_influence_map().unwrap();
 
         let sampler = SamplingEngineBuilder::new(&influence_map)
             .with_noise(0.5, 0.0, 0.0, 0.0) // High noise rate for testing
             .with_detector_records(vec![vec![-1]])
             .with_observable_records(vec![])
-            .build();
+            .build()
+            .unwrap();
 
         let num_shots = 100;
         let mut rng = SmallRng::seed_from_u64(42);
@@ -3374,13 +3513,14 @@ mod tests {
         dag.mz(&[1]);
 
         let analyzer = DagFaultAnalyzer::new(&dag);
-        let influence_map = analyzer.build_influence_map();
+        let influence_map = analyzer.build_influence_map().unwrap();
 
         let sampler = SamplingEngineBuilder::new(&influence_map)
             .with_noise(0.01, 0.01, 0.01, 0.01)
             .with_detector_records(vec![vec![-1], vec![-2]])
             .with_observable_records(vec![])
-            .build();
+            .build()
+            .unwrap();
 
         // Compare SIMD to baseline
         let mut rng1 = SmallRng::seed_from_u64(42);
@@ -3414,14 +3554,15 @@ mod tests {
         dag.mz(&[1]);
 
         let analyzer = DagFaultAnalyzer::new(&dag);
-        let influence_map = analyzer.build_influence_map();
+        let influence_map = analyzer.build_influence_map().unwrap();
 
         // Use low noise to exercise geometric sampling effectively
         let sampler = SamplingEngineBuilder::new(&influence_map)
             .with_noise(0.001, 0.001, 0.001, 0.001)
             .with_detector_records(vec![vec![-1], vec![-2]])
             .with_observable_records(vec![])
-            .build();
+            .build()
+            .unwrap();
 
         // Compare geometric to baseline with many shots for statistical significance
         let mut rng1 = SmallRng::seed_from_u64(42);
@@ -3458,14 +3599,15 @@ mod tests {
         dag.mz(&[0]);
 
         let analyzer = DagFaultAnalyzer::new(&dag);
-        let influence_map = analyzer.build_influence_map();
+        let influence_map = analyzer.build_influence_map().unwrap();
 
         // Low error rate - should use geometric
         let sampler = SamplingEngineBuilder::new(&influence_map)
             .with_noise(0.001, 0.001, 0.001, 0.001)
             .with_detector_records(vec![vec![-1]])
             .with_observable_records(vec![])
-            .build();
+            .build()
+            .unwrap();
 
         assert!(sampler.average_error_probability() < 0.01);
 
@@ -3488,14 +3630,15 @@ mod tests {
         dag.mz(&[0]);
 
         let analyzer = DagFaultAnalyzer::new(&dag);
-        let influence_map = analyzer.build_influence_map();
+        let influence_map = analyzer.build_influence_map().unwrap();
 
         // High error rate - should use SIMD
         let sampler = SamplingEngineBuilder::new(&influence_map)
             .with_noise(0.1, 0.1, 0.1, 0.1)
             .with_detector_records(vec![vec![-1]])
             .with_observable_records(vec![])
-            .build();
+            .build()
+            .unwrap();
 
         assert!(sampler.average_error_probability() >= 0.01);
 
@@ -3521,13 +3664,14 @@ mod tests {
         dag.mz(&[1]);
 
         let analyzer = DagFaultAnalyzer::new(&dag);
-        let influence_map = analyzer.build_influence_map();
+        let influence_map = analyzer.build_influence_map().unwrap();
 
         let sampler = SamplingEngineBuilder::new(&influence_map)
             .with_noise(0.001, 0.001, 0.001, 0.001)
             .with_detector_records(vec![vec![-1], vec![-2]])
             .with_observable_records(vec![])
-            .build();
+            .build()
+            .unwrap();
 
         // Compare parallel to sequential
         let mut rng = SmallRng::seed_from_u64(42);
@@ -3549,6 +3693,128 @@ mod tests {
         assert!(
             relative_diff < 0.3,
             "Parallel syndrome rates differ too much: {rate_seq} vs {rate_par} (rel diff: {relative_diff})"
+        );
+    }
+
+    /// Parallel chunks must draw independent shots: across seeds, each detector's
+    /// count must vary like a binomial. Chunk seeds whose `PecosRng` lanes overlap
+    /// inflate this variance (about 2.6x when chunk seeds stepped by the
+    /// `SplitMix64` increment).
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn test_parallel_statistics_chunks_are_independent() {
+        let (num_mechanisms, p, num_shots, num_seeds) = (100usize, 0.02, 100_000, 200u64);
+        let engine = SamplingEngine::from_mechanisms(
+            (0..num_mechanisms).map(|i| (p, vec![u32::try_from(i).unwrap()], vec![])),
+            num_mechanisms,
+            0,
+        );
+        // A fixed pool keeps the chunk count independent of the machine's core count.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .unwrap();
+        let counts: Vec<Vec<usize>> = pool.install(|| {
+            (0..num_seeds)
+                .map(|seed| {
+                    engine
+                        .sample_statistics_parallel(num_shots, seed)
+                        .per_detector
+                })
+                .collect()
+        });
+
+        let binomial_variance = num_shots as f64 * p * (1.0 - p);
+        let mean_variance_ratio = (0..num_mechanisms)
+            .map(|d| {
+                let samples: Vec<f64> = counts.iter().map(|c| c[d] as f64).collect();
+                let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+                let variance = samples.iter().map(|x| (x - mean).powi(2)).sum::<f64>()
+                    / (samples.len() - 1) as f64;
+                variance / binomial_variance
+            })
+            .sum::<f64>()
+            / num_mechanisms as f64;
+        assert!(
+            (0.8..1.25).contains(&mean_variance_ratio),
+            "per-detector count variance is {mean_variance_ratio:.3}x the binomial variance; \
+             parallel chunks are not drawing independent shots"
+        );
+    }
+
+    /// Runs seeded `s` and `s` plus the `SplitMix64` increment must be unrelated.
+    /// Indexing chunk seeds from `seed` itself made such runs share all but one
+    /// chunk (per-detector counts correlated at about 7/8 with 8 chunks). Seeds 0
+    /// and `7_018_560_142_476_457_556` must also differ: a chunk root taken from
+    /// `PecosRng`'s first output gave both the same root, and identical results.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn test_parallel_statistics_related_seeds_are_independent() {
+        const SPLITMIX64_INCREMENT: u64 = 0x9E37_79B9_7F4A_7C15;
+        let (num_mechanisms, num_shots, num_seeds) = (100usize, 100_000, 200u64);
+        let engine = SamplingEngine::from_mechanisms(
+            (0..num_mechanisms).map(|i| (0.02, vec![u32::try_from(i).unwrap()], vec![])),
+            num_mechanisms,
+            0,
+        );
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(8)
+            .build()
+            .unwrap();
+        let (first, second): (Vec<Vec<usize>>, Vec<Vec<usize>>) = pool.install(|| {
+            (0..num_seeds)
+                .map(|seed| {
+                    (
+                        engine
+                            .sample_statistics_parallel(num_shots, seed)
+                            .per_detector,
+                        engine
+                            .sample_statistics_parallel(
+                                num_shots,
+                                seed.wrapping_add(SPLITMIX64_INCREMENT),
+                            )
+                            .per_detector,
+                    )
+                })
+                .unzip()
+        });
+
+        let mean_correlation = (0..num_mechanisms)
+            .map(|d| {
+                let a: Vec<f64> = first.iter().map(|c| c[d] as f64).collect();
+                let b: Vec<f64> = second.iter().map(|c| c[d] as f64).collect();
+                let (mean_a, mean_b) = (
+                    a.iter().sum::<f64>() / a.len() as f64,
+                    b.iter().sum::<f64>() / b.len() as f64,
+                );
+                let covariance: f64 = a
+                    .iter()
+                    .zip(&b)
+                    .map(|(x, y)| (x - mean_a) * (y - mean_b))
+                    .sum();
+                let spread_a: f64 = a.iter().map(|x| (x - mean_a).powi(2)).sum();
+                let spread_b: f64 = b.iter().map(|y| (y - mean_b).powi(2)).sum();
+                covariance / (spread_a * spread_b).sqrt()
+            })
+            .sum::<f64>()
+            / num_mechanisms as f64;
+        assert!(
+            mean_correlation.abs() < 0.1,
+            "per-detector counts of runs seeded s and s + SplitMix64 increment correlate at \
+             {mean_correlation:.3}; they should be independent"
+        );
+
+        let (zero, partner) = pool.install(|| {
+            (
+                engine.sample_statistics_parallel(num_shots, 0).per_detector,
+                engine
+                    .sample_statistics_parallel(num_shots, 7_018_560_142_476_457_556)
+                    .per_detector,
+            )
+        });
+        assert_ne!(
+            zero, partner,
+            "seeds 0 and 7018560142476457556 gave identical results"
         );
     }
 
@@ -3710,5 +3976,162 @@ mod tests {
         let stats = sampler.sample_statistics(1000, 42);
         // Just verify it runs without panicking
         assert_eq!(stats.total_shots, 1000);
+    }
+}
+
+#[cfg(test)]
+mod record_flip_tests {
+    use super::*;
+    use crate::fault_tolerance::propagator::DagFaultAnalyzer;
+    use pecos_core::QubitId;
+    use pecos_quantum::DagCircuit;
+
+    fn noise(p: f64) -> NoiseConfig {
+        NoiseConfig::new(0.0, 0.0, p, 0.0)
+            .set_measurement_noise_kind(MeasurementNoiseKind::RecordFlip)
+    }
+
+    fn assert_rejected(
+        result: Result<SamplingEngine, super::super::DemBuilderError>,
+        consumer: &str,
+    ) {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(&format!("measurement_noise_kind = RecordFlip is not supported by {consumer}; use DemBuilder or StateFlip")), "{error}");
+    }
+    #[test]
+    fn rejects_sampling_engine_builder() {
+        let mut circuit = DagCircuit::new();
+        circuit.pz(&[0]);
+        circuit.mz(&[0]);
+        circuit.mz(&[0]);
+        let influence = DagFaultAnalyzer::new(&circuit)
+            .build_influence_map()
+            .unwrap();
+        for config in [
+            PerGateTypeNoise::from_base_noise(noise(0.1)),
+            PerGateTypeNoise::from_base_noise(noise(0.0)).with_measurement_rate(QubitId(99), 0.2),
+        ] {
+            assert_rejected(
+                SamplingEngineBuilder::new(&influence)
+                    .with_per_gate_noise(config)
+                    .build(),
+                "SamplingEngineBuilder",
+            );
+        }
+        assert_rejected(
+            SamplingEngineBuilder::new(&influence)
+                .with_noise_config(noise(0.1))
+                .build(),
+            "SamplingEngineBuilder",
+        );
+        SamplingEngineBuilder::new(&influence)
+            .with_noise_config(noise(0.0))
+            .build()
+            .unwrap();
+    }
+
+    #[test]
+    fn sampling_builder_rejects_conflicting_kinds_in_both_orders() {
+        let mut circuit = DagCircuit::new();
+        circuit.pz(&[0]);
+        circuit.mz(&[0]);
+        let influence = DagFaultAnalyzer::new(&circuit)
+            .build_influence_map()
+            .unwrap();
+        for scalar_first in [false, true] {
+            for (scalar, per_gate) in [
+                (
+                    noise(0.0),
+                    PerGateTypeNoise::from_base_noise(NoiseConfig::uniform(0.0)),
+                ),
+                (
+                    NoiseConfig::uniform(0.0),
+                    PerGateTypeNoise::from_base_noise(noise(0.0)),
+                ),
+            ] {
+                let builder = SamplingEngineBuilder::new(&influence);
+                let builder = if scalar_first {
+                    builder
+                        .with_noise_config(scalar)
+                        .with_per_gate_noise(per_gate)
+                } else {
+                    builder
+                        .with_per_gate_noise(per_gate)
+                        .with_noise_config(scalar)
+                };
+                let error = builder.build().unwrap_err().to_string();
+                assert!(
+                    error.contains("conflicting measurement_noise_kind"),
+                    "{error}"
+                );
+                assert!(
+                    error.contains("set the same measurement_noise_kind"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sampling_builder_scalar_noise_replaces_explicit_kind() {
+        let mut circuit = DagCircuit::new();
+        circuit.pz(&[0]);
+        circuit.mz(&[0]);
+        let influence = DagFaultAnalyzer::new(&circuit)
+            .build_influence_map()
+            .unwrap();
+        for previous in [
+            MeasurementNoiseKind::StateFlip,
+            MeasurementNoiseKind::RecordFlip,
+        ] {
+            for kind in [
+                MeasurementNoiseKind::StateFlip,
+                MeasurementNoiseKind::RecordFlip,
+            ] {
+                for scalar_first in [false, true] {
+                    for p in [0.0, 0.1] {
+                        let config = PerGateTypeNoise::from_base_noise(
+                            noise(p).set_measurement_noise_kind(kind),
+                        );
+                        let builder = SamplingEngineBuilder::new(&influence).with_noise_config(
+                            NoiseConfig::uniform(0.5).set_measurement_noise_kind(previous),
+                        );
+                        let builder = if scalar_first {
+                            builder
+                                .with_noise(0.0, 0.0, p, 0.0)
+                                .with_per_gate_noise(config)
+                        } else {
+                            builder
+                                .with_per_gate_noise(config)
+                                .with_noise(0.0, 0.0, p, 0.0)
+                        };
+                        let result = builder.build();
+                        if p > 0.0 && kind == MeasurementNoiseKind::RecordFlip {
+                            assert_rejected(result, "SamplingEngineBuilder");
+                        } else {
+                            result.unwrap();
+                        }
+                    }
+                }
+            }
+        }
+        for scalar_first in [false, true] {
+            let builder = SamplingEngineBuilder::new(&influence);
+            let builder = if scalar_first {
+                builder
+                    .with_noise(0.0, 0.0, 0.1, 0.0)
+                    .with_noise_config(noise(0.1))
+            } else {
+                builder
+                    .with_noise_config(noise(0.1))
+                    .with_noise(0.0, 0.0, 0.1, 0.0)
+            };
+            let result = builder.build();
+            if scalar_first {
+                assert_rejected(result, "SamplingEngineBuilder");
+            } else {
+                result.unwrap();
+            }
+        }
     }
 }

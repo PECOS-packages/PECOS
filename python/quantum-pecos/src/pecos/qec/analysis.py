@@ -12,11 +12,38 @@ from __future__ import annotations
 
 import json
 import math
+from importlib import import_module
 from itertools import combinations
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+
+def _require_pecos_rslib_exp(caller: str) -> None:
+    """Raise a clear ImportError when the source-built pecos-rslib-exp package is absent."""
+    try:
+        import_module("pecos_rslib_exp")
+    except ModuleNotFoundError as exc:
+        if exc.name != "pecos_rslib_exp":
+            raise
+        message = (
+            f"{caller} requires the optional pecos-rslib-exp package, which is not published to PyPI; "
+            "build it from a PECOS source checkout with `just build`"
+        )
+        raise ImportError(message) from exc
+
+
+def _require_dem_metadata(tick_circuit: object, caller: str) -> None:
+    """Raise a clear ValueError when the circuit lacks metadata a DEM route needs."""
+    for attribute in ("detectors", "observables", "num_measurements"):
+        value = tick_circuit.get_meta(attribute)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            msg = (
+                f"{caller} requires {attribute} metadata; set it on the TickCircuit before building "
+                "the DEM, because this route reads attributes, not annotations"
+            )
+            raise ValueError(msg)
 
 
 def logical_x_from_data(d: int, data: Sequence[int]) -> int:
@@ -33,7 +60,7 @@ def logical_x_from_data(d: int, data: Sequence[int]) -> int:
         Logical X value (0 or 1) computed as XOR of left column.
     """
     if len(data) != d * d:
-        msg = f"Expected {d*d} data qubits, got {len(data)}"
+        msg = f"Expected {d * d} data qubits, got {len(data)}"
         raise ValueError(msg)
 
     result = 0
@@ -56,7 +83,7 @@ def logical_z_from_data(d: int, data: Sequence[int]) -> int:
         Logical Z value (0 or 1) computed as XOR of top row.
     """
     if len(data) != d * d:
-        msg = f"Expected {d*d} data qubits, got {len(data)}"
+        msg = f"Expected {d * d} data qubits, got {len(data)}"
         raise ValueError(msg)
 
     result = 0
@@ -578,6 +605,7 @@ def empirical_correlation_table(
         for indices, prob in table:
             print(f"P({indices}) = {prob:.6f}")
     """
+    _require_pecos_rslib_exp("empirical_correlation_table")
     from pecos_rslib_exp import (
         meas_sampling,
         monte_carlo,
@@ -612,38 +640,9 @@ def empirical_correlation_table(
             msg,
         )
 
-    det_json = json.loads(tick_circuit.get_meta("detectors"))
-    obs_json_str = tick_circuit.get_meta("observables")
-    obs_json = json.loads(obs_json_str) if obs_json_str else []
-    num_meas = int(tick_circuit.get_meta("num_measurements"))
-    len(det_json)
+    from pecos.qec.surface._detection_events import extract_detection_events_and_observables
 
-    # Extract fired detectors and observables per shot
-    fired_per_shot: list[list[int]] = []
-    obs_per_shot: list[list[int]] = []
-    for r in results:
-        meas = list(r)
-        fired: list[int] = []
-        for i, det in enumerate(det_json):
-            val = 0
-            for rec in det["records"]:
-                idx = num_meas + rec
-                if 0 <= idx < len(meas):
-                    val ^= meas[idx]
-            if val:
-                fired.append(i)
-        fired_per_shot.append(fired)
-
-        obs_fired: list[int] = []
-        for i, obs in enumerate(obs_json):
-            val = 0
-            for rec in obs["records"]:
-                idx = num_meas + rec
-                if 0 <= idx < len(meas):
-                    val ^= meas[idx]
-            if val:
-                obs_fired.append(i)
-        obs_per_shot.append(obs_fired)
+    fired_per_shot, obs_per_shot = extract_detection_events_and_observables(tick_circuit, results)
 
     # Compute detector k-body rates with string labels
     inv_shots = 1.0 / shots
@@ -690,7 +689,8 @@ def fit_dem_from_simulation(
     (or accurate simulation) combined with circuit-derived structure.
 
     Args:
-        tick_circuit: A ``TickCircuit`` with detector metadata.
+        tick_circuit: A ``TickCircuit`` with detectors, observables and
+            num_measurements metadata.
         noise_builder: A noise builder (e.g., ``depolarizing().p1(0.001)``).
         shots: Number of simulation shots.
         backend: Simulator backend — ``"stabilizer"``, ``"statevec"``,
@@ -701,7 +701,14 @@ def fit_dem_from_simulation(
 
     Returns:
         Stim-format DEM string with simulation-fitted probabilities.
+
+    Raises:
+        ValueError: If the circuit's detectors, observables or num_measurements
+            metadata is absent or blank, if ``max_correlation_order`` is below 1,
+            or if ``backend`` is unknown. Engine backends reject marked
+            ``noiseless`` batches; stochastic ``meas_sampling`` honours them.
     """
+    _require_pecos_rslib_exp("fit_dem_from_simulation")
     if max_correlation_order < 1:
         msg = "max_correlation_order must be at least 1"
         raise ValueError(msg)
@@ -720,6 +727,11 @@ def fit_dem_from_simulation(
         statevec,
     )
 
+    from pecos.qec.surface.circuit_builder import _validate_tick_noise_attributes
+
+    _validate_tick_noise_attributes(tick_circuit)
+    _require_dem_metadata(tick_circuit, "fit_dem_from_simulation")
+
     # Step 1: Get mechanism structure from circuit
     dag = tick_circuit.to_dag_circuit()
     analyzer = DagFaultAnalyzer(dag)
@@ -727,11 +739,7 @@ def fit_dem_from_simulation(
     # Use dummy noise to get mechanism structure (probabilities will be replaced)
     builder = DemBuilder(influence)
     builder = builder.with_noise(p1=0.01, p2=0.01, p_meas=0.01, p_prep=0.01)
-    builder = builder.with_detectors_json(tick_circuit.get_meta("detectors"))
-    builder = builder.with_observables_json(tick_circuit.get_meta("observables"))
-    builder = builder.with_num_measurements(
-        int(tick_circuit.get_meta("num_measurements")),
-    )
+    builder = builder.with_circuit_metadata(tick_circuit)
     dem = builder.build()
     dem_str = dem.to_string()
 
@@ -747,9 +755,8 @@ def fit_dem_from_simulation(
             mechs.append((prob, ds, os))
 
     # Step 2: Run simulation and extract empirical rates
-    det_json = json.loads(tick_circuit.get_meta("detectors"))
-    num_meas = int(tick_circuit.get_meta("num_measurements"))
-    num_dets = len(det_json)
+    definitions = tick_circuit.circuit_definitions()
+    num_dets = max((det["id"] for det in definitions["detectors"]), default=-1) + 1
 
     if backend == "meas_sampling":
         results = (
@@ -775,18 +782,14 @@ def fit_dem_from_simulation(
         msg = f"Unknown backend {backend!r}. Supported: {supported}."
         raise ValueError(msg)
 
+    from pecos.qec.surface._detection_events import extract_detection_events_and_observables
+
+    fired_per_shot, _ = extract_detection_events_and_observables(tick_circuit, results)
     inv_shots = 1.0 / shots
     emp_marginals = [0.0] * num_dets
-    for r in results:
-        meas = list(r)
-        for i, det in enumerate(det_json):
-            val = 0
-            for rec in det["records"]:
-                idx = num_meas + rec
-                if 0 <= idx < len(meas):
-                    val ^= meas[idx]
-            if val:
-                emp_marginals[i] += inv_shots
+    for fired in fired_per_shot:
+        for detector_id in fired:
+            emp_marginals[detector_id] += inv_shots
 
     # Step 3: Fit mechanism probabilities to empirical marginals
     fitted, _residuals = fit_dem_to_marginals(mechs, emp_marginals)
@@ -808,7 +811,9 @@ def build_adaptive_dem(
     Fits all mechanism probabilities to Heisenberg exact marginals + pairwise.
 
     Args:
-        tick_circuit: A ``TickCircuit`` with detector metadata.
+        tick_circuit: A ``TickCircuit`` with detector metadata. When ``idle_rz``
+            is below ``1e-10`` it also needs observables and num_measurements
+            metadata.
         noise_params: Dict with keys p1, p2, p_meas, p_prep, idle_rz.
         max_order: Correlation order for Heisenberg targets (default 2).
         prune: Pruning threshold for Heisenberg walks.
@@ -816,10 +821,29 @@ def build_adaptive_dem(
     Returns:
         Tuple of (json_str, dem_str) — noise characterization JSON and
         Stim DEM string.
+
+    Raises:
+        ValueError: If ``idle_rz`` is below ``1e-10`` and the circuit's detectors,
+            observables or num_measurements metadata is absent or blank, or if a
+            batch is marked ``noiseless`` (the EEG targets cannot honour it).
     """
+    _require_pecos_rslib_exp("build_adaptive_dem")
+    from pecos.qec.surface.circuit_builder import _noiseless_tick_batches
+
+    marked = _noiseless_tick_batches(tick_circuit)
+    if marked:
+        tick, gate = marked[0]
+        msg = (
+            f"noiseless=true at tick {tick} gate {gate} is not supported by build_adaptive_dem: "
+            "EEG correlation and characterization paths do not read per-batch noiseless; "
+            "use fit_dem_from_simulation with backend='meas_sampling' for stochastic noise"
+        )
+        raise ValueError(msg)
     idle_rz = noise_params.get("idle_rz", 0.0)
 
     if idle_rz == 0.0 or idle_rz < 1e-10:
+        _require_dem_metadata(tick_circuit, "build_adaptive_dem")
+
         # Pure stochastic: from_circuit is best
         from pecos_rslib.qec import DemSampler
 
@@ -856,11 +880,7 @@ def build_adaptive_dem(
             p_meas=noise_params.get("p_meas", 0.0),
             p_prep=noise_params.get("p_prep", 0.0),
         )
-        builder = builder.with_detectors_json(tick_circuit.get_meta("detectors"))
-        builder = builder.with_observables_json(tick_circuit.get_meta("observables"))
-        builder = builder.with_num_measurements(
-            int(tick_circuit.get_meta("num_measurements")),
-        )
+        builder = builder.with_circuit_metadata(tick_circuit)
         dem = builder.build()
         dem_str = dem.to_string()
 

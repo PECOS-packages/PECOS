@@ -5,7 +5,8 @@ Lowers QIS dialect `CustomOps` to standard PHIR `QuantumOps`:
 - `qis.qalloc` -> `QuantumOp::Alloc`
 - `qis.qfree` -> `QuantumOp::Dealloc`
 - `qis.reset` -> `QuantumOp::Reset`
-- `qis.rxy` -> `QuantumOp::R1XY(theta, phi)`
+- named `qis.h/x/y/z/s/sdg/t/tdg/cx` operations remain named `QuantumOp`s
+- `qis.rxy` -> `QuantumOp::RXY1Q(theta, phi)`
 - `qis.rz` -> `QuantumOp::RZ(angle)`
 - `qis.rzz` -> `QuantumOp::RZZ(angle)`
 - `qis.measure` / `qis.lazy_measure` -> `QuantumOp::Measure`
@@ -89,7 +90,7 @@ fn convert_qis_op(
         "qalloc" => Ok(Some(Instruction {
             results: instr.results.clone(),
             operation: Operation::Quantum(QuantumOp::Alloc),
-            operands: vec![],
+            operands: instr.operands.clone(),
             result_types: vec![crate::types::Type::Qubit],
             regions: vec![],
             attributes: BTreeMap::new(),
@@ -116,6 +117,40 @@ fn convert_qis_op(
             location: instr.location.clone(),
         })),
 
+        "h" | "x" | "y" | "z" | "s" | "sdg" | "t" | "tdg" | "sx" | "sxdg" => {
+            Ok(Some(Instruction {
+                results: vec![],
+                operation: Operation::Quantum(match custom.name() {
+                    "h" => QuantumOp::H,
+                    "x" => QuantumOp::X,
+                    "y" => QuantumOp::Y,
+                    "z" => QuantumOp::Z,
+                    "s" => QuantumOp::S,
+                    "sdg" => QuantumOp::Sdg,
+                    "t" => QuantumOp::T,
+                    "tdg" => QuantumOp::Tdg,
+                    "sx" => QuantumOp::SX,
+                    "sxdg" => QuantumOp::SXdg,
+                    _ => unreachable!(),
+                }),
+                operands: instr.operands.clone(),
+                result_types: vec![],
+                regions: vec![],
+                attributes: BTreeMap::new(),
+                location: instr.location.clone(),
+            }))
+        }
+
+        "cx" => Ok(Some(Instruction {
+            results: vec![],
+            operation: Operation::Quantum(QuantumOp::CX),
+            operands: instr.operands.clone(),
+            result_types: vec![],
+            regions: vec![],
+            attributes: BTreeMap::new(),
+            location: instr.location.clone(),
+        })),
+
         "rxy" => {
             // operands: [qubit, theta_ssa, phi_ssa]
             let theta = resolve_angle(&instr.operands, 1, const_map, "rxy theta")?;
@@ -123,7 +158,7 @@ fn convert_qis_op(
             let qubit = instr.operands[0];
             Ok(Some(Instruction {
                 results: vec![],
-                operation: Operation::Quantum(QuantumOp::R1XY(theta, phi)),
+                operation: Operation::Quantum(QuantumOp::RXY1Q(theta, phi)),
                 operands: vec![qubit],
                 result_types: vec![],
                 regions: vec![],
@@ -156,6 +191,25 @@ fn convert_qis_op(
                 results: vec![],
                 operation: Operation::Quantum(QuantumOp::RZZ(angle)),
                 operands: vec![q1, q2],
+                result_types: vec![],
+                regions: vec![],
+                attributes: BTreeMap::new(),
+                location: instr.location.clone(),
+            }))
+        }
+
+        "rpp" => {
+            if instr.operands.len() != 4 {
+                return Err(PhirError::internal(
+                    "rpp requires exactly 4 operands: qubit1, qubit2, theta, phi",
+                ));
+            }
+            let theta = resolve_angle(&instr.operands, 2, const_map, "rpp theta")?;
+            let phi = resolve_angle(&instr.operands, 3, const_map, "rpp phi")?;
+            Ok(Some(Instruction {
+                results: vec![],
+                operation: Operation::Quantum(QuantumOp::RXYXY2Q(theta, phi)),
+                operands: instr.operands[..2].to_vec(),
                 result_types: vec![],
                 regions: vec![],
                 attributes: BTreeMap::new(),
@@ -253,15 +307,15 @@ fn resolve_angle(
             "qis_to_quantum: cannot resolve {context} (SSA {ssa}) to a constant"
         ))
     })?;
-    Ok(Angle64::from_radians(radians))
+    Angle64::try_from_radians(radians).map_err(|error| PhirError::internal(error.to_string()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hugr_to_qis::emit_const_float;
     use crate::ops::CustomOp;
     use crate::phir::{Block, Module, Region};
+    use crate::qis_emit::emit_const_float;
     use std::f64::consts::FRAC_PI_2;
 
     fn make_module(instructions: Vec<Instruction>) -> Module {
@@ -354,8 +408,55 @@ mod tests {
         assert_eq!(quantum_ops.len(), 1);
         assert!(matches!(
             quantum_ops[0].operation,
-            Operation::Quantum(QuantumOp::RZ(v)) if v == Angle64::from_radians(FRAC_PI_2)
+            Operation::Quantum(QuantumOp::RZ(v)) if v == Angle64::QUARTER_TURN
         ));
+    }
+
+    #[test]
+    fn test_named_gate_conversion() {
+        let q0 = SSAValue::new(0);
+        let q1 = SSAValue::new(1);
+        let mut instructions: Vec<_> = ["h", "x", "y", "z", "s", "sdg", "t", "tdg", "sx", "sxdg"]
+            .into_iter()
+            .map(|name| Instruction {
+                results: vec![],
+                operation: Operation::Custom(CustomOp::new("qis", name, vec![], BTreeMap::new())),
+                operands: vec![q0],
+                result_types: vec![],
+                regions: vec![],
+                attributes: BTreeMap::new(),
+                location: None,
+            })
+            .collect();
+        instructions.push(Instruction {
+            results: vec![],
+            operation: Operation::Custom(CustomOp::new("qis", "cx", vec![], BTreeMap::new())),
+            operands: vec![q0, q1],
+            result_types: vec![],
+            regions: vec![],
+            attributes: BTreeMap::new(),
+            location: None,
+        });
+        let mut module = make_module(instructions);
+
+        convert_qis_to_quantum(&mut module).unwrap();
+
+        let expected = [
+            QuantumOp::H,
+            QuantumOp::X,
+            QuantumOp::Y,
+            QuantumOp::Z,
+            QuantumOp::S,
+            QuantumOp::Sdg,
+            QuantumOp::T,
+            QuantumOp::Tdg,
+            QuantumOp::SX,
+            QuantumOp::SXdg,
+            QuantumOp::CX,
+        ];
+        for (instruction, expected) in module.body.blocks[0].operations.iter().zip(expected) {
+            assert_eq!(instruction.operation, Operation::Quantum(expected));
+        }
     }
 
     #[test]
@@ -387,8 +488,8 @@ mod tests {
         assert_eq!(quantum_ops.len(), 1);
         assert!(matches!(
             quantum_ops[0].operation,
-            Operation::Quantum(QuantumOp::R1XY(theta, phi))
-                if theta == Angle64::from_radians(FRAC_PI_2) && phi == Angle64::ZERO
+            Operation::Quantum(QuantumOp::RXY1Q(theta, phi))
+                if theta == Angle64::QUARTER_TURN && phi == Angle64::ZERO
         ));
     }
 
@@ -434,7 +535,7 @@ mod tests {
 
         convert_qis_to_quantum(&mut module).unwrap();
         // read_future should be elided
-        assert!(module.body.blocks[0].operations.is_empty());
+        assert_eq!(module.body.blocks[0].operations, []);
     }
 
     #[test]
@@ -500,7 +601,7 @@ entry:
         assert_eq!(quantum_ops.len(), 1);
         assert!(matches!(
             quantum_ops[0].operation,
-            Operation::Quantum(QuantumOp::RZZ(v)) if v == Angle64::from_radians(FRAC_PI_2)
+            Operation::Quantum(QuantumOp::RZZ(v)) if v == Angle64::QUARTER_TURN
         ));
         assert_eq!(quantum_ops[0].operands.len(), 2);
     }
@@ -594,7 +695,7 @@ entry:
         assert_eq!(quantum_ops.len(), 1);
         assert!(matches!(
             quantum_ops[0].operation,
-            Operation::Quantum(QuantumOp::CPhase(v)) if v == Angle64::from_radians(std::f64::consts::PI)
+            Operation::Quantum(QuantumOp::CPhase(v)) if v == Angle64::HALF_TURN
         ));
         assert_eq!(quantum_ops[0].operands.len(), 2);
     }
@@ -677,7 +778,7 @@ entry:
         }]);
 
         convert_qis_to_quantum(&mut module).unwrap();
-        assert!(module.body.blocks[0].operations.is_empty());
+        assert_eq!(module.body.blocks[0].operations, []);
     }
 
     // ──────────────────────────────────────────────────────────────────
@@ -797,5 +898,52 @@ entry:
             module.body.blocks[0].operations[0].operation,
             Operation::Classical(ClassicalOp::ConstFloat(_))
         ));
+    }
+    #[test]
+    fn test_rpp_conversion() {
+        let mut module = make_module(vec![
+            emit_const_float(SSAValue::new(3), -0.73),
+            emit_const_float(SSAValue::new(4), 0.41),
+            Instruction::new(
+                Operation::Custom(CustomOp::new("qis", "rpp", vec![], BTreeMap::new())),
+                vec![
+                    SSAValue::new(2),
+                    SSAValue::new(0),
+                    SSAValue::new(3),
+                    SSAValue::new(4),
+                ],
+                vec![],
+                vec![],
+            ),
+        ]);
+        convert_qis_to_quantum(&mut module).unwrap();
+        let instruction = &module.body.blocks[0].operations[2];
+        assert_eq!(
+            instruction.operation,
+            Operation::Quantum(QuantumOp::RXYXY2Q(
+                pecos_core::radians!(-0.73),
+                pecos_core::radians!(0.41)
+            ))
+        );
+        assert_eq!(
+            instruction.operands,
+            vec![SSAValue::new(2), SSAValue::new(0)]
+        );
+        let ron = crate::to_ron(&module).unwrap();
+        assert!(ron.contains("RXYXY2Q("));
+        assert_eq!(crate::from_ron(&ron).unwrap(), module);
+    }
+
+    #[test]
+    fn test_rpp_rejects_invalid_operands() {
+        for count in [0, 1, 2, 3, 5] {
+            let mut module = make_module(vec![Instruction::new(
+                Operation::Custom(CustomOp::new("qis", "rpp", vec![], BTreeMap::new())),
+                (0..count).map(SSAValue::new).collect(),
+                vec![],
+                vec![],
+            )]);
+            assert!(convert_qis_to_quantum(&mut module).is_err());
+        }
     }
 }

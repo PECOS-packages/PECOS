@@ -15,11 +15,12 @@
 //! per-gate idle rates.
 
 use pecos_core::pauli::{X, Y, Z};
-use pecos_core::{QubitId, TimeUnits};
+use pecos_core::{Angle64, Gate, QubitId, TimeUnits};
 use pecos_qec::fault_tolerance::dem_builder::{
     DemBuilder, DemSamplerBuilder, DetectorErrorModel, FaultMechanism, IdleNoiseFamily, MemBuilder,
     NoiseConfig, PauliProbs, PerGateTypeNoise, SamplingEngine, combine_probabilities,
 };
+use pecos_qec::fault_tolerance::lookup_decoder::LookupDecoder;
 use pecos_qec::fault_tolerance::propagator::{
     DagFaultAnalyzer, DagFaultInfluenceMap, DagSpacetimeLocation, DetectorId, MeasurementId, Pauli,
 };
@@ -113,13 +114,12 @@ fn synthetic_idle_influence(
     z_signature: &[u32],
 ) -> DagFaultInfluenceMap {
     let mut influence = DagFaultInfluenceMap::with_capacity(1);
-    influence.locations.push(DagSpacetimeLocation {
-        node: 0,
-        qubits: vec![QubitId::from(0usize)],
-        before: false,
-        gate_type: GateType::Idle,
-        idle_duration: 1.0,
-    });
+    influence.locations.push(DagSpacetimeLocation::new(
+        0,
+        vec![QubitId::from(0usize)],
+        false,
+        &pecos_core::Gate::idle(1.0, vec![QubitId::from(0usize)]),
+    ));
     influence
         .influences
         .detectors_x
@@ -229,7 +229,7 @@ fn independent_signature_distribution(
 fn idle_locations_contribute_mechanisms_when_rates_set() {
     let dag = build_idle_then_measure(2);
     let analyzer = DagFaultAnalyzer::new(&dag);
-    let influence = analyzer.build_influence_map();
+    let influence = analyzer.build_influence_map().unwrap();
 
     // No noise elsewhere; idle rates set only on qubit 0.
     let q0 = QubitId::from(0usize);
@@ -258,7 +258,7 @@ fn idle_rates_absent_means_no_idle_contribution() {
     // zero mechanisms: prep/measure are 0 and idle is a no-op by default.
     let dag = build_idle_then_measure(3);
     let analyzer = DagFaultAnalyzer::new(&dag);
-    let influence = analyzer.build_influence_map();
+    let influence = analyzer.build_influence_map().unwrap();
 
     let cfg = PerGateTypeNoise::from_base_noise(NoiseConfig::new(0.0, 0.0, 0.0, 0.0));
     let sim = DemSamplerBuilder::new(&influence)
@@ -273,7 +273,7 @@ fn idle_rates_absent_means_no_idle_contribution() {
 fn per_gate_base_p1_does_not_attach_to_idle() {
     let dag = build_idle_then_measure(2);
     let analyzer = DagFaultAnalyzer::new(&dag);
-    let influence = analyzer.build_influence_map();
+    let influence = analyzer.build_influence_map().unwrap();
 
     let cfg = PerGateTypeNoise::from_base_noise(NoiseConfig::new(0.01, 0.0, 0.0, 0.0));
     let sim = DemSamplerBuilder::new(&influence)
@@ -290,7 +290,7 @@ fn per_gate_base_p1_does_not_attach_to_idle() {
 fn per_gate_base_idle_noise_attaches_to_idle() {
     let dag = build_idle_then_measure(2);
     let analyzer = DagFaultAnalyzer::new(&dag);
-    let influence = analyzer.build_influence_map();
+    let influence = analyzer.build_influence_map().unwrap();
 
     let cfg = PerGateTypeNoise::from_base_noise(NoiseConfig::with_idle(0.01, 0.0, 0.0, 0.0, 0.002));
     let sim = DemSamplerBuilder::new(&influence)
@@ -312,7 +312,7 @@ fn idle_noise_respects_per_qubit_override() {
     // mechanism from q0's idle.
     let dag = build_idle_then_measure(2);
     let analyzer = DagFaultAnalyzer::new(&dag);
-    let influence = analyzer.build_influence_map();
+    let influence = analyzer.build_influence_map().unwrap();
 
     let q0 = QubitId::from(0usize);
     let cfg = PerGateTypeNoise::from_base_noise(NoiseConfig::new(0.0, 0.0, 0.0, 0.0))
@@ -336,7 +336,7 @@ fn idle_with_scalar_p1_is_noop() {
     // idle noise is explicitly configured.
     let dag = build_idle_then_measure(2);
     let analyzer = DagFaultAnalyzer::new(&dag);
-    let influence = analyzer.build_influence_map();
+    let influence = analyzer.build_influence_map().unwrap();
 
     let sim = DemSamplerBuilder::new(&influence)
         .with_noise(0.01, 0.0, 0.0, 0.0)
@@ -352,7 +352,7 @@ fn idle_with_scalar_p1_is_noop() {
 fn explicit_uniform_idle_noise_is_noisy() {
     let dag = build_idle_then_measure(2);
     let analyzer = DagFaultAnalyzer::new(&dag);
-    let influence = analyzer.build_influence_map();
+    let influence = analyzer.build_influence_map().unwrap();
 
     let sim = DemSamplerBuilder::new(&influence)
         .with_noise_config(NoiseConfig::with_idle(0.01, 0.0, 0.0, 0.0, 0.002))
@@ -370,7 +370,7 @@ fn explicit_uniform_idle_noise_is_noisy() {
 #[test]
 fn nanosecond_timeunit_idle_duration_is_preserved_in_fault_locations() {
     let dag = build_nanosecond_idle_x_basis_measure();
-    let influence = DagFaultAnalyzer::new(&dag).build_influence_map();
+    let influence = DagFaultAnalyzer::new(&dag).build_influence_map().unwrap();
 
     let idle = influence
         .locations
@@ -385,7 +385,7 @@ fn nanosecond_timeunit_idle_duration_is_preserved_in_fault_locations() {
 fn linear_memory_z_noise_uses_idle_duration_in_dem() {
     let dag = build_nanosecond_idle_x_basis_measure();
     let analyzer = DagFaultAnalyzer::new(&dag);
-    let influence = analyzer.build_influence_map();
+    let influence = analyzer.build_influence_map().unwrap();
 
     let dem = DemBuilder::new(&influence)
         .with_noise_config(
@@ -393,7 +393,8 @@ fn linear_memory_z_noise_uses_idle_duration_in_dem() {
         )
         .with_detectors_json(r#"[{"id": 0, "records": [-1]}]"#)
         .unwrap()
-        .build();
+        .build()
+        .unwrap();
 
     assert!(
         dem.num_contributions() > 0,
@@ -613,13 +614,14 @@ fn equal_idle_signatures_sum_exclusive_probabilities_before_dem_merging() {
         combine_probabilities(0.25, 0.75).to_bits(),
         "exclusive aliases must sum, not use the independent XOR rule",
     );
-    assert!(dem.idle_noise_residuals().is_empty());
+    assert_eq!(dem.idle_noise_residuals(), []);
 
     let measurement_model = MemBuilder::new(&influence)
         .with_noise_config(
             NoiseConfig::new(0.0, 0.0, 0.0, 0.0).set_idle_linear(axis_rate_family(0.25, 0.0, 0.75)),
         )
-        .build();
+        .build()
+        .unwrap();
     assert_eq!(measurement_model.mechanisms.len(), 1);
     let measurement_probability = *measurement_model
         .mechanisms
@@ -644,13 +646,14 @@ fn empty_idle_signature_is_dropped_before_conversion() {
 
     assert_eq!(contributions.len(), 1);
     assert_eq!(contributions[0].1.to_bits(), 0.75_f64.to_bits());
-    assert!(dem.idle_noise_residuals().is_empty());
+    assert_eq!(dem.idle_noise_residuals(), []);
 
     let measurement_model = MemBuilder::new(&influence)
         .with_noise_config(
             NoiseConfig::new(0.0, 0.0, 0.0, 0.0).set_idle_linear(axis_rate_family(0.25, 0.0, 0.75)),
         )
-        .build();
+        .build()
+        .unwrap();
     assert_eq!(measurement_model.mechanisms.len(), 1);
     assert_eq!(
         measurement_model
@@ -661,7 +664,7 @@ fn empty_idle_signature_is_dropped_before_conversion() {
             .to_bits(),
         0.75_f64.to_bits()
     );
-    assert!(measurement_model.idle_noise_residuals.is_empty());
+    assert_eq!(measurement_model.idle_noise_residuals, []);
 }
 
 #[test]
@@ -670,7 +673,8 @@ fn biased_xz_idle_channel_builds_with_quantified_boundary_residual() {
     let loc_idx = idle_location(&influence);
     let noise =
         NoiseConfig::new(0.0, 0.0, 0.0, 0.0).set_idle_linear(axis_rate_family(0.0075, 0.0, 0.0225));
-    let legacy_sampling_engine = SamplingEngine::from_influence_map(&influence, &[1.0], &noise);
+    let legacy_sampling_engine =
+        SamplingEngine::from_influence_map(&influence, &[1.0], &noise).unwrap();
     let mut sampler_influence = influence.clone();
     sampler_influence
         .detectors
@@ -758,7 +762,7 @@ fn three_distinct_idle_signatures_match_engines_pauli_channel() {
         assert!((distribution[&x_effect] - px).abs() < 1e-12);
         assert!((distribution[&y_effect] - py).abs() < 1e-12);
         assert!((distribution[&z_effect] - pz).abs() < 1e-12);
-        assert!(dem.idle_noise_residuals().is_empty());
+        assert_eq!(dem.idle_noise_residuals(), []);
     }
 }
 
@@ -782,7 +786,7 @@ fn idle_y_signature_is_xor_of_x_and_z_at_every_tested_location() {
         build_unit_idle_tracking_y(),
         build_idle_then_measure(3),
     ] {
-        let influence = DagFaultAnalyzer::new(&dag).build_influence_map();
+        let influence = DagFaultAnalyzer::new(&dag).build_influence_map().unwrap();
         for (loc_idx, location) in influence.locations.iter().enumerate() {
             if location.gate_type != GateType::Idle || location.before {
                 continue;
@@ -865,7 +869,7 @@ fn negative_idle_rate_is_rejected_instead_of_clamped() {
 #[test]
 fn negative_idle_duration_is_rejected_instead_of_clamped() {
     let dag = build_unit_idle_tracking_x();
-    let mut influence = DagFaultAnalyzer::new(&dag).build_influence_map();
+    let mut influence = DagFaultAnalyzer::new(&dag).build_influence_map().unwrap();
     let loc_idx = idle_location(&influence);
     influence.locations[loc_idx].idle_duration = -1.0;
     let error = DemBuilder::new(&influence)
@@ -897,8 +901,9 @@ fn identical_idle_configuration_produces_byte_identical_dem_text() {
     let expected = build();
     assert_eq!(
         expected,
-        "detector D0\ndetector D1\nerror(0.002001) D0\nerror(0.003011) D0 D1\nerror(0.005019) D1",
-        "this full dimension-two DEM text is pinned to commit 79e8aa833",
+        "detector D0\ndetector D1\nerror(0.002000955040586616) D0\n\
+         error(0.003011095091214222) D0 D1\nerror(0.005019131070643723) D1",
+        "this full dimension-two DEM text is pinned to commit 79e8aa833, with exact priors",
     );
     let dem = build_synthetic_idle_dem(&influence, noise.clone()).expect("valid pinned DEM");
     let probabilities = idle_signature_contributions(&dem)
@@ -923,13 +928,14 @@ fn identical_idle_configuration_produces_byte_identical_dem_text() {
 fn dem_builder_scalar_p1_does_not_attach_to_idle() {
     let dag = build_idle_then_measure(1);
     let analyzer = DagFaultAnalyzer::new(&dag);
-    let influence = analyzer.build_influence_map();
+    let influence = analyzer.build_influence_map().unwrap();
 
     let dem = DemBuilder::new(&influence)
         .with_noise(0.01, 0.0, 0.0, 0.0)
         .with_detectors_json(r#"[{"id": 0, "records": [-1]}]"#)
         .unwrap()
-        .build();
+        .build()
+        .unwrap();
 
     assert_eq!(dem.num_contributions(), 0);
 }
@@ -938,16 +944,241 @@ fn dem_builder_scalar_p1_does_not_attach_to_idle() {
 fn dem_builder_explicit_idle_noise_is_noisy() {
     let dag = build_idle_then_measure(1);
     let analyzer = DagFaultAnalyzer::new(&dag);
-    let influence = analyzer.build_influence_map();
+    let influence = analyzer.build_influence_map().unwrap();
 
     let dem = DemBuilder::new(&influence)
         .with_noise_config(NoiseConfig::with_idle(0.01, 0.0, 0.0, 0.0, 0.002))
         .with_detectors_json(r#"[{"id": 0, "records": [-1]}]"#)
         .unwrap()
-        .build();
+        .build()
+        .unwrap();
 
     assert!(
         dem.num_contributions() > 0,
         "explicit p_idle should produce idle-location DEM contributions",
     );
+}
+
+#[test]
+fn idle_noise_consumers_reject_missing_idle_gates() {
+    let mut dag = DagCircuit::new();
+    dag.pz(&[0]);
+    dag.mz(&[0]);
+    let without_idle = DagFaultAnalyzer::new(&dag).build_influence_map().unwrap();
+    let with_idle = DagFaultAnalyzer::new(&build_idle_then_measure(1))
+        .build_influence_map()
+        .unwrap();
+    let zero = NoiseConfig::new(0.0, 0.0, 0.0, 0.0);
+    let idle = zero.clone().set_idle(0.01);
+    let per_gate = PerGateTypeNoise::from_base_noise(zero.clone())
+        .with_1q_rates(GateType::Idle, [0.01, 0.0, 0.0]);
+
+    for (map, rejected) in [(&without_idle, true), (&with_idle, false)] {
+        let errors = [
+            DemSamplerBuilder::new(map)
+                .with_noise_config(idle.clone())
+                .build()
+                .err()
+                .map(|error| error.to_string()),
+            DemSamplerBuilder::new(map)
+                .with_noise_config(idle.clone())
+                .with_detectors(vec![vec![-1]], Vec::new())
+                .build()
+                .err()
+                .map(|error| error.to_string()),
+            DemSamplerBuilder::new(map)
+                .with_per_gate_noise(per_gate.clone())
+                .with_detectors(vec![vec![-1]], Vec::new())
+                .build()
+                .err()
+                .map(|error| error.to_string()),
+            MemBuilder::new(map)
+                .with_noise_config(idle.clone())
+                .build()
+                .err()
+                .map(|error| error.to_string()),
+            SamplingEngine::from_influence_map(map, &vec![0.0; map.locations.len()], &idle)
+                .err()
+                .map(|error| error.to_string()),
+            LookupDecoder::build(map, &idle, 1)
+                .err()
+                .map(|error| error.to_string()),
+        ];
+        for error in errors {
+            if rejected {
+                let error = error.expect("idle noise without idle gates must be rejected");
+                assert!(
+                    error.contains("idle-noise parameters have no idle gates"),
+                    "{error}"
+                );
+            } else {
+                assert_eq!(error, None);
+            }
+        }
+    }
+
+    // set_idle_rz currently installs no channel at theta = pi (a known gap,
+    // #1445); the recorded angle must still count as a request.
+    let error = DemSamplerBuilder::new(&without_idle)
+        .with_noise_config(zero.clone().set_idle_rz(std::f64::consts::PI))
+        .with_detectors(vec![vec![-1]], Vec::new())
+        .build()
+        .expect_err("an idle_rz request without idle gates must be rejected")
+        .to_string();
+    assert!(
+        error.contains("idle-noise parameters have no idle gates"),
+        "{error}"
+    );
+
+    // Zero idle noise stays a valid sweep endpoint on every builder.
+    let zero_idle = zero.set_idle(0.0);
+    assert!(
+        DemSamplerBuilder::new(&without_idle)
+            .with_noise_config(zero_idle.clone())
+            .build()
+            .is_ok()
+    );
+    assert!(
+        DemSamplerBuilder::new(&without_idle)
+            .with_noise_config(zero_idle.clone())
+            .with_detectors(vec![vec![-1]], Vec::new())
+            .build()
+            .is_ok()
+    );
+    assert!(
+        MemBuilder::new(&without_idle)
+            .with_noise_config(zero_idle)
+            .build()
+            .is_ok()
+    );
+}
+
+#[test]
+fn gate_rate_key_errors_take_precedence_over_missing_idles() {
+    // A mis-keyed rate names its fix; the idle check must not hide it.
+    let mut dag = DagCircuit::new();
+    dag.pz(&[0, 1]);
+    dag.add_gate_auto_wire(Gate::rzz(Angle64::QUARTER_TURN, &[(0, 1)]));
+    dag.mz(&[0, 1]);
+    let map = DagFaultAnalyzer::new(&dag).build_influence_map().unwrap();
+    let mut noise = NoiseConfig::new(0.0, 0.0, 0.0, 0.0).set_idle(0.01);
+    noise.p2_gate_rates.insert(GateType::SZZ, 0.05);
+
+    let errors = [
+        DemBuilder::new(&map)
+            .with_noise_config(noise.clone())
+            .try_build()
+            .err()
+            .map(|error| error.to_string()),
+        DemSamplerBuilder::new(&map)
+            .with_noise_config(noise.clone())
+            .build()
+            .err()
+            .map(|error| error.to_string()),
+        DemSamplerBuilder::new(&map)
+            .with_noise_config(noise.clone())
+            .with_detectors(vec![vec![-1]], Vec::new())
+            .build()
+            .err()
+            .map(|error| error.to_string()),
+        MemBuilder::new(&map)
+            .with_noise_config(noise.clone())
+            .build()
+            .err()
+            .map(|error| error.to_string()),
+        SamplingEngine::from_influence_map(&map, &vec![0.0; map.locations.len()], &noise)
+            .err()
+            .map(|error| error.to_string()),
+    ];
+    for error in errors {
+        let error = error.expect("a mis-keyed gate rate must be rejected");
+        assert!(error.contains("p2_gate_rates key SZZ"), "{error}");
+    }
+}
+
+#[test]
+fn scalar_idle_gate_rate_keys_are_rejected() {
+    // Idle gates take noise only from the idle model, so a scalar gate-rate key
+    // for Idle would be dropped on every circuit, with or without idles.
+    let map = DagFaultAnalyzer::new(&build_idle_then_measure(1))
+        .build_influence_map()
+        .unwrap();
+    let zero = NoiseConfig::new(0.0, 0.0, 0.0, 0.0);
+    let p1_key = zero.clone().set_p1_gate_rate(GateType::Idle, 0.01);
+    let mut p2_key = zero.clone();
+    p2_key.p2_gate_rates.insert(GateType::Idle, 0.01);
+
+    for (noise, table) in [(p1_key, "p1_gate_rates"), (p2_key, "p2_gate_rates")] {
+        let errors = [
+            DemBuilder::new(&map)
+                .with_noise_config(noise.clone())
+                .try_build()
+                .err()
+                .map(|error| error.to_string()),
+            DemBuilder::new(&map)
+                .with_per_gate_noise(PerGateTypeNoise::from_base_noise(noise.clone()))
+                .try_build()
+                .err()
+                .map(|error| error.to_string()),
+            DemSamplerBuilder::new(&map)
+                .with_noise_config(noise.clone())
+                .build()
+                .err()
+                .map(|error| error.to_string()),
+            DemSamplerBuilder::new(&map)
+                .with_noise_config(noise.clone())
+                .with_detectors(vec![vec![-1]], Vec::new())
+                .build()
+                .err()
+                .map(|error| error.to_string()),
+            MemBuilder::new(&map)
+                .with_noise_config(noise.clone())
+                .build()
+                .err()
+                .map(|error| error.to_string()),
+            LookupDecoder::build(&map, &noise, 1)
+                .err()
+                .map(|error| error.to_string()),
+        ];
+        for error in errors {
+            let error = error.expect("an Idle gate-rate key must be rejected");
+            assert!(
+                error.contains(&format!("{table} key Idle has no effect")),
+                "{error}"
+            );
+        }
+    }
+
+    // A zero-valued key changes nothing and stays accepted.
+    assert!(
+        DemBuilder::new(&map)
+            .with_noise_config(zero.set_p1_gate_rate(GateType::Idle, 0.0))
+            .try_build()
+            .is_ok()
+    );
+}
+
+#[test]
+fn missing_idle_error_names_the_request() {
+    let mut dag = DagCircuit::new();
+    dag.pz(&[0]);
+    dag.mz(&[0]);
+    let map = DagFaultAnalyzer::new(&dag).build_influence_map().unwrap();
+    let zero = NoiseConfig::new(0.0, 0.0, 0.0, 0.0);
+    let per_gate = PerGateTypeNoise::from_base_noise(zero.clone())
+        .with_1q_rates_for_qubit(GateType::Idle, QubitId(3), [0.0, 0.0, 0.02])
+        .with_1q_rates_for_qubit(GateType::Idle, QubitId(1), [0.01, 0.0, 0.0]);
+    for (builder, expected) in [
+        (
+            DemBuilder::new(&map).with_noise_config(zero.set_idle(0.01)),
+            "(requested: p_idle = 0.01)",
+        ),
+        (
+            DemBuilder::new(&map).with_per_gate_noise(per_gate),
+            "(requested: rates_1q_per_qubit[(Idle, 1)] = [0.01, 0.0, 0.0], rates_1q_per_qubit[(Idle, 3)] = [0.0, 0.0, 0.02])",
+        ),
+    ] {
+        let error = builder.try_build().unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+    }
 }

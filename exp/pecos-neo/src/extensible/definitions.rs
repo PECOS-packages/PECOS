@@ -26,6 +26,7 @@
 //! # Example
 //!
 //! ```
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use pecos_neo::extensible::*;
 //!
 //! // Build gate definitions with the builder pattern
@@ -36,7 +37,7 @@
 //!         .with_quantum_arity(2)
 //!         .with_category(GateCategory::TwoQubitUnitary))
 //!     // Set noise for the custom gate
-//!     .with_noise("MySWAP", 0.02)
+//!     .with_noise("MySWAP", 0.02)?
 //!     .build()
 //!     .unwrap();
 //!
@@ -44,10 +45,18 @@
 //! let my_swap = defs.id_by_name("MySWAP").unwrap();
 //! assert_eq!(defs.quantum_arity(my_swap), Some(2));
 //! assert_eq!(defs.error_probability(my_swap), 0.02);
+//! # Ok(())
+//! # }
 //! ```
 
 use super::noise_integration::GateNoiseParams;
 use super::{DecompEntry, GateCategory, GateId, GateSpec, GateSupportSet, gates};
+use crate::command::GateType;
+use crate::noise::validation::{ValidationResult, validate_probability};
+
+fn core_angle_arity(gate_type: GateType) -> u8 {
+    u8::try_from(gate_type.angle_arity()).expect("core gate angle arity fits in u8")
+}
 
 // ============================================================================
 // GateDefinitions - The unified container
@@ -221,6 +230,7 @@ impl GateDefinitions {
     /// Look up gate ID by name. O(log n).
     #[must_use]
     pub fn id_by_name(&self, name: &str) -> Option<GateId> {
+        let name = if name == "R1XY" { "RXY1Q" } else { name };
         self.name_to_id
             .binary_search_by_key(&name, |(n, _)| *n)
             .ok()
@@ -283,8 +293,12 @@ impl GateDefinitions {
     }
 
     /// Set noise error probability for a gate.
-    pub fn set_noise_error(&mut self, id: GateId, error_probability: f64) {
-        self.set_noise(id, GateNoiseParams::with_error(error_probability));
+    ///
+    /// # Errors
+    /// Returns an error naming an invalid probability or sampling weight and its remedy.
+    pub fn set_noise_error(&mut self, id: GateId, error_probability: f64) -> ValidationResult<()> {
+        self.set_noise(id, GateNoiseParams::with_error(error_probability)?);
+        Ok(())
     }
 
     /// Set category-based noise default.
@@ -372,31 +386,31 @@ impl GateDefinitions {
         self.set_core_spec(
             gates::RX,
             GateSpec::new("RX")
-                .with_angle_arity(1)
+                .with_angle_arity(core_angle_arity(GateType::RX))
                 .with_category(GateCategory::SingleQubitUnitary),
         );
         self.set_core_spec(
             gates::RY,
             GateSpec::new("RY")
-                .with_angle_arity(1)
+                .with_angle_arity(core_angle_arity(GateType::RY))
                 .with_category(GateCategory::SingleQubitUnitary),
         );
         self.set_core_spec(
             gates::RZ,
             GateSpec::new("RZ")
-                .with_angle_arity(1)
+                .with_angle_arity(core_angle_arity(GateType::RZ))
                 .with_category(GateCategory::SingleQubitUnitary),
         );
         self.set_core_spec(
             gates::U,
             GateSpec::new("U")
-                .with_angle_arity(3)
+                .with_angle_arity(core_angle_arity(GateType::U))
                 .with_category(GateCategory::SingleQubitUnitary),
         );
         self.set_core_spec(
-            gates::R1XY,
-            GateSpec::new("R1XY")
-                .with_angle_arity(2)
+            gates::RXY1Q,
+            GateSpec::new("RXY1Q")
+                .with_angle_arity(core_angle_arity(GateType::RXY1Q))
                 .with_category(GateCategory::SingleQubitUnitary),
         );
 
@@ -422,6 +436,12 @@ impl GateDefinitions {
         self.set_core_spec(
             gates::SWAP,
             GateSpec::new("SWAP")
+                .with_quantum_arity(2)
+                .with_category(GateCategory::TwoQubitUnitary),
+        );
+        self.set_core_spec(
+            gates::ISWAP,
+            GateSpec::new("ISWAP")
                 .with_quantum_arity(2)
                 .with_category(GateCategory::TwoQubitUnitary),
         );
@@ -467,21 +487,29 @@ impl GateDefinitions {
             gates::RXX,
             GateSpec::new("RXX")
                 .with_quantum_arity(2)
-                .with_angle_arity(1)
+                .with_angle_arity(core_angle_arity(GateType::RXX))
                 .with_category(GateCategory::TwoQubitUnitary),
         );
         self.set_core_spec(
             gates::RYY,
             GateSpec::new("RYY")
                 .with_quantum_arity(2)
-                .with_angle_arity(1)
+                .with_angle_arity(core_angle_arity(GateType::RYY))
                 .with_category(GateCategory::TwoQubitUnitary),
         );
         self.set_core_spec(
             gates::RZZ,
             GateSpec::new("RZZ")
                 .with_quantum_arity(2)
-                .with_angle_arity(1)
+                .with_angle_arity(core_angle_arity(GateType::RZZ))
+                .with_category(GateCategory::TwoQubitUnitary),
+        );
+
+        self.set_core_spec(
+            gates::RXYXY2Q,
+            GateSpec::new("RXYXY2Q")
+                .with_quantum_arity(2)
+                .with_angle_arity(core_angle_arity(GateType::RXYXY2Q))
                 .with_category(GateCategory::TwoQubitUnitary),
         );
 
@@ -489,6 +517,18 @@ impl GateDefinitions {
         self.set_core_spec(
             gates::CCX,
             GateSpec::new("CCX")
+                .with_quantum_arity(3)
+                .with_category(GateCategory::MultiQubitUnitary),
+        );
+        self.set_core_spec(
+            gates::CCZ,
+            GateSpec::new("CCZ")
+                .with_quantum_arity(3)
+                .with_category(GateCategory::MultiQubitUnitary),
+        );
+        self.set_core_spec(
+            gates::CSWAP,
+            GateSpec::new("CSWAP")
                 .with_quantum_arity(3)
                 .with_category(GateCategory::MultiQubitUnitary),
         );
@@ -501,10 +541,40 @@ impl GateDefinitions {
                 .with_category(GateCategory::Measurement),
         );
 
+        self.set_core_spec(
+            gates::MEASURE_LEAKED,
+            GateSpec::new("MeasureLeaked")
+                .with_returns_result(true)
+                .with_category(GateCategory::Measurement),
+        );
+        self.set_core_spec(
+            gates::MEASURE_FREE,
+            GateSpec::new("MeasureFree")
+                .with_returns_result(true)
+                .with_category(GateCategory::Measurement),
+        );
+        self.set_core_spec(
+            gates::QALLOC,
+            GateSpec::new("QAlloc").with_category(GateCategory::QubitManagement),
+        );
+        self.set_core_spec(
+            gates::QFREE,
+            GateSpec::new("QFree").with_category(GateCategory::QubitManagement),
+        );
+
         // Preparation
         self.set_core_spec(
             gates::PZ,
             GateSpec::new("PZ").with_category(GateCategory::Preparation),
+        );
+
+        self.set_core_spec(
+            gates::PX,
+            GateSpec::new("PrepX").with_category(GateCategory::Preparation),
+        );
+        self.set_core_spec(
+            gates::PY,
+            GateSpec::new("PrepY").with_category(GateCategory::Preparation),
         );
 
         // Idle
@@ -585,38 +655,54 @@ impl GateDefinitionsBuilder {
     }
 
     /// Set noise for a gate by name.
-    #[must_use]
-    pub fn with_noise(mut self, gate_name: &str, error_probability: f64) -> Self {
+    ///
+    /// # Errors
+    /// Returns an error naming an invalid probability or sampling weight and its remedy.
+    pub fn with_noise(mut self, gate_name: &str, error_probability: f64) -> ValidationResult<Self> {
+        validate_probability(error_probability, "error_probability")?;
         if let Some(id) = self.defs.id_by_name(gate_name) {
-            self.defs.set_noise_error(id, error_probability);
+            self.defs.set_noise_error(id, error_probability)?;
         } else {
             self.errors
                 .push(format!("Unknown gate for noise: {gate_name}"));
         }
-        self
+        Ok(self)
     }
 
     /// Set noise for a gate by ID.
-    #[must_use]
-    pub fn with_noise_id(mut self, id: GateId, error_probability: f64) -> Self {
-        self.defs.set_noise_error(id, error_probability);
-        self
+    ///
+    /// # Errors
+    /// Returns an error naming an invalid probability or sampling weight and its remedy.
+    pub fn with_noise_id(mut self, id: GateId, error_probability: f64) -> ValidationResult<Self> {
+        validate_probability(error_probability, "error_probability")?;
+        self.defs.set_noise_error(id, error_probability)?;
+        Ok(self)
     }
 
     /// Set category-based noise default.
-    #[must_use]
-    pub fn with_category_noise(mut self, category: GateCategory, error_probability: f64) -> Self {
+    ///
+    /// # Errors
+    /// Returns an error naming an invalid probability or sampling weight and its remedy.
+    pub fn with_category_noise(
+        mut self,
+        category: GateCategory,
+        error_probability: f64,
+    ) -> ValidationResult<Self> {
+        validate_probability(error_probability, "error_probability")?;
         self.defs
-            .set_category_noise(category, GateNoiseParams::with_error(error_probability));
-        self
+            .set_category_noise(category, GateNoiseParams::with_error(error_probability)?);
+        Ok(self)
     }
 
     /// Set global noise default.
-    #[must_use]
-    pub fn with_global_noise(mut self, error_probability: f64) -> Self {
+    ///
+    /// # Errors
+    /// Returns an error naming an invalid probability or sampling weight and its remedy.
+    pub fn with_global_noise(mut self, error_probability: f64) -> ValidationResult<Self> {
+        validate_probability(error_probability, "error_probability")?;
         self.defs
-            .set_global_noise(GateNoiseParams::with_error(error_probability));
-        self
+            .set_global_noise(GateNoiseParams::with_error(error_probability)?);
+        Ok(self)
     }
 
     /// Build the definitions, returning errors if any.
@@ -721,6 +807,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_core_multi_qubit_gates_have_arity() {
+        let defs = GateDefinitions::new();
+        assert_eq!(defs.quantum_arity(gates::ISWAP), Some(2));
+        assert_eq!(defs.quantum_arity(gates::CCZ), Some(3));
+        assert_eq!(defs.quantum_arity(gates::CSWAP), Some(3));
+    }
+
+    #[test]
     fn test_new_has_core_gates() {
         let defs = GateDefinitions::new();
 
@@ -745,6 +839,8 @@ mod tests {
 
         assert_eq!(defs.id_by_name("H"), Some(gates::H));
         assert_eq!(defs.id_by_name("CX"), Some(gates::CX));
+        assert_eq!(defs.id_by_name("RXY1Q"), Some(gates::RXY1Q));
+        assert_eq!(defs.id_by_name("R1XY"), Some(gates::RXY1Q));
         assert_eq!(defs.id_by_name("NonExistent"), None);
 
         assert_eq!(defs.name(gates::H), Some("H"));
@@ -771,12 +867,12 @@ mod tests {
         let mut defs = GateDefinitions::new();
 
         // Set up noise at all three levels
-        defs.set_global_noise(GateNoiseParams::with_error(0.1));
+        defs.set_global_noise(GateNoiseParams::with_error(0.1).unwrap());
         defs.set_category_noise(
             GateCategory::SingleQubitUnitary,
-            GateNoiseParams::with_error(0.01),
+            GateNoiseParams::with_error(0.01).unwrap(),
         );
-        defs.set_noise_error(gates::H, 0.001);
+        defs.set_noise_error(gates::H, 0.001).unwrap();
 
         // H has per-gate config
         assert_eq!(defs.error_probability(gates::H), 0.001);
@@ -798,7 +894,9 @@ mod tests {
                     .with_category(GateCategory::SingleQubitUnitary),
             )
             .with_noise("CustomGate", 0.005)
+            .unwrap()
             .with_category_noise(GateCategory::TwoQubitUnitary, 0.02)
+            .unwrap()
             .build()
             .unwrap();
 
@@ -811,6 +909,7 @@ mod tests {
     fn test_builder_error() {
         let result = GateDefinitions::builder()
             .with_noise("NonExistentGate", 0.01)
+            .unwrap()
             .build();
 
         assert!(result.is_err());

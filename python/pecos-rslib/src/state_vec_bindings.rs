@@ -1,5 +1,4 @@
-// Copyright 2024 The PECOS Developers
-use crate::dtypes::AngleParam;
+// Copyright 2026 The PECOS Developers
 use crate::prelude::*;
 //
 // Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
@@ -17,11 +16,96 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PySet, PyTuple};
 
 use crate::pecos_array::Array;
+use crate::simulator_utils::{
+    SymbolEntry, extract_angle, extract_angles, supports_exact, validate_gate_locations,
+};
 
 /// The struct represents the state-vector simulator exposed to Python
 #[pyclass(name = "StateVec", module = "pecos_rslib")]
 pub struct PyStateVec {
     inner: StateVec,
+}
+
+#[cfg(test)]
+crate::simulator_utils::direct_surface_test!(
+    direct_surface_matches_predicate,
+    { PyStateVec::new(2, None) },
+    ignored_forcing = (
+        |seed| PyStateVec::new(2, Some(seed)),
+        |sim: &mut PyStateVec| sim.inner.state()
+    )
+);
+
+fn supports(entry: &SymbolEntry) -> bool {
+    supports_exact! { entry;
+        I => ["I"];
+        X => ["X"];
+        Y => ["Y"];
+        Z => ["Z"];
+        H => ["H", "H1", "H+z+x"];
+        H2 => ["H2", "H-z-x"];
+        H3 => ["H3", "H+y-z"];
+        H4 => ["H4", "H-y-z"];
+        H5 => ["H5", "H-x+y"];
+        H6 => ["H6", "H-x-y"];
+        F => ["F", "F1"];
+        Fdg => ["Fdg", "F1d", "F1dg"];
+        F2 => ["F2"];
+        F2dg => ["F2dg", "F2d"];
+        F3 => ["F3"];
+        F3dg => ["F3dg", "F3d"];
+        F4 => ["F4"];
+        F4dg => ["F4dg", "F4d"];
+        Sx => ["Q", "SX", "SqrtX"];
+        Sxdg => ["Qd", "SXdg", "SqrtXd"];
+        Sy => ["R", "SY", "SqrtY"];
+        Sydg => ["Rd", "SYdg", "SqrtYd"];
+        Sz => ["S", "SZ", "SqrtZ"];
+        Szdg => ["Sd", "SZdg", "SqrtZd"];
+        T => ["T"];
+        Tdg => ["Tdg"];
+        Pz => ["PZ"];
+        Pnz => ["PNZ"];
+        Px => ["PX"];
+        Pnx => ["PNX"];
+        Py => ["PY"];
+        Pny => ["PNY"];
+        InitZ => ["Init", "Init +Z", "init |0>", "leak", "leak |0>", "unleak |0>"];
+        InitNz => ["Init -Z", "init |1>", "leak |1>", "unleak |1>"];
+        InitX => ["Init +X", "init |+>"];
+        InitNx => ["Init -X", "init |->"];
+        InitY => ["Init +Y", "init |+i>"];
+        InitNy => ["Init -Y", "init |-i>"];
+        Mz => ["MZ"];
+        MeasureZ => ["Measure", "measure Z", "Measure +Z"];
+        Mx => ["MX", "Measure +X"];
+        My => ["MY", "Measure +Y"];
+        Rx => ["RX"];
+        Ry => ["RY"];
+        Rz => ["RZ"];
+        Rxy1q => ["RXY1Q", "R1XY"];
+        U => ["U"];
+        Cx => ["CX", "CNOT"];
+        Cy => ["CY"];
+        Cz => ["CZ"];
+        Sxx => ["SXX", "SqrtXX"];
+        Sxxdg => ["SXXdg", "SqrtXXd", "SqrtXXdg"];
+        Syy => ["SYY", "SqrtYY"];
+        Syydg => ["SYYdg", "SqrtYYd", "SqrtYYdg"];
+        Szz => ["SZZ", "SqrtZZ"];
+        Szzdg => ["SZZdg", "SqrtZZd", "SqrtZZdg"];
+        Swap => ["SWAP"];
+        G => ["G", "G2"];
+        Rxx => ["RXX"];
+        Ryy => ["RYY"];
+        Rzz => ["RZZ"];
+        Rxyxy2q => ["RXYXY2Q"];
+        RxxRyyRzz => ["RXXRYYRZZ", "RZZRYYRXX", "R2XXYYZZ", "RXXYYZZ"];
+        Ii => ["II"];
+        Crx => ["CRX"];
+        Cry => ["CRY"];
+        Crz => ["CRZ"];
+    }
 }
 
 #[pymethods]
@@ -63,6 +147,7 @@ impl PyStateVec {
         location: usize,
         params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Option<u8>> {
+        crate::simulator_utils::validate_qubit(symbol, location, self.inner.qubit_capacity())?;
         let q = &[QubitId(location)];
         match symbol {
             "X" => {
@@ -78,141 +163,28 @@ impl PyStateVec {
                 Ok(None)
             }
             "RX" => {
-                if let Some(params) = params {
-                    match params.get_item("angle") {
-                        Ok(Some(py_any)) => {
-                            if let Ok(angle) = py_any.extract::<AngleParam>() {
-                                self.inner.rx(angle.0, q);
-                            } else {
-                                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                    "Expected a valid angle parameter for RX gate",
-                                ));
-                            }
-                        }
-                        Ok(None) => {
-                            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                "Angle parameter missing for RX gate",
-                            ));
-                        }
-                        Err(err) => {
-                            return Err(err);
-                        }
-                    }
-                }
+                let angle = extract_angle(params, "RX")?;
+                self.inner.rx(angle, q);
                 Ok(None)
             }
             "RY" => {
-                if let Some(params) = params {
-                    match params.get_item("angle") {
-                        Ok(Some(py_any)) => {
-                            if let Ok(angle) = py_any.extract::<AngleParam>() {
-                                self.inner.ry(angle.0, q);
-                            } else {
-                                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                    "Expected a valid angle parameter for RY gate",
-                                ));
-                            }
-                        }
-                        Ok(None) => {
-                            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                "Angle parameter missing for RY gate",
-                            ));
-                        }
-                        Err(err) => {
-                            return Err(err);
-                        }
-                    }
-                }
+                let angle = extract_angle(params, "RY")?;
+                self.inner.ry(angle, q);
                 Ok(None)
             }
             "RZ" => {
-                if let Some(params) = params {
-                    match params.get_item("angle") {
-                        Ok(Some(py_any)) => {
-                            if let Ok(angle) = py_any.extract::<AngleParam>() {
-                                self.inner.rz(angle.0, q);
-                            } else {
-                                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                    "Expected a valid angle parameter for RZ gate",
-                                ));
-                            }
-                        }
-                        Ok(None) => {
-                            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                "Angle parameter missing for RZ gate",
-                            ));
-                        }
-                        Err(err) => {
-                            return Err(err);
-                        }
-                    }
-                }
+                let angle = extract_angle(params, "RZ")?;
+                self.inner.rz(angle, q);
                 Ok(None)
             }
-            "R1XY" => {
-                if let Some(params) = params {
-                    match params.get_item("angles") {
-                        Ok(Some(py_any)) => {
-                            if let Ok(angles) = py_any.extract::<Vec<AngleParam>>() {
-                                if angles.len() >= 2 {
-                                    self.inner.r1xy(angles[0].0, angles[1].0, q);
-                                } else {
-                                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                        "R1XY gate requires two angle parameters",
-                                    ));
-                                }
-                            } else {
-                                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                    "Expected valid angle parameters for R1XY gate",
-                                ));
-                            }
-                        }
-                        Ok(None) => {
-                            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                "Angle parameters missing for R1XY gate",
-                            ));
-                        }
-                        Err(err) => {
-                            return Err(err);
-                        }
-                    }
-                }
+            "RXY1Q" | "R1XY" => {
+                let angles = extract_angles(params, "RXY1Q", GateType::RXY1Q.angle_arity())?;
+                self.inner.rxy1q(angles[0], angles[1], q);
                 Ok(None)
             }
             "U" => {
-                if let Some(params) = params {
-                    match params.get_item("angles") {
-                        Ok(Some(py_any)) => {
-                            // Extract as a sequence of f64 values
-                            if let Ok(angles) = py_any.extract::<Vec<f64>>() {
-                                if angles.len() >= 3 {
-                                    self.inner.u(
-                                        Angle64::from_radians(angles[0]),
-                                        Angle64::from_radians(angles[1]),
-                                        Angle64::from_radians(angles[2]),
-                                        q,
-                                    );
-                                } else {
-                                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                        "U gate requires three angle parameters (theta, phi, lambda)",
-                                    ));
-                                }
-                            } else {
-                                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                    "Expected valid angle parameters for U gate",
-                                ));
-                            }
-                        }
-                        Ok(None) => {
-                            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                "Angle parameters missing for U gate",
-                            ));
-                        }
-                        Err(err) => {
-                            return Err(err);
-                        }
-                    }
-                }
+                let angles = extract_angles(params, "U", GateType::U.angle_arity())?;
+                self.inner.u(angles[0], angles[1], angles[2], q);
                 Ok(None)
             }
 
@@ -372,218 +344,21 @@ impl PyStateVec {
     /// `params`: Optional parameters for parameterized gates (currently unused here)
     ///
     /// Returns an optional result, usually `None` unless a measurement is performed
-    #[allow(clippy::too_many_lines)]
     #[pyo3(signature = (symbol, location, params))]
     fn run_2q_gate(
         &mut self,
         symbol: &str,
-        location: &Bound<'_, PyTuple>,
+        location: &Bound<'_, PyAny>,
         params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Option<u8>> {
-        if location.len() != 2 {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "Two-qubit gate requires exactly 2 qubit locations",
-            ));
-        }
-
-        let q1: usize = location.get_item(0)?.extract()?;
-        let q2: usize = location.get_item(1)?.extract()?;
-        let pair = &[(QubitId(q1), QubitId(q2))];
-
-        match symbol {
-            "CX" | "CNOT" => {
-                self.inner.cx(pair);
-                Ok(None)
-            }
-            "CY" => {
-                self.inner.cy(pair);
-                Ok(None)
-            }
-            "CZ" => {
-                self.inner.cz(pair);
-                Ok(None)
-            }
-            "SXX" | "SqrtXX" => {
-                self.inner.sxx(pair);
-                Ok(None)
-            }
-            "SXXdg" | "SqrtXXd" | "SqrtXXdg" => {
-                self.inner.sxxdg(pair);
-                Ok(None)
-            }
-            "SYY" | "SqrtYY" => {
-                self.inner.syy(pair);
-                Ok(None)
-            }
-            "SYYdg" | "SqrtYYd" | "SqrtYYdg" => {
-                self.inner.syydg(pair);
-                Ok(None)
-            }
-            "SZZ" | "SqrtZZ" => {
-                self.inner.szz(pair);
-                Ok(None)
-            }
-            "SZZdg" | "SqrtZZd" | "SqrtZZdg" => {
-                self.inner.szzdg(pair);
-                Ok(None)
-            }
-            "SWAP" => {
-                self.inner.swap(pair);
-                Ok(None)
-            }
-            "G2" | "G" => {
-                self.inner.g(pair);
-                Ok(None)
-            }
-            "RXX" => {
-                if let Some(params) = params {
-                    match params.get_item("angle") {
-                        Ok(Some(py_any)) => {
-                            if let Ok(angle) = py_any.extract::<AngleParam>() {
-                                self.inner.rxx(angle.0, pair);
-                            } else {
-                                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                    "Expected a valid angle parameter for RXX gate",
-                                ));
-                            }
-                        }
-                        Ok(None) => {
-                            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                "Angle parameter missing for RXX gate",
-                            ));
-                        }
-                        Err(err) => {
-                            return Err(err);
-                        }
-                    }
-                }
-                Ok(None)
-            }
-            "RYY" => {
-                if let Some(params) = params {
-                    match params.get_item("angle") {
-                        Ok(Some(py_any)) => {
-                            if let Ok(angle) = py_any.extract::<AngleParam>() {
-                                self.inner.ryy(angle.0, pair);
-                            } else {
-                                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                    "Expected a valid angle parameter for RYY gate",
-                                ));
-                            }
-                        }
-                        Ok(None) => {
-                            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                "Angle parameter missing for RYY gate",
-                            ));
-                        }
-                        Err(err) => {
-                            return Err(err);
-                        }
-                    }
-                }
-                Ok(None)
-            }
-            "RZZ" => {
-                if let Some(params) = params {
-                    match params.get_item("angle") {
-                        Ok(Some(py_any)) => {
-                            if let Ok(angle) = py_any.extract::<AngleParam>() {
-                                self.inner.rzz(angle.0, pair);
-                            } else {
-                                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                    "Expected a valid angle parameter for RZZ gate",
-                                ));
-                            }
-                        }
-                        Ok(None) => {
-                            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                "Angle parameter missing for RZZ gate",
-                            ));
-                        }
-                        Err(err) => {
-                            return Err(err);
-                        }
-                    }
-                }
-                Ok(None)
-            }
-
-            "CRX" | "CRY" | "CRZ" => {
-                let Some(params) = params else {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                        "Angle parameter missing for controlled rotation gate",
-                    ));
-                };
-                let angle = match params.get_item("angle") {
-                    Ok(Some(py_any)) => py_any.extract::<AngleParam>().map_err(|_| {
-                        PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                            "Expected a valid angle parameter for controlled rotation gate",
-                        )
-                    })?,
-                    Ok(None) => {
-                        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                            "Angle parameter missing for controlled rotation gate",
-                        ));
-                    }
-                    Err(err) => return Err(err),
-                };
-                match symbol {
-                    "CRX" => {
-                        self.inner.crx(angle.0, pair);
-                    }
-                    "CRY" => {
-                        self.inner.cry(angle.0, pair);
-                    }
-                    "CRZ" => {
-                        self.inner.crz(angle.0, pair);
-                    }
-                    _ => unreachable!(),
-                }
-                Ok(None)
-            }
-
-            "RXXRYYRZZ" | "RZZRYYRXX" | "R2XXYYZZ" | "RXXYYZZ" => {
-                if let Some(params) = params {
-                    match params.get_item("angles") {
-                        Ok(Some(py_any)) => {
-                            if let Ok(angles) = py_any.extract::<Vec<AngleParam>>() {
-                                if angles.len() >= 3 {
-                                    self.inner.rxxryyrzz(
-                                        angles[0].0,
-                                        angles[1].0,
-                                        angles[2].0,
-                                        pair,
-                                    );
-                                } else {
-                                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                        "RXXRYYRZZ gate requires three angle parameters",
-                                    ));
-                                }
-                            } else {
-                                return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                    "Expected valid angle parameters for RXXRYYRZZ gate",
-                                ));
-                            }
-                        }
-                        Ok(None) => {
-                            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                                "Angle parameters missing for RXXRYYRZZ gate",
-                            ));
-                        }
-                        Err(err) => {
-                            return Err(err);
-                        }
-                    }
-                }
-                Ok(None)
-            }
-            // Gate aliases - alternative names for two-qubit gates
-            "II" => Ok(None), // Two-qubit identity - no operation
-
-            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "Unsupported two-qubit gate",
-            )),
-        }
+        let pair = crate::simulator_utils::extract_pair(symbol, location)?;
+        crate::simulator_utils::validate_pair(
+            symbol,
+            pair.0.0,
+            pair.1.0,
+            self.inner.qubit_capacity(),
+        )?;
+        self.dispatch_2q_gate(symbol, pair, params)
     }
 
     /// Internal gate dispatcher (tuple-based) - for internal use
@@ -613,6 +388,7 @@ impl PyStateVec {
     /// High-level `run_gate` that accepts a set of locations (Python wrapper compatible)
     ///
     /// This is the main API that matches the Python wrapper behavior
+    /// Unsupported symbols raise for empty locations; supported symbols return an empty result.
     #[pyo3(signature = (symbol, locations, **params))]
     fn run_gate(
         &mut self,
@@ -713,6 +489,12 @@ impl PyStateVec {
         Py::new(py, pecos_array)
     }
 
+    /// Fixed register capacity, or None for a growable simulator.
+    #[getter]
+    fn gate_capacity(&self) -> Option<usize> {
+        self.inner.qubit_capacity()
+    }
+
     #[getter]
     fn num_qubits(&self) -> usize {
         self.inner.num_qubits()
@@ -728,6 +510,13 @@ impl PyStateVec {
         py: Python<'_>,
     ) -> PyResult<Py<PyDict>> {
         let output = PyDict::new(py);
+        let locations_set: Bound<PySet> = locations.clone().cast_into()?;
+        let crate::simulator_utils::ValidatedLocations { qubits, pairs } = validate_gate_locations(
+            symbol,
+            &locations_set,
+            supports,
+            self.inner.qubit_capacity(),
+        )?;
 
         // Check if simulate_gate is False
         if let Some(p) = params
@@ -737,22 +526,18 @@ impl PyStateVec {
             return Ok(output.into());
         }
 
-        // Convert locations to a vector
-        let locations_set: Bound<PySet> = locations.clone().cast_into()?;
+        if let Some(pairs) = pairs {
+            for pair in pairs {
+                if let Some(value) = self.dispatch_2q_gate(symbol, pair, params)? {
+                    output.set_item((pair.0.0, pair.1.0), value)?;
+                }
+            }
+            return Ok(output.into());
+        }
 
-        for location in locations_set.iter() {
-            // Convert location to tuple
-            let loc_tuple: Bound<'_, PyTuple> = if location.is_instance_of::<PyTuple>() {
-                location.clone().cast_into()?
-            } else {
-                // Single qubit - wrap in tuple
-                PyTuple::new(py, std::slice::from_ref(&location))?
-            };
+        for (&qubit, location) in qubits.iter().zip(locations_set.iter()) {
+            let result = self.run_1q_gate(symbol, qubit, params)?;
 
-            // Call the underlying run_gate_internal
-            let result = self.run_gate_internal(symbol, &loc_tuple, params)?;
-
-            // Only add to output if result is Some (non-zero measurement)
             if let Some(value) = result {
                 output.set_item(location, value)?;
             }
@@ -831,7 +616,8 @@ impl PyStateVec {
     }
 
     #[staticmethod]
-    fn _from_pickle(num_qubits: usize, state_bytes: &Bound<'_, PyBytes>) -> PyResult<Self> {
+    #[pyo3(name = "_from_pickle")]
+    fn from_pickle(num_qubits: usize, state_bytes: &Bound<'_, PyBytes>) -> PyResult<Self> {
         let bytes = state_bytes.as_bytes();
         let expected_len = (1usize << num_qubits) * 16;
         if bytes.len() != expected_len {
@@ -867,6 +653,173 @@ impl PyStateVec {
         // Create a Rust GateBindingsDict directly
         let py = slf.py();
         let sim_obj: Py<PyAny> = slf.into_bound_py_any(py)?.unbind();
-        Ok(crate::simulator_utils::GateBindingsDict::new(sim_obj))
+        Ok(crate::simulator_utils::GateBindingsDict::new(
+            sim_obj, supports,
+        ))
+    }
+}
+
+impl PyStateVec {
+    // Operands have already been extracted and validated for the entire batch.
+    #[allow(clippy::too_many_lines)]
+    fn dispatch_2q_gate(
+        &mut self,
+        symbol: &str,
+        operands: (QubitId, QubitId),
+        params: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Option<u8>> {
+        let pair = &[operands];
+        match symbol {
+            "CX" | "CNOT" => {
+                self.inner.cx(pair);
+                Ok(None)
+            }
+            "CY" => {
+                self.inner.cy(pair);
+                Ok(None)
+            }
+            "CZ" => {
+                self.inner.cz(pair);
+                Ok(None)
+            }
+            "SXX" | "SqrtXX" => {
+                self.inner.sxx(pair);
+                Ok(None)
+            }
+            "SXXdg" | "SqrtXXd" | "SqrtXXdg" => {
+                self.inner.sxxdg(pair);
+                Ok(None)
+            }
+            "SYY" | "SqrtYY" => {
+                self.inner.syy(pair);
+                Ok(None)
+            }
+            "SYYdg" | "SqrtYYd" | "SqrtYYdg" => {
+                self.inner.syydg(pair);
+                Ok(None)
+            }
+            "SZZ" | "SqrtZZ" => {
+                self.inner.szz(pair);
+                Ok(None)
+            }
+            "SZZdg" | "SqrtZZd" | "SqrtZZdg" => {
+                self.inner.szzdg(pair);
+                Ok(None)
+            }
+            "SWAP" => {
+                self.inner.swap(pair);
+                Ok(None)
+            }
+            "G2" | "G" => {
+                self.inner.g(pair);
+                Ok(None)
+            }
+            "RXX" => {
+                let angle = extract_angle(params, "RXX")?;
+                self.inner.rxx(angle, pair);
+                Ok(None)
+            }
+            "RYY" => {
+                let angle = extract_angle(params, "RYY")?;
+                self.inner.ryy(angle, pair);
+                Ok(None)
+            }
+            "RXYXY2Q" => {
+                let angles = extract_angles(params, "RXYXY2Q", GateType::RXYXY2Q.angle_arity())?;
+                self.inner.rxyxy2q(angles[0], angles[1], pair);
+                Ok(None)
+            }
+            "RZZ" => {
+                let angle = extract_angle(params, "RZZ")?;
+                self.inner.rzz(angle, pair);
+                Ok(None)
+            }
+
+            "CRX" | "CRY" | "CRZ" => {
+                let Some(params) = params else {
+                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                        "Angle parameter missing for controlled rotation gate",
+                    ));
+                };
+                let angle = match params.get_item("angle") {
+                    Ok(Some(py_any)) => py_any.extract::<f64>().map_err(|_| {
+                        PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                            "Expected a float radians parameter for controlled rotation gate",
+                        )
+                    })?,
+                    Ok(None) => {
+                        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                            "Angle parameter missing for controlled rotation gate",
+                        ));
+                    }
+                    Err(err) => return Err(err),
+                };
+                pecos_core::Angle64::try_from_radians(angle)
+                    .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+                let gates = match symbol {
+                    "CRX" => {
+                        pecos_core::controlled_rotations::lower_crx(angle, pair[0].0, pair[0].1)
+                            .map_err(|error| {
+                                pyo3::exceptions::PyValueError::new_err(error.to_string())
+                            })?
+                    }
+                    "CRY" => {
+                        pecos_core::controlled_rotations::lower_cry(angle, pair[0].0, pair[0].1)
+                            .map_err(|error| {
+                                pyo3::exceptions::PyValueError::new_err(error.to_string())
+                            })?
+                    }
+                    "CRZ" => {
+                        pecos_core::controlled_rotations::lower_crz(angle, pair[0].0, pair[0].1)
+                            .map_err(|error| {
+                                pyo3::exceptions::PyValueError::new_err(error.to_string())
+                            })?
+                            .into_iter()
+                            .collect()
+                    }
+                    _ => unreachable!(),
+                };
+                for gate in gates {
+                    match gate.gate_type {
+                        GateType::Z => {
+                            self.inner.z(&gate.qubits);
+                        }
+                        GateType::H => {
+                            self.inner.h(&gate.qubits);
+                        }
+                        GateType::SX => {
+                            self.inner.sx(&gate.qubits);
+                        }
+                        GateType::SXdg => {
+                            self.inner.sxdg(&gate.qubits);
+                        }
+                        GateType::RZ => {
+                            self.inner.rz(gate.angles[0], &gate.qubits);
+                        }
+                        GateType::RZZ => {
+                            self.inner
+                                .rzz(gate.angles[0], &[(gate.qubits[0], gate.qubits[1])]);
+                        }
+                        _ => {
+                            unreachable!("controlled-rotation lowering emitted an unexpected gate")
+                        }
+                    }
+                }
+                Ok(None)
+            }
+
+            "RXXRYYRZZ" | "RZZRYYRXX" | "R2XXYYZZ" | "RXXYYZZ" => {
+                let angles =
+                    extract_angles(params, "RXXRYYRZZ", GateType::RXXRYYRZZ.angle_arity())?;
+                self.inner.rxxryyrzz(angles[0], angles[1], angles[2], pair);
+                Ok(None)
+            }
+            // Gate aliases - alternative names for two-qubit gates
+            "II" => Ok(None), // Two-qubit identity - no operation
+
+            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "Unsupported two-qubit gate",
+            )),
+        }
     }
 }

@@ -44,6 +44,8 @@
 //! let w = weight.weight();
 //! ```
 
+use crate::noise::validation::{ValidationError, ValidationResult};
+
 /// Sample weight for importance sampling.
 ///
 /// Stores the log of the importance weight to handle extreme values.
@@ -76,14 +78,17 @@ impl SampleWeight {
 
     /// Create a weight from a linear value.
     ///
-    /// # Panics
-    /// Panics if weight is not positive.
-    #[must_use]
-    pub fn from_linear(weight: f64) -> Self {
-        assert!(weight > 0.0, "Weight must be positive");
-        Self {
-            log_weight: weight.ln(),
+    /// # Errors
+    /// Rejects non-positive or non-finite weights, naming the value and remedy.
+    pub fn from_linear(weight: f64) -> ValidationResult<Self> {
+        if !weight.is_finite() || weight <= 0.0 {
+            return Err(ValidationError::new("weight", "linear weight must be finite and positive")
+                .with_value(&weight)
+                .with_suggestion("Use a finite weight greater than zero; use from_log for weights outside the linear floating-point range"));
         }
+        Ok(Self {
+            log_weight: weight.ln(),
+        })
     }
 
     /// Get the log of the weight.
@@ -156,6 +161,65 @@ impl SampleWeight {
     }
 }
 
+/// Max-shifted weights for categorical resampling. Finite log weights never
+/// require exponentiating their absolute scale; at least one shifted weight is 1.
+pub(crate) struct ResamplingWeights {
+    pub(crate) cdf: Vec<f64>,
+    max_log_weight: f64,
+    shifted_total: f64,
+}
+
+impl ResamplingWeights {
+    pub(crate) fn from_log_weights(log_weights: &[f64]) -> ValidationResult<Self> {
+        let mut max_log_weight = f64::NEG_INFINITY;
+        for (index, &log_weight) in log_weights.iter().enumerate() {
+            if log_weight.is_nan() || log_weight == f64::INFINITY {
+                return Err(ValidationError::new("entity sampling weights", format!("log weight[{index}] must be finite or negative infinity (zero weight)"))
+                    .with_value(&log_weight)
+                    .with_suggestion("Supply finite log weights; use negative infinity only for zero-weight entities"));
+            }
+            max_log_weight = max_log_weight.max(log_weight);
+        }
+        if max_log_weight == f64::NEG_INFINITY {
+            return Err(ValidationError::new("entity sampling weights", "at least one entity must have positive weight")
+                .with_value(&format!("log weights {log_weights:?}"))
+                .with_suggestion("Supply at least one finite log weight; all negative-infinity log weights represent zero total weight"));
+        }
+        let shifted: Vec<f64> = log_weights
+            .iter()
+            .map(|w| (w - max_log_weight).exp())
+            .collect();
+        let shifted_total: f64 = shifted.iter().sum();
+        let mut cumulative = 0.0;
+        let mut cdf: Vec<f64> = shifted
+            .iter()
+            .map(|weight| {
+                cumulative += weight;
+                cumulative / shifted_total
+            })
+            .collect();
+        // The normalized CDF ends exactly at one, including rounding of the sum.
+        if let Some(last) = cdf.last_mut() {
+            *last = 1.0;
+        }
+        Ok(Self {
+            cdf,
+            max_log_weight,
+            shifted_total,
+        })
+    }
+
+    /// Count is positive at both resampling entry points. Divide in the shifted
+    /// scale before taking the log to avoid subtracting nearly equal logarithms.
+    pub(crate) fn equal_weight(&self, count: f64) -> SampleWeight {
+        SampleWeight::from_log(self.max_log_weight + (self.shifted_total / count).ln())
+    }
+
+    pub(crate) fn total_weight(&self) -> f64 {
+        (self.max_log_weight + self.shifted_total.ln()).exp()
+    }
+}
+
 /// Outcome with an associated importance weight.
 #[derive(Debug, Clone)]
 pub struct WeightedOutcome<T> {
@@ -185,14 +249,22 @@ impl<T> WeightedOutcome<T> {
 /// Computes weighted mean and variance using numerically stable algorithms.
 #[derive(Debug, Clone)]
 pub struct WeightedStatistics {
-    /// Sum of weights (in log space for stability).
-    log_weight_sum: f64,
-    /// Weighted sum of values.
+    /// Sum of weights normalized by the maximum weight.
+    weight_sum: f64,
+    /// Sum of squared normalized weights, for the effective sample size.
+    weight_sq_sum: f64,
+    /// Sum of values weighted by normalized weights.
     weighted_sum: f64,
-    /// Weighted sum of squared values (for variance).
+    /// Sum of squared values weighted by normalized weights (for variance).
     weighted_sum_sq: f64,
+    /// Sum of values weighted by squared normalized weights.
+    squared_weight_sum: f64,
+    /// Sum of squared values weighted by squared normalized weights.
+    squared_weight_sum_sq: f64,
     /// Number of samples.
     count: usize,
+    /// Number of samples in floating point, for the ESS upper bound.
+    count_float: f64,
     /// Maximum log weight seen (for normalization).
     max_log_weight: f64,
 }
@@ -208,10 +280,14 @@ impl WeightedStatistics {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            log_weight_sum: f64::NEG_INFINITY,
+            weight_sum: 0.0,
+            weight_sq_sum: 0.0,
             weighted_sum: 0.0,
             weighted_sum_sq: 0.0,
+            squared_weight_sum: 0.0,
+            squared_weight_sum_sq: 0.0,
             count: 0,
+            count_float: 0.0,
             max_log_weight: f64::NEG_INFINITY,
         }
     }
@@ -229,23 +305,28 @@ impl WeightedStatistics {
             // Rescale existing sums
             if self.count > 0 {
                 let scale = (self.max_log_weight - log_w).exp();
+                let scale_sq = scale * scale;
+                self.weight_sum *= scale;
+                self.weight_sq_sum *= scale_sq;
                 self.weighted_sum *= scale;
                 self.weighted_sum_sq *= scale;
-                // log_weight_sum needs log-space addition
-                self.log_weight_sum = log_sum_exp(self.log_weight_sum, log_w);
-            } else {
-                self.log_weight_sum = log_w;
+                self.squared_weight_sum *= scale_sq;
+                self.squared_weight_sum_sq *= scale_sq;
             }
             self.max_log_weight = log_w;
-        } else {
-            self.log_weight_sum = log_sum_exp(self.log_weight_sum, log_w);
         }
 
         // Add contribution (normalized by max weight)
         let normalized_w = (log_w - self.max_log_weight).exp();
+        let normalized_w_sq = normalized_w * normalized_w;
+        self.weight_sum += normalized_w;
+        self.weight_sq_sum += normalized_w_sq;
         self.weighted_sum += normalized_w * value;
         self.weighted_sum_sq += normalized_w * value * value;
+        self.squared_weight_sum += normalized_w_sq * value;
+        self.squared_weight_sum_sq += normalized_w_sq * value * value;
         self.count += 1;
+        self.count_float += 1.0;
     }
 
     /// Add a sample with unit weight (standard Monte Carlo).
@@ -259,9 +340,7 @@ impl WeightedStatistics {
         if self.count == 0 {
             return 0.0;
         }
-        // Total weight (normalized)
-        let total_w = (self.log_weight_sum - self.max_log_weight).exp();
-        self.weighted_sum / total_w
+        self.weighted_sum / self.weight_sum
     }
 
     /// Get the weighted variance.
@@ -271,18 +350,29 @@ impl WeightedStatistics {
             return 0.0;
         }
         let mean = self.mean();
-        let total_w = (self.log_weight_sum - self.max_log_weight).exp();
-        (self.weighted_sum_sq / total_w) - mean * mean
+        (self.weighted_sum_sq / self.weight_sum) - mean * mean
     }
 
     /// Get the standard error of the weighted mean.
+    ///
+    /// Uses the delta-method estimator for independent self-normalized importance
+    /// samples: `SE² = Σ wᵢ² (xᵢ - mean)² / (Σ wᵢ)²`; see
+    /// [Owen, Monte Carlo theory, methods and examples, §9.2, equation (9.9)](
+    /// https://artowen.su.domains/mc/Ch-var-is.pdf).
+    /// No finite-sample correction is applied, so equal weights give exactly
+    /// `sqrt(variance / count)`. Fewer than two samples return infinity.
     #[must_use]
-    #[allow(clippy::cast_precision_loss)] // count as f64 for statistics
     pub fn standard_error(&self) -> f64 {
         if self.count < 2 {
             return f64::INFINITY;
         }
-        (self.variance() / self.count as f64).sqrt()
+        let mean = self.mean();
+        let squared_weight_mean = self.squared_weight_sum / self.weight_sq_sum;
+        // Expand the squared residuals around the weighted mean. This ordering
+        // also reproduces variance() exactly when all weights are equal.
+        let residual = (self.squared_weight_sum_sq / self.weight_sq_sum - mean * mean)
+            - 2.0 * mean * (squared_weight_mean - mean);
+        (residual / self.effective_sample_size()).sqrt()
     }
 
     /// Get the number of samples.
@@ -297,15 +387,15 @@ impl WeightedStatistics {
     /// ESS = (Σw)² / Σw²
     ///
     /// Low ESS indicates weight degeneracy (few samples dominate).
+    /// Weight moments are normalized by the maximum weight, so a common finite
+    /// log-weight offset does not affect ESS when the weight ratios are preserved.
     #[must_use]
-    #[allow(clippy::cast_precision_loss)] // count as f64
     pub fn effective_sample_size(&self) -> f64 {
         if self.count == 0 {
             return 0.0;
         }
-        // This is an approximation - proper ESS needs sum of squared weights
-        // For now, return count (would need to track more state for true ESS)
-        self.count as f64
+        // Enforce the mathematical bounds against floating-point roundoff.
+        (self.weight_sum / self.weight_sq_sum * self.weight_sum).clamp(1.0, self.count_float)
     }
 
     /// Merge with another statistics accumulator.
@@ -322,31 +412,307 @@ impl WeightedStatistics {
         let new_max = self.max_log_weight.max(other.max_log_weight);
         let self_scale = (self.max_log_weight - new_max).exp();
         let other_scale = (other.max_log_weight - new_max).exp();
+        let self_scale_sq = self_scale * self_scale;
+        let other_scale_sq = other_scale * other_scale;
 
+        self.weight_sum = self.weight_sum * self_scale + other.weight_sum * other_scale;
+        self.weight_sq_sum =
+            self.weight_sq_sum * self_scale_sq + other.weight_sq_sum * other_scale_sq;
         self.weighted_sum = self.weighted_sum * self_scale + other.weighted_sum * other_scale;
         self.weighted_sum_sq =
             self.weighted_sum_sq * self_scale + other.weighted_sum_sq * other_scale;
-        self.log_weight_sum = log_sum_exp(self.log_weight_sum, other.log_weight_sum);
+        self.squared_weight_sum =
+            self.squared_weight_sum * self_scale_sq + other.squared_weight_sum * other_scale_sq;
+        self.squared_weight_sum_sq = self.squared_weight_sum_sq * self_scale_sq
+            + other.squared_weight_sum_sq * other_scale_sq;
         self.count += other.count;
+        self.count_float += other.count_float;
         self.max_log_weight = new_max;
     }
-}
-
-/// Compute log(exp(a) + exp(b)) in a numerically stable way.
-fn log_sum_exp(a: f64, b: f64) -> f64 {
-    if a == f64::NEG_INFINITY {
-        return b;
-    }
-    if b == f64::NEG_INFINITY {
-        return a;
-    }
-    let max = a.max(b);
-    max + ((a - max).exp() + (b - max).exp()).ln()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resampling_log_normalization_preserves_ratios_and_mean() {
+        for weights in [
+            [1.0_f64, 2.0, 3.0],
+            [0.34, 0.56, 0.10],
+            [1e-300, 2e-300, 3e-300],
+            [1e300, 2e300, 3e300],
+        ] {
+            let logs: Vec<_> = weights.iter().map(|w| w.ln()).collect();
+            let normalized = ResamplingWeights::from_log_weights(&logs).unwrap();
+            let total: f64 = weights.iter().sum();
+            let mut cumulative = 0.0;
+            for (weight, actual) in weights.iter().zip(&normalized.cdf) {
+                cumulative += weight / total;
+                // Taking logs of extreme linear inputs itself rounds the ratios.
+                assert!((actual - cumulative).abs() < 2e-13);
+            }
+            let expected = total / 7.0;
+            let actual = normalized.equal_weight(7.0).weight();
+            assert!(
+                (actual / expected - 1.0).abs() < 2e-13,
+                "{actual} versus {expected}"
+            );
+        }
+        for offset in [-1e300, -1000.0, 0.0, 1000.0, 1e300] {
+            let normalized = ResamplingWeights::from_log_weights(&[offset, offset]).unwrap();
+            assert_eq!(normalized.cdf, vec![0.5, 1.0]);
+            assert!((normalized.equal_weight(2.0).log_weight() - offset).abs() < f64::EPSILON);
+        }
+        let normalized =
+            ResamplingWeights::from_log_weights(&[f64::NEG_INFINITY, 0.0, f64::NEG_INFINITY])
+                .unwrap();
+        // A zero RNG draw must skip leading zero-mass entries.
+        assert_eq!(normalized.cdf.partition_point(|&x| x <= 0.0), 1);
+        assert_eq!(normalized.cdf.partition_point(|&x| x <= 0.999), 1);
+    }
+
+    fn assert_equal_weight_scale_invariance(log_weight: f64, merge: bool) {
+        let mut stats = WeightedStatistics::new();
+        let weight = SampleWeight::from_log(log_weight);
+        stats.add(0.0, &weight);
+        if merge {
+            let mut other = WeightedStatistics::new();
+            other.add(1.0, &weight);
+            stats.merge(&other);
+        } else {
+            stats.add(1.0, &weight);
+        }
+        assert_eq!(stats.effective_sample_size().to_bits(), 2.0_f64.to_bits());
+        assert_eq!(stats.mean().to_bits(), 0.5_f64.to_bits());
+        assert_eq!(stats.variance().to_bits(), 0.25_f64.to_bits());
+        assert_eq!(
+            stats.standard_error().to_bits(),
+            (0.25_f64 / 2.0).sqrt().to_bits()
+        );
+    }
+
+    macro_rules! scale_invariance_tests {
+        ($($name:ident: $offset:expr, $merge:expr;)*) => {
+            $(#[test]
+            fn $name() {
+                assert_equal_weight_scale_invariance($offset, $merge);
+            })*
+        };
+    }
+
+    scale_invariance_tests! {
+        scale_invariance_negative_large_direct: -1e16, false;
+        scale_invariance_negative_large_merge: -1e16, true;
+        scale_invariance_positive_large_direct: 1e15, false;
+        scale_invariance_positive_large_merge: 1e15, true;
+        scale_invariance_negative_extreme_direct: -1e308, false;
+        scale_invariance_negative_extreme_merge: -1e308, true;
+        scale_invariance_positive_extreme_direct: 1e308, false;
+        scale_invariance_positive_extreme_merge: 1e308, true;
+    }
+
+    #[test]
+    fn standard_error_accounts_for_unequal_weights() {
+        let mut stats = WeightedStatistics::new();
+        for (value, weight) in [(0.0, 9.0), (1.0, 9.0), (0.0, 1.0), (1.0, 1.0)] {
+            stats.add(value, &SampleWeight::from_linear(weight).unwrap());
+        }
+        assert!((stats.mean() - 0.5).abs() < 1e-14);
+        assert!((stats.variance() - 0.25).abs() < 1e-14);
+        assert!((stats.effective_sample_size() - 100.0 / 41.0).abs() < 1e-14);
+        assert!((stats.standard_error() - 0.1025_f64.sqrt()).abs() < 1e-14);
+    }
+
+    #[test]
+    fn standard_error_accounts_for_weight_value_dependence() {
+        let mut stats = WeightedStatistics::new();
+        stats.add(0.0, &SampleWeight::from_linear(9.0).unwrap());
+        stats.add(1.0, &SampleWeight::one());
+        // mean = 0.1; SE² = (9² * 0.1² + 1² * 0.9²) / 10².
+        assert!((stats.standard_error() - 0.0162_f64.sqrt()).abs() < 1e-14);
+    }
+
+    #[test]
+    fn scale_invariance_preserves_unequal_weight_ratios() {
+        let expected = ess_of(&[(-4.0_f64).exp(), (-2.0_f64).exp(), 1.0]);
+        for offset in [0.0, -1e16, 1e15] {
+            for logs in [[-4.0, -2.0, 0.0], [0.0, -2.0, -4.0]] {
+                let mut whole = WeightedStatistics::new();
+                let mut merged = WeightedStatistics::new();
+                for log_weight in logs {
+                    let weight = SampleWeight::from_log(offset + log_weight);
+                    whole.add(1.0, &weight);
+                    let mut part = WeightedStatistics::new();
+                    part.add(1.0, &weight);
+                    merged.merge(&part);
+                }
+                for stats in [&whole, &merged] {
+                    assert!((stats.effective_sample_size() - expected).abs() < 1e-14);
+                    assert!((1.0..=3.0).contains(&stats.effective_sample_size()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn effective_sample_size_handles_opposite_extreme_logs() {
+        for logs in [[-1e308, 1e308], [1e308, -1e308]] {
+            let mut whole = WeightedStatistics::new();
+            let mut merged = WeightedStatistics::new();
+            for log_weight in logs {
+                let weight = SampleWeight::from_log(log_weight);
+                whole.add(1.0, &weight);
+                let mut part = WeightedStatistics::new();
+                part.add(1.0, &weight);
+                merged.merge(&part);
+            }
+            for stats in [&whole, &merged] {
+                assert_eq!(stats.effective_sample_size().to_bits(), 1.0_f64.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn effective_sample_size_respects_count_despite_roundoff() {
+        let mut stats = WeightedStatistics::new();
+        stats.add(0.0, &SampleWeight::from_log(-6.332_362_723_286_32e-10));
+        stats.add(1.0, &SampleWeight::from_log(-7.716_802_554_225_296e-9));
+        assert!((1.0..=2.0).contains(&stats.effective_sample_size()));
+    }
+
+    #[test]
+    fn standard_error_matches_equal_weight_formula_exactly() {
+        for count in [2, 3, 4, 7, 10, 100] {
+            let values: Vec<f64> = (0..count).map(|i| f64::from(i % 3) - 0.5).collect();
+            let mean = values.iter().sum::<f64>() / f64::from(count);
+            let variance = values.iter().map(|value| value * value).sum::<f64>() / f64::from(count)
+                - mean * mean;
+            let expected = (variance / f64::from(count)).sqrt();
+            for offset in [0.0, -1e16, 1e15, -1e308, 1e308] {
+                let mut stats = WeightedStatistics::new();
+                for &value in &values {
+                    stats.add(value, &SampleWeight::from_log(offset));
+                }
+                assert_eq!(stats.standard_error().to_bits(), expected.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn standard_error_preserves_squared_weight_moments_through_merge() {
+        let samples = [(0.0, -4.0_f64), (3.0, 0.0), (-1.0, -2.0), (2.0, -6.0)];
+        let weight_sum: f64 = samples.iter().map(|(_, log_w)| log_w.exp()).sum();
+        let mean: f64 = samples
+            .iter()
+            .map(|(value, log_w)| value * log_w.exp())
+            .sum::<f64>()
+            / weight_sum;
+        let expected = samples
+            .iter()
+            .map(|(value, log_w)| (log_w.exp() * (value - mean)).powi(2))
+            .sum::<f64>()
+            .sqrt()
+            / weight_sum;
+        for offset in [0.0, -1e16, 1e15] {
+            for split in 0..=samples.len() {
+                let mut left = WeightedStatistics::new();
+                let mut right = WeightedStatistics::new();
+                for (i, &(value, log_w)) in samples.iter().enumerate() {
+                    let stats = if i < split { &mut left } else { &mut right };
+                    stats.add(value, &SampleWeight::from_log(log_w + offset));
+                }
+                let mut reverse = right.clone();
+                reverse.merge(&left);
+                left.merge(&right);
+                for stats in [&left, &reverse] {
+                    assert!((stats.standard_error() - expected).abs() < 1e-14);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn weighted_statistics_empty_and_single_sample() {
+        let mut stats = WeightedStatistics::new();
+        stats.merge(&WeightedStatistics::new());
+        assert_eq!(stats.effective_sample_size().to_bits(), 0.0_f64.to_bits());
+        assert_eq!(stats.standard_error(), f64::INFINITY);
+        stats.add(3.0, &SampleWeight::from_log(-1e308));
+        assert_eq!(stats.effective_sample_size().to_bits(), 1.0_f64.to_bits());
+        assert_eq!(stats.standard_error(), f64::INFINITY);
+    }
+
+    fn ess_of(weights: &[f64]) -> f64 {
+        let sum: f64 = weights.iter().sum();
+        let sum_sq: f64 = weights.iter().map(|w| w * w).sum();
+        sum * sum / sum_sq
+    }
+
+    #[test]
+    fn effective_sample_size_is_the_kish_formula() {
+        // Issue #900: ESS = (sum w)^2 / sum w^2, not the sample count.
+        for weights in [
+            vec![1.0; 8],
+            vec![1000.0, 1.0, 1.0, 1.0],
+            vec![0.5, 2.0, 0.25, 4.0, 1.0],
+        ] {
+            let mut stats = WeightedStatistics::new();
+            for (i, &w) in weights.iter().enumerate() {
+                stats.add(
+                    f64::from(u8::try_from(i % 2).unwrap()),
+                    &SampleWeight::from_linear(w).unwrap(),
+                );
+            }
+            let expected = ess_of(&weights);
+            assert!(
+                (stats.effective_sample_size() - expected).abs() < 1e-9 * expected,
+                "weights {weights:?}: ESS {} != {expected}",
+                stats.effective_sample_size()
+            );
+        }
+
+        // One dominant weight: the sample is worth about one draw.
+        let mut degenerate = WeightedStatistics::new();
+        degenerate.add(1.0, &SampleWeight::from_log(50.0));
+        for _ in 0..99 {
+            degenerate.add(0.0, &SampleWeight::one());
+        }
+        assert!((degenerate.effective_sample_size() - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn effective_sample_size_survives_merge_and_extreme_log_weights() {
+        let log_weights = [-700.0, -702.5, -699.0, -705.0, -701.0, -700.5];
+        let mut whole = WeightedStatistics::new();
+        let mut left = WeightedStatistics::new();
+        let mut right = WeightedStatistics::new();
+        for (i, &lw) in log_weights.iter().enumerate() {
+            let weight = SampleWeight::from_log(lw);
+            whole.add(1.0, &weight);
+            if i < 2 {
+                left.add(1.0, &weight);
+            } else {
+                right.add(1.0, &weight);
+            }
+        }
+        left.merge(&right);
+
+        // Reference computed relative to the largest weight to stay finite.
+        let max = log_weights
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        let rel: Vec<f64> = log_weights.iter().map(|lw| (lw - max).exp()).collect();
+        let expected = ess_of(&rel);
+        for stats in [&whole, &left] {
+            assert!(
+                (stats.effective_sample_size() - expected).abs() < 1e-9 * expected,
+                "ESS {} != {expected}",
+                stats.effective_sample_size()
+            );
+        }
+    }
 
     #[test]
     fn test_sample_weight_one() {
@@ -371,7 +737,7 @@ mod tests {
 
     #[test]
     fn test_sample_weight_split() {
-        let w = SampleWeight::from_linear(1.0);
+        let w = SampleWeight::from_linear(1.0).unwrap();
         let split = w.split(4);
         assert!((split.weight() - 0.25).abs() < 1e-10);
     }
@@ -395,23 +761,12 @@ mod tests {
         let mut stats = WeightedStatistics::new();
 
         // Sample 1: value=1.0, weight=0.1
-        stats.add(1.0, &SampleWeight::from_linear(0.1));
+        stats.add(1.0, &SampleWeight::from_linear(0.1).unwrap());
 
         // Sample 2: value=0.0, weight=0.9
-        stats.add(0.0, &SampleWeight::from_linear(0.9));
+        stats.add(0.0, &SampleWeight::from_linear(0.9).unwrap());
 
         // Weighted mean = (1.0 * 0.1 + 0.0 * 0.9) / (0.1 + 0.9) = 0.1
         assert!((stats.mean() - 0.1).abs() < 1e-10);
-    }
-
-    #[test]
-    fn test_log_sum_exp() {
-        // log(e^0 + e^0) = log(2)
-        let result = log_sum_exp(0.0, 0.0);
-        assert!((result - 2.0_f64.ln()).abs() < 1e-10);
-
-        // log(e^10 + e^0) ≈ 10 (dominated by larger term)
-        let result = log_sum_exp(10.0, 0.0);
-        assert!((result - 10.0).abs() < 0.001);
     }
 }

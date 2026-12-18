@@ -5,18 +5,27 @@ permissions:
 
 on:
   push:
+    tags: [ "py-*", "jl-*", "rs-*" ]
     branches: [ main, master, development, dev ]
     paths:
       - 'docs/**'
+      - 'mkdocs.yml'
+      - 'scripts/docs/**'
+      - 'python/quantum-pecos/tests/docs/**'
       - 'Justfile'
       - '.github/workflows/test-docs-examples.yml'
   pull_request:
     branches: [ main, master, development, dev ]
     paths:
       - 'docs/**'
+      - 'mkdocs.yml'
+      - 'scripts/docs/**'
+      - 'python/quantum-pecos/tests/docs/**'
       - 'Justfile'
       - '.github/workflows/test-docs-examples.yml'
   workflow_dispatch:
+  schedule:
+    - cron: "11 4 * * *"
 
 env:
   RUSTFLAGS: -C debuginfo=0
@@ -63,10 +72,13 @@ jobs:
           rustup show
 
       - name: Install just
-        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: just@1.59.0
+          fallback: none
 
       - name: Cache Rust
-        uses: Swatinem/rust-cache@f0d9c3887740aee45f6153b24b3a6b815192ec16 # v2
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           cache-bin: false
           prefix-key: v1-rust-no-bin
@@ -77,12 +89,19 @@ jobs:
           # and share the python-core key: same crates, same profile, same env.
           shared-key: python-core
 
+      - name: Identify the runner image for the LLVM cache key
+        # The managed LLVM is built for one OS release; ImageOS (for example ubuntu24
+        # or ubuntu26) keeps a copy from one image from being restored onto another.
+        id: runner-image
+        shell: bash
+        run: echo "id=${ImageOS:?ImageOS is not set on this runner}" >> "$GITHUB_OUTPUT"
+
       - name: Cache LLVM ${{ env.LLVM_VERSION }}
         id: cache-llvm
         uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5
         with:
           path: ~/.pecos/deps/llvm-21.1
-          key: llvm-${{ env.LLVM_RELEASE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-v3
+          key: llvm-${{ env.LLVM_RELEASE_VERSION }}-${{ steps.runner-image.outputs.id }}-${{ runner.arch }}-v3
 
       - name: Ensure LLVM ${{ env.LLVM_VERSION }}
         run: just ci-env
@@ -101,6 +120,27 @@ jobs:
 
       - name: Test documentation examples
         run: just docs-test
+
+      # python-test.yml does not watch scripts/docs/**, so this is the lane
+      # that runs the generator's own tests when only the generator changes.
+      - name: Test the documentation test generator
+        run: uv run --frozen pytest python/quantum-pecos/tests/docs/test_generate_doc_tests.py -v
+
+      # docs-test regenerates the Rust doc-test crate from docs/. The crate is
+      # committed, so a difference means a docs change was not regenerated and
+      # its Rust examples would never run.
+      - name: Check the generated Rust doc-test crate is committed
+        run: |
+          crate=python/quantum-pecos/tests/docs/rust_crate
+          if [ -n "$(git status --porcelain -- "$crate")" ]; then
+            git status --porcelain -- "$crate"
+            echo "::error::$crate is out of date with docs/; run 'uv run --frozen python scripts/docs/generate_doc_tests.py' and commit the result"
+            exit 1
+          fi
+
+      # The post-merge slow lane runs these too, but only for package changes.
+      - name: Run the Rust documentation examples
+        run: uv run --frozen pytest python/quantum-pecos/tests/docs/test_rust_unified_crate.py -m slow -v
 
       - name: Build documentation
         if: success()

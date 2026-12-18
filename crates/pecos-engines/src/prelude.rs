@@ -34,12 +34,25 @@ pub use crate::quantum_engine_builder::{
 // Noise models - both traits and common implementations
 pub use crate::noise::{
     BiasedDepolarizingNoiseModelBuilder,
+    ChannelValidationError,
     DepolarizingNoiseModel,
     DepolarizingNoiseModelBuilder,
+    GeneralNoiseConfig,
     GeneralNoiseModelBuilder,
     IntoNoiseModel, // Needed for .noise() method to work smoothly
     NoiseModel,
+    P2PauliLeakageStep,
+    P2TransitionStep,
     PassThroughNoiseModel,
+    PauliLeakageChannel,
+    PauliLeakageDict,
+    PauliLeakageEvent,
+    QubitTransitionState,
+    ReadoutMatrix,
+    StateTransitionChannel,
+    TransitionDict,
+    TwoQubitPauliLeakageChannel,
+    TwoQubitStateTransitionChannel,
     general::GeneralNoiseModel,
 };
 

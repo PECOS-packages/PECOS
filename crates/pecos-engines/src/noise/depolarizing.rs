@@ -10,11 +10,13 @@
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
+use super::utils::{ensure_probability_in_range, panic_on_noise_error};
 use crate::Gate;
 use crate::byte_message::{ByteMessage, ByteMessageBuilder, GateType};
 use crate::engine_system::{ControlEngine, EngineStage};
 use crate::noise::{NoiseModel, NoiseRng, NoiseUtils, ProbabilityValidator, RngManageable};
 use log::trace;
+use pecos_core::QubitId;
 use pecos_core::errors::PecosError;
 use pecos_random::PecosRng;
 use pecos_random::rng_ext::RngProbabilityExt;
@@ -240,15 +242,26 @@ impl DepolarizingNoiseModel {
     }
 
     /// Create a new depolarizing noise model with the given probabilities
+    ///
+    /// # Panics
+    /// Panics if any probability is outside [0, 1], including NaN.
     #[must_use]
     pub fn new(p_prep: f64, p_meas: f64, p1: f64, p2: f64) -> Self {
-        // Validate all probabilities
-        Self::validate_probability(p_prep);
-        Self::validate_probability(p_meas);
-        Self::validate_probability(p1);
-        Self::validate_probability(p2);
+        Self::try_new(p_prep, p_meas, p1, p2).unwrap_or_else(|error| panic_on_noise_error(error))
+    }
 
-        Self {
+    /// Create a noise model with checked probabilities.
+    ///
+    /// # Errors
+    /// Returns `PecosError::Input` if any probability is outside [0, 1], including NaN.
+    pub fn try_new(p_prep: f64, p_meas: f64, p1: f64, p2: f64) -> Result<Self, PecosError> {
+        // Validate all probabilities
+        Self::try_validate_probability(p_prep, "p_prep")?;
+        Self::try_validate_probability(p_meas, "p_meas")?;
+        Self::try_validate_probability(p1, "p1")?;
+        Self::try_validate_probability(p2, "p2")?;
+
+        Ok(Self {
             p_prep,
             p_meas,
             p1,
@@ -265,13 +278,25 @@ impl DepolarizingNoiseModel {
             sampled_fault_history_enabled: false,
             sampled_fault_history: None,
             replay_fault_history: None,
-        }
+        })
     }
 
     /// Create a new noise model with uniform probability for all error types
+    ///
+    /// # Panics
+    /// Panics if any probability is outside [0, 1], including NaN.
     #[must_use]
     pub fn new_uniform(probability: f64) -> Self {
-        Self::new(probability, probability, probability, probability)
+        Self::try_new_uniform(probability).unwrap_or_else(|error| panic_on_noise_error(error))
+    }
+
+    /// Create a uniform noise model with a checked probability.
+    ///
+    /// # Errors
+    /// Returns `PecosError::Input` if the probability is outside [0, 1], including NaN.
+    pub fn try_new_uniform(probability: f64) -> Result<Self, PecosError> {
+        Self::try_validate_probability(probability, "uniform depolarizing probability")?;
+        Self::try_new(probability, probability, probability, probability)
     }
 
     /// Create a new builder for the depolarizing noise model
@@ -282,10 +307,10 @@ impl DepolarizingNoiseModel {
 
     /// Set all probabilities of error
     pub fn set_probabilities(&mut self, p_prep: f64, p_meas: f64, p1: f64, p2: f64) {
-        Self::validate_probability(p_prep);
-        Self::validate_probability(p_meas);
-        Self::validate_probability(p1);
-        Self::validate_probability(p2);
+        Self::validate_probability(p_prep, "p_prep");
+        Self::validate_probability(p_meas, "p_meas");
+        Self::validate_probability(p1, "p1");
+        Self::validate_probability(p2, "p2");
 
         self.p_prep = p_prep;
         self.p_meas = p_meas;
@@ -301,6 +326,7 @@ impl DepolarizingNoiseModel {
 
     /// Set a uniform probability for all error types
     pub fn set_uniform_probability(&mut self, probability: f64) {
+        Self::validate_probability(probability, "uniform depolarizing probability");
         self.set_probabilities(probability, probability, probability, probability);
     }
 
@@ -401,9 +427,6 @@ impl DepolarizingNoiseModel {
 
         // Loop through provided gates
         for (gate_index, gate) in gates.iter().enumerate() {
-            // Collect the qubits that the gate acts on
-            let qubits = gate.qubits.iter().map(|q| q.0).collect::<Vec<_>>();
-
             // Collect gate kind and outcomes using matches of gate types
             let kind_outcomes = match gate.gate_type {
                 // Single qubit gates
@@ -425,7 +448,7 @@ impl DepolarizingNoiseModel {
                 | GateType::T
                 | GateType::Tdg
                 | GateType::U
-                | GateType::R1XY => Some((
+                | GateType::RXY1Q => Some((
                     DepolarizingFaultSiteKind::SingleQubit,
                     Self::single_qubit_outcomes(self.p1),
                 )),
@@ -434,6 +457,8 @@ impl DepolarizingNoiseModel {
                 | GateType::CY
                 | GateType::CZ
                 | GateType::CH
+                | GateType::CS
+                | GateType::CSdg
                 | GateType::SXX
                 | GateType::SXXdg
                 | GateType::SYY
@@ -441,13 +466,14 @@ impl DepolarizingNoiseModel {
                 | GateType::SZZ
                 | GateType::SZZdg
                 | GateType::SWAP
-                | GateType::CRZ
+                | GateType::RXYXY2Q
                 | GateType::RXX
                 | GateType::RYY
                 | GateType::RZZ
                 | GateType::RXXRYYRZZ
                 | GateType::U2q
-                | GateType::CCX => Some((
+                | GateType::CCX
+                | GateType::CCZ => Some((
                     DepolarizingFaultSiteKind::TwoQubit,
                     Self::two_qubit_outcomes(self.p2),
                 )),
@@ -455,7 +481,9 @@ impl DepolarizingNoiseModel {
                 GateType::MZ
                 | GateType::MX
                 | GateType::MPZ
-                | GateType::MeasureLeaked
+                | GateType::MeasureZLeaked
+                | GateType::MeasureZLost
+                | GateType::MeasureZLeakedLost
                 | GateType::MeasureFree => Some((
                     DepolarizingFaultSiteKind::Meas,
                     Self::binary_x_outcomes(self.p_meas),
@@ -466,7 +494,10 @@ impl DepolarizingNoiseModel {
                     Self::binary_x_outcomes(self.p_prep),
                 )),
                 // Gates that do not get a fault event
-                GateType::Channel
+                GateType::DetectLeaked
+                | GateType::DetectLost
+                | GateType::DetectLeakedLost
+                | GateType::Channel
                 | GateType::I
                 | GateType::Idle
                 | GateType::MeasCrosstalkLocalPayload
@@ -496,17 +527,33 @@ impl DepolarizingNoiseModel {
                     outcomes
                 };
 
-                fault_sites.push(DepolarizingFaultSite {
-                    uid: next_fault_site_id,
-                    gate_index,
-                    kind,
-                    gate_type: gate.gate_type,
-                    qubits,
-                    outcomes,
-                });
-
-                // Increment the unique fault id
-                next_fault_site_id += 1;
+                // A batched two-qubit gate has one independent site per pair.
+                // CCX/CCZ apply two-qubit noise to their first two operands.
+                let site_count = if kind == DepolarizingFaultSiteKind::TwoQubit {
+                    Self::two_qubit_fault_site_count(gate)
+                } else {
+                    1
+                };
+                for site_index in 0..site_count {
+                    let targets = if kind == DepolarizingFaultSiteKind::TwoQubit {
+                        &gate.qubits[2 * site_index..2 * site_index + 2]
+                    } else {
+                        &gate.qubits[..]
+                    };
+                    let mut qubits = Vec::with_capacity(targets.len());
+                    for qubit in targets {
+                        qubits.push(qubit.0);
+                    }
+                    fault_sites.push(DepolarizingFaultSite {
+                        uid: next_fault_site_id,
+                        gate_index,
+                        kind,
+                        gate_type: gate.gate_type,
+                        qubits,
+                        outcomes: Arc::clone(&outcomes),
+                    });
+                    next_fault_site_id += 1;
+                }
             }
         }
 
@@ -600,6 +647,9 @@ impl DepolarizingNoiseModel {
         let mut sampled_outcome: Option<(usize, u8, &'static str)> = None;
 
         match gate.gate_type {
+            GateType::DetectLeaked | GateType::DetectLost | GateType::DetectLeakedLost => {
+                builder.add_gate_command(gate);
+            }
             GateType::X
             | GateType::Z
             | GateType::Y
@@ -618,8 +668,7 @@ impl DepolarizingNoiseModel {
             | GateType::T
             | GateType::Tdg
             | GateType::U
-            | GateType::R1XY => {
-                // Apply ideal gate
+            | GateType::RXY1Q => {
                 NoiseUtils::add_gate_to_builder(builder, gate);
                 trace!("Applying single-qubit gate with possible fault");
                 // Apply noise after the gate and cache the noise event
@@ -638,6 +687,8 @@ impl DepolarizingNoiseModel {
             | GateType::CY
             | GateType::CZ
             | GateType::CH
+            | GateType::CS
+            | GateType::CSdg
             | GateType::SXX
             | GateType::SXXdg
             | GateType::SYY
@@ -645,7 +696,7 @@ impl DepolarizingNoiseModel {
             | GateType::SZZ
             | GateType::SZZdg
             | GateType::SWAP
-            | GateType::CRZ
+            | GateType::RXYXY2Q
             | GateType::RXX
             | GateType::RYY
             | GateType::RZZ
@@ -655,41 +706,42 @@ impl DepolarizingNoiseModel {
                 NoiseUtils::add_gate_to_builder(builder, gate);
                 trace!("Applying two-qubit gate with possible fault");
                 // Applying noise after the gate and cache the noise event
-                let site_uid = *next_fault_site_uid;
-                *next_fault_site_uid += 1;
-                // While replaying, every site is forced (absent sites force no-fault) so no RNG is consumed.
-                let forced_outcome = replay_outcomes_by_site
-                    .map(|replay| replay.get(&site_uid).copied().unwrap_or(0));
-                if let Some((outcome_index, outcome_label)) =
-                    Self::apply_tq_faults(rng, p2_threshold, builder, gate, forced_outcome)
-                {
-                    sampled_outcome = Some((site_uid, outcome_index, outcome_label));
-                }
+                Self::apply_tq_faults(
+                    rng,
+                    p2_threshold,
+                    builder,
+                    gate,
+                    next_fault_site_uid,
+                    sampled_fault_history_enabled,
+                    sampled_fault_history,
+                    replay_outcomes_by_site,
+                );
             }
-            GateType::CCX => {
-                // Apply ideal gate
+            GateType::CCX | GateType::CCZ => {
                 NoiseUtils::add_gate_to_builder(builder, gate);
                 trace!("Applying three-qubit gate with possible fault");
                 // Apply noise after the gate and cache the noise event
-                let site_uid = *next_fault_site_uid;
-                *next_fault_site_uid += 1;
-                // While replaying, every site is forced (absent sites force no-fault) so no RNG is consumed.
-                let forced_outcome = replay_outcomes_by_site
-                    .map(|replay| replay.get(&site_uid).copied().unwrap_or(0));
-                if let Some((outcome_index, outcome_label)) =
-                    Self::apply_tq_faults(rng, p2_threshold, builder, gate, forced_outcome)
-                {
-                    sampled_outcome = Some((site_uid, outcome_index, outcome_label));
-                }
+                Self::apply_tq_faults(
+                    rng,
+                    p2_threshold,
+                    builder,
+                    gate,
+                    next_fault_site_uid,
+                    sampled_fault_history_enabled,
+                    sampled_fault_history,
+                    replay_outcomes_by_site,
+                );
             }
             // Measure-and-prep draws the measurement-half fault only, so
             // every noise path (engines, DEM builders, eeg) models MPZ
             // identically; the prepare-half lands with the dedicated
-            // measure-prepare channel across all of them at onces
+            // measure-prepare channel across all of them at once.
             GateType::MPZ
             | GateType::MX
             | GateType::MZ
-            | GateType::MeasureLeaked
+            | GateType::MeasureZLeaked
+            | GateType::MeasureZLost
+            | GateType::MeasureZLeakedLost
             | GateType::MeasureFree => {
                 if gate.gate_type != GateType::MPZ {
                     trace!("Applying measurement with possible fault");
@@ -832,11 +884,11 @@ impl DepolarizingNoiseModel {
 
     fn apply_tq_outcome(
         builder: &mut ByteMessageBuilder,
-        gate: &Gate,
+        qubits: &[QubitId; 2],
         outcome_index: u8,
     ) -> Option<(u8, &'static str)> {
-        let qubit0 = gate.qubits[0];
-        let qubit1 = gate.qubits[1];
+        let qubit0 = qubits[0];
+        let qubit1 = qubits[1];
 
         match outcome_index {
             1 => {
@@ -928,20 +980,51 @@ impl DepolarizingNoiseModel {
         outcome_index.and_then(|outcome| Self::apply_sq_outcome(builder, gate, outcome))
     }
 
+    /// Keep catalog construction and execution on the same pair count.
+    fn two_qubit_fault_site_count(gate: &Gate) -> usize {
+        let pairs = gate.qubits.len() / 2;
+        if matches!(gate.gate_type, GateType::CCX | GateType::CCZ) {
+            pairs.min(1)
+        } else {
+            pairs
+        }
+    }
+
     fn apply_tq_faults(
         rng: &mut NoiseRng<PecosRng>,
         p2_threshold: u64,
         builder: &mut ByteMessageBuilder,
         gate: &Gate,
-        forced_outcome: Option<u8>,
-    ) -> Option<(u8, &'static str)> {
-        // A forced outcome (including a forced no-fault of 0) must skip the RNG
-        // draw entirely, or replay would desync from the recorded history.
-        let outcome_index = match forced_outcome {
-            Some(outcome) => Some(outcome),
-            None => rng.inner_mut().noise_sample_2q(p2_threshold).map(|v| v + 1),
-        };
-        outcome_index.and_then(|outcome| Self::apply_tq_outcome(builder, gate, outcome))
+        next_fault_site_uid: &mut usize,
+        sampled_fault_history_enabled: bool,
+        sampled_fault_history: &mut Vec<DepolarizingSampledFault>,
+        replay_outcomes_by_site: Option<&BTreeMap<usize, u8>>,
+    ) {
+        let pairs = gate.qubits.as_chunks::<2>().0;
+        for qubits in &pairs[..Self::two_qubit_fault_site_count(gate)] {
+            // Assign IDs even when no fault occurs, matching the catalog.
+            let site_uid = *next_fault_site_uid;
+            *next_fault_site_uid += 1;
+            let outcome_index = match replay_outcomes_by_site {
+                // Missing replay entries force identity without drawing randomness.
+                Some(replay) => replay.get(&site_uid).copied().unwrap_or(0),
+                None => rng
+                    .inner_mut()
+                    .noise_sample_2q(p2_threshold)
+                    .map_or(0, |v| v + 1),
+            };
+            if let Some((outcome_index, outcome_label)) =
+                Self::apply_tq_outcome(builder, qubits, outcome_index)
+            {
+                if sampled_fault_history_enabled {
+                    sampled_fault_history.push(DepolarizingSampledFault {
+                        site_uid,
+                        outcome_index,
+                        outcome_label,
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -1023,6 +1106,7 @@ pub struct DepolarizingNoiseModelBuilder {
     p1: Option<f64>,
     p2: Option<f64>,
     seed: Option<u64>,
+    setter_error: Option<String>,
 }
 
 impl Default for DepolarizingNoiseModelBuilder {
@@ -1041,17 +1125,25 @@ impl DepolarizingNoiseModelBuilder {
             p1: None,
             p2: None,
             seed: None,
+            setter_error: None,
         }
     }
 
     /// Set the same probability for all error types
     ///
     /// This is a convenience method to set all probabilities to the same value.
+    /// Invalid values are recorded and reported by `validate_configuration` or `try_build`.
     ///
     /// # Arguments
     /// * `probability` - The probability value to set for all error types
     #[must_use]
     pub fn with_uniform_probability(mut self, probability: f64) -> Self {
+        if let Err(message) =
+            ensure_probability_in_range(probability, "uniform depolarizing probability")
+        {
+            self.setter_error.get_or_insert(message);
+            return self;
+        }
         self.p_prep = Some(probability);
         self.p_meas = Some(probability);
         self.p1 = Some(probability);
@@ -1100,16 +1192,54 @@ impl DepolarizingNoiseModelBuilder {
     /// A `DepolarizingNoiseModel` instance
     ///
     /// # Panics
-    /// Panics if any probabilities are not between 0 and 1.
+    /// Panics if any probabilities are not set or are not between 0 and 1.
     #[must_use]
     pub fn build(self) -> DepolarizingNoiseModel {
-        let p_prep = self.p_prep.expect("Preparation probability must be set");
-        let p_meas = self.p_meas.expect("Measurement probability must be set");
-        let p1 = self.p1.expect("Single-qubit probability must be set");
-        let p2 = self.p2.expect("Two-qubit probability must be set");
+        self.try_build()
+            .unwrap_or_else(|error| panic_on_noise_error(error))
+    }
 
-        // Create the noise model
-        let mut noise = DepolarizingNoiseModel::new(p_prep, p_meas, p1, p2);
+    fn configured_probabilities(&self) -> Result<[f64; 4], PecosError> {
+        if let Some(error) = &self.setter_error {
+            return Err(PecosError::Input(error.clone()));
+        }
+        Ok([
+            self.p_prep.ok_or_else(|| {
+                PecosError::Input("Preparation probability must be set".to_string())
+            })?,
+            self.p_meas.ok_or_else(|| {
+                PecosError::Input("Measurement probability must be set".to_string())
+            })?,
+            self.p1.ok_or_else(|| {
+                PecosError::Input("Single-qubit probability must be set".to_string())
+            })?,
+            self.p2.ok_or_else(|| {
+                PecosError::Input("Two-qubit probability must be set".to_string())
+            })?,
+        ])
+    }
+
+    /// Check required fields and probability ranges without constructing a model.
+    ///
+    /// # Errors
+    /// Returns `PecosError::Input` for the first missing field or invalid probability.
+    pub fn validate_configuration(&self) -> Result<(), PecosError> {
+        for (name, probability) in ["p_prep", "p_meas", "p1", "p2"]
+            .into_iter()
+            .zip(self.configured_probabilities()?)
+        {
+            DepolarizingNoiseModel::try_validate_probability(probability, name)?;
+        }
+        Ok(())
+    }
+
+    /// Build a model, reporting missing fields and invalid probabilities.
+    ///
+    /// # Errors
+    /// Returns `PecosError::Input` for the first missing field or invalid probability.
+    pub fn try_build(self) -> Result<DepolarizingNoiseModel, PecosError> {
+        let [p_prep, p_meas, p1, p2] = self.configured_probabilities()?;
+        let mut noise = DepolarizingNoiseModel::try_new(p_prep, p_meas, p1, p2)?;
 
         // Set the seed if provided
         if let Some(seed) = self.seed {
@@ -1117,13 +1247,13 @@ impl DepolarizingNoiseModelBuilder {
             noise.set_seed(seed);
         }
 
-        noise
+        Ok(noise)
     }
 }
 
 impl crate::noise::IntoNoiseModel for DepolarizingNoiseModelBuilder {
-    fn into_noise_model(self) -> Box<dyn crate::noise::NoiseModel> {
-        Box::new(self.build())
+    fn into_noise_model(self) -> Result<Box<dyn crate::noise::NoiseModel>, PecosError> {
+        Ok(Box::new(self.try_build()?))
     }
 }
 
@@ -1254,6 +1384,147 @@ mod tests {
     }
 
     #[test]
+    fn diagonal_gates_preserve_reference_fault_streams() {
+        for seed in 0..32 {
+            for (gate, reference_gate) in [
+                (
+                    Gate::ccz(&[(0, 1, 2), (3, 4, 5)]),
+                    Gate::ccx(&[(0, 1, 2), (3, 4, 5)]),
+                ),
+                (Gate::cs(&[(0, 1), (2, 3)]), Gate::cz(&[(0, 1), (2, 3)])),
+                (Gate::csdg(&[(0, 1), (2, 3)]), Gate::cz(&[(0, 1), (2, 3)])),
+            ] {
+                let mut noise = DepolarizingNoiseModel::new(0.0, 0.0, 0.0, 1.0);
+                noise.set_seed(seed);
+                let mut reference = noise.clone();
+                let mut actual = ByteMessage::quantum_operations_builder();
+                actual.add_gate_command(&gate);
+                actual.cx(&[(6, 7)]);
+                let mut expected = ByteMessage::quantum_operations_builder();
+                expected.add_gate_command(&reference_gate);
+                expected.cx(&[(6, 7)]);
+                let EngineStage::NeedsProcessing(actual) = noise.start(actual.build()).unwrap()
+                else {
+                    panic!("expected processing");
+                };
+                let EngineStage::NeedsProcessing(expected) =
+                    reference.start(expected.build()).unwrap()
+                else {
+                    panic!("expected processing");
+                };
+                assert_eq!(
+                    actual.quantum_ops().unwrap()[1..],
+                    expected.quantum_ops().unwrap()[1..]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_ccx_faults_retain_first_pair_behavior() {
+        for seed in 0..16 {
+            for triples in [vec![(0, 1, 2)], vec![(0, 1, 2), (3, 4, 5)]] {
+                let mut noise = DepolarizingNoiseModel::new(0.0, 0.0, 0.0, 1.0);
+                noise.set_seed(seed);
+                let mut reference = noise.clone();
+                let mut ccx = ByteMessage::quantum_operations_builder();
+                ccx.add_gate_command(&Gate::ccx(&triples));
+                ccx.cx(&[(6, 7)]);
+                let mut cx = ByteMessage::quantum_operations_builder();
+                cx.cx(&[(0, 1)]);
+                cx.cx(&[(6, 7)]);
+                let EngineStage::NeedsProcessing(actual) = noise.start(ccx.build()).unwrap() else {
+                    panic!("Expected NeedsProcessing stage");
+                };
+                let EngineStage::NeedsProcessing(expected) = reference.start(cx.build()).unwrap()
+                else {
+                    panic!("Expected NeedsProcessing stage");
+                };
+                // The following CX also verifies that CCX consumed only one fault draw.
+                assert_eq!(
+                    actual.quantum_ops().unwrap()[1..],
+                    expected.quantum_ops().unwrap()[1..]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_batched_two_qubit_faults_are_independent() {
+        fn sample(seed: u64, gates: &[Gate]) -> (ByteMessage, Vec<DepolarizingSampledFault>) {
+            let mut noise = DepolarizingNoiseModel::new_uniform(0.5);
+            noise.set_seed(seed);
+            let mut output = ByteMessage::quantum_operations_builder();
+            let mut next_site = 0;
+            let mut history = Vec::new();
+            for gate in gates {
+                DepolarizingNoiseModel::apply_tq_faults(
+                    &mut noise.rng,
+                    noise.p2_threshold,
+                    &mut output,
+                    gate,
+                    &mut next_site,
+                    true,
+                    &mut history,
+                    None,
+                );
+            }
+            (output.build(), history)
+        }
+        for seed in 0..100 {
+            let batched = [Gate::cx(&[(0, 1), (2, 3)]), Gate::cx(&[(4, 5)])];
+            let separate = [
+                Gate::cx(&[(0, 1)]),
+                Gate::cx(&[(2, 3)]),
+                Gate::cx(&[(4, 5)]),
+            ];
+            let (batched_output, batched_history) = sample(seed, &batched);
+            let (separate_output, separate_history) = sample(seed, &separate);
+            assert_eq!(batched_output.as_bytes(), separate_output.as_bytes());
+            assert_eq!(batched_history, separate_history);
+        }
+    }
+
+    #[test]
+    fn batched_pair_catalog_and_forced_replay_agree() {
+        let mut noise = DepolarizingNoiseModel::new_uniform(0.5);
+        let gate = Gate::cx(&[(0, 1), (2, 3)]);
+        let catalog = noise.build_fault_catalog_from_gates(&[gate.clone()]);
+        assert_eq!(catalog.sites.len(), 2);
+        assert_eq!(catalog.sites[0].qubits, vec![0, 1]);
+        assert_eq!(catalog.sites[1].qubits, vec![2, 3]);
+        assert_eq!(catalog.sites[0].uid, 0);
+        assert_eq!(catalog.sites[1].uid, 1);
+
+        // Force only the second pair. The missing first entry means identity.
+        let replay = BTreeMap::from([(1, 4)]); // XI on pair (2, 3).
+        let mut expected_rng = noise.rng.clone();
+        let mut output = ByteMessage::quantum_operations_builder();
+        let mut next_site = 0;
+        let mut history = Vec::new();
+        DepolarizingNoiseModel::apply_tq_faults(
+            &mut noise.rng,
+            noise.p2_threshold,
+            &mut output,
+            &gate,
+            &mut next_site,
+            true,
+            &mut history,
+            Some(&replay),
+        );
+        let expected = ByteMessage::quantum_operations_builder().x(&[2]).build();
+        assert_eq!(output.build().as_bytes(), expected.as_bytes());
+        assert_eq!(next_site, 2);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].site_uid, catalog.sites[1].uid);
+        assert_eq!(history[0].outcome_index, 4);
+        assert_eq!(
+            noise.rng.inner_mut().next_u64(),
+            expected_rng.inner_mut().next_u64()
+        );
+    }
+
+    #[test]
     fn test_probabilities_getter_and_setter() {
         // Create a noise model with initial probabilities
         let mut noise = DepolarizingNoiseModel::new(0.01, 0.02, 0.03, 0.04);
@@ -1295,7 +1566,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Probability must be between 0.0 and 1.0")]
+    #[should_panic(expected = "p1 must be between 0.0 and 1.0")]
     fn test_invalid_probability_panics() {
         let mut noise = DepolarizingNoiseModel::new(0.1, 0.2, 0.3, 0.4);
         noise.set_probabilities(0.1, 0.2, 1.1, 0.4); // Should panic
@@ -1388,8 +1659,10 @@ mod tests {
         assert!((p2 - 0.5).abs() < f64::EPSILON);
     }
 
+    // Captured gate order and randomness retained; bytes migrated to version 8.
+    // This sequence contains no angle words; the version, gate headers and byte sizes changed.
     #[test]
-    fn field_name_setters_match_pre_removal_alias_bytes() {
+    fn field_name_setters_match_captured_alias_gate_sequence() {
         let mut noise = DepolarizingNoiseModel::builder()
             .with_p_prep(0.0)
             .with_p_meas(0.0)
@@ -1408,10 +1681,10 @@ mod tests {
         assert_eq!(
             output.as_bytes(),
             [
-                83, 67, 69, 80, 1, 0, 0, 0, 4, 0, 0, 0, 84, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0, 1, 1,
-                0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 12,
-                0, 0, 0, 50, 2, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 10, 0, 0, 0, 8, 0, 0, 0, 2, 1, 0, 0,
-                1, 0, 0, 0,
+                83, 67, 69, 80, 8, 0, 0, 0, 4, 0, 0, 0, 100, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 1,
+                0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
+                0, 0, 0, 0, 10, 0, 0, 0, 16, 0, 0, 0, 50, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0,
+                0, 10, 0, 0, 0, 12, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0,
             ]
         );
     }
@@ -2065,5 +2338,4 @@ mod tests {
             "ratios should match"
         );
     }
-
 }

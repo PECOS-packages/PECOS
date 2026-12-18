@@ -12,11 +12,15 @@
 
 //! Python bindings for the gate registration system.
 
+use crate::dtypes::AngleParam;
 use pecos_core::Value;
 use pecos_core::gate_type::GateType;
-use pecos_core::{Angle64, AngleSource, GateDefinitionBuilder, GateRegistry, QubitId};
+use pecos_core::{
+    Angle64, AngleSource, GateDefinitionBuilder, GateRegistry, QubitId,
+    half_turn_decomposition_snapped, try_simplify_rotation_snapped, try_simplify_rxy1q,
+};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict, PyList};
+use pyo3::types::{PyAny, PyDict, PyList, PyTuple};
 use std::collections::HashMap;
 
 /// Parse a gate name string into a `GateType`.
@@ -39,7 +43,7 @@ fn parse_gate_type(name: &str) -> PyResult<GateType> {
         "T" => Ok(GateType::T),
         "Tdg" => Ok(GateType::Tdg),
         "U" => Ok(GateType::U),
-        "R1XY" => Ok(GateType::R1XY),
+        "RXY1Q" | "R1XY" => Ok(GateType::RXY1Q),
         "CX" | "CNOT" => Ok(GateType::CX),
         "CY" => Ok(GateType::CY),
         "CZ" => Ok(GateType::CZ),
@@ -47,13 +51,19 @@ fn parse_gate_type(name: &str) -> PyResult<GateType> {
         "SZZ" => Ok(GateType::SZZ),
         "SZZdg" => Ok(GateType::SZZdg),
         "SWAP" => Ok(GateType::SWAP),
-        "CRZ" => Ok(GateType::CRZ),
         "RXX" => Ok(GateType::RXX),
         "RYY" => Ok(GateType::RYY),
         "RZZ" => Ok(GateType::RZZ),
+        "RXYXY2Q" => Ok(GateType::RXYXY2Q),
+        "RXXRYYRZZ" => Ok(GateType::RXXRYYRZZ),
         "CCX" | "Toffoli" => Ok(GateType::CCX),
-        "Measure" | "MZ" => Ok(GateType::MZ),
-        "MeasureLeaked" => Ok(GateType::MeasureLeaked),
+        "Measure" | "MeasureZ" | "MZ" => Ok(GateType::MZ),
+        "MeasureLeaked" | "MeasureZLeaked" => Ok(GateType::MeasureZLeaked),
+        "MeasureZLost" => Ok(GateType::MeasureZLost),
+        "MeasureZLeakedLost" => Ok(GateType::MeasureZLeakedLost),
+        "DetectLeaked" => Ok(GateType::DetectLeaked),
+        "DetectLost" => Ok(GateType::DetectLost),
+        "DetectLeakedLost" => Ok(GateType::DetectLeakedLost),
         "MeasureFree" => Ok(GateType::MeasureFree),
         "Prep" | "PZ" => Ok(GateType::PZ),
         "QAlloc" => Ok(GateType::QAlloc),
@@ -64,6 +74,100 @@ fn parse_gate_type(name: &str) -> PyResult<GateType> {
             "Unknown gate type: '{name}'"
         ))),
     }
+}
+
+fn lower_two_qubit_rotation(gate: GateType, angle: Angle64) -> Option<Vec<(GateType, Vec<usize>)>> {
+    if let Some(named) = try_simplify_rotation_snapped(gate, angle) {
+        if named == GateType::I {
+            Some(vec![(named, vec![0]), (named, vec![1])])
+        } else {
+            Some(vec![(named, vec![0, 1])])
+        }
+    } else {
+        half_turn_decomposition_snapped(gate, angle)
+            .map(|pauli| vec![(pauli, vec![0]), (pauli, vec![1])])
+    }
+}
+
+/// Lower a table-backed rotation at a Clifford angle to named gates.
+///
+/// Results are equivalent only up to global phase and are suitable only for
+/// projective consumers such as stabilizer/tableau simulators. They must not be
+/// used for phase-carrying simulation or matrix-exact rewriting. Concretely,
+/// direct `RX(pi)` applies `-i*X` while this function returns `X`, so the
+/// lowered result is `+i` times the direct result.
+#[pyfunction]
+fn lower_clifford_rotation(
+    py: Python<'_>,
+    symbol: &str,
+    angles: Vec<AngleParam>,
+) -> PyResult<Py<PyList>> {
+    let gate = parse_gate_type(symbol)?;
+    match gate {
+        GateType::RZ
+        | GateType::RX
+        | GateType::RY
+        | GateType::RZZ
+        | GateType::RXX
+        | GateType::RYY
+        | GateType::RXY1Q
+        | GateType::RXYXY2Q => {}
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{symbol} is unsupported by lower_clifford_rotation"
+            )));
+        }
+    }
+    let expected_angles = gate.angle_arity();
+    if angles.len() != expected_angles {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "Gate {gate:?} expected {expected_angles} angle parameters, got {}",
+            angles.len()
+        )));
+    }
+    let angles: Vec<Angle64> = angles.into_iter().map(|angle| angle.0).collect();
+
+    let lowered = match gate {
+        GateType::RXY1Q => {
+            try_simplify_rxy1q(angles[0], angles[1]).map(|named| vec![(named, vec![0])])
+        }
+        GateType::RZ | GateType::RX | GateType::RY => {
+            try_simplify_rotation_snapped(gate, angles[0]).map(|named| vec![(named, vec![0])])
+        }
+        GateType::RZZ | GateType::RXX | GateType::RYY => lower_two_qubit_rotation(gate, angles[0]),
+        GateType::RXYXY2Q => {
+            if try_simplify_rotation_snapped(GateType::RXX, angles[0]) == Some(GateType::I) {
+                lower_two_qubit_rotation(GateType::RXX, angles[0])
+            } else {
+                try_simplify_rotation_snapped(GateType::RZ, angles[1]).and_then(|axis| {
+                    let rotation = if matches!(axis, GateType::SZ | GateType::SZdg) {
+                        GateType::RYY
+                    } else {
+                        GateType::RXX
+                    };
+                    lower_two_qubit_rotation(rotation, angles[0])
+                })
+            }
+        }
+        _ => unreachable!(),
+    };
+
+    let lowered = lowered.ok_or_else(|| {
+        let message = if matches!(gate, GateType::RXY1Q | GateType::RXYXY2Q) {
+            format!(
+                "{gate}(theta={}, phi={}) is not a Clifford rotation",
+                angles[0], angles[1]
+            )
+        } else {
+            format!("{gate}({}) is not a Clifford rotation", angles[0])
+        };
+        pyo3::exceptions::PyValueError::new_err(message)
+    })?;
+    let result = PyList::empty(py);
+    for (named, positions) in lowered {
+        result.append((named.to_string(), PyTuple::new(py, positions)?))?;
+    }
+    Ok(result.unbind())
 }
 
 /// Convert a Python object to a `Value`.
@@ -148,10 +252,13 @@ impl PyAngleSource {
 
     /// Use a fixed angle value (in turns, where 1.0 = full turn).
     #[staticmethod]
-    fn fixed(value: f64) -> Self {
-        Self {
-            inner: AngleSource::Fixed(Angle64::from_turns(value)),
-        }
+    fn fixed(value: f64) -> PyResult<Self> {
+        Ok(Self {
+            inner: AngleSource::Fixed(
+                Angle64::try_from_turns(value)
+                    .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?,
+            ),
+        })
     }
 
     /// Negate the i-th input angle from the parent gate.
@@ -180,12 +287,16 @@ pub struct PyGateDefBuilder {
 #[pymethods]
 impl PyGateDefBuilder {
     /// Set the number of angle parameters this gate accepts.
-    fn angle_arity(slf: Py<Self>, py: Python<'_>, arity: usize) -> Py<Self> {
+    fn angle_arity(slf: Py<Self>, py: Python<'_>, arity: usize) -> PyResult<Py<Self>> {
         let mut this = slf.borrow_mut(py);
-        let builder = this.inner.take().expect("Builder already consumed");
+        let builder = this.inner.take().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err(
+                "Builder already consumed; create a new definition before adding steps",
+            )
+        })?;
         this.inner = Some(builder.angle_arity(arity));
         drop(this);
-        slf
+        Ok(slf)
     }
 
     /// Add a non-parameterized gate step to the decomposition.
@@ -197,8 +308,14 @@ impl PyGateDefBuilder {
     ) -> PyResult<Py<Self>> {
         let gate_type = parse_gate_type(gate_name)?;
         let mut this = slf.borrow_mut(py);
-        let builder = this.inner.take().expect("Builder already consumed");
-        this.inner = Some(builder.step(gate_type, &qubit_indices));
+        let builder = this.inner.as_mut().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err(
+                "Builder already consumed; create a new definition before adding steps",
+            )
+        })?;
+        builder
+            .add_step(gate_type, &qubit_indices, &[], HashMap::new())
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
         drop(this);
         Ok(slf)
     }
@@ -214,8 +331,14 @@ impl PyGateDefBuilder {
         let gate_type = parse_gate_type(gate_name)?;
         let sources: Vec<AngleSource> = angle_sources.into_iter().map(|s| s.inner).collect();
         let mut this = slf.borrow_mut(py);
-        let builder = this.inner.take().expect("Builder already consumed");
-        this.inner = Some(builder.step_with_angles(gate_type, &qubit_indices, &sources));
+        let builder = this.inner.as_mut().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err(
+                "Builder already consumed; create a new definition before adding steps",
+            )
+        })?;
+        builder
+            .add_step(gate_type, &qubit_indices, &sources, HashMap::new())
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
         drop(this);
         Ok(slf)
     }
@@ -235,8 +358,14 @@ impl PyGateDefBuilder {
         let sources: Vec<AngleSource> = angle_sources.into_iter().map(|s| s.inner).collect();
         let meta = py_dict_to_value_map(metadata)?;
         let mut this = slf.borrow_mut(py);
-        let builder = this.inner.take().expect("Builder already consumed");
-        this.inner = Some(builder.step_with_metadata(gate_type, &qubit_indices, &sources, meta));
+        let builder = this.inner.as_mut().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err(
+                "Builder already consumed; create a new definition before adding steps",
+            )
+        })?;
+        builder
+            .add_step(gate_type, &qubit_indices, &sources, meta)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
         drop(this);
         Ok(slf)
     }
@@ -280,6 +409,13 @@ impl PyGateRegistry {
         self.inner.contains(name)
     }
 
+    /// Return the definition's qubit arity, or None if the gate is not registered.
+    fn quantum_arity(&self, name: &str) -> Option<usize> {
+        self.inner
+            .get(name)
+            .map(|definition| definition.quantum_arity)
+    }
+
     fn __len__(&self) -> usize {
         self.inner.len()
     }
@@ -296,9 +432,17 @@ impl PyGateRegistry {
         angles: Vec<f64>,
     ) -> PyResult<Py<PyAny>> {
         let qubit_ids: Vec<QubitId> = qubits.into_iter().map(QubitId::from).collect();
-        let angle_vals: Vec<Angle64> = angles.into_iter().map(Angle64::from_turns).collect();
+        let angle_vals: Vec<Angle64> = angles
+            .into_iter()
+            .map(Angle64::try_from_turns)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
 
-        match self.inner.decompose(name, &qubit_ids, &angle_vals) {
+        match self
+            .inner
+            .decompose(name, &qubit_ids, &angle_vals)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?
+        {
             None => Ok(py.None()),
             Some(steps) => {
                 let result = PyList::empty(py);
@@ -327,5 +471,6 @@ pub fn register_gate_registry_types(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyGateRegistry>()?;
     m.add_class::<PyGateDefBuilder>()?;
     m.add_class::<PyAngleSource>()?;
+    m.add_function(wrap_pyfunction!(lower_clifford_rotation, m)?)?;
     Ok(())
 }

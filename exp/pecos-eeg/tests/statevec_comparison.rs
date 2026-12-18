@@ -55,7 +55,8 @@ fn bit_to_f64(value: usize) -> f64 {
 fn eeg_detection_prob(gates: &[Gate], theta: f64) -> f64 {
     let expanded = expand::expand_circuit(gates).expect("supported circuit");
     let noise = NoiseModel::coherent_only(theta);
-    let result = analyze_expanded(&expanded.gates, &noise);
+    let result = analyze_expanded(&expanded.gates, &noise, &expanded.expansion_gates)
+        .expect("valid forward noise");
 
     // Parity detector: Z on all auxiliary qubits
     let mut det_stab = Bm::default();
@@ -87,7 +88,8 @@ fn eeg_detection_prob(gates: &[Gate], theta: f64) -> f64 {
 fn eeg_per_round_probs(gates: &[Gate], theta: f64, num_rounds: usize) -> Vec<f64> {
     let expanded = expand::expand_circuit(gates).expect("supported circuit");
     let noise = NoiseModel::coherent_only(theta);
-    let result = analyze_expanded(&expanded.gates, &noise);
+    let result = analyze_expanded(&expanded.gates, &noise, &expanded.expansion_gates)
+        .expect("valid forward noise");
 
     // One detector per round (Z on that round's aux qubit)
     let dets: Vec<Detector> = (0..num_rounds)
@@ -147,7 +149,8 @@ fn test_eeg_vs_statevec_bell_parity() {
 
     let expanded = expand::expand_circuit(&gates).expect("supported circuit");
     let noise = NoiseModel::coherent_only(theta);
-    let result = analyze_expanded(&expanded.gates, &noise);
+    let result = analyze_expanded(&expanded.gates, &noise, &expanded.expansion_gates)
+        .expect("valid forward noise");
 
     // Parity detector: Z_aux0 * Z_aux1
     assert_eq!(expanded.measurement_qubit.len(), 2);
@@ -187,8 +190,8 @@ fn test_eeg_vs_statevec_bell_parity() {
         sim.cx(&[(qid(0), qid(1))]);
 
         // Idle RZ noise (same as EEG coherent_only model)
-        sim.rz(Angle64::from_radians(theta), &[qid(0)]);
-        sim.rz(Angle64::from_radians(theta), &[qid(1)]);
+        sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(0)]);
+        sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(1)]);
 
         sim.h(&[qid(0)]);
         sim.h(&[qid(1)]);
@@ -238,7 +241,8 @@ fn test_eeg_vs_statevec_larger_angle() {
 
     let expanded = expand::expand_circuit(&gates).expect("supported circuit");
     let noise = NoiseModel::coherent_only(theta);
-    let result = analyze_expanded(&expanded.gates, &noise);
+    let result = analyze_expanded(&expanded.gates, &noise, &expanded.expansion_gates)
+        .expect("valid forward noise");
 
     let aux0 = expanded.measurement_qubit[0];
     let aux1 = expanded.measurement_qubit[1];
@@ -272,8 +276,8 @@ fn test_eeg_vs_statevec_larger_angle() {
         sim.pz(&[qid(0), qid(1)]);
         sim.h(&[qid(0)]);
         sim.cx(&[(qid(0), qid(1))]);
-        sim.rz(Angle64::from_radians(theta), &[qid(0)]);
-        sim.rz(Angle64::from_radians(theta), &[qid(1)]);
+        sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(0)]);
+        sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(1)]);
         sim.h(&[qid(0)]);
         sim.h(&[qid(1)]);
         let r = sim.mz(&[qid(0), qid(1)]);
@@ -338,8 +342,8 @@ fn bench_bell_parity_theta_sweep() {
             sim.pz(&[qid(0), qid(1)]);
             sim.h(&[qid(0)]);
             sim.cx(&[(qid(0), qid(1))]);
-            sim.rz(Angle64::from_radians(theta), &[qid(0)]);
-            sim.rz(Angle64::from_radians(theta), &[qid(1)]);
+            sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(0)]);
+            sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(1)]);
             sim.h(&[qid(0)]);
             sim.h(&[qid(1)]);
             let r = sim.mz(&[qid(0), qid(1)]);
@@ -410,11 +414,11 @@ fn bench_x_check_multi_round() {
                 {
                     sim.h(&[qid(2)]);
                     sim.cx(&[(qid(2), qid(0))]);
-                    sim.rz(Angle64::from_radians(theta), &[qid(0)]);
-                    sim.rz(Angle64::from_radians(theta), &[qid(2)]);
+                    sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(0)]);
+                    sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(2)]);
                     sim.cx(&[(qid(2), qid(1))]);
-                    sim.rz(Angle64::from_radians(theta), &[qid(1)]);
-                    sim.rz(Angle64::from_radians(theta), &[qid(2)]);
+                    sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(1)]);
+                    sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(2)]);
                     sim.h(&[qid(2)]);
                     let r = sim.mz(&[qid(2)]);
                     if r[0].outcome {
@@ -477,7 +481,8 @@ fn bench_z_basis_check() {
     for &theta in &[0.01, 0.05, 0.1, 0.2, 0.3] {
         let expanded = expand::expand_circuit(&gates).expect("supported circuit");
         let noise = NoiseModel::coherent_only(theta);
-        let result = analyze_expanded(&expanded.gates, &noise);
+        let result = analyze_expanded(&expanded.gates, &noise, &expanded.expansion_gates)
+            .expect("valid forward noise");
 
         let aux = expanded.measurement_qubit[0];
         let det = Detector {
@@ -496,11 +501,11 @@ fn bench_z_basis_check() {
         for _ in 0..num_shots {
             sim.pz(&[qid(0), qid(1), qid(2)]);
             sim.cx(&[(qid(0), qid(2))]);
-            sim.rz(Angle64::from_radians(theta), &[qid(0)]);
-            sim.rz(Angle64::from_radians(theta), &[qid(2)]);
+            sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(0)]);
+            sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(2)]);
             sim.cx(&[(qid(1), qid(2))]);
-            sim.rz(Angle64::from_radians(theta), &[qid(1)]);
-            sim.rz(Angle64::from_radians(theta), &[qid(2)]);
+            sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(1)]);
+            sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(2)]);
             let r = sim.mz(&[qid(2)]);
             if r[0].outcome {
                 det_count += 1;
@@ -609,7 +614,8 @@ fn bench_repetition_code_comparison() {
             let expanded = expand::expand_circuit(&gates).expect("supported circuit");
             let noise_model = NoiseModel::coherent_only(theta);
             let noise_spec = UniformNoise::coherent_only(theta);
-            let result = analyze_expanded(&expanded.gates, &noise_model);
+            let result = analyze_expanded(&expanded.gates, &noise_model, &expanded.expansion_gates)
+                .expect("valid forward noise");
 
             let mut dets = Vec::new();
             for round in 0..(num_rounds - 1) {
@@ -691,13 +697,13 @@ fn bench_repetition_code_comparison() {
 
                     for (i, &anc) in ancillas.iter().enumerate().take(num_ancilla) {
                         sim.cx(&[(qid(anc), qid(i))]);
-                        sim.rz(Angle64::from_radians(theta), &[qid(anc)]);
-                        sim.rz(Angle64::from_radians(theta), &[qid(i)]);
+                        sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(anc)]);
+                        sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(i)]);
                     }
                     for (i, &anc) in ancillas.iter().enumerate().take(num_ancilla) {
                         sim.cx(&[(qid(anc), qid(i + 1))]);
-                        sim.rz(Angle64::from_radians(theta), &[qid(anc)]);
-                        sim.rz(Angle64::from_radians(theta), &[qid(i + 1)]);
+                        sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(anc)]);
+                        sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(i + 1)]);
                     }
 
                     sim.h(&anc_qubits);
@@ -811,11 +817,11 @@ fn bench_expansion_equivalence() {
             for (r, out) in outs.iter_mut().enumerate() {
                 sim.h(&[qid(2)]);
                 sim.cx(&[(qid(2), qid(0))]);
-                sim.rz(Angle64::from_radians(theta), &[qid(2)]);
-                sim.rz(Angle64::from_radians(theta), &[qid(0)]);
+                sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(2)]);
+                sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(0)]);
                 sim.cx(&[(qid(2), qid(1))]);
-                sim.rz(Angle64::from_radians(theta), &[qid(1)]);
-                sim.rz(Angle64::from_radians(theta), &[qid(2)]);
+                sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(1)]);
+                sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(2)]);
                 sim.h(&[qid(2)]);
                 *out = sim.mz(&[qid(2)])[0].outcome;
                 if r == 0 {
@@ -842,22 +848,7 @@ fn bench_expansion_equivalence() {
             for (i, g) in expanded.gates.iter().enumerate() {
                 let qs: Vec<usize> = g.qubits.iter().map(pecos_core::QubitId::index).collect();
 
-                // Skip expansion gates for noise (same logic as Heisenberg)
-                let is_exp_gate = {
-                    let is_qalloc = g.gate_type == pecos_core::gate_type::GateType::QAlloc;
-                    let is_exp_cx = i > 0
-                        && g.gate_type == pecos_core::gate_type::GateType::CX
-                        && expanded.gates[i - 1].gate_type
-                            == pecos_core::gate_type::GateType::QAlloc
-                        && expanded.gates[i - 1].qubits[0].index()
-                            == qs.get(1).copied().unwrap_or(999);
-                    let is_exp_pz = i > 1
-                        && g.gate_type == pecos_core::gate_type::GateType::PZ
-                        && expanded.gates[i - 1].gate_type == pecos_core::gate_type::GateType::CX
-                        && expanded.gates[i - 2].gate_type
-                            == pecos_core::gate_type::GateType::QAlloc;
-                    is_qalloc || is_exp_cx || is_exp_pz
-                };
+                let is_exp_gate = expanded.expansion_gates[i];
 
                 match g.gate_type {
                     pecos_core::gate_type::GateType::PZ
@@ -882,8 +873,8 @@ fn bench_expansion_equivalence() {
                     && (g.gate_type == pecos_core::gate_type::GateType::CX)
                     && qs.len() >= 2
                 {
-                    sim.rz(Angle64::from_radians(theta), &[qid(qs[0])]);
-                    sim.rz(Angle64::from_radians(theta), &[qid(qs[1])]);
+                    sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(qs[0])]);
+                    sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(qs[1])]);
                 }
             }
 
@@ -979,39 +970,12 @@ fn bench_matrix_heisenberg() {
     }
 
     // Process gates in reverse order
-    let exp_gates_set = {
-        let mut s = std::collections::HashSet::new();
-        // Detect expansion gates (same logic as heisenberg.rs)
-        for i in 1..expanded.gates.len() {
-            if expanded.gates[i].gate_type == pecos_core::gate_type::GateType::QAlloc {
-                s.insert(i);
-            }
-            if expanded.gates[i].gate_type == pecos_core::gate_type::GateType::CX
-                && expanded.gates[i - 1].gate_type == pecos_core::gate_type::GateType::QAlloc
-            {
-                let aq = expanded.gates[i - 1].qubits[0].index();
-                if expanded.gates[i].qubits.len() >= 2 && expanded.gates[i].qubits[1].index() == aq
-                {
-                    s.insert(i);
-                    if i + 1 < expanded.gates.len()
-                        && expanded.gates[i + 1].gate_type == pecos_core::gate_type::GateType::PZ
-                        && expanded.gates[i + 1].qubits[0].index()
-                            == expanded.gates[i].qubits[0].index()
-                    {
-                        s.insert(i + 1);
-                    }
-                }
-            }
-        }
-        s
-    };
-
     for idx in (0..expanded.gates.len()).rev() {
         let g = &expanded.gates[idx];
         let qs: Vec<usize> = g.qubits.iter().map(pecos_core::QubitId::index).collect();
 
         // Apply noise adjoint (if not expansion gate)
-        if !exp_gates_set.contains(&idx) && g.gate_type == pecos_core::gate_type::GateType::CX {
+        if !expanded.expansion_gates[idx] && g.gate_type == pecos_core::gate_type::GateType::CX {
             // idle_rz on both qubits
             for &q in &qs {
                 apply_rz_adjoint(&mut obs_re, &mut obs_im, q, theta, n);
@@ -1064,7 +1028,7 @@ fn bench_matrix_heisenberg() {
         for idx in (0..expanded.gates.len()).rev() {
             let g = &expanded.gates[idx];
             let qs: Vec<usize> = g.qubits.iter().map(pecos_core::QubitId::index).collect();
-            let is_exp = exp_gates_set.contains(&idx);
+            let is_exp = expanded.expansion_gates[idx];
 
             if !is_exp && g.gate_type == pecos_core::gate_type::GateType::CX && qs.len() >= 2 {
                 for &q in &qs {
@@ -1354,10 +1318,7 @@ fn bench_per_noise_attribution() {
         let g = &expanded.gates[idx];
         let qs: Vec<usize> = g.qubits.iter().map(pecos_core::QubitId::index).collect();
         if g.gate_type == pecos_core::gate_type::GateType::CX && qs.len() >= 2 {
-            // Check if expansion gate
-            let is_exp = idx > 0
-                && expanded.gates[idx - 1].gate_type == pecos_core::gate_type::GateType::QAlloc
-                && expanded.gates[idx - 1].qubits[0].index() == qs[1];
+            let is_exp = expanded.expansion_gates[idx];
             if !is_exp {
                 apply_rz_adjoint(&mut obs_re, &mut obs_im, qs[0], theta, n);
                 apply_rz_adjoint(&mut obs_re, &mut obs_im, qs[1], theta, n);
@@ -1427,11 +1388,11 @@ fn bench_weight_isolation() {
             sim.pz(&[qid(0), qid(1), qid(2)]);
             sim.h(&[qid(2)]);
             sim.cx(&[(qid(2), qid(0))]);
-            sim.rz(Angle64::from_radians(theta), &[qid(2)]);
-            sim.rz(Angle64::from_radians(theta), &[qid(0)]);
+            sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(2)]);
+            sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(0)]);
             sim.cx(&[(qid(2), qid(1))]);
-            sim.rz(Angle64::from_radians(theta), &[qid(1)]);
-            sim.rz(Angle64::from_radians(theta), &[qid(2)]);
+            sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(1)]);
+            sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(2)]);
             sim.h(&[qid(2)]);
             if sim.mz(&[qid(2)])[0].outcome {
                 det += 1;
@@ -1475,11 +1436,11 @@ fn bench_weight_isolation() {
             for (r, out) in outs.iter_mut().enumerate() {
                 sim.h(&[qid(2)]);
                 sim.cx(&[(qid(2), qid(0))]);
-                sim.rz(Angle64::from_radians(theta), &[qid(2)]);
-                sim.rz(Angle64::from_radians(theta), &[qid(0)]);
+                sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(2)]);
+                sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(0)]);
                 sim.cx(&[(qid(2), qid(1))]);
-                sim.rz(Angle64::from_radians(theta), &[qid(1)]);
-                sim.rz(Angle64::from_radians(theta), &[qid(2)]);
+                sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(1)]);
+                sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(2)]);
                 sim.h(&[qid(2)]);
                 *out = sim.mz(&[qid(2)])[0].outcome;
                 if r == 0 {
@@ -1525,8 +1486,8 @@ fn bench_weight_isolation() {
             sim.h(&[qid(4)]);
             for &d in &[0usize, 1, 2, 3] {
                 sim.cx(&[(qid(4), qid(d))]);
-                sim.rz(Angle64::from_radians(theta), &[qid(4)]);
-                sim.rz(Angle64::from_radians(theta), &[qid(d)]);
+                sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(4)]);
+                sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(d)]);
             }
             sim.h(&[qid(4)]);
             if sim.mz(&[qid(4)])[0].outcome {
@@ -1578,8 +1539,8 @@ fn bench_weight_isolation() {
                 sim.h(&[qid(4)]);
                 for &d in &[0usize, 1, 2, 3] {
                     sim.cx(&[(qid(4), qid(d))]);
-                    sim.rz(Angle64::from_radians(theta), &[qid(4)]);
-                    sim.rz(Angle64::from_radians(theta), &[qid(d)]);
+                    sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(4)]);
+                    sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(d)]);
                 }
                 sim.h(&[qid(4)]);
                 *out = sim.mz(&[qid(4)])[0].outcome;
@@ -1648,17 +1609,17 @@ fn bench_weight_isolation() {
             for (r, out_pair) in outs.chunks_mut(2).enumerate() {
                 sim.h(&[qid(3), qid(4)]);
                 sim.cx(&[(qid(3), qid(0))]);
-                sim.rz(Angle64::from_radians(theta), &[qid(3)]);
-                sim.rz(Angle64::from_radians(theta), &[qid(0)]);
+                sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(3)]);
+                sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(0)]);
                 sim.cx(&[(qid(4), qid(1))]);
-                sim.rz(Angle64::from_radians(theta), &[qid(4)]);
-                sim.rz(Angle64::from_radians(theta), &[qid(1)]);
+                sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(4)]);
+                sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(1)]);
                 sim.cx(&[(qid(3), qid(1))]);
-                sim.rz(Angle64::from_radians(theta), &[qid(3)]);
-                sim.rz(Angle64::from_radians(theta), &[qid(1)]);
+                sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(3)]);
+                sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(1)]);
                 sim.cx(&[(qid(4), qid(2))]);
-                sim.rz(Angle64::from_radians(theta), &[qid(4)]);
-                sim.rz(Angle64::from_radians(theta), &[qid(2)]);
+                sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(4)]);
+                sim.rz(Angle64::try_from_radians(theta).unwrap(), &[qid(2)]);
                 sim.h(&[qid(3), qid(4)]);
                 out_pair[0] = sim.mz(&[qid(3)])[0].outcome;
                 out_pair[1] = sim.mz(&[qid(4)])[0].outcome;
@@ -1906,12 +1867,12 @@ fn bench_combined_noise() {
             sim.h(&[qid(2)]);
             // CX(2,0) + idle RZ noise
             sim.cx(&[(qid(2), qid(0))]);
-            sim.rz(Angle64::from_radians(idle_rz), &[qid(2)]);
-            sim.rz(Angle64::from_radians(idle_rz), &[qid(0)]);
+            sim.rz(Angle64::try_from_radians(idle_rz).unwrap(), &[qid(2)]);
+            sim.rz(Angle64::try_from_radians(idle_rz).unwrap(), &[qid(0)]);
             // CX(2,1) + idle RZ noise
             sim.cx(&[(qid(2), qid(1))]);
-            sim.rz(Angle64::from_radians(idle_rz), &[qid(1)]);
-            sim.rz(Angle64::from_radians(idle_rz), &[qid(2)]);
+            sim.rz(Angle64::try_from_radians(idle_rz).unwrap(), &[qid(1)]);
+            sim.rz(Angle64::try_from_radians(idle_rz).unwrap(), &[qid(2)]);
             sim.h(&[qid(2)]);
             // MZ with measurement error
             let mut outcome = sim.mz(&[qid(2)])[0].outcome;
@@ -1963,11 +1924,11 @@ fn bench_combined_noise() {
             for (r, out_slot) in os.iter_mut().enumerate() {
                 sim.h(&[qid(2)]);
                 sim.cx(&[(qid(2), qid(0))]);
-                sim.rz(Angle64::from_radians(idle_rz), &[qid(2)]);
-                sim.rz(Angle64::from_radians(idle_rz), &[qid(0)]);
+                sim.rz(Angle64::try_from_radians(idle_rz).unwrap(), &[qid(2)]);
+                sim.rz(Angle64::try_from_radians(idle_rz).unwrap(), &[qid(0)]);
                 sim.cx(&[(qid(2), qid(1))]);
-                sim.rz(Angle64::from_radians(idle_rz), &[qid(1)]);
-                sim.rz(Angle64::from_radians(idle_rz), &[qid(2)]);
+                sim.rz(Angle64::try_from_radians(idle_rz).unwrap(), &[qid(1)]);
+                sim.rz(Angle64::try_from_radians(idle_rz).unwrap(), &[qid(2)]);
                 sim.h(&[qid(2)]);
                 let mut out = sim.mz(&[qid(2)])[0].outcome;
                 if rng.check_probability(pm_threshold) {

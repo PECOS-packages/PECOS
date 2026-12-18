@@ -32,7 +32,7 @@ enum EngineStage<I, O> {
 }
 ```
 
-Classical engines (QASM, HUGR, PHIR, PhirJson) implement this trait, managing state internally and communicating with quantum engines via `ByteMessage`.
+Classical engines (QASM, PHIR, PhirJson) implement this trait, managing state internally and communicating with quantum engines via `ByteMessage`.
 
 ### pecos-neo (DOD/Functional Pattern)
 
@@ -91,7 +91,7 @@ let mut program = ClassicalEngineAdapter::new(engine);
 // Use with pecos-neo infrastructure
 let mut runner = ProgramRunner::new(SparseStab::new(2))
     .with_noise(ComposableNoiseModel::new()
-        .add_channel(SingleQubitChannel::depolarizing(0.01)));
+        .add_channel(SingleQubitChannel::depolarizing(0.01)?));
 
 let result = runner.run_shot(&mut program);
 ```
@@ -171,7 +171,9 @@ PECOS handles multiple program representations with varying complexity:
 | QASM 2.0 | `if (creg == val) op` only |
 | PhirJson | `if/else` blocks, `sequence`, `qparallel` |
 | PHIR | MLIR-style regions/blocks with terminators |
-| HUGR | Full CFG, Conditional, TailLoop, FuncDefn/Call |
+| Guppy/HUGR (lowered to QIS at the Python boundary) | Full CFG, Conditional, TailLoop, FuncDefn/Call |
+
+Guppy/HUGR execution uses the engines stack as QIS; the neo facade routes QASM only.
 
 The gate system and DOD patterns operate orthogonally to control flow - gates are decomposed and executed regardless of how the program's control flow is structured.
 

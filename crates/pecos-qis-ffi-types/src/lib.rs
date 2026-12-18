@@ -5,9 +5,60 @@
 //!
 //! The actual FFI implementation (with `#[no_mangle]` functions) is in `pecos-qis-ffi`.
 
+mod named_results;
+mod observed_reads;
 mod operations;
+pub mod provenance;
+pub use observed_reads::{
+    MAX_RUNTIME_READ_NAME_BYTES, MAX_RUNTIME_READ_TOTAL_NAME_BYTES, MAX_RUNTIME_READS,
+    RuntimeObservedRead, validate_observed_reads,
+};
 
-pub use operations::{LoweredQuantumOp, NamedResultTrace, Operation, QuantumOp, TraceMetadata};
+pub use named_results::{NamedResult, ProgramError};
+
+pub use operations::{
+    LoweredQuantumOp, NamedResultTrace, Operation, QuantumOp, RuntimeRequest, SeleneRequest,
+    TraceMetadata, ValueProvenance,
+};
+
+/// Version of the ownership-transferring Rust data interface between the host
+/// and dynamically loaded QIS FFI library. Bump when shared types or exported
+/// function contracts change incompatibly; both artifacts must be rebuilt.
+pub const QIS_FFI_ABI_VERSION: u64 = 8;
+
+/// Maximum copied detector bytes in one embedded decoder request.
+pub const MAX_RUNTIME_DETECTORS: usize = 1 << 20;
+
+/// Maximum copied versioned decoder context, independent of detector count.
+pub const MAX_RUNTIME_DECODE_CONTEXT: usize = 1 << 16;
+
+/// Reserved dynamic bridge token for the one synchronous runtime request in
+/// flight. Stored separately from measurement slots; never exposed as a future.
+/// `u64::MAX` remains the bridge's no-request/completion sentinel.
+pub const RUNTIME_REQUEST_RESULT_ID: usize = usize::MAX - 1;
+
+/// Internal feedback lane for runtime-emitted measurements with no source producer.
+/// Occurrences are queued in emission order; this token is never a program result.
+pub const RUNTIME_OWNED_MEASUREMENT_ID: usize = usize::MAX;
+
+/// Presentation aliases for a shot's unique measurement occurrence IDs.
+/// QIR slots select their latest occurrence; native futures never occupy QIR slots.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct MeasurementLayout {
+    pub qir_slots: std::collections::BTreeMap<usize, usize>,
+    pub native_sources: std::collections::BTreeSet<usize>,
+}
+
+/// Conservative build identity for the Rust types exchanged with the QIS cdylib.
+///
+/// Both sides must come from matching sources, compiler, target, configuration,
+/// and profile. This detects stale builds; it is not a stable Rust ABI guarantee
+/// and does not certify custom allocator compatibility.
+mod abi_fingerprint {
+    include!(concat!(env!("OUT_DIR"), "/abi_fingerprint.rs"));
+}
+
+pub use abi_fingerprint::QIS_FFI_ABI_FINGERPRINT;
 
 const DEFAULT_OPERATION_CAPACITY: usize = 1024;
 const DEFAULT_MEASUREMENT_CAPACITY: usize = 256;
@@ -134,16 +185,16 @@ mod tests {
     #[test]
     fn test_new_collector() {
         let collector = OperationCollector::new();
-        assert!(collector.operations.is_empty());
-        assert!(collector.measurements.is_empty());
-        assert!(collector.allocated_qubits.is_empty());
-        assert!(collector.allocated_results.is_empty());
+        assert_eq!(collector.operations, []);
+        assert_eq!(collector.measurements, []);
+        assert_eq!(collector.allocated_qubits, []);
+        assert_eq!(collector.allocated_results, []);
     }
 
     #[test]
     fn test_default_collector() {
         let collector = OperationCollector::default();
-        assert!(collector.operations.is_empty());
+        assert_eq!(collector.operations, []);
     }
 
     #[test]
@@ -232,17 +283,23 @@ mod tests {
         collector.store_result(0, true);
 
         // Verify state exists
-        assert!(!collector.operations.is_empty());
-        assert!(!collector.allocated_qubits.is_empty());
+        assert!(
+            !collector.operations.is_empty(),
+            "collector must contain the queued operation"
+        );
+        assert!(
+            !collector.allocated_qubits.is_empty(),
+            "collector must contain the allocated qubit"
+        );
 
         // Reset
         collector.reset();
 
         // Verify all cleared
-        assert!(collector.operations.is_empty());
-        assert!(collector.measurements.is_empty());
-        assert!(collector.allocated_qubits.is_empty());
-        assert!(collector.allocated_results.is_empty());
+        assert_eq!(collector.operations, []);
+        assert_eq!(collector.measurements, []);
+        assert_eq!(collector.allocated_qubits, []);
+        assert_eq!(collector.allocated_results, []);
 
         // Verify IDs reset
         let q = collector.allocate_qubit();
@@ -260,7 +317,7 @@ mod tests {
         let ops = collector.take_operations();
 
         assert_eq!(ops.len(), 2);
-        assert!(collector.operations.is_empty());
+        assert_eq!(collector.operations, []);
     }
 
     #[test]

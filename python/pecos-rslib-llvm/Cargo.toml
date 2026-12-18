@@ -26,7 +26,6 @@ extension-module = [
 
 [dependencies]
 pecos-llvm.workspace = true
-pecos-hugr-qis.workspace = true
 inkwell.workspace = true
 pyo3.workspace = true
 regex.workspace = true
@@ -39,3 +38,7 @@ pecos-build = { workspace = true }
 
 [lints]
 workspace = true
+
+# Include root Cargo patch sources in Maturin sdists (no runtime dependencies).
+[dev-dependencies]
+highs.workspace = true

@@ -3,6 +3,16 @@
 //! Minimal set of FFI functions needed to link QIS programs
 //! with Rust. These functions simply collect operations into the thread-local interface
 //! without performing any simulation or complex state management.
+//!
+//! Program entry points that can invoke the recovery callback use `C-unwind`.
+//! Windows implements longjmp using stack unwinding; declaring those frames or
+//! the callback `C` makes Rust insert abort-on-unwind barriers. This preserves
+//! the C calling convention while permitting the transfer back to the C guard.
+//! Values and locks must still be released before transfer: Unix longjmp skips
+//! destructors, so unwinding support does not relax that lifetime requirement.
+
+pub use crate::random::*;
+pub use crate::shot::*;
 
 use crate::{Operation, QuantumOp, TraceMetadata, with_interface};
 use log::debug;
@@ -10,17 +20,25 @@ use std::cell::Cell;
 
 /// C ABI return value for helpers that consume and return two qubits.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct QubitPair {
     pub first: i64,
     pub second: i64,
+}
+
+/// A qubit handle and opaque classical scheduling dependency, in HUGR row order.
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct QubitToken {
+    pub qubit: i64,
+    pub token: i64,
 }
 
 // Thread-local counter to prevent infinite loops in collection mode.
 // After MAX_COLLECTION_READS, `___read_future_bool` returns true to break out of
 // loops like "repeat_until_one" (while not result: ... result = measure(q)).
 thread_local! {
-    static COLLECTION_MODE_READ_COUNT: Cell<u32> = const { Cell::new(0) };
+    pub(super) static COLLECTION_MODE_READ_COUNT: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Maximum number of measurement reads in collection mode before returning true.
@@ -28,63 +46,141 @@ thread_local! {
 /// "repeat until success" patterns.
 const MAX_COLLECTION_READS: u32 = 100;
 
-/// Helper to convert i64 to usize
-#[inline]
-fn i64_to_usize(value: i64) -> usize {
-    usize::try_from(value).expect("Invalid ID: value must be non-negative and fit in usize")
+// Validate IDs before borrowing the interface. A transfer must never skip a
+// live RefMut/MutexGuard. With no handler, return the ABI's zero/empty value.
+macro_rules! checked_ffi_id {
+    ($entry:expr, $value:expr, $ty:ty) => {
+        match <$ty>::try_from($value) {
+            Ok(value) => value,
+            Err(_) => {
+                unsafe {
+                    fatal_ffi_input(
+                        $entry,
+                        format!("ID={} cannot be represented as {}", $value, stringify!($ty)),
+                    )
+                };
+                return Default::default();
+            }
+        }
+    };
 }
 
 const PACKED_TRACE_METADATA_JSON_KEY: &str = "__pecos_trace_metadata_json_v1__";
 
-unsafe fn read_tket_string_arg(
+unsafe fn read_tket_string_arg<'a>(
     func_name: &str,
     arg_name: &str,
     ptr: *const u8,
     len: i64,
-) -> Option<String> {
+) -> Option<&'a str> {
     let Ok(len) = usize::try_from(len) else {
-        log::error!("{func_name}: invalid {arg_name} length {len}");
+        unsafe { fatal_ffi_input(func_name, format!("{arg_name} length={len}")) };
         return None;
     };
     if ptr.is_null() {
-        log::error!("{func_name}: null {arg_name} pointer");
+        unsafe { fatal_ffi_input(func_name, format!("{arg_name} pointer=null, length={len}")) };
         return None;
     }
 
+    if len > isize::MAX as usize {
+        unsafe {
+            fatal_ffi_input(
+                func_name,
+                format!("{arg_name} length={len} exceeds isize::MAX"),
+            );
+        };
+        return None;
+    }
     // The tket2 string format is: {len: u8, data: [u8; len]}.
     // The pointer references the length byte, so skip it to read the payload.
     let data_ptr = unsafe { ptr.add(1) };
     let bytes = unsafe { std::slice::from_raw_parts(data_ptr, len) };
     if let Ok(value) = std::str::from_utf8(bytes) {
-        Some(value.to_string())
+        Some(value)
     } else {
-        log::error!("{func_name}: invalid UTF-8 in {arg_name}");
+        unsafe { fatal_ffi_input(func_name, format!("invalid UTF-8 in {arg_name}: {bytes:?}")) };
         None
     }
 }
 
-unsafe fn read_direct_string_arg(
+unsafe fn read_direct_string_arg<'a>(
     func_name: &str,
     arg_name: &str,
     ptr: *const u8,
     len: i64,
-) -> Option<String> {
+) -> Option<&'a str> {
     let Ok(len) = usize::try_from(len) else {
-        log::error!("{func_name}: invalid {arg_name} length {len}");
+        unsafe { fatal_ffi_input(func_name, format!("{arg_name} length={len}")) };
         return None;
     };
     if ptr.is_null() {
-        log::error!("{func_name}: null {arg_name} pointer");
+        unsafe { fatal_ffi_input(func_name, format!("{arg_name} pointer=null, length={len}")) };
         return None;
     }
 
+    if len > isize::MAX as usize {
+        unsafe {
+            fatal_ffi_input(
+                func_name,
+                format!("{arg_name} length={len} exceeds isize::MAX"),
+            );
+        };
+        return None;
+    }
     let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
     if let Ok(value) = std::str::from_utf8(bytes) {
-        Some(value.to_string())
+        Some(value)
     } else {
-        log::error!("{func_name}: invalid UTF-8 in {arg_name}");
+        unsafe { fatal_ffi_input(func_name, format!("invalid UTF-8 in {arg_name}: {bytes:?}")) };
         None
     }
+}
+
+/// Inspect cancellation without transferring while a caller still owns request data.
+pub(super) fn cancellation_requested() -> bool {
+    crate::get_execution_context().is_some_and(|ctx| {
+        // SAFETY: The registered context is live throughout program execution.
+        unsafe { &*ctx }
+            .cancel_requested
+            .load(std::sync::atomic::Ordering::Acquire)
+    })
+}
+
+/// Check only at destructor-free FFI boundaries, outside collector/callback borrows.
+///
+/// # Safety
+/// All frames between this checkpoint and the execution guard must be free of
+/// live Rust destructors. Without a guard the caller must return a default.
+pub(super) unsafe fn cancellation_checkpoint() -> bool {
+    let cancelled = crate::get_execution_context().is_some_and(|ctx| {
+        // SAFETY: The registered context is live throughout program execution.
+        let ctx = unsafe { &*ctx };
+        if !ctx
+            .cancel_requested
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        ctx.record_program_error(crate::ProgramError::Cancelled);
+        true
+    });
+    // The TLS borrow and error-recording lock have both been released.
+    if cancelled && let Some(transfer) = PROGRAM_PANIC_TRANSFER.get() {
+        // SAFETY: The installed handler targets this thread's live guard; the
+        // caller guarantees that no skipped frame owns a destructor.
+        unsafe { transfer() };
+    }
+    cancelled
+}
+
+macro_rules! checkpoint {
+    ($($default:expr)?) => {
+        // SAFETY: Used only in outer FFI frames before owned data or borrows,
+        // or after a wait/callback has returned and released its resources.
+        if unsafe { cancellation_checkpoint() } {
+            return $($default)?;
+        }
+    };
 }
 
 // --- Gate FFI Macros ---
@@ -98,8 +194,9 @@ macro_rules! ffi_gate_1q {
         /// # Safety
         /// Called from C/LLVM code. Qubit must be a valid non-negative ID.
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $name(qubit: i64) {
-            let qubit_id = i64_to_usize(qubit);
+        pub unsafe extern "C-unwind" fn $name(qubit: i64) {
+            checkpoint!();
+            let qubit_id = checked_ffi_id!(stringify!($name), qubit, usize);
             with_interface(|interface| {
                 interface.queue_operation(QuantumOp::$op(qubit_id).into());
             });
@@ -113,9 +210,10 @@ macro_rules! ffi_gate_2q {
         /// # Safety
         /// Called from C/LLVM code. Qubit IDs must be valid non-negative values.
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $name(q1: i64, q2: i64) {
-            let q1_id = i64_to_usize(q1);
-            let q2_id = i64_to_usize(q2);
+        pub unsafe extern "C-unwind" fn $name(q1: i64, q2: i64) {
+            checkpoint!();
+            let q1_id = checked_ffi_id!(stringify!($name), q1, usize);
+            let q2_id = checked_ffi_id!(stringify!($name), q2, usize);
             with_interface(|interface| {
                 interface.queue_operation(QuantumOp::$op(q1_id, q2_id).into());
             });
@@ -129,10 +227,11 @@ macro_rules! ffi_gate_3q {
         /// # Safety
         /// Called from C/LLVM code. Qubit IDs must be valid non-negative values.
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $name(q1: i64, q2: i64, q3: i64) {
-            let q1_id = i64_to_usize(q1);
-            let q2_id = i64_to_usize(q2);
-            let q3_id = i64_to_usize(q3);
+        pub unsafe extern "C-unwind" fn $name(q1: i64, q2: i64, q3: i64) {
+            checkpoint!();
+            let q1_id = checked_ffi_id!(stringify!($name), q1, usize);
+            let q2_id = checked_ffi_id!(stringify!($name), q2, usize);
+            let q3_id = checked_ffi_id!(stringify!($name), q3, usize);
             with_interface(|interface| {
                 interface.queue_operation(QuantumOp::$op(q1_id, q2_id, q3_id).into());
             });
@@ -146,8 +245,9 @@ macro_rules! ffi_gate_rot_1q {
         /// # Safety
         /// Called from C/LLVM code. Qubit must be a valid non-negative ID.
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $name(theta: f64, qubit: i64) {
-            let qubit_id = i64_to_usize(qubit);
+        pub unsafe extern "C-unwind" fn $name(theta: f64, qubit: i64) {
+            checkpoint!();
+            let qubit_id = checked_ffi_id!(stringify!($name), qubit, usize);
             with_interface(|interface| {
                 interface.queue_operation(QuantumOp::$op(theta, qubit_id).into());
             });
@@ -161,9 +261,10 @@ macro_rules! ffi_gate_rot_2q {
         /// # Safety
         /// Called from C/LLVM code. Qubit IDs must be valid non-negative values.
         #[unsafe(no_mangle)]
-        pub unsafe extern "C" fn $name(theta: f64, q1: i64, q2: i64) {
-            let q1_id = i64_to_usize(q1);
-            let q2_id = i64_to_usize(q2);
+        pub unsafe extern "C-unwind" fn $name(theta: f64, q1: i64, q2: i64) {
+            checkpoint!();
+            let q1_id = checked_ffi_id!(stringify!($name), q1, usize);
+            let q2_id = checked_ffi_id!(stringify!($name), q2, usize);
             with_interface(|interface| {
                 interface.queue_operation(QuantumOp::$op(theta, q1_id, q2_id).into());
             });
@@ -177,11 +278,12 @@ macro_rules! ffi_gate_rot_2q {
 ///
 /// # Safety
 /// This function is safe to call from C/LLVM code. The qubit parameter must be a valid
-/// non-negative qubit ID that fits in usize. Invalid IDs will cause a panic.
+/// non-negative qubit ID that fits in usize. Invalid IDs produce a program error.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __quantum__qis__h__body(qubit: i64) {
+pub unsafe extern "C-unwind" fn __quantum__qis__h__body(qubit: i64) {
+    checkpoint!();
     debug!("[FFI] __quantum__qis__h__body called with qubit={qubit}");
-    let qubit_id = i64_to_usize(qubit);
+    let qubit_id = checked_ffi_id!(stringify!(__quantum__qis__h__body), qubit, usize);
     with_interface(|interface| {
         debug!("[FFI] H gate: queuing operation for qubit {qubit_id}");
         interface.queue_operation(QuantumOp::H(qubit_id).into());
@@ -197,11 +299,12 @@ pub unsafe extern "C" fn __quantum__qis__h__body(qubit: i64) {
 ///
 /// # Safety
 /// This function is safe to call from C/LLVM code. The qubit parameter must be a valid
-/// non-negative qubit ID that fits in usize. Invalid IDs will cause a panic.
+/// non-negative qubit ID that fits in usize. Invalid IDs produce a program error.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __quantum__qis__x__body(qubit: i64) {
+pub unsafe extern "C-unwind" fn __quantum__qis__x__body(qubit: i64) {
+    checkpoint!();
     debug!("[FFI] __quantum__qis__x__body called with qubit={qubit}");
-    let qubit_id = i64_to_usize(qubit);
+    let qubit_id = checked_ffi_id!(stringify!(__quantum__qis__x__body), qubit, usize);
     with_interface(|interface| {
         debug!("[FFI] X gate: queuing operation for qubit {qubit_id}");
         interface.queue_operation(QuantumOp::X(qubit_id).into());
@@ -241,8 +344,9 @@ ffi_gate_rot_2q!(__quantum__qis__rzz__body, RZZ);
 /// # Safety
 /// Called from C/LLVM code. Qubit must be a valid non-negative ID.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __quantum__qis__r1xy__body(theta: f64, phi: f64, qubit: i64) {
-    let qubit_id = i64_to_usize(qubit);
+pub unsafe extern "C-unwind" fn __quantum__qis__r1xy__body(theta: f64, phi: f64, qubit: i64) {
+    checkpoint!();
+    let qubit_id = checked_ffi_id!(stringify!(__quantum__qis__r1xy__body), qubit, usize);
     with_interface(|interface| {
         interface.queue_operation(QuantumOp::RXY(theta, phi, qubit_id).into());
     });
@@ -260,18 +364,20 @@ ffi_gate_2q!(__quantum__qis__zz__body, ZZ);
 
 // --- Measurement and Reset ---
 
-/// Measure a qubit and store result
+/// Queue a qubit measurement into a result slot.
+///
+/// The i32 return is a placeholder, not a read. Read the result separately so
+/// measurement batches can remain asynchronous.
 ///
 /// # Safety
 /// This function is safe to call from C/LLVM code. The qubit and result parameters must be valid
-/// non-negative IDs that fit in usize. Invalid IDs will cause a panic.
+/// non-negative IDs that fit in usize. Invalid IDs produce a program error.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __quantum__qis__m__body(qubit: i64, result: i64) -> i32 {
-    let qubit_id = i64_to_usize(qubit);
-    let result_id = i64_to_usize(result);
-    with_interface(|interface| {
-        interface.queue_operation(QuantumOp::Measure(qubit_id, result_id).into());
-    });
+pub unsafe extern "C-unwind" fn __quantum__qis__m__body(qubit: i64, result: i64) -> i32 {
+    checkpoint!(0);
+    let qubit_id = checked_ffi_id!(stringify!(__quantum__qis__m__body), qubit, usize);
+    let result_id = checked_ffi_id!(stringify!(__quantum__qis__m__body), result, usize);
+    crate::queue_measurement(qubit_id, result_id, false);
     // Return 0 for now - actual result will be available after runtime execution
     0
 }
@@ -284,26 +390,26 @@ ffi_gate_1q!(__quantum__qis__reset__body, Reset);
 ///
 /// # Safety
 /// This function is safe to call from C/LLVM code.
-///
-/// # Panics
-/// Panics if the allocated qubit ID is too large to fit in i64.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __quantum__rt__qubit_allocate() -> i64 {
-    with_interface(|interface| {
+pub unsafe extern "C-unwind" fn __quantum__rt__qubit_allocate() -> i64 {
+    checkpoint!(0);
+    let allocated_id = with_interface(|interface| {
         let id = interface.allocate_qubit();
         interface.queue_operation(Operation::AllocateQubit { id });
-        i64::try_from(id).expect("Qubit ID too large for i64")
-    })
+        id
+    });
+    checked_ffi_id!("__quantum__rt__qubit_allocate", allocated_id, i64)
 }
 
 /// Release (deallocate) a qubit
 ///
 /// # Safety
 /// This function is safe to call from C/LLVM code. The qubit parameter must be a valid
-/// non-negative qubit ID that fits in usize. Invalid IDs will cause a panic.
+/// non-negative qubit ID that fits in usize. Invalid IDs produce a program error.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __quantum__rt__qubit_release(qubit: i64) {
-    let qubit_id = i64_to_usize(qubit);
+pub unsafe extern "C-unwind" fn __quantum__rt__qubit_release(qubit: i64) {
+    checkpoint!();
+    let qubit_id = checked_ffi_id!(stringify!(__quantum__rt__qubit_release), qubit, usize);
     with_interface(|interface| {
         interface.queue_operation(Operation::ReleaseQubit { id: qubit_id });
     });
@@ -313,25 +419,48 @@ pub unsafe extern "C" fn __quantum__rt__qubit_release(qubit: i64) {
 ///
 /// # Safety
 /// This function is safe to call from C/LLVM code.
-///
-/// # Panics
-/// Panics if the allocated result ID is too large to fit in i64.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __quantum__rt__result_allocate() -> i64 {
-    with_interface(|interface| {
+pub unsafe extern "C-unwind" fn __quantum__rt__result_allocate() -> i64 {
+    checkpoint!(0);
+    let allocated_id = with_interface(|interface| {
         let id = interface.allocate_result();
         interface.queue_operation(Operation::AllocateResult { id });
-        i64::try_from(id).expect("Result ID too large for i64")
-    })
+        id
+    });
+    checked_ffi_id!("__quantum__rt__result_allocate", allocated_id, i64)
 }
 
 // --- Result Retrieval ---
 
-fn record_result_read(result_id: usize) {
+fn stash_result_source(result_id: usize) {
     if let Some(ctx) = crate::get_execution_context() {
         // SAFETY: Context is valid for duration of execution.
-        unsafe { &*ctx }.record_result_read(result_id);
+        unsafe { &*ctx }.stash_result_source(Some(result_id));
     }
+}
+
+/// Transfer only after the shared read helper has released all owned data.
+/// The caller and all skipped frames must obey the checkpoint discipline.
+unsafe fn dynamic_read(result_id: usize, boolean: bool) -> u64 {
+    let result_id = match crate::qir_measurement_source(result_id) {
+        Ok(source) => source,
+        Err(reason) => {
+            unsafe { fatal_ffi_input("QIR result read", reason) };
+            return 0;
+        }
+    };
+    let Some(outcome) = crate::read_dynamic_result(result_id as u64, boolean) else {
+        checkpoint!(0);
+        if let Some(transfer) = PROGRAM_PANIC_TRANSFER.get() {
+            // SAFETY: No guards, borrows or owned error reasons remain live.
+            unsafe { transfer() };
+        }
+        // No execution guard: the error is already recorded; return the ABI default.
+        return 0;
+    };
+    checkpoint!(0);
+    stash_result_source(result_id);
+    outcome
 }
 
 /// Get measurement result (returns 1 if result is One, 0 otherwise)
@@ -342,23 +471,32 @@ fn record_result_read(result_id: usize) {
 ///
 /// # Safety
 /// This function is safe to call from C/LLVM code. The result parameter must be a valid
-/// non-negative result ID that fits in usize. Invalid IDs will cause a panic.
+/// non-negative result ID that fits in usize. Invalid IDs produce a program error.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __quantum__rt__result_get_one(result: i64) -> i32 {
+pub unsafe extern "C-unwind" fn __quantum__rt__result_get_one(result: i64) -> i32 {
+    checkpoint!(0);
     log::debug!("__quantum__rt__result_get_one called with result={result}");
-    let result_id = i64_to_usize(result);
+    let result_id = checked_ffi_id!(stringify!(__quantum__rt__result_get_one), result, usize);
+
+    let has_executor = crate::EXECUTOR.with(|executor| executor.borrow().is_some());
+    if crate::is_dynamic_mode_active() && !has_executor {
+        // SAFETY: This FFI frame owns only scalar values.
+        return i32::from(unsafe { dynamic_read(result_id, true) } == 1);
+    }
 
     // First check if result is already available
     let existing_result = with_interface(|interface| interface.get_result(result_id));
 
     if let Some(value) = existing_result {
-        record_result_read(result_id);
+        stash_result_source(result_id);
         return i32::from(value);
     }
 
     // Result not available - try to execute pending operations
     // This enables dynamic circuits where conditionals depend on measurements
-    if crate::execute_pending_and_get_results() {
+    let executed = crate::execute_pending_and_get_results();
+    checkpoint!(0);
+    if executed {
         log::debug!("Executed pending operations, checking result again");
         // Execution happened, try to get the result again
         with_interface(|interface| {
@@ -370,7 +508,7 @@ pub unsafe extern "C" fn __quantum__rt__result_get_one(result: i64) -> i32 {
                     0
                 },
                 |value| {
-                    record_result_read(result_id);
+                    stash_result_source(result_id);
                     i32::from(value)
                 },
             )
@@ -443,6 +581,85 @@ fn queue_trace_metadata(func_name: &str, key: String, value: String, qubit: Opti
     });
 }
 
+/// Allocate and prepare |0> after an opaque compiler dependency.
+///
+/// This is the same allocate/reset sequence emitted for Guppy's `qubit()`.
+/// The token is not a qubit ID or runtime resource. Its value has no meaning.
+///
+/// # Safety
+/// Called from C/LLVM code with an initialized execution interface.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn pecos_qis_ordered_alloc_hugr(_token: i64) -> i64 {
+    checkpoint!(0);
+    let qubit = unsafe { ___qalloc() };
+    unsafe { ___reset(qubit) };
+    qubit
+}
+
+/// Prepare a qubit with required allocation provenance on its emitted reset.
+///
+/// This opt-in trace label follows the program-to-runtime qubit mapping. A
+/// runtime that removes the reset cannot silently certify its preparation time.
+///
+/// # Safety
+/// Called from C/LLVM code with an initialized execution interface.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn pecos_qis_ordered_alloc_tagged_hugr(_token: i64) -> i64 {
+    checkpoint!(0);
+    let qubit = unsafe { ___qalloc() };
+    let id = checked_ffi_id!(
+        stringify!(pecos_qis_ordered_alloc_tagged_hugr),
+        qubit,
+        usize
+    );
+    with_interface(|interface| {
+        interface.queue_operation(Operation::TraceMetadata {
+            metadata: TraceMetadata::from([
+                ("pecos_qec_allocation_id".into(), qubit.to_string()),
+                ("source_lowering_required".into(), "true".into()),
+            ]),
+            qubit: Some(id),
+        });
+    });
+    unsafe { ___reset(qubit) };
+    qubit
+}
+
+/// Join a live qubit and a classical ordering dependency without submitting work.
+///
+/// Both outputs depend on both inputs in HUGR. Keep this external to the compiled
+/// program: inlining its identity implementation would erase that dependency.
+///
+/// # Safety
+/// Called from C/LLVM code. Qubit must be a valid non-negative ID.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn pecos_qis_ordering_join_hugr(qubit: i64, token: i64) -> QubitToken {
+    checkpoint!(QubitToken { qubit, token });
+    let _ = checked_ffi_id!(stringify!(pecos_qis_ordering_join_hugr), qubit, usize);
+    QubitToken { qubit, token }
+}
+
+/// Depend on a measured Boolean without branching on it or changing its value.
+///
+/// # Safety
+/// Called from C/LLVM code; `outcome` must have the LLVM i1 / C Boolean ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn pecos_qis_ordering_observe_hugr(token: i64, _outcome: bool) -> i64 {
+    checkpoint!(token);
+    token
+}
+
+/// Request a runtime barrier even when no qubit is currently live.
+///
+/// # Safety
+/// Called from C/LLVM code with an initialized execution interface.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn pecos_qis_ordering_barrier_hugr(token: i64) -> i64 {
+    checkpoint!(token);
+    with_interface(|interface| interface.queue_operation(Operation::Barrier));
+    token
+}
+
 /// Attach source/runtime metadata to the next lowerable quantum operation.
 ///
 /// This function uses the tket2 string ABI: each string pointer references a
@@ -455,7 +672,7 @@ fn queue_trace_metadata(func_name: &str, key: String, value: String, qubit: Opti
 /// The key and value pointers must be valid tket2 string structs with at least
 /// `len + 1` bytes. Invalid pointers cause undefined behavior.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pecos_qis_trace_metadata(
+pub unsafe extern "C-unwind" fn pecos_qis_trace_metadata(
     key_ptr: *const u8,
     key_len: i64,
     value_ptr: *const u8,
@@ -471,7 +688,12 @@ pub unsafe extern "C" fn pecos_qis_trace_metadata(
     }) else {
         return;
     };
-    queue_trace_metadata("pecos_qis_trace_metadata", key, value, None);
+    queue_trace_metadata(
+        "pecos_qis_trace_metadata",
+        key.to_owned(),
+        value.to_owned(),
+        None,
+    );
 }
 
 /// Attach source/runtime metadata to the next lowerable quantum operation.
@@ -484,7 +706,10 @@ pub unsafe extern "C" fn pecos_qis_trace_metadata(
 /// The key and value pointers must be valid tket2 string structs. Invalid
 /// pointers cause undefined behavior.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pecos_qis_trace_metadata_hugr(key_ptr: *const u8, value_ptr: *const u8) {
+pub unsafe extern "C-unwind" fn pecos_qis_trace_metadata_hugr(
+    key_ptr: *const u8,
+    value_ptr: *const u8,
+) {
     if key_ptr.is_null() {
         log::error!("pecos_qis_trace_metadata_hugr: null key pointer");
         return;
@@ -511,7 +736,12 @@ pub unsafe extern "C" fn pecos_qis_trace_metadata_hugr(key_ptr: *const u8, value
     }) else {
         return;
     };
-    queue_trace_metadata("pecos_qis_trace_metadata_hugr", key, value, None);
+    queue_trace_metadata(
+        "pecos_qis_trace_metadata_hugr",
+        key.to_owned(),
+        value.to_owned(),
+        None,
+    );
 }
 
 /// Attach source/runtime metadata to the next operation on a specific qubit.
@@ -523,7 +753,7 @@ pub unsafe extern "C" fn pecos_qis_trace_metadata_hugr(key_ptr: *const u8, value
 /// The key and value pointers must be valid tket2 string structs. Invalid
 /// pointers cause undefined behavior.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pecos_qis_trace_metadata_qubit_hugr(
+pub unsafe extern "C-unwind" fn pecos_qis_trace_metadata_qubit_hugr(
     qubit: i64,
     key_ptr: *const u8,
     value_ptr: *const u8,
@@ -559,11 +789,16 @@ pub unsafe extern "C" fn pecos_qis_trace_metadata_qubit_hugr(
     }) else {
         return qubit;
     };
+    let qubit_id = checked_ffi_id!(
+        stringify!(pecos_qis_trace_metadata_qubit_hugr),
+        qubit,
+        usize
+    );
     queue_trace_metadata(
         "pecos_qis_trace_metadata_qubit_hugr",
-        key,
-        value,
-        Some(i64_to_usize(qubit)),
+        key.to_owned(),
+        value.to_owned(),
+        Some(qubit_id),
     );
     qubit
 }
@@ -578,8 +813,13 @@ pub unsafe extern "C" fn pecos_qis_trace_metadata_qubit_hugr(
 /// # Safety
 /// Called from C/LLVM code. Qubit must be a valid non-negative ID.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pecos_qis_runtime_barrier_qubit_hugr(qubit: i64) -> i64 {
-    let _ = i64_to_usize(qubit);
+pub unsafe extern "C-unwind" fn pecos_qis_runtime_barrier_qubit_hugr(qubit: i64) -> i64 {
+    checkpoint!(qubit);
+    let _ = checked_ffi_id!(
+        stringify!(pecos_qis_runtime_barrier_qubit_hugr),
+        qubit,
+        usize
+    );
     with_interface(|interface| {
         interface.queue_operation(Operation::Barrier);
     });
@@ -595,12 +835,21 @@ pub unsafe extern "C" fn pecos_qis_runtime_barrier_qubit_hugr(qubit: i64) -> i64
 /// # Safety
 /// Called from C/LLVM code. Qubits must be valid non-negative IDs.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pecos_qis_runtime_barrier_qubits2_hugr(
+pub unsafe extern "C-unwind" fn pecos_qis_runtime_barrier_qubits2_hugr(
     first: i64,
     second: i64,
 ) -> QubitPair {
-    let _ = i64_to_usize(first);
-    let _ = i64_to_usize(second);
+    checkpoint!(QubitPair { first, second });
+    let _ = checked_ffi_id!(
+        stringify!(pecos_qis_runtime_barrier_qubits2_hugr),
+        first,
+        usize
+    );
+    let _ = checked_ffi_id!(
+        stringify!(pecos_qis_runtime_barrier_qubits2_hugr),
+        second,
+        usize
+    );
     with_interface(|interface| {
         interface.queue_operation(Operation::Barrier);
     });
@@ -610,14 +859,14 @@ pub unsafe extern "C" fn pecos_qis_runtime_barrier_qubits2_hugr(
 /// Attach source/runtime metadata to the next lowerable quantum operation.
 ///
 /// This variant uses direct string data pointers instead of the tket2 string
-/// struct layout. It is useful for runtime shims that already carry plain
+/// struct layout. It is useful for Selene adapters that already carry plain
 /// pointer/length pairs.
 ///
 /// # Safety
 /// The key and value pointers must reference valid UTF-8 data of the provided
 /// lengths. Invalid pointers cause undefined behavior.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pecos_qis_trace_metadata_direct(
+pub unsafe extern "C-unwind" fn pecos_qis_trace_metadata_direct(
     key_ptr: *const u8,
     key_len: i64,
     value_ptr: *const u8,
@@ -638,7 +887,12 @@ pub unsafe extern "C" fn pecos_qis_trace_metadata_direct(
     }) else {
         return;
     };
-    queue_trace_metadata("pecos_qis_trace_metadata_direct", key, value, None);
+    queue_trace_metadata(
+        "pecos_qis_trace_metadata_direct",
+        key.to_owned(),
+        value.to_owned(),
+        None,
+    );
 }
 
 // --- Selene-style FFI Functions ---
@@ -647,15 +901,29 @@ pub unsafe extern "C" fn pecos_qis_trace_metadata_direct(
 // They provide the same functionality as the QIS-style functions above but with
 // different names to support Selene-generated LLVM IR.
 
-ffi_gate_1q!(___reset, Reset);
+/// Reset a Selene qubit using the selected runtime protocol.
+///
+/// # Safety
+/// Callers must obey the execution guard and recovery discipline.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn ___reset(qubit: i64) {
+    unsafe { crate::selene::selene_qubit_reset(std::ptr::null_mut(), qubit.cast_unsigned()) };
+}
 
 /// RXY rotation (Selene-style)
 ///
 /// # Safety
 /// This function is safe to call from C/LLVM code. The qubit parameter must be a valid
-/// non-negative qubit ID that fits in usize. Invalid IDs will cause a panic.
+/// non-negative qubit ID that fits in usize. Invalid IDs produce a program error.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ___rxy(qubit: i64, theta: f64, phi: f64) {
+pub unsafe extern "C-unwind" fn ___rxy(qubit: i64, theta: f64, phi: f64) {
+    if crate::uses_native_selene_handles() {
+        unsafe {
+            crate::selene::selene_rxy(std::ptr::null_mut(), qubit.cast_unsigned(), theta, phi)
+        };
+        return;
+    }
+
     // Delegate to the QIS-style function
     unsafe { __quantum__qis__r1xy__body(theta, phi, qubit) };
 }
@@ -664,9 +932,14 @@ pub unsafe extern "C" fn ___rxy(qubit: i64, theta: f64, phi: f64) {
 ///
 /// # Safety
 /// This function is safe to call from C/LLVM code. The qubit parameter must be a valid
-/// non-negative qubit ID that fits in usize. Invalid IDs will cause a panic.
+/// non-negative qubit ID that fits in usize. Invalid IDs produce a program error.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ___rz(qubit: i64, theta: f64) {
+pub unsafe extern "C-unwind" fn ___rz(qubit: i64, theta: f64) {
+    if crate::uses_native_selene_handles() {
+        unsafe { crate::selene::selene_rz(std::ptr::null_mut(), qubit.cast_unsigned(), theta) };
+        return;
+    }
+
     // Delegate to the QIS-style function
     unsafe { __quantum__qis__rz__body(theta, qubit) };
 }
@@ -675,11 +948,51 @@ pub unsafe extern "C" fn ___rz(qubit: i64, theta: f64) {
 ///
 /// # Safety
 /// This function is safe to call from C/LLVM code. The qubit parameters must be valid
-/// non-negative qubit IDs that fit in usize. Invalid IDs will cause a panic.
+/// non-negative qubit IDs that fit in usize. Invalid IDs produce a program error.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ___rzz(qubit1: i64, qubit2: i64, theta: f64) {
+pub unsafe extern "C-unwind" fn ___rzz(qubit1: i64, qubit2: i64, theta: f64) {
+    if crate::uses_native_selene_handles() {
+        unsafe {
+            crate::selene::selene_rzz(
+                std::ptr::null_mut(),
+                qubit1.cast_unsigned(),
+                qubit2.cast_unsigned(),
+                theta,
+            )
+        };
+        return;
+    }
+
     // Delegate to the QIS-style function
     unsafe { __quantum__qis__rzz__body(theta, qubit1, qubit2) };
+}
+
+/// RXYXY2Q two-qubit rotation (Selene-style).
+///
+/// # Safety
+/// Called from C/LLVM code. Qubits must be valid non-negative IDs that fit in usize.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn ___rpp(qubit1: i64, qubit2: i64, theta: f64, phi: f64) {
+    if crate::uses_native_selene_handles() {
+        unsafe {
+            crate::selene::native_request(
+                pecos_qis_ffi_types::SeleneRequest::Rpp {
+                    qubits: [qubit1.cast_unsigned(), qubit2.cast_unsigned()],
+                    theta,
+                    phi,
+                },
+                "___rpp",
+            )
+        };
+        return;
+    }
+
+    checkpoint!();
+    let q1 = checked_ffi_id!("___rpp", qubit1, usize);
+    let q2 = checked_ffi_id!("___rpp", qubit2, usize);
+    with_interface(|interface| {
+        interface.queue_operation(QuantumOp::RXYXY2Q(theta, phi, q1, q2).into());
+    });
 }
 
 /// Qubit allocation (Selene-style)
@@ -687,7 +1000,13 @@ pub unsafe extern "C" fn ___rzz(qubit1: i64, qubit2: i64, theta: f64) {
 /// # Safety
 /// This function is safe to call from C/LLVM code.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ___qalloc() -> i64 {
+pub unsafe extern "C-unwind" fn ___qalloc() -> i64 {
+    if crate::uses_native_selene_handles() {
+        return unsafe { crate::selene::selene_qalloc(std::ptr::null_mut()) }
+            .value
+            .cast_signed();
+    }
+
     // Delegate to the QIS-style function
     unsafe { __quantum__rt__qubit_allocate() }
 }
@@ -696,9 +1015,14 @@ pub unsafe extern "C" fn ___qalloc() -> i64 {
 ///
 /// # Safety
 /// This function is safe to call from C/LLVM code. The qubit parameter must be a valid
-/// non-negative qubit ID that fits in usize. Invalid IDs will cause a panic.
+/// non-negative qubit ID that fits in usize. Invalid IDs produce a program error.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ___qfree(qubit: i64) {
+pub unsafe extern "C-unwind" fn ___qfree(qubit: i64) {
+    if crate::uses_native_selene_handles() {
+        unsafe { crate::selene::selene_qfree(std::ptr::null_mut(), qubit.cast_unsigned()) };
+        return;
+    }
+
     // Delegate to the QIS-style function
     unsafe { __quantum__rt__qubit_release(qubit) };
 }
@@ -723,44 +1047,60 @@ ffi_gate_2q!(___cx, CX);
 ///
 /// # Safety
 /// This function is safe to call from C/LLVM code. The qubit parameter must be a valid
-/// non-negative qubit ID that fits in usize. Invalid IDs will cause a panic.
+/// non-negative qubit ID that fits in usize. Invalid IDs produce a program error.
 ///
 /// # Returns
 /// Returns the allocated result ID as i64.
-///
-/// # Panics
-/// Panics if the allocated result ID is too large to fit in i64.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ___lazy_measure(qubit: i64) -> i64 {
-    let qubit_id = i64_to_usize(qubit);
-    with_interface(|interface| {
+pub unsafe extern "C-unwind" fn ___lazy_measure(qubit: i64) -> i64 {
+    if crate::uses_native_selene_handles() {
+        return unsafe {
+            crate::selene::selene_qubit_lazy_measure(std::ptr::null_mut(), qubit.cast_unsigned())
+        }
+        .reference
+        .cast_signed();
+    }
+
+    checkpoint!(0);
+    let qubit_id = checked_ffi_id!(stringify!(___lazy_measure), qubit, usize);
+    let allocated_id = with_interface(|interface| {
         // Allocate a result ID for this measurement
         let result_id = interface.allocate_result();
         // Queue the allocation operation
         interface.queue_operation(Operation::AllocateResult { id: result_id });
-        // Queue the measurement operation
-        interface.queue_operation(QuantumOp::Measure(qubit_id, result_id).into());
         // Return the result ID
-        i64::try_from(result_id).expect("Result ID too large for i64")
-    })
+        result_id
+    });
+    crate::queue_measurement(qubit_id, allocated_id, false);
+    checked_ffi_id!("___lazy_measure", allocated_id, i64)
 }
 
 /// Lazy leakage-aware measurement function (Selene/HUGR-LLVM style).
 ///
 /// # Safety
 /// The same requirements as [`___lazy_measure`] apply.
-///
-/// # Panics
-/// Panics if the allocated result ID is too large to fit in i64.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ___lazy_measure_leaked(qubit: i64) -> i64 {
-    let qubit_id = i64_to_usize(qubit);
-    with_interface(|interface| {
+pub unsafe extern "C-unwind" fn ___lazy_measure_leaked(qubit: i64) -> i64 {
+    if crate::uses_native_selene_handles() {
+        return unsafe {
+            crate::selene::selene_qubit_lazy_measure_leaked(
+                std::ptr::null_mut(),
+                qubit.cast_unsigned(),
+            )
+        }
+        .reference
+        .cast_signed();
+    }
+
+    checkpoint!(0);
+    let qubit_id = checked_ffi_id!(stringify!(___lazy_measure_leaked), qubit, usize);
+    let allocated_id = with_interface(|interface| {
         let result_id = interface.allocate_result();
         interface.queue_operation(Operation::AllocateResult { id: result_id });
-        interface.queue_operation(QuantumOp::MeasureLeaked(qubit_id, result_id).into());
-        i64::try_from(result_id).expect("Result ID too large for i64")
-    })
+        result_id
+    });
+    crate::queue_measurement(qubit_id, allocated_id, true);
+    checked_ffi_id!("___lazy_measure_leaked", allocated_id, i64)
 }
 
 /// Read a future boolean value (Guppy/HUGR-LLVM style)
@@ -776,53 +1116,30 @@ pub unsafe extern "C" fn ___lazy_measure_leaked(qubit: i64) -> i64 {
 ///
 /// # Safety
 /// This function is safe to call from C/LLVM code. The `future_id` parameter must be a valid
-/// result ID previously returned by `___lazy_measure`. Invalid IDs will cause a panic.
+/// result ID previously returned by `___lazy_measure`. Invalid IDs produce a program error.
 ///
 /// # Returns
 /// Returns the boolean measurement result (true = 1, false = 0).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ___read_future_bool(future_id: i64) -> bool {
-    log::debug!("___read_future_bool called with future_id={future_id}");
-    let result_id = i64_to_usize(future_id);
-
-    // Check if result is already available in thread-local storage
-    let existing_result = with_interface(|interface| interface.get_result(result_id));
-    log::debug!("___read_future_bool: existing_result={existing_result:?}");
-
-    if let Some(result) = existing_result {
-        record_result_read(result_id);
-        return result;
+pub unsafe extern "C-unwind" fn ___read_future_bool(future_id: i64) -> bool {
+    if crate::uses_native_selene_handles() {
+        return unsafe {
+            crate::selene::selene_future_read_bool(std::ptr::null_mut(), future_id.cast_unsigned())
+        }
+        .value;
     }
 
-    // Check if dynamic mode is active (requires execution context)
+    checkpoint!(false);
+    log::debug!("___read_future_bool called with future_id={future_id}");
+    let result_id = checked_ffi_id!(stringify!(___read_future_bool), future_id, usize);
+
     if crate::is_dynamic_mode_active() {
-        // First check if result is already available in execution context
-        // This can happen when multiple measurements are batched together
-        if let Some(result) = crate::get_measurement_result(result_id as u64) {
-            log::debug!(
-                "___read_future_bool: result already in context for result_id={result_id}: {result}"
-            );
-            record_result_read(result_id);
-            return result;
-        }
-
-        log::debug!(
-            "___read_future_bool: dynamic mode active, signaling need for result_id={result_id}"
-        );
-
-        // Wait for the main thread to provide the result
-        // This uses the per-execution context for synchronization
-        if crate::wait_for_result_ready(result_id as u64, 30000) {
-            // Result should now be available in the execution context
-            // The main thread stores results there to cross the thread boundary
-            let result = crate::get_measurement_result(result_id as u64);
-            log::debug!("___read_future_bool: got result after waiting: {result:?}");
-            if result.is_some() {
-                record_result_read(result_id);
-            }
-            return result.unwrap_or(false);
-        }
-        log::debug!("___read_future_bool: timeout waiting for result");
+        // SAFETY: This FFI frame owns only scalar values.
+        return unsafe { dynamic_read(result_id, true) } == 1;
+    }
+    if let Some(result) = with_interface(|interface| interface.get_result(result_id)) {
+        stash_result_source(result_id);
+        return result;
     }
 
     // Collection mode (non-dynamic): track read count to prevent infinite loops.
@@ -857,28 +1174,57 @@ pub unsafe extern "C" fn ___read_future_bool(future_id: i64) -> bool {
 /// # Safety
 /// The same requirements as [`___read_future_bool`] apply.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ___read_future_uint(future_id: i64) -> u64 {
+pub unsafe extern "C-unwind" fn ___read_future_uint(future_id: i64) -> u64 {
+    if crate::uses_native_selene_handles() {
+        return unsafe {
+            crate::selene::selene_future_read_u64(std::ptr::null_mut(), future_id.cast_unsigned())
+        }
+        .value;
+    }
+
+    checkpoint!(0);
     log::debug!("___read_future_uint called with future_id={future_id}");
-    let result_id = i64_to_usize(future_id);
+    let result_id = checked_ffi_id!(stringify!(___read_future_uint), future_id, usize);
 
     if crate::is_dynamic_mode_active() {
-        if let Some(result) = crate::get_measurement_outcome(result_id as u64) {
-            record_result_read(result_id);
-            return result;
-        }
-        if crate::wait_for_result_ready(result_id as u64, 30_000) {
-            let result = crate::get_measurement_outcome(result_id as u64);
-            if result.is_some() {
-                record_result_read(result_id);
-            }
-            return result.unwrap_or(0);
-        }
+        // SAFETY: This FFI frame owns only scalar values. With no handler,
+        // an unavailable read has already recorded the error and returns zero.
+        return unsafe { dynamic_read(result_id, false) };
     }
 
     // Static collection cannot synthesize a leak. Reuse the Boolean collection
     // behavior so bounded probing and repeat-until-success termination remain
     // consistent with ordinary measurements.
     u64::from(unsafe { ___read_future_bool(future_id) })
+}
+
+/// Eager measurement in the Selene Helios ABI.
+///
+/// # Safety
+/// Callers must obey the execution guard and recovery discipline.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn ___measure(qubit: u64) -> bool {
+    unsafe { crate::selene::selene_qubit_measure(std::ptr::null_mut(), qubit) }.value
+}
+
+/// Scoped barrier in the Selene Helios ABI.
+///
+/// # Safety
+/// The input must contain `length` readable qubit handles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn ___barrier(qubits: *const u64, length: u64) {
+    unsafe { crate::selene::selene_local_barrier(std::ptr::null_mut(), qubits, length, 0) };
+}
+
+/// Scoped sleep in the Selene Helios ABI, in integer nanoseconds.
+///
+/// # Safety
+/// The input must contain `length` readable qubit handles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn ___sleep(qubits: *const u64, length: u64, nanoseconds: u64) {
+    unsafe {
+        crate::selene::selene_local_barrier(std::ptr::null_mut(), qubits, length, nanoseconds)
+    };
 }
 
 /// Reset the collection mode read counter.
@@ -889,30 +1235,47 @@ pub fn reset_collection_read_count() {
     COLLECTION_MODE_READ_COUNT.with(|c| c.set(0));
 }
 
-/// Increment the reference count of a future (Guppy/HUGR-LLVM style)
-///
-/// This function is called when a future value is copied or shared.
-/// In the minimal interface, this is a no-op since we don't do reference counting.
+/// Increment a Guppy/HUGR-LLVM future's native runtime reference count.
 ///
 /// # Safety
-/// This function is safe to call from C/LLVM code. The `future_id` parameter is ignored.
+/// The future ID must be a nonnegative program result ID. Callers must follow
+/// the execution guard and recovery discipline.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ___inc_future_refcount(_future_id: i64) {
-    // No-op in the minimal interface - we don't do reference counting
-    // The runtime will clean up measurement results when the shot completes
+pub unsafe extern "C-unwind" fn ___inc_future_refcount(future_id: i64) {
+    if crate::uses_native_selene_handles() {
+        unsafe {
+            crate::selene::selene_refcount_increment(
+                std::ptr::null_mut(),
+                future_id.cast_unsigned(),
+            )
+        };
+        return;
+    }
+
+    checkpoint!();
+    let result = checked_ffi_id!("___inc_future_refcount", future_id, u64);
+    unsafe { crate::selene::selene_refcount_increment(std::ptr::null_mut(), result) };
 }
 
-/// Decrement the reference count of a future (Guppy/HUGR-LLVM style)
-///
-/// This function is called when a future value is no longer needed.
-/// In the minimal interface, this is a no-op since we don't do reference counting.
+/// Decrement a Guppy/HUGR-LLVM future's native runtime reference count.
 ///
 /// # Safety
-/// This function is safe to call from C/LLVM code. The `future_id` parameter is ignored.
+/// The same requirements as [`___inc_future_refcount`] apply.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ___dec_future_refcount(_future_id: i64) {
-    // No-op in the minimal interface - we don't do reference counting
-    // The runtime will clean up measurement results when the shot completes
+pub unsafe extern "C-unwind" fn ___dec_future_refcount(future_id: i64) {
+    if crate::uses_native_selene_handles() {
+        unsafe {
+            crate::selene::selene_refcount_decrement(
+                std::ptr::null_mut(),
+                future_id.cast_unsigned(),
+            )
+        };
+        return;
+    }
+
+    checkpoint!();
+    let result = checked_ffi_id!("___dec_future_refcount", future_id, u64);
+    unsafe { crate::selene::selene_refcount_decrement(std::ptr::null_mut(), result) };
 }
 
 /// Teardown function (called at program end)
@@ -925,25 +1288,147 @@ pub unsafe extern "C" fn teardown() -> i64 {
     0
 }
 
-/// Panic function (called on program errors)
+thread_local! {
+    // Installed only while this thread is inside the C execution guard.
+    pub(super) static PROGRAM_PANIC_TRANSFER: std::cell::Cell<Option<unsafe extern "C-unwind" fn()>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+/// Register the guard's C longjmp function, or clear it after leaving the guard.
 ///
 /// # Safety
-/// This function is safe to call from C/LLVM code. The message pointer may be null or must point
-/// to a valid null-terminated C string. Invalid pointers will cause undefined behavior.
-///
-/// # Panics
-/// This function intentionally panics to propagate errors from the quantum program.
+/// A non-null handler must be safe to invoke on this thread and remain valid
+/// until replaced. A transferring handler must target a live setjmp. Only the
+/// execution wrapper may install it.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn panic(code: i32, message: *const std::ffi::c_char) {
-    let msg = if message.is_null() {
-        "Unknown error".to_string()
+pub unsafe extern "C" fn pecos_set_program_panic_handler(
+    handler: Option<unsafe extern "C-unwind" fn()>,
+) {
+    PROGRAM_PANIC_TRANSFER.set(handler);
+}
+
+/// Get the current handler so an execution wrapper can save and restore it.
+#[unsafe(no_mangle)]
+pub extern "C" fn pecos_get_program_panic_handler() -> Option<unsafe extern "C-unwind" fn()> {
+    PROGRAM_PANIC_TRANSFER.get()
+}
+
+/// Whether this thread has a live execution guard. The C transfer checks this.
+#[unsafe(no_mangle)]
+pub extern "C" fn pecos_program_panic_handler_is_installed() -> bool {
+    PROGRAM_PANIC_TRANSFER.get().is_some()
+}
+
+fn record_invalid_input(entry: &str, detail: String) {
+    if let Some(ctx) = crate::get_execution_context() {
+        unsafe { &*ctx }.record_program_error(crate::ProgramError::InvalidInput {
+            entry: entry.to_string(),
+            detail,
+        });
     } else {
+        log::error!("QIS invalid FFI input in {entry}: {detail}: no execution context registered");
+    }
+}
+
+/// Record first, then transfer only after all recording temporaries are dropped.
+///
+/// # Safety
+/// Callers must release every owned value and mutex/TLS borrow before invoking
+/// this path. The skipped Rust frames must not own live destructors.
+pub(super) unsafe fn fatal_ffi_input(entry: &str, detail: String) {
+    record_invalid_input(entry, detail);
+    if let Some(transfer) = PROGRAM_PANIC_TRANSFER.get() {
+        unsafe { transfer() };
+    }
+}
+
+fn checked_slice_len<T>(len: u64) -> Result<usize, String> {
+    let count = usize::try_from(len).map_err(|_| format!("length={len} does not fit usize"))?;
+    if count > (isize::MAX as usize) / std::mem::size_of::<T>() {
+        return Err(format!(
+            "length={len} with element size={} exceeds isize::MAX bytes",
+            std::mem::size_of::<T>()
+        ));
+    }
+    Ok(count)
+}
+
+/// Record a panic with plain string data, also used by the Selene adapters.
+///
+/// # Safety
+/// `message` must be null or reference `len` readable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn pecos_record_program_panic(
+    code: i32,
+    message: *const u8,
+    len: usize,
+) {
+    if len > isize::MAX as usize {
         unsafe {
-            let cstr = std::ffi::CStr::from_ptr(message);
-            cstr.to_string_lossy().to_string()
-        }
+            fatal_ffi_input(
+                "pecos_record_program_panic",
+                format!("message length={len} exceeds isize::MAX"),
+            );
+        };
+        return;
+    }
+    let message = if message.is_null() {
+        "Unknown error (null panic message)".to_string()
+    } else {
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(message, len) }).into_owned()
     };
-    std::panic!("QIS program panic: code={code}, message={msg}");
+    if let Some(ctx) = crate::get_execution_context() {
+        // Match Selene's launcher and result parser: only raw codes below
+        // 1000 finish an individual shot. Code 1000 and above stop the job.
+        // Negative QIS i32 values arrive at Selene as large u32 codes, so they
+        // are fatal too. Keep the original signed code in PECOS diagnostics.
+        let termination = if (0..1000).contains(&code) {
+            crate::ProgramError::Exit { code, message }
+        } else {
+            crate::ProgramError::Panic { code, message }
+        };
+        if matches!(termination, crate::ProgramError::Exit { .. }) {
+            log::debug!("{termination}");
+        }
+        unsafe { &*ctx }.record_program_error(termination);
+    } else {
+        log::error!(
+            "Cannot record program termination: code={code}, message={message}: no execution context registered"
+        );
+    }
+}
+
+/// Panic function called on program errors, with tket's length-prefixed message.
+///
+/// Guppylang emits calls to this direct symbol, rather than routing through the
+/// Selene adapters. For division by zero its LLVM IR contains:
+/// ```llvm
+/// @"e_Attempted .0BD5FABD.0" = private constant [33 x i8] c" EXIT:INT:Attempted division by 0"
+/// tail call void @panic(i32 1002, ptr nonnull @"e_Attempted .0BD5FABD.0")
+/// ```
+/// The leading space is the length byte 0x20: the following 32 bytes are the
+/// `EXIT:INT:Attempted division by 0` payload, without a C-string terminator.
+///
+/// Recording finishes before the C transfer is invoked: this deliberately
+/// skipped Rust frame owns only raw pointers, integers and a function pointer,
+/// and no destructor or TLS borrow remains live across longjmp. Outside an
+/// execution guard there is no program to jump out of; the error stays recorded.
+///
+/// # Safety
+/// `message` must be null or point to a length byte followed by that many bytes.
+/// Program execution must take place inside the runtime's setjmp wrapper.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn panic(code: i32, message: *const std::ffi::c_char) {
+    if message.is_null() {
+        unsafe { pecos_record_program_panic(code, std::ptr::null(), 0) };
+    } else {
+        let ptr = message.cast::<u8>();
+        unsafe { pecos_record_program_panic(code, ptr.add(1), usize::from(*ptr)) };
+    }
+    if let Some(transfer) = PROGRAM_PANIC_TRANSFER.get() {
+        unsafe { transfer() };
+    }
 }
 
 /// Record measurement result output (for compatibility with QIR)
@@ -955,13 +1440,19 @@ pub unsafe extern "C" fn panic(code: i32, message: *const std::ffi::c_char) {
 /// The `register_name` pointer may be null or must point to a valid null-terminated C string.
 /// Invalid pointers will cause undefined behavior.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __quantum__rt__result_record_output(
+pub unsafe extern "C-unwind" fn __quantum__rt__result_record_output(
     result_ptr: *const std::ffi::c_void,
     register_name: *const std::ffi::c_char,
 ) {
     // Extract the result ID from the pointer
     // HUGR generates: %result_ptr = inttoptr i64 %result_id to i8*
-    let result_id = result_ptr as usize;
+    let result_id = match crate::qir_measurement_source(result_ptr as usize) {
+        Ok(source) => source,
+        Err(reason) => {
+            unsafe { fatal_ffi_input("QIR result output", reason) };
+            return;
+        }
+    };
 
     // Convert the C string to a Rust String
     let register_name_str = if register_name.is_null() {
@@ -991,328 +1482,292 @@ pub unsafe extern "C" fn __quantum__rt__result_record_output(
 ///
 /// # Safety
 /// This function is safe to call from C/LLVM code. The qubit parameter must be a valid
-/// non-negative qubit ID that fits in usize. Invalid IDs will cause a panic.
+/// non-negative qubit ID that fits in usize. Invalid IDs produce a program error.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn __quantum__qis__mz__body(qubit: i64) -> i32 {
+pub unsafe extern "C-unwind" fn __quantum__qis__mz__body(qubit: i64) -> i32 {
     // Call our standard measurement function with result ID = qubit ID
     unsafe { __quantum__qis__m__body(qubit, qubit) }
 }
 
 // --- Result printing functions ---
 
-/// Print a boolean result with a label
-///
-/// This function is called by QIS programs to output measurement results
-/// with labels like "`measurement_0`", "`measurement_1`", etc.
-///
-/// # Arguments
-/// * `label_ptr` - Pointer to the label struct: `{len: u8, data: [u8; len]}`
-/// * `label_len` - Length of the label string (same as the len byte in the struct)
-/// * `value` - Boolean value to print
-///
-/// # Note
-/// The tket2 LLVM codegen emits strings as `{u8 len, u8[] data}` structs.
-/// The `label_ptr` points to this struct, and `label_len` is the length value.
-/// We need to skip the first byte (the length) to get to the actual string data.
-///
-/// # Safety
-/// This function is safe to call from C/LLVM code. The `label_ptr` must point to a valid
-/// string struct with at least `label_len + 1` bytes. Invalid pointers will cause undefined behavior.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn print_bool(label_ptr: *const u8, label_len: i64, value: bool) {
-    let thread_id = std::thread::current().id();
-    let Ok(label_len_usize) = usize::try_from(label_len) else {
-        log::error!("print_bool: invalid label length {label_len}");
-        return;
-    };
-
-    // The tket2 string format is: {len: u8, data: [u8; len]}
-    // label_ptr points to the len byte, so we need to skip it to get the actual data
-    let data_ptr = unsafe { label_ptr.add(1) };
-    let label_slice = unsafe { std::slice::from_raw_parts(data_ptr, label_len_usize) };
-
-    let Ok(label) = std::str::from_utf8(label_slice) else {
-        log::error!("print_bool: invalid UTF-8 in label");
-        return;
-    };
-
-    // Strip the USER:BOOL: or USER:BOOLARR: prefix if present
-    let name = if let Some(stripped) = label.strip_prefix("USER:BOOL:") {
-        stripped
-    } else if let Some(stripped) = label.strip_prefix("USER:BOOLARR:") {
-        stripped
-    } else {
-        label
-    };
-
-    // Get execution context and store the result
-    let ctx_ptr = crate::get_execution_context();
-    log::debug!(
-        "print_bool: thread {thread_id:?}, name='{name}', value={value}, context={ctx_ptr:?}"
-    );
-
-    if let Some(ctx) = ctx_ptr {
-        // SAFETY: Context is valid for duration of execution
-        let ctx = unsafe { &*ctx };
-        ctx.store_named_bool(name, value);
-    } else {
-        log::warn!(
-            "print_bool: NO EXECUTION CONTEXT on thread {thread_id:?} for '{name}' = {value}"
-        );
-    }
-}
-
-/// Record an integer result whose value is in the detector-compatible 0/1 domain.
-///
-/// Guppy permits integer literals in ``result(...)`` calls. PECOS named results
-/// are currently Boolean, but cultivation programs use integer zero for a
-/// detector known to be satisfied. Preserve those 0/1 outputs and reject other
-/// integers instead of silently coercing arbitrary values.
-///
-/// # Safety
-/// `label_ptr` must reference a tket2 string with at least `label_len + 1`
-/// bytes, as for [`print_bool`].
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn print_int(label_ptr: *const u8, label_len: i64, value: i64) {
-    let Ok(label_len_usize) = usize::try_from(label_len) else {
-        log::error!("print_int: invalid label length {label_len}");
-        return;
-    };
-    let data_ptr = unsafe { label_ptr.add(1) };
-    let label_slice = unsafe { std::slice::from_raw_parts(data_ptr, label_len_usize) };
-    let Ok(label) = std::str::from_utf8(label_slice) else {
-        log::error!("print_int: invalid UTF-8 in label");
-        return;
-    };
-    let name = label.strip_prefix("USER:INT:").unwrap_or(label);
-    let value = match value {
-        0 => false,
-        1 => true,
-        _ => {
-            log::error!(
-                "print_int: named result '{name}' has value {value}; PECOS currently supports only Boolean 0/1 named results"
-            );
-            return;
-        }
-    };
-
-    if let Some(ctx) = crate::get_execution_context() {
-        // SAFETY: The registered context is valid for the execution duration.
-        unsafe { &*ctx }.store_named_bool(name, value);
-    } else {
-        log::warn!("print_int: no execution context for '{name}' = {value}");
-    }
-}
-
-/// Dense 1D array struct matching the LLVM ABI from tket2
-///
-/// This struct is passed by pointer from LLVM-compiled code.
-/// The layout matches what `struct_1d_arr_t` in tket-qsystem creates:
-/// - x: array length (i32)
-/// - y: always 1 (i32)
-/// - data: pointer to the data array
-/// - mask: pointer to mask array (unused for dense arrays)
+/// Dense 1D array matching tket's `{i32 x, i32 y, ptr data, ptr mask}` ABI.
 #[repr(C)]
-pub struct Dense1DArrayBool {
+pub struct Dense1DArray<T> {
     pub x: i32,
     pub y: i32,
-    pub data: *const bool,
+    pub data: *const T,
     pub mask: *const bool,
 }
 
-/// Print a boolean array result with a label
-///
-/// This function is called by Guppy-generated QIS programs to output arrays of
-/// measurement results (e.g., syndrome arrays, final measurements).
-///
-/// # Arguments
-/// * `label_ptr` - Pointer to the label struct: `{len: u8, data: [u8; len]}`
-/// * `label_len` - Length of the label string (same as the len byte in the struct)
-/// * `arr` - Pointer to the `Dense1DArrayBool` struct containing the array data
-///
-/// # Note
-/// The tket2 LLVM codegen emits strings as `{u8 len, u8[] data}` structs.
-/// The `label_ptr` points to this struct, and `label_len` is the length value.
-/// We need to skip the first byte (the length) to get to the actual string data.
-///
-/// # Safety
-/// This function is safe to call from C/LLVM code. The `label_ptr` must point to a valid
-/// string struct with at least `label_len + 1` bytes. The `arr` must point to a valid
-/// `Dense1DArrayBool` struct. Invalid pointers will cause undefined behavior.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn print_bool_arr(
+pub type Dense1DArrayBool = Dense1DArray<bool>;
+pub type Dense1DArrayInt = Dense1DArray<i64>;
+pub type Dense1DArrayUint = Dense1DArray<u64>;
+pub type Dense1DArrayFloat = Dense1DArray<f64>;
+
+// Validation can fail before shared storage receives the output. Bool callers
+// consume their binding before transfer, with no context mutex held at transfer.
+unsafe fn fatal_named_output_input(entry: &str, detail: String, is_bool_call: bool) {
+    if is_bool_call && let Some(context) = crate::get_execution_context() {
+        // SAFETY: The registered context lives for the duration of execution.
+        let _ = unsafe { &*context }.take_output_binding();
+    }
+    unsafe { fatal_ffi_input(entry, detail) };
+}
+
+/// Both string ABIs converge here after the direct form skips its length byte.
+unsafe fn record_named_output(
     label_ptr: *const u8,
     label_len: i64,
-    arr: *const Dense1DArrayBool,
+    values: crate::NamedResult,
+    scalar_prefix: &str,
+    array_prefix: &str,
+    entry: &str,
+    array: Option<usize>,
 ) {
-    // Validate label length
-    let Ok(label_len_usize) = usize::try_from(label_len) else {
-        log::error!("print_bool_arr: invalid label length {label_len}");
+    let is_bool_call = matches!(&values, crate::NamedResult::Bool(_));
+    let Ok(len) = usize::try_from(label_len) else {
+        drop(values);
+        unsafe {
+            fatal_named_output_input(
+                entry,
+                format!("label length={label_len} does not fit usize"),
+                is_bool_call,
+            );
+        };
         return;
     };
-
-    // Check that arr pointer is valid
-    if arr.is_null() {
-        log::error!("print_bool_arr: null array pointer");
+    if label_ptr.is_null() {
+        drop(values);
+        unsafe {
+            fatal_named_output_input(
+                entry,
+                format!("label pointer=null, length={label_len}"),
+                is_bool_call,
+            );
+        };
         return;
     }
-
-    // The tket2 string format is: {len: u8, data: [u8; len]}
-    // label_ptr points to the len byte, so we need to skip it to get the actual data
-    let data_ptr = unsafe { label_ptr.add(1) };
-    let label_slice = unsafe { std::slice::from_raw_parts(data_ptr, label_len_usize) };
-    let Ok(label) = std::str::from_utf8(label_slice) else {
-        log::error!("print_bool_arr: invalid UTF-8 in label");
-        return;
-    };
-
-    // Read the array struct
-    let arr_struct = unsafe { &*arr };
-    let Ok(arr_len) = usize::try_from(arr_struct.x) else {
-        log::error!("print_bool_arr: invalid array length {}", arr_struct.x);
-        return;
-    };
-
-    // Validate data pointer
-    if arr_struct.data.is_null() {
-        log::error!("print_bool_arr: null data pointer in array struct");
+    if len > isize::MAX as usize {
+        drop(values);
+        unsafe {
+            fatal_named_output_input(
+                entry,
+                format!("label length={label_len} exceeds isize::MAX"),
+                is_bool_call,
+            );
+        };
         return;
     }
-
-    // Convert the array to a Rust slice
-    let arr_slice = unsafe { std::slice::from_raw_parts(arr_struct.data, arr_len) };
-
-    // Log the array for debugging
-    log::debug!("print_bool_arr called: {label} = {arr_slice:?}");
-
-    // Strip the USER:BOOLARR: prefix if present
-    let name = if let Some(stripped) = label.strip_prefix("USER:BOOLARR:") {
-        stripped
-    } else if let Some(stripped) = label.strip_prefix("USER:BOOL:") {
-        stripped
-    } else {
-        label
+    // SAFETY: The caller provides label_len readable bytes of string data.
+    let bytes = unsafe { std::slice::from_raw_parts(label_ptr, len) };
+    let Ok(label) = std::str::from_utf8(bytes) else {
+        drop(values);
+        unsafe {
+            fatal_named_output_input(
+                entry,
+                format!("invalid UTF-8 label={bytes:?}"),
+                is_bool_call,
+            );
+        };
+        return;
     };
-
-    // Store in the execution context's named results
+    let name = label
+        .strip_prefix(scalar_prefix)
+        .or_else(|| label.strip_prefix(array_prefix))
+        .unwrap_or(label);
     if let Some(ctx) = crate::get_execution_context() {
-        // SAFETY: Context is valid for duration of execution
-        let ctx = unsafe { &*ctx };
-        ctx.store_named_array(name, arr_slice);
+        // SAFETY: The registered context lives for the duration of execution.
+        let location = array.map_or(crate::OutputLocation::Scalar, |address| {
+            crate::OutputLocation::Array { address }
+        });
+        unsafe { &*ctx }.store_named_result_with_address(name, values, location);
+    } else {
+        log::error!("Cannot record named result '{name}': no execution context registered");
     }
 }
 
-// --- Selene-compatible print functions ---
-//
-// The Selene runtime uses a different string format (selene_string_t has direct
-// data pointer, not tket2's {len: u8, data: [u8]} format). These functions are
-// called from the selene_shim.c and expect direct string data.
-
-/// Print a boolean result with a label (Selene-compatible format)
-///
-/// This function is called from the Selene shim with direct string data pointer.
-/// Unlike `print_bool`, this does NOT skip the first byte (no tket2 format).
-///
-/// # Safety
-/// This function is safe to call from C/LLVM code. The `label_ptr` must point to valid
-/// string data of at least `label_len` bytes.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn print_bool_selene(label_ptr: *const u8, label_len: i64, value: bool) {
-    let thread_id = std::thread::current().id();
-    let Ok(label_len_usize) = usize::try_from(label_len) else {
-        log::error!("print_bool_selene: invalid label length {label_len}");
-        return;
-    };
-
-    // Direct string data - no need to skip any bytes
-    let label_slice = unsafe { std::slice::from_raw_parts(label_ptr, label_len_usize) };
-
-    let Ok(label) = std::str::from_utf8(label_slice) else {
-        log::error!("print_bool_selene: invalid UTF-8 in label");
-        return;
-    };
-
-    // Strip the USER:BOOL: or USER:BOOLARR: prefix if present
-    let name = if let Some(stripped) = label.strip_prefix("USER:BOOL:") {
-        stripped
-    } else if let Some(stripped) = label.strip_prefix("USER:BOOLARR:") {
-        stripped
-    } else {
-        label
-    };
-
-    // Get execution context and store the result
-    let ctx_ptr = crate::get_execution_context();
-    log::debug!(
-        "print_bool_selene: thread {thread_id:?}, name='{name}', value={value}, context={ctx_ptr:?}"
-    );
-
-    if let Some(ctx) = ctx_ptr {
-        let ctx = unsafe { &*ctx };
-        ctx.store_named_bool(name, value);
-    } else {
-        log::warn!(
-            "print_bool_selene: NO EXECUTION CONTEXT on thread {thread_id:?} for '{name}' = {value}"
-        );
+unsafe fn result_array<'a, T>(ptr: *const T, len: u64) -> Result<&'a [T], String> {
+    let len = checked_slice_len::<T>(len)?;
+    if len == 0 {
+        // Compatibility exception: the parent rejected null data even at zero
+        // length. The bool caller records an empty result and trace, and consumes
+        // its binding downstream. This is the sole exception to bool
+        // byte-compatibility.
+        return Ok(&[]);
     }
+    if ptr.is_null() || !ptr.is_aligned() {
+        return Err(format!(
+            "array pointer={ptr:?}, length={len} is null or misaligned"
+        ));
+    }
+    // SAFETY: The caller supplies len initialized elements; alignment and the
+    // isize::MAX byte bound were checked before constructing the slice.
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
 
-/// Print a boolean array result with a label (Selene-compatible format)
-///
-/// This function is called from the Selene shim with direct string/array pointers.
-/// Unlike `print_bool_arr`, this does NOT expect tket2 format or `Dense1DArrayBool` struct.
-///
-/// # Safety
-/// This function is safe to call from C/LLVM code. The `label_ptr` must point to valid
-/// string data of at least `label_len` bytes. The `arr_ptr` must point to valid bool
-/// data of at least `arr_len` elements.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn print_bool_arr_selene(
-    label_ptr: *const u8,
-    label_len: i64,
-    arr_ptr: *const bool,
-    arr_len: u64,
-) {
-    let Ok(label_len_usize) = usize::try_from(label_len) else {
-        log::error!("print_bool_arr_selene: invalid label length {label_len}");
-        return;
+// As with the gate export macros, keep ABI variants together so every type
+// receives identical validation, label handling, and storage behavior.
+macro_rules! named_result_exports {
+    ($scalar:ident, $array:ident, $selene_scalar:ident, $selene_array:ident,
+     $ty:ty, $dense:ident, $variant:ident, $prefix:literal) => {
+        /// Record a scalar using tket's length-prefixed string format.
+        ///
+        /// # Safety
+        /// `label_ptr` must reference a tket string with at least `label_len + 1`
+        /// bytes. The first byte is the length, and the data starts at byte one.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C-unwind" fn $scalar(label_ptr: *const u8, label_len: i64, value: $ty) {
+            let data = if label_ptr.is_null() {
+                label_ptr
+            } else {
+                unsafe { label_ptr.add(1) }
+            };
+            unsafe { $selene_scalar(data, label_len, value) };
+        }
+
+        /// Record an array using tket's string and dense array formats.
+        ///
+        /// # Safety
+        /// `label_ptr` must reference `label_len + 1` bytes. `arr` must point to
+        /// a valid dense array with `x` initialized elements (data may be null
+        /// when `x` is zero).
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C-unwind" fn $array(
+            label_ptr: *const u8,
+            label_len: i64,
+            arr: *const $dense,
+        ) {
+            if arr.is_null() || !arr.is_aligned() {
+                unsafe {
+                    fatal_named_output_input(
+                        stringify!($array),
+                        format!("array pointer={arr:?} is null or misaligned"),
+                        std::any::TypeId::of::<$ty>() == std::any::TypeId::of::<bool>(),
+                    )
+                };
+                return;
+            }
+            let arr = unsafe { &*arr };
+            let Ok(len) = u64::try_from(arr.x) else {
+                unsafe {
+                    fatal_named_output_input(
+                        stringify!($array),
+                        format!("array length={}", arr.x),
+                        std::any::TypeId::of::<$ty>() == std::any::TypeId::of::<bool>(),
+                    )
+                };
+                return;
+            };
+            let data = if label_ptr.is_null() {
+                label_ptr
+            } else {
+                unsafe { label_ptr.add(1) }
+            };
+            unsafe { $selene_array(data, label_len, arr.data, len) };
+        }
+
+        /// Record a scalar using Selene's plain string data pointer.
+        ///
+        /// # Safety
+        /// `label_ptr` must reference at least `label_len` bytes of string data.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C-unwind" fn $selene_scalar(
+            label_ptr: *const u8,
+            label_len: i64,
+            value: $ty,
+        ) {
+            unsafe {
+                record_named_output(
+                    label_ptr,
+                    label_len,
+                    crate::NamedResult::$variant(vec![value]),
+                    concat!("USER:", $prefix, ":"),
+                    concat!("USER:", $prefix, "ARR:"),
+                    stringify!($selene_scalar),
+                    None,
+                )
+            };
+        }
+
+        /// Record an array using Selene's plain string and array pointers.
+        ///
+        /// # Safety
+        /// `label_ptr` must reference `label_len` bytes. `arr_ptr` must reference
+        /// `arr_len` initialized elements, or may be null for an empty array.
+        #[unsafe(no_mangle)]
+        pub unsafe extern "C-unwind" fn $selene_array(
+            label_ptr: *const u8,
+            label_len: i64,
+            arr_ptr: *const $ty,
+            arr_len: u64,
+        ) {
+            match unsafe { result_array(arr_ptr, arr_len) } {
+                Ok(values) => {
+                    unsafe {
+                        record_named_output(
+                            label_ptr,
+                            label_len,
+                            crate::NamedResult::$variant(values.to_vec()),
+                            concat!("USER:", $prefix, ":"),
+                            concat!("USER:", $prefix, "ARR:"),
+                            stringify!($selene_array),
+                            Some(arr_ptr as usize),
+                        )
+                    };
+                }
+                Err(detail) => unsafe {
+                    fatal_named_output_input(
+                        stringify!($selene_array),
+                        detail,
+                        std::any::TypeId::of::<$ty>() == std::any::TypeId::of::<bool>(),
+                    )
+                },
+            }
+        }
     };
-
-    let Ok(arr_len_usize) = usize::try_from(arr_len) else {
-        log::error!("print_bool_arr_selene: invalid array length {arr_len}");
-        return;
-    };
-
-    if arr_ptr.is_null() {
-        log::error!("print_bool_arr_selene: null array pointer");
-        return;
-    }
-
-    // Direct string data - no need to skip any bytes
-    let label_slice = unsafe { std::slice::from_raw_parts(label_ptr, label_len_usize) };
-    let Ok(label) = std::str::from_utf8(label_slice) else {
-        log::error!("print_bool_arr_selene: invalid UTF-8 in label");
-        return;
-    };
-
-    // Direct array data
-    let arr_slice = unsafe { std::slice::from_raw_parts(arr_ptr, arr_len_usize) };
-
-    // Strip the USER:BOOLARR: or USER:BOOL: prefix if present
-    let name = if let Some(stripped) = label.strip_prefix("USER:BOOLARR:") {
-        stripped
-    } else if let Some(stripped) = label.strip_prefix("USER:BOOL:") {
-        stripped
-    } else {
-        label
-    };
-
-    // Store in the execution context's named results
-    if let Some(ctx) = crate::get_execution_context() {
-        let ctx = unsafe { &*ctx };
-        ctx.store_named_array(name, arr_slice);
-    }
 }
+
+named_result_exports!(
+    print_bool,
+    print_bool_arr,
+    print_bool_selene,
+    print_bool_arr_selene,
+    bool,
+    Dense1DArrayBool,
+    Bool,
+    "BOOL"
+);
+named_result_exports!(
+    print_int,
+    print_int_arr,
+    print_int_selene,
+    print_int_arr_selene,
+    i64,
+    Dense1DArrayInt,
+    I64,
+    "INT"
+);
+named_result_exports!(
+    print_uint,
+    print_uint_arr,
+    print_uint_selene,
+    print_uint_arr_selene,
+    u64,
+    Dense1DArrayUint,
+    U64,
+    "UINT"
+);
+named_result_exports!(
+    print_float,
+    print_float_arr,
+    print_float_selene,
+    print_float_arr_selene,
+    f64,
+    Dense1DArrayFloat,
+    F64,
+    "FLOAT"
+);
 
 // --- Interface Management (C exports for dlsym access) ---
 
@@ -1361,11 +1816,34 @@ pub unsafe extern "C" fn pecos_qis_free_operations(ptr: *mut crate::OperationCol
 /// This function is safe to call from C/LLVM code. The `pairs_ptr` may be null or must point to a
 /// valid array of at least count elements. Invalid pointers or counts will cause undefined behavior.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn pecos_qis_set_measurements(pairs_ptr: *const (usize, bool), count: usize) {
+pub unsafe extern "C-unwind" fn pecos_qis_set_measurements(
+    pairs_ptr: *const (usize, bool),
+    count: usize,
+) {
+    if count == 0 {
+        return;
+    }
     if pairs_ptr.is_null() {
+        unsafe {
+            fatal_ffi_input(
+                "pecos_qis_set_measurements",
+                format!("pointer=null, count={count}"),
+            );
+        };
         return;
     }
 
+    if count > (isize::MAX as usize) / std::mem::size_of::<(usize, bool)>()
+        || !pairs_ptr.is_aligned()
+    {
+        unsafe {
+            fatal_ffi_input(
+                "pecos_qis_set_measurements",
+                format!("pointer={pairs_ptr:?}, count={count} violates slice bounds or alignment"),
+            );
+        };
+        return;
+    }
     let pairs = unsafe { std::slice::from_raw_parts(pairs_ptr, count) };
 
     with_interface(|interface| {
@@ -1375,57 +1853,79 @@ pub unsafe extern "C" fn pecos_qis_set_measurements(pairs_ptr: *const (usize, bo
 
 // --- Heap Management Functions (Selene compatibility) ---
 
-/// Allocate heap memory
-///
-/// This is used by Guppy/HUGR for array allocation and other heap operations.
-/// Following Selene's approach, we use libc malloc/free which handle size tracking.
+/// Allocate program-owned libc memory, reclaimed at shot end if still live.
 ///
 /// # Safety
-/// This function is safe to call from C/LLVM code. Returns a null pointer for zero-sized allocations.
-///
-/// # Panics
-/// Panics if malloc fails to allocate the requested memory.
+/// The execution context must be registered. Zero size returns null.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn heap_alloc(size: u64) -> *mut u8 {
+pub unsafe extern "C-unwind" fn heap_alloc(size: u64) -> *mut u8 {
     if size == 0 {
-        // Return null for zero-sized allocations (standard malloc behavior)
         return std::ptr::null_mut();
     }
-
-    // Use libc malloc which tracks allocation sizes internally
-    // Convert u64 to size_t, handling potential overflow
-    let Ok(size_t) = libc::size_t::try_from(size) else {
-        // Size too large for this platform
-        std::panic!("heap_alloc: size {size} too large for platform");
-    };
-    let ptr = unsafe { libc::malloc(size_t).cast::<u8>() };
-
-    assert!(
-        !ptr.is_null(),
-        "heap_alloc: failed to allocate {size} bytes"
-    );
-
-    ptr
+    match allocate_program_memory(size) {
+        Ok(ptr) => ptr,
+        Err(detail) => {
+            unsafe { fatal_ffi_input("heap_alloc", detail) };
+            std::ptr::null_mut()
+        }
+    }
 }
 
-/// Free heap memory
-///
-/// This is used by Guppy/HUGR to deallocate arrays and other heap objects.
-/// Following Selene's approach, we use libc free which matches malloc.
+fn allocate_program_memory(size: u64) -> Result<*mut u8, String> {
+    let size_t = checked_slice_len::<u8>(size)?;
+    let ctx = crate::get_execution_context()
+        .ok_or_else(|| format!("size={size}: no execution context registered"))?;
+    let ctx = unsafe { &*ctx };
+    let mut allocations = ctx
+        .program_allocations
+        .lock()
+        .map_err(|e| format!("size={size}: allocation lock error: {e}"))?;
+    let ptr = unsafe { libc::malloc(size_t).cast::<u8>() };
+    if ptr.is_null() {
+        return Err(format!("size={size}: malloc returned null"));
+    }
+    allocations.insert(ptr as usize, size_t);
+    drop(allocations);
+    ctx.shadows
+        .lock()
+        .map_err(|_| "poisoned heap shadow")?
+        .clear_memory(ptr as usize, size_t);
+    crate::LIVE_PROGRAM_ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    crate::TOTAL_PROGRAM_ALLOCATIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    Ok(ptr)
+}
+
+/// Free a live program allocation and remove it from shot ownership.
 ///
 /// # Safety
-/// This function is safe to call from C/LLVM code. The ptr must be either null or a valid pointer
-/// previously returned by `heap_alloc` that has not yet been freed. Double-freeing will cause
-/// undefined behavior.
+/// The pointer must be null or an allocation owned by the registered context.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn heap_free(ptr: *mut u8) {
+pub unsafe extern "C-unwind" fn heap_free(ptr: *mut u8) {
     if ptr.is_null() {
-        // Ignore null pointer frees (standard free behavior)
         return;
     }
+    if let Err(detail) = free_program_memory(ptr) {
+        unsafe { fatal_ffi_input("heap_free", detail) };
+    }
+}
 
-    // Use libc free which pairs with malloc
-    unsafe { libc::free(ptr.cast::<libc::c_void>()) };
+fn free_program_memory(ptr: *mut u8) -> Result<(), String> {
+    let ctx = crate::get_execution_context()
+        .ok_or_else(|| format!("pointer={ptr:?}: no execution context registered"))?;
+    let ctx = unsafe { &*ctx };
+    let removed = ctx
+        .program_allocations
+        .lock()
+        .map_err(|e| format!("pointer={ptr:?}: allocation lock error: {e}"))?
+        .remove(&(ptr as usize));
+    let size = removed
+        .ok_or_else(|| format!("pointer={ptr:?} is not a live allocation owned by this context"))?;
+    ctx.shadows
+        .lock()
+        .map_err(|_| "poisoned heap shadow")?
+        .clear_memory(ptr as usize, size);
+    unsafe { ctx.free_program_allocation(ptr.cast()) };
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1634,7 +2134,7 @@ mod tests {
     }
 
     #[test]
-    fn test_r1xy_gate() {
+    fn test_rxy1q_gate() {
         setup_test();
         let theta = 1.0;
         let phi = 0.5;
@@ -1858,6 +2358,64 @@ mod tests {
     // --- Measurement and reset tests ---
 
     #[test]
+    fn test_ordering_helpers_preserve_tokens_without_quantum_work() {
+        setup_test();
+        for token in [i64::MIN, -1, 0, i64::MAX] {
+            let joined = unsafe { pecos_qis_ordering_join_hugr(17, token) };
+            assert_eq!(joined, QubitToken { qubit: 17, token });
+            for outcome in [false, true] {
+                assert_eq!(
+                    unsafe { pecos_qis_ordering_observe_hugr(token, outcome) },
+                    token
+                );
+            }
+        }
+        with_interface(|iface| assert_eq!(iface.operations, Vec::<Operation>::new()));
+        assert_eq!(unsafe { pecos_qis_ordering_barrier_hugr(-1) }, -1);
+        with_interface(|iface| assert_eq!(iface.operations, vec![Operation::Barrier]));
+    }
+
+    #[test]
+    fn test_ordered_allocation_is_allocate_then_reset() {
+        setup_test();
+        let q = unsafe { pecos_qis_ordered_alloc_hugr(0) };
+        let id = usize::try_from(q).unwrap();
+        with_interface(|iface| {
+            assert_eq!(
+                iface.operations,
+                vec![
+                    Operation::AllocateQubit { id },
+                    Operation::Quantum(QuantumOp::Reset(id)),
+                ]
+            );
+        });
+    }
+
+    #[test]
+    fn test_tagged_allocation_labels_its_reset_without_an_extra_quantum_operation() {
+        setup_test();
+        let q = unsafe { pecos_qis_ordered_alloc_tagged_hugr(0) };
+        let id = usize::try_from(q).unwrap();
+        with_interface(|iface| {
+            assert_eq!(iface.operations.len(), 3);
+            assert_eq!(iface.operations[0], Operation::AllocateQubit { id });
+            let Operation::TraceMetadata { metadata, qubit } = &iface.operations[1] else {
+                panic!("expected targeted allocation metadata");
+            };
+            assert_eq!(*qubit, Some(id));
+            assert_eq!(
+                metadata.get("pecos_qec_allocation_id"),
+                Some(&q.to_string())
+            );
+            assert_eq!(metadata.get("source_lowering_required").unwrap(), "true");
+            assert_eq!(
+                iface.operations[2],
+                Operation::Quantum(QuantumOp::Reset(id))
+            );
+        });
+    }
+
+    #[test]
     fn test_measurement() {
         setup_test();
         let result = unsafe { __quantum__qis__m__body(0, 0) };
@@ -2038,6 +2596,58 @@ mod tests {
     // --- Lazy measure and future tests ---
 
     #[test]
+    fn native_source_ids_are_distinct_from_qir_slots_and_reset_per_shot() {
+        if !crate::test_env::run_test_in_child(
+            "ffi::tests::native_source_ids_are_distinct_from_qir_slots_and_reset_per_shot",
+        ) {
+            return;
+        }
+        setup_test();
+        let ctx = crate::pecos_create_execution_context();
+        unsafe {
+            crate::pecos_register_execution_context(ctx);
+            assert_eq!(crate::pecos_set_native_selene_handles(ctx, true), 0);
+        }
+        // Reserving user slots does not consume measurement occurrences.
+        assert_eq!(unsafe { __quantum__rt__result_allocate() }, 0);
+        crate::queue_measurement(0, 7, false);
+        assert_eq!(crate::qir_measurement_source(7).unwrap(), 0);
+        assert_eq!(crate::allocate_measurement_source(None).unwrap(), 1);
+        crate::queue_measurement(0, 7, true);
+        assert_eq!(crate::qir_measurement_source(7).unwrap(), 2);
+        assert!(crate::qir_measurement_source(1).is_err());
+        unsafe {
+            __quantum__rt__result_record_output(7 as *const std::ffi::c_void, std::ptr::null());
+        }
+        with_interface(|iface| {
+            assert!(matches!(
+                iface.operations.last(),
+                Some(Operation::RecordOutput { result_id: 2, .. })
+            ));
+        });
+        let mut json = std::ptr::null_mut();
+        unsafe {
+            assert_eq!(
+                crate::pecos_get_measurement_layout_json_with_context(ctx, &raw mut json),
+                0
+            );
+            let layout: pecos_qis_ffi_types::MeasurementLayout =
+                serde_json::from_slice(std::ffi::CStr::from_ptr(json).to_bytes()).unwrap();
+            crate::pecos_free_named_results_json(json);
+            assert_eq!(layout.qir_slots, std::collections::BTreeMap::from([(7, 2)]));
+            assert_eq!(layout.native_sources, std::collections::BTreeSet::from([1]));
+            (*ctx).measurement_identities.lock().unwrap().next_source =
+                pecos_qis_ffi_types::RUNTIME_REQUEST_RESULT_ID;
+            assert!(crate::allocate_measurement_source(None).is_err());
+            (*ctx).reset_outputs();
+            assert!(crate::qir_measurement_source(7).is_err());
+            assert_eq!(crate::allocate_measurement_source(None).unwrap(), 0);
+            crate::pecos_register_execution_context(std::ptr::null_mut());
+            crate::pecos_destroy_execution_context(ctx);
+        }
+    }
+
+    #[test]
     fn test_lazy_measure() {
         setup_test();
         let result_id = unsafe { ___lazy_measure(0) };
@@ -2080,6 +2690,11 @@ mod tests {
 
     #[test]
     fn test_read_future_uint_preserves_leakage_outcome() {
+        if !crate::test_env::run_test_in_child(
+            "ffi::tests::test_read_future_uint_preserves_leakage_outcome",
+        ) {
+            return;
+        }
         setup_test();
         let ctx = crate::pecos_create_execution_context();
         let context = unsafe { &*ctx };
@@ -2087,6 +2702,7 @@ mod tests {
             .dynamic_mode_active
             .store(true, std::sync::atomic::Ordering::SeqCst);
         unsafe { crate::pecos_register_execution_context(ctx) };
+        crate::queue_measurement(0, 4, true);
         crate::pecos_set_measurement_outcome(4, 2);
 
         assert_eq!(unsafe { ___read_future_uint(4) }, 2);
@@ -2098,7 +2714,7 @@ mod tests {
     }
 
     #[test]
-    fn test_print_int_records_boolean_detector_literals() {
+    fn test_print_int_records_integer_detector_literals() {
         let ctx = crate::pecos_create_execution_context();
         unsafe { crate::pecos_register_execution_context(ctx) };
         let label = b"\x08DETECTOR";
@@ -2106,7 +2722,7 @@ mod tests {
         unsafe { print_int(label.as_ptr(), 8, 0) };
         assert_eq!(
             unsafe { &*ctx }.get_named_results()["DETECTOR"],
-            vec![false]
+            crate::NamedResult::I64(vec![0])
         );
 
         unsafe {
@@ -2129,41 +2745,39 @@ mod tests {
     }
 
     #[test]
-    fn test_named_result_trace_consumes_recorded_result_reads() {
+    fn test_named_trace_uses_binding_and_array_memory() {
+        use pecos_qis_ffi_types::ValueProvenance::Measurement;
         let ctx = crate::ExecutionContext::new();
-
-        ctx.record_result_read(7);
+        let values = [false, true];
+        {
+            let mut s = ctx.shadows.lock().unwrap();
+            s.instrumented = true;
+            s.binding = Some(Measurement { id: 7 });
+            s.memory
+                .insert(values.as_ptr() as usize, Measurement { id: 8 });
+            s.memory
+                .insert(values.as_ptr() as usize + 1, Measurement { id: 9 });
+        }
+        // Unrelated reads cannot change the explicit binding or memory shadows.
+        ctx.stash_result_source(Some(99));
         ctx.store_named_bool("m", true);
-        ctx.record_result_read(8);
-        ctx.record_result_read(9);
-        ctx.store_named_array("arr", &[false, true]);
-
+        ctx.shadows.lock().unwrap().binding = Some(pecos_qis_ffi_types::ValueProvenance::Constant);
+        ctx.store_named_array("arr", &values);
         let traces = ctx.get_named_result_traces();
-        assert_eq!(traces.len(), 2);
-        assert_eq!(traces[0].name, "m");
-        assert_eq!(traces[0].values, vec![true]);
         assert_eq!(traces[0].result_ids, vec![7]);
-        assert_eq!(traces[1].name, "arr");
-        assert_eq!(traces[1].values, vec![false, true]);
         assert_eq!(traces[1].result_ids, vec![8, 9]);
+        assert_eq!(traces[0].provenance, Some(vec![Measurement { id: 7 }]));
     }
 
     #[test]
-    fn test_named_result_trace_rejects_ambiguous_recorded_reads() {
+    fn test_uninstrumented_reads_never_bind_outputs() {
         let ctx = crate::ExecutionContext::new();
-
-        ctx.record_result_read(7);
-        ctx.record_result_read(8);
-        ctx.store_named_bool("computed", true);
-
-        let traces = ctx.get_named_result_traces();
-        assert_eq!(traces.len(), 1);
-        assert!(traces[0].result_ids.is_empty());
-
-        ctx.record_result_read(9);
-        ctx.store_named_bool("next", false);
-        let traces = ctx.get_named_result_traces();
-        assert_eq!(traces[1].result_ids, vec![9]);
+        ctx.stash_result_source(Some(7));
+        ctx.store_named_bool("m", true);
+        let trace = &ctx.get_named_result_traces()[0];
+        assert_eq!(trace.result_ids, [] as [usize; 0]);
+        assert!(trace.provenance.is_none());
+        assert!(trace.control_dependent.is_none());
     }
 
     #[test]
@@ -2176,14 +2790,30 @@ mod tests {
     }
 
     #[test]
-    fn test_future_refcount_noops() {
-        // These are no-ops but should not crash
+    fn test_future_refcounts_queue_runtime_requests() {
+        setup_test();
         unsafe {
-            ___inc_future_refcount(0);
-            ___dec_future_refcount(0);
-            ___inc_future_refcount(999);
-            ___dec_future_refcount(999);
+            ___inc_future_refcount(7);
+            ___dec_future_refcount(7);
         }
+        let ops = with_interface(pecos_qis_ffi_types::OperationCollector::take_operations);
+        assert_eq!(
+            ops,
+            [
+                Operation::RuntimeRequest {
+                    request: pecos_qis_ffi_types::RuntimeRequest::IncrementFutureRefcount {
+                        result_id: 7
+                    },
+                    result_id: None,
+                },
+                Operation::RuntimeRequest {
+                    request: pecos_qis_ffi_types::RuntimeRequest::DecrementFutureRefcount {
+                        result_id: 7
+                    },
+                    result_id: None,
+                },
+            ]
+        );
     }
 
     // --- Setup/teardown tests ---
@@ -2228,6 +2858,8 @@ mod tests {
 
     #[test]
     fn test_heap_alloc_and_free() {
+        let context = crate::pecos_create_execution_context();
+        unsafe { crate::pecos_register_execution_context(context) };
         let ptr = std::ptr::NonNull::new(unsafe { heap_alloc(100) })
             .expect("heap_alloc(100) should return non-null");
 
@@ -2237,6 +2869,7 @@ mod tests {
             std::ptr::write(ptr.as_ptr(), 42u8);
             assert_eq!(std::ptr::read(ptr.as_ptr()), 42u8);
             heap_free(ptr.as_ptr());
+            crate::pecos_destroy_execution_context(context);
         }
     }
 
@@ -2334,7 +2967,7 @@ mod tests {
         unsafe { pecos_qis_reset_interface() };
 
         with_interface(|iface| {
-            assert!(iface.operations.is_empty());
+            assert_eq!(iface.operations, []);
         });
     }
 
@@ -2354,7 +2987,7 @@ mod tests {
         unsafe { pecos_qis_free_operations(ptr) };
 
         with_interface(|iface| {
-            assert!(iface.operations.is_empty());
+            assert_eq!(iface.operations, []);
         });
     }
 
@@ -2414,6 +3047,17 @@ mod tests {
             assert_eq!(
                 iface.operations[7],
                 Operation::Quantum(QuantumOp::Measure(1, 1))
+            );
+        });
+    }
+    #[test]
+    fn test_selene_rpp() {
+        setup_test();
+        unsafe { ___rpp(2, 0, -0.73, 0.41) };
+        with_interface(|iface| {
+            assert_eq!(
+                iface.operations[0],
+                Operation::Quantum(QuantumOp::RXYXY2Q(-0.73, 0.41, 2, 0))
             );
         });
     }

@@ -19,6 +19,7 @@ use crate::parser::{Program, QASMParser, Rule};
 ///
 /// Returns an error if the statement is invalid
 pub fn parse_statement(pair: Pair<Rule>, program: &mut Program) -> Result<(), PecosError> {
+    let first_operation = program.operations.len();
     let statement_str = pair.as_str();
     let inner = pair
         .into_inner()
@@ -45,7 +46,7 @@ pub fn parse_statement(pair: Pair<Rule>, program: &mut Program) -> Result<(), Pe
             }
         }
         Rule::classical_op => {
-            let op = parse_classical_statement(inner, program)?;
+            let op = parse_classical_statement(inner)?;
             if let Some(operation) = op {
                 program.operations.push(operation);
             }
@@ -86,6 +87,10 @@ pub fn parse_statement(pair: Pair<Rule>, program: &mut Program) -> Result<(), Pe
             )));
         }
     }
+    // Check names and bit indices against declarations seen so far.
+    for operation in &program.operations[first_operation..] {
+        program.validate_classical_operation(operation)?;
+    }
     Ok(())
 }
 
@@ -97,11 +102,8 @@ fn parse_quantum_operation(
     parse_quantum_op(pair, program)
 }
 
-fn parse_classical_statement(
-    pair: Pair<Rule>,
-    program: &Program,
-) -> Result<Option<Operation>, PecosError> {
-    parse_classical_operation(pair, program)
+fn parse_classical_statement(pair: Pair<Rule>) -> Result<Option<Operation>, PecosError> {
+    parse_classical_operation(pair)
 }
 
 fn parse_conditional(pair: Pair<Rule>, program: &Program) -> Result<Option<Operation>, PecosError> {

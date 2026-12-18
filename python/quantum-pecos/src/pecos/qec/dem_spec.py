@@ -10,12 +10,18 @@ import hashlib
 import json
 from collections import Counter, defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, field
 from numbers import Integral
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Self
+
+from pecos._traced_circuit import measurement_ids_in_execution_order
+from pecos._value_provenance import known_provenance_traces
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+
+    from pecos.qec.guppy_output_dem import InferredGuppyDemAnnotations
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +81,14 @@ def result_ref(tag: str, *, occurrence: int = 0, element: int | None = None) -> 
 MeasurementRef = RecordRef | ResultRef
 
 
+def _xor_constant(value: bool | int) -> bool:
+    if type(value) not in (bool, int):
+        raise TypeError("XOR constant must be bool or integer 0/1")
+    if value not in (0, 1):
+        raise ValueError("XOR constant must be 0 or 1")
+    return bool(value)
+
+
 def _coerce_refs(refs: tuple[MeasurementRef | str, ...]) -> tuple[MeasurementRef, ...]:
     """Accept a bare tag string as shorthand for ``result_ref(tag)``."""
     if not refs:
@@ -91,32 +105,104 @@ def _coerce_refs(refs: tuple[MeasurementRef | str, ...]) -> tuple[MeasurementRef
     return tuple(coerced)
 
 
+def _coerce_parity_terms(
+    terms: tuple[MeasurementRef | str | bool | int, ...],
+    constant: bool,
+) -> tuple[tuple[MeasurementRef, ...], bool]:
+    """Separate literal XOR bits from measurement selectors."""
+    if type(constant) is not bool:
+        raise TypeError("parity constant must be bool")
+    refs = []
+    for term in terms:
+        if type(term) in (bool, int):
+            constant ^= _xor_constant(term)
+        else:
+            refs.append(term)
+    return _coerce_refs(tuple(refs)), constant
+
+
+@dataclass(frozen=True, slots=True)
+class InferredOutput:
+    """An element of a tag's flattened per-shot output to infer as a parity."""
+
+    tag: str
+    element: int = 0
+
+    def __post_init__(self) -> None:
+        """Validate the selector before executing a program."""
+        if not isinstance(self.tag, str) or not self.tag:
+            raise ValueError("inferred output tag must be a non-empty string")
+        if isinstance(self.element, bool) or not isinstance(self.element, int) or self.element < 0:
+            raise ValueError("inferred output element must be a non-negative integer")
+
+
 @dataclass(frozen=True, slots=True, init=False)
 class Detector:
     """A detector parity over canonical measurement references."""
 
     refs: tuple[MeasurementRef, ...]
+    inferred_output: InferredOutput | None
     id: int | None
     coords: tuple[float, ...] | None
     metadata: Mapping[str, Any] | None
+    constant: bool
 
     def __init__(
         self,
-        *refs: MeasurementRef | str,
+        *refs: MeasurementRef | str | bool | int,
         id: int | None = None,
         coords: Sequence[float] | None = None,
         metadata: Mapping[str, Any] | None = None,
+        constant: bool = False,
     ) -> None:
         """Create a detector from measurement references.
 
         Each reference is ``rec[-k]``, ``result_ref(...)``, or a bare tag
-        string, which is shorthand for ``result_ref(tag)``.
+        string, which is shorthand for ``result_ref(tag)``. Literal 0/1 terms
+        XOR into the expression constant; repeated ones cancel. ``constant=True``
+        and ``definition ^ 1`` are equivalent spellings. Constants are not
+        noiseless-reference claims and do not change fault propagation.
         """
-        refs_tuple = _coerce_refs(tuple(refs))
+        refs_tuple, constant = _coerce_parity_terms(tuple(refs), constant)
+        object.__setattr__(self, "constant", constant)
         object.__setattr__(self, "refs", refs_tuple)
+        object.__setattr__(self, "inferred_output", None)
         object.__setattr__(self, "id", id)
         object.__setattr__(self, "coords", tuple(float(value) for value in coords) if coords is not None else None)
         object.__setattr__(self, "metadata", dict(metadata) if metadata is not None else None)
+
+    def __xor__(self, value: bool | int) -> Detector:
+        """Return the same detector definition with an explicit XOR constant."""
+        result = copy(self)
+        object.__setattr__(result, "constant", self.constant ^ _xor_constant(value))
+        return result
+
+    __rxor__ = __xor__
+
+    @classmethod
+    def inferred(
+        cls,
+        tag: str,
+        *,
+        element: int = 0,
+        id: int | None = None,
+        coords: Sequence[float] | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> Self:
+        """Infer this definition from one flattened output element.
+
+        The builder supplies default inference settings when none are given.
+        Unselected outputs are not fitted or required.
+        """
+        selector = InferredOutput(tag, element)
+        instance = object.__new__(cls)
+        object.__setattr__(instance, "constant", False)
+        object.__setattr__(instance, "refs", ())
+        object.__setattr__(instance, "inferred_output", selector)
+        object.__setattr__(instance, "id", id)
+        object.__setattr__(instance, "coords", tuple(float(value) for value in coords) if coords is not None else None)
+        object.__setattr__(instance, "metadata", dict(metadata) if metadata is not None else None)
+        return instance
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -124,24 +210,63 @@ class Observable:
     """A logical-observable parity over canonical measurement references."""
 
     refs: tuple[MeasurementRef, ...]
+    inferred_output: InferredOutput | None
     id: int | None
     metadata: Mapping[str, Any] | None
+    constant: bool
 
     def __init__(
         self,
-        *refs: MeasurementRef | str,
+        *refs: MeasurementRef | str | bool | int,
         id: int | None = None,
         metadata: Mapping[str, Any] | None = None,
+        constant: bool = False,
     ) -> None:
         """Create an observable from measurement references.
 
         Each reference is ``rec[-k]``, ``result_ref(...)``, or a bare tag
-        string, which is shorthand for ``result_ref(tag)``.
+        string, which is shorthand for ``result_ref(tag)``. Literal 0/1 terms
+        XOR into the expression constant; repeated ones cancel. ``constant=True``
+        and ``definition ^ 1`` are equivalent spellings. Constants are not
+        noiseless-reference claims and do not change fault propagation.
         """
-        refs_tuple = _coerce_refs(tuple(refs))
+        refs_tuple, constant = _coerce_parity_terms(tuple(refs), constant)
+        object.__setattr__(self, "constant", constant)
         object.__setattr__(self, "refs", refs_tuple)
+        object.__setattr__(self, "inferred_output", None)
         object.__setattr__(self, "id", id)
         object.__setattr__(self, "metadata", dict(metadata) if metadata is not None else None)
+
+    def __xor__(self, value: bool | int) -> Observable:
+        """Return the same observable definition with an explicit XOR constant."""
+        result = copy(self)
+        object.__setattr__(result, "constant", self.constant ^ _xor_constant(value))
+        return result
+
+    __rxor__ = __xor__
+
+    @classmethod
+    def inferred(
+        cls,
+        tag: str,
+        *,
+        element: int = 0,
+        id: int | None = None,
+        metadata: Mapping[str, Any] | None = None,
+    ) -> Self:
+        """Infer this definition from one flattened output element.
+
+        The builder supplies default inference settings when none are given.
+        Unselected outputs are not fitted or required.
+        """
+        selector = InferredOutput(tag, element)
+        instance = object.__new__(cls)
+        object.__setattr__(instance, "constant", False)
+        object.__setattr__(instance, "refs", ())
+        object.__setattr__(instance, "inferred_output", selector)
+        object.__setattr__(instance, "id", id)
+        object.__setattr__(instance, "metadata", dict(metadata) if metadata is not None else None)
+        return instance
 
 
 def surface_memory_dem_spec(
@@ -230,6 +355,7 @@ class _ResolvedSchema:
     detectors_json: str
     observables_json: str
     detector_meas_ids: tuple[tuple[int, ...], ...]
+    detector_ids: tuple[int, ...]
     observable_meas_ids: tuple[tuple[int, tuple[int, ...]], ...]
     ledger: tuple[MeasurementLedgerEntry, ...]
     result_ids_by_tag: tuple[tuple[str, tuple[int | None, ...]], ...]
@@ -257,6 +383,19 @@ class GuppyDemBuild:
     _detector_meas_ids: tuple[tuple[int, ...], ...]
     _observable_meas_ids: tuple[tuple[int, tuple[int, ...]], ...]
     _result_ids_by_tag: tuple[tuple[str, tuple[int | None, ...]], ...]
+    inference: InferredGuppyDemAnnotations | None = None
+
+    _parity_constants: tuple[dict[int, int], dict[int, int]] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Cache explicit expression constants, independently of reference values."""
+        constants = (
+            parity_constants(self.detectors_json, "detector"),
+            parity_constants(self.observables_json, "observable"),
+        )
+        object.__setattr__(self, "_parity_constants", constants)
+
+    definition_origins: tuple[Mapping[str, Any], ...] = ()
 
     @property
     def audit(self) -> dict[str, Any]:
@@ -264,7 +403,9 @@ class GuppyDemBuild:
         runtime_order = [entry.meas_id for entry in self.measurement_ledger]
         return {
             "schema_fingerprint": self.schema_fingerprint,
-            "soundness_scope": "static_schedule_only",
+            "soundness_scope": "empirical_static_schedule" if self.inference is not None else "static_schedule_only",
+            "inference": None if self.inference is None else self.inference.audit,
+            "definition_origins": [dict(origin) for origin in self.definition_origins],
             "named_result_binding": self.named_result_binding,
             "measurement_count": len(runtime_order),
             "runtime_measurement_order": runtime_order,
@@ -321,7 +462,7 @@ class GuppyDemBuild:
         """
         available = [tag for tag, _ in self._result_ids_by_tag if tag in results]
         if not available:
-            raise ValueError("result columns do not contain any compiler- or generator-certified measurement tags")
+            raise ValueError("result columns do not contain any bound measurement tags")
         shot_count = len(results[available[0]])
         mismatched = {tag: len(results[tag]) for tag in available if len(results[tag]) != shot_count}
         if mismatched:
@@ -349,30 +490,16 @@ class GuppyDemBuild:
                 & 1
             )
 
-        events = [parity(meas_ids) for meas_ids in self._detector_meas_ids]
+        detector_constants, observable_constants = self._parity_constants
+        events = [parity(meas_ids) ^ detector_constants.get(i, 0) for i, meas_ids in enumerate(self._detector_meas_ids)]
         observable_mask = 0
         for observable_id, meas_ids in self._observable_meas_ids:
-            observable_mask |= parity(meas_ids) << observable_id
+            observable_mask |= (parity(meas_ids) ^ observable_constants.get(observable_id, 0)) << observable_id
         return events, observable_mask
 
 
 def _measurement_ids_in_runtime_order(circuit: Any) -> list[int]:
-    ids: list[int] = []
-    for tick_index in range(circuit.num_ticks()):
-        tick = circuit.get_tick(tick_index)
-        if tick is None:
-            continue
-        for gate in tick.gate_batches():
-            gate_type = str(gate.gate_type).rsplit(".", maxsplit=1)[-1]
-            if gate_type not in {"MZ", "MeasureFree"}:
-                continue
-            qubits = list(gate.qubits)
-            meas_ids = [int(meas_id) for meas_id in gate.meas_ids]
-            if len(qubits) != len(meas_ids):
-                raise ValueError(
-                    f"traced measurement has {len(qubits)} qubit(s) but {len(meas_ids)} MeasId(s)",
-                )
-            ids.extend(meas_ids)
+    ids = measurement_ids_in_execution_order(circuit)
     duplicates = sorted(meas_id for meas_id, count in Counter(ids).items() if count > 1)
     if duplicates:
         raise ValueError(f"traced circuit contains duplicate MeasId(s): {duplicates[:8]}")
@@ -385,7 +512,7 @@ def _index_result_traces(
     calls: dict[str, dict[int, tuple[int | None, ...]]] = defaultdict(dict)
     next_occurrence: dict[str, int] = defaultdict(int)
     refs_by_id: dict[int, list[ResultRef]] = defaultdict(list)
-    for trace in traces:
+    for trace in known_provenance_traces(traces):
         tag = trace.get("name")
         if not isinstance(tag, str):
             continue
@@ -470,9 +597,49 @@ def _xor_normalize(meas_ids: Sequence[int], *, context: str) -> tuple[int, ...]:
     return normalized
 
 
+def parity_constant(entry: Mapping[str, Any]) -> int:
+    """Read the explicit XOR constant from serialized parity metadata.
+
+    This is neither a measured reference value nor a determinism certificate.
+    Fault propagation depends only on support; raw-record evaluation applies it.
+    """
+    value = entry.get("parity_constant", 0)
+    if type(value) is not int or value not in (0, 1):
+        raise ValueError("parity_constant metadata must be integer 0 or 1")
+    return value
+
+
+def parity_constants(metadata: str | None, kind: str) -> dict[int, int]:
+    """Resolve constants using the native parser's ID aliases and prefix forms."""
+    if kind not in {"detector", "observable"}:
+        raise ValueError("parity kind must be detector or observable")
+    entries = json.loads((metadata or "").strip() or "[]")
+    if not isinstance(entries, list):
+        raise TypeError("parity metadata must be a JSON list")
+    prefix = "D" if kind == "detector" else "L"
+    result = {}
+    for entry in entries:
+        value = entry.get("id", entry.get(f"{kind}_id"))
+        if isinstance(value, str) and value.startswith(prefix) and value[1:].isascii() and value[1:].isdigit():
+            value = int(value[1:])
+        if type(value) is not int or not 0 <= value < 2**32:
+            raise ValueError(f"Invalid {kind} ID in parity metadata: {value!r}")
+        result[value] = parity_constant(entry)
+    return result
+
+
 def _metadata_entry(metadata: Mapping[str, Any] | None) -> dict[str, Any]:
     entry = dict(metadata or {})
-    reserved = {"id", "records", "meas_ids", "result_tags"}.intersection(entry)
+    reserved = {
+        "id",
+        "records",
+        "meas_ids",
+        "result_tags",
+        "coords",
+        "parity_constant",
+        "inferred_from_result_tag",
+        "result_element",
+    }.intersection(entry)
     if reserved:
         raise ValueError(f"detector/observable metadata uses reserved keys: {sorted(reserved)}")
     try:
@@ -491,31 +658,48 @@ def _resolve_dem_specs(
     *,
     circuit: Any,
     result_traces: Sequence[Mapping[str, Any]],
+    inferred_supports: Mapping[InferredOutput, Sequence[int]] | None = None,
 ) -> _ResolvedSchema:
     runtime_order = _measurement_ids_in_runtime_order(circuit)
     num_measurements = len(runtime_order)
     runtime_ids = set(runtime_order)
     result_calls, refs_by_id = _index_result_traces(result_traces)
 
-    resolved_detectors: list[tuple[int, dict[str, Any], tuple[int, ...]]] = []
-    for position, detector in enumerate(detectors):
-        detector_id = position if detector.id is None else detector.id
-        if isinstance(detector_id, bool) or not isinstance(detector_id, int) or detector_id < 0:
-            raise ValueError(f"detector id must be a non-negative integer, got {detector_id!r}")
-        meas_ids = _xor_normalize(
-            [
+    def support(spec: Detector | Observable, context: str) -> tuple[int, ...]:
+        if spec.inferred_output is not None:
+            if inferred_supports is None or spec.inferred_output not in inferred_supports:
+                raise ValueError(f"{context} requires inferred output {spec.inferred_output!r}")
+            ids = inferred_supports[spec.inferred_output]
+            if not set(ids) <= runtime_ids:
+                raise ValueError(f"{context} contains unknown inferred measurement IDs")
+        else:
+            ids = [
                 _resolve_ref(
                     ref,
                     num_measurements=num_measurements,
                     runtime_meas_ids=runtime_ids,
                     result_calls=result_calls,
                 )
-                for ref in detector.refs
-            ],
-            context=f"detector {detector_id}",
-        )
-        entry = _metadata_entry(detector.metadata)
+                for ref in spec.refs
+            ]
+        return _xor_normalize(ids, context=context)
+
+    def entry_metadata(spec: Detector | Observable) -> dict[str, Any]:
+        entry = _metadata_entry(spec.metadata)
+        if spec.inferred_output is not None:
+            entry.update(inferred_from_result_tag=spec.inferred_output.tag, result_element=spec.inferred_output.element)
+        return entry
+
+    resolved_detectors: list[tuple[int, dict[str, Any], tuple[int, ...]]] = []
+    for position, detector in enumerate(detectors):
+        detector_id = position if detector.id is None else detector.id
+        if isinstance(detector_id, bool) or not isinstance(detector_id, int) or detector_id < 0:
+            raise ValueError(f"detector id must be a non-negative integer, got {detector_id!r}")
+        meas_ids = support(detector, f"detector {detector_id}")
+        entry = entry_metadata(detector)
         entry.update({"id": detector_id, "meas_ids": list(meas_ids)})
+        if detector.constant:
+            entry["parity_constant"] = 1
         if detector.coords is not None:
             entry["coords"] = list(detector.coords)
         resolved_detectors.append((detector_id, entry, meas_ids))
@@ -530,20 +714,14 @@ def _resolve_dem_specs(
         observable_id = position if observable.id is None else observable.id
         if isinstance(observable_id, bool) or not isinstance(observable_id, int) or observable_id < 0:
             raise ValueError(f"observable id must be a non-negative integer, got {observable_id!r}")
-        meas_ids = _xor_normalize(
-            [
-                _resolve_ref(
-                    ref,
-                    num_measurements=num_measurements,
-                    runtime_meas_ids=runtime_ids,
-                    result_calls=result_calls,
-                )
-                for ref in observable.refs
-            ],
-            context=f"observable {observable_id}",
-        )
-        entry = _metadata_entry(observable.metadata)
+        meas_ids = support(observable, f"observable {observable_id}")
+        # Resolving measurement identities says nothing about the noiseless
+        # quantum parity or its determinism. Preserve a caller-supplied reference
+        # (including surface_memory_dem_spec's), and leave unknown values absent.
+        entry = entry_metadata(observable)
         entry.update({"id": observable_id, "meas_ids": list(meas_ids)})
+        if observable.constant:
+            entry["parity_constant"] = 1
         resolved_observables.append((observable_id, entry, meas_ids))
     observable_ids = [item[0] for item in resolved_observables]
     if len(set(observable_ids)) != len(observable_ids):
@@ -589,6 +767,7 @@ def _resolve_dem_specs(
         detectors_json=json.dumps(detector_entries, separators=(",", ":")),
         observables_json=json.dumps(observable_entries, separators=(",", ":")),
         detector_meas_ids=tuple(item[2] for item in resolved_detectors),
+        detector_ids=tuple(item[0] for item in resolved_detectors),
         observable_meas_ids=tuple((item[0], item[2]) for item in resolved_observables),
         ledger=ledger,
         result_ids_by_tag=result_ids_by_tag,
@@ -602,6 +781,7 @@ def _resolved_schema_from_validated_json(
     *,
     circuit: Any,
     result_traces: Sequence[Mapping[str, Any]],
+    raw_array_tag: str | None = None,
 ) -> _ResolvedSchema:
     """Build audit data from metadata already validated by the Rust DEM builder."""
     runtime_order = _measurement_ids_in_runtime_order(circuit)
@@ -609,31 +789,15 @@ def _resolved_schema_from_validated_json(
     detector_entries = json.loads(detectors_json) if detectors_json.strip() else []
     observable_entries = json.loads(observables_json) if observables_json.strip() else []
 
-    def normalized_id(raw_id: Any, *, prefix: str) -> int:
-        if isinstance(raw_id, str) and raw_id.startswith(prefix):
-            return int(raw_id[len(prefix) :])
-        return int(raw_id)
-
-    def entry_meas_ids(entry: Mapping[str, Any]) -> tuple[int, ...]:
-        records = entry.get("records", ())
-        if records:
-            return tuple(runtime_order[len(runtime_order) + int(record)] for record in records)
-        return tuple(int(meas_id) for meas_id in entry["meas_ids"])
-
-    resolved_detectors = sorted(
-        (
-            normalized_id(entry["id"] if "id" in entry else entry["detector_id"], prefix="D"),
-            entry_meas_ids(entry),
-        )
-        for entry in detector_entries
-    )
-    resolved_observables = sorted(
-        (
-            normalized_id(entry["id"] if "id" in entry else entry["observable_id"], prefix="L"),
-            entry_meas_ids(entry),
-        )
-        for entry in observable_entries
-    )
+    definitions = circuit.circuit_definitions()
+    resolved_detectors = [
+        (entry["id"], tuple(runtime_order[position] for position in entry["measurements"]))
+        for entry in definitions["detectors"]
+    ]
+    resolved_observables = [
+        (entry["id"], tuple(runtime_order[position] for position in entry["measurements"]))
+        for entry in definitions["observables"]
+    ]
     result_ids_by_tag = tuple(
         (
             tag,
@@ -642,7 +806,10 @@ def _resolved_schema_from_validated_json(
         for tag, calls in sorted(result_calls.items())
         if calls
         and sorted(calls) == list(range(len(calls)))
-        and all(len(call) == 1 or all(result_id is None for result_id in call) for call in calls.values())
+        and (
+            tag == raw_array_tag
+            or all(len(call) == 1 or all(result_id is None for result_id in call) for call in calls.values())
+        )
         and all(result_id is None or isinstance(result_id, int) for call in calls.values() for result_id in call)
     )
     fingerprint_payload = {
@@ -669,6 +836,7 @@ def _resolved_schema_from_validated_json(
         detectors_json=detectors_json,
         observables_json=observables_json,
         detector_meas_ids=tuple(meas_ids for _, meas_ids in resolved_detectors),
+        detector_ids=tuple(identity for identity, _ in resolved_detectors),
         observable_meas_ids=tuple(resolved_observables),
         ledger=ledger,
         result_ids_by_tag=result_ids_by_tag,

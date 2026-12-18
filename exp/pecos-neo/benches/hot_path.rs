@@ -34,9 +34,18 @@ use std::hint::black_box;
 /// Helper to create a noise model (since it doesn't implement Clone)
 fn make_noise_model() -> ComposableNoiseModel {
     ComposableNoiseModel::new()
-        .add_channel(SingleQubitChannel::depolarizing(0.001))
-        .add_channel(TwoQubitChannel::depolarizing(0.01))
-        .add_channel(MeasurementChannel::symmetric(0.01))
+        .add_channel(
+            SingleQubitChannel::depolarizing(0.001)
+                .expect("benchmark noise parameters are fixed valid probabilities and weights"),
+        )
+        .add_channel(
+            TwoQubitChannel::depolarizing(0.01)
+                .expect("benchmark noise parameters are fixed valid probabilities and weights"),
+        )
+        .add_channel(
+            MeasurementChannel::symmetric(0.01)
+                .expect("benchmark noise parameters are fixed valid probabilities and weights"),
+        )
 }
 
 // --- Noise Channel Benchmarks ---
@@ -58,6 +67,11 @@ fn bench_noise_emission(c: &mut Criterion) {
                 qubits: &qubits,
                 angles: &[],
                 gate_id: None,
+                group_size: pecos_neo::noise::gate_group_size(
+                    GateType::H.quantum_arity(),
+                    qubits.len(),
+                ),
+                leaked_suppressed: &[],
             };
             black_box(noise.emit(&event, &mut rng))
         });
@@ -70,6 +84,11 @@ fn bench_noise_emission(c: &mut Criterion) {
                 qubits: &qubits_2q,
                 angles: &[],
                 gate_id: None,
+                group_size: pecos_neo::noise::gate_group_size(
+                    GateType::CX.quantum_arity(),
+                    qubits_2q.len(),
+                ),
+                leaked_suppressed: &[],
             };
             black_box(noise.emit(&event, &mut rng))
         });
@@ -78,6 +97,7 @@ fn bench_noise_emission(c: &mut Criterion) {
     group.bench_function("after_measurement", |b| {
         b.iter(|| {
             let event = NoiseEvent::AfterMeasurement {
+                gate_type: GateType::MZ,
                 qubits: &qubits,
                 outcomes: &[false],
             };
@@ -302,7 +322,11 @@ fn bench_entity_operations(c: &mut Criterion) {
                 let mut rng = PecosRng::seed_from_u64(i);
 
                 let start = std::time::Instant::now();
-                black_box(world.resample_by_weight(100, &mut rng));
+                black_box(
+                    world
+                        .resample_by_weight(100, &mut rng)
+                        .expect("benchmark entities have fixed finite positive weights"),
+                );
                 total += start.elapsed();
             }
             total
@@ -331,7 +355,10 @@ fn bench_redistribution(c: &mut Criterion) {
                             for j in 0..entities_per_worker {
                                 let e = worker.world.spawn_with_simulator(SparseStab::new(1));
                                 worker.world.weights.get_mut(e).unwrap().weight =
-                                    pecos_neo::sampling::SampleWeight::from_linear((j + 1) as f64);
+                                    pecos_neo::sampling::SampleWeight::from_linear((j + 1) as f64)
+                                        .expect(
+                                            "benchmark index plus one is a finite positive weight",
+                                        );
                             }
                             worker
                         })
@@ -339,11 +366,10 @@ fn bench_redistribution(c: &mut Criterion) {
                     let mut rng = PecosRng::seed_from_u64(i);
 
                     let start = std::time::Instant::now();
-                    black_box(redistribute_by_weight(
-                        &mut workers,
-                        entities_per_worker,
-                        &mut rng,
-                    ));
+                    black_box(
+                        redistribute_by_weight(&mut workers, entities_per_worker, &mut rng)
+                            .expect("benchmark entities have fixed finite positive weights"),
+                    );
                     total += start.elapsed();
                 }
                 total
@@ -537,7 +563,10 @@ fn bench_memory_usage(c: &mut Criterion) {
                 let mut rng = PecosRng::seed_from_u64(i);
 
                 let start = std::time::Instant::now();
-                black_box(redistribute_by_weight(&mut workers, 100, &mut rng));
+                black_box(
+                    redistribute_by_weight(&mut workers, 100, &mut rng)
+                        .expect("benchmark entities have fixed finite positive weights"),
+                );
                 total += start.elapsed();
             }
             total
@@ -684,7 +713,10 @@ fn bench_monte_carlo_comparison(c: &mut Criterion) {
                     let noise = GeneralNoiseModelBuilder::new()
                         .with_p1(0.001)
                         .with_p2(0.01)
-                        .build();
+                        .build()
+                        .expect(
+                            "benchmark noise parameters are fixed valid probabilities and weights",
+                        );
                     (CircuitRunner::new().with_noise(noise), SparseStab::new(2))
                 },
                 |outcomes| {
@@ -817,7 +849,8 @@ fn bench_composite_vs_channel_noise(c: &mut Criterion) {
         let mut noise = GeneralNoiseModelBuilder::new()
             .with_p1(p1)
             .with_p2(p2)
-            .build();
+            .build()
+            .expect("benchmark noise parameters are fixed valid probabilities and weights");
         let mut rng = PecosRng::seed_from_u64(42);
         let qubits = vec![QubitId(0)];
 
@@ -827,6 +860,11 @@ fn bench_composite_vs_channel_noise(c: &mut Criterion) {
                 qubits: &qubits,
                 angles: &[],
                 gate_id: None,
+                group_size: pecos_neo::noise::gate_group_size(
+                    GateType::H.quantum_arity(),
+                    qubits.len(),
+                ),
+                leaked_suppressed: &[],
             };
             black_box(noise.emit(&event, &mut rng))
         });
@@ -835,8 +873,11 @@ fn bench_composite_vs_channel_noise(c: &mut Criterion) {
     group.bench_function("composite_noise_emission_1q", |b| {
         let mut noise = CompositeNoiseModelBuilder::new()
             .with_p1(p1)
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")
             .with_p2(p2)
-            .build();
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")
+            .build()
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds");
         let mut rng = PecosRng::seed_from_u64(42);
         let qubits = vec![QubitId(0)];
 
@@ -846,6 +887,8 @@ fn bench_composite_vs_channel_noise(c: &mut Criterion) {
                 qubits: &qubits,
                 angles: &[],
                 gate_id: None,
+                group_size: pecos_neo::noise::gate_group_size(GateType::H.quantum_arity(), qubits.len()),
+                leaked_suppressed: &[],
             };
             black_box(noise.emit(&event, &mut rng))
         });
@@ -855,7 +898,8 @@ fn bench_composite_vs_channel_noise(c: &mut Criterion) {
         let mut noise = GeneralNoiseModelBuilder::new()
             .with_p1(p1)
             .with_p2(p2)
-            .build();
+            .build()
+            .expect("benchmark noise parameters are fixed valid probabilities and weights");
         let mut rng = PecosRng::seed_from_u64(42);
         let qubits = vec![QubitId(0), QubitId(1)];
 
@@ -865,6 +909,11 @@ fn bench_composite_vs_channel_noise(c: &mut Criterion) {
                 qubits: &qubits,
                 angles: &[],
                 gate_id: None,
+                group_size: pecos_neo::noise::gate_group_size(
+                    GateType::CX.quantum_arity(),
+                    qubits.len(),
+                ),
+                leaked_suppressed: &[],
             };
             black_box(noise.emit(&event, &mut rng))
         });
@@ -873,8 +922,11 @@ fn bench_composite_vs_channel_noise(c: &mut Criterion) {
     group.bench_function("composite_noise_emission_2q", |b| {
         let mut noise = CompositeNoiseModelBuilder::new()
             .with_p1(p1)
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")
             .with_p2(p2)
-            .build();
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")
+            .build()
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds");
         let mut rng = PecosRng::seed_from_u64(42);
         let qubits = vec![QubitId(0), QubitId(1)];
 
@@ -884,6 +936,8 @@ fn bench_composite_vs_channel_noise(c: &mut Criterion) {
                 qubits: &qubits,
                 angles: &[],
                 gate_id: None,
+                group_size: pecos_neo::noise::gate_group_size(GateType::CX.quantum_arity(), qubits.len()),
+                leaked_suppressed: &[],
             };
             black_box(noise.emit(&event, &mut rng))
         });
@@ -894,7 +948,8 @@ fn bench_composite_vs_channel_noise(c: &mut Criterion) {
         let noise = GeneralNoiseModelBuilder::new()
             .with_p1(p1)
             .with_p2(p2)
-            .build();
+            .build()
+            .expect("benchmark noise parameters are fixed valid probabilities and weights");
         let mut state = SparseStab::new(2);
         let mut runner = CircuitRunner::<SparseStab>::new().with_noise(noise);
         b.iter(|| {
@@ -907,8 +962,11 @@ fn bench_composite_vs_channel_noise(c: &mut Criterion) {
     group.bench_function("composite_bell_shot", |b| {
         let noise = CompositeNoiseModelBuilder::new()
             .with_p1(p1)
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")
             .with_p2(p2)
-            .build();
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")
+            .build()
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds");
         let mut state = SparseStab::new(2);
         let mut runner = CircuitRunner::<SparseStab>::new().with_noise(noise);
         b.iter(|| {
@@ -923,7 +981,8 @@ fn bench_composite_vs_channel_noise(c: &mut Criterion) {
         let noise = GeneralNoiseModelBuilder::new()
             .with_p1(p1)
             .with_p2(p2)
-            .build();
+            .build()
+            .expect("benchmark noise parameters are fixed valid probabilities and weights");
         let mut state = SparseStab::new(20);
         let mut runner = CircuitRunner::<SparseStab>::new().with_noise(noise);
         b.iter(|| {
@@ -936,8 +995,11 @@ fn bench_composite_vs_channel_noise(c: &mut Criterion) {
     group.bench_function("composite_20q_shot", |b| {
         let noise = CompositeNoiseModelBuilder::new()
             .with_p1(p1)
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")
             .with_p2(p2)
-            .build();
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")
+            .build()
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds");
         let mut state = SparseStab::new(20);
         let mut runner = CircuitRunner::<SparseStab>::new().with_noise(noise);
         b.iter(|| {
@@ -956,7 +1018,8 @@ fn bench_composite_vs_channel_noise(c: &mut Criterion) {
             .with_p2(p2)
             .with_p2_emission_ratio(0.1)
             .with_p2_seepage(0.05)
-            .build();
+            .build()
+            .expect("benchmark noise parameters are fixed valid probabilities and weights");
         let mut state = SparseStab::new(20);
         let mut runner = CircuitRunner::<SparseStab>::new().with_noise(noise);
         b.iter(|| {
@@ -969,12 +1032,19 @@ fn bench_composite_vs_channel_noise(c: &mut Criterion) {
     group.bench_function("composite_20q_with_leakage", |b| {
         let noise = CompositeNoiseModelBuilder::new()
             .with_p1(p1)
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")
             .with_p1_emission_ratio(0.1)
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")
             .with_p1_seepage(0.05)
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")
             .with_p2(p2)
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")
             .with_p2_emission_ratio(0.1)
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")
             .with_p2_seepage(0.05)
-            .build();
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")
+            .build()
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds");
         let mut state = SparseStab::new(20);
         let mut runner = CircuitRunner::<SparseStab>::new().with_noise(noise);
         b.iter(|| {
@@ -1006,38 +1076,40 @@ fn bench_batch_filtering(c: &mut Criterion) {
         // Low probability (p=0.001) - geometric should shine here
         group.bench_function(BenchmarkId::new("filter_p0.001", num_qubits), |b| {
             let mut rng = PecosRng::seed_from_u64(42);
-            b.iter(|| black_box(filter_by_probability(&qubits, 0.001, &mut rng)));
+            b.iter(|| black_box(filter_by_probability(&qubits, 0.001, &mut rng).expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")));
         });
 
         // Medium probability (p=0.01)
         group.bench_function(BenchmarkId::new("filter_p0.01", num_qubits), |b| {
             let mut rng = PecosRng::seed_from_u64(42);
-            b.iter(|| black_box(filter_by_probability(&qubits, 0.01, &mut rng)));
+            b.iter(|| black_box(filter_by_probability(&qubits, 0.01, &mut rng).expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")));
         });
 
         // Higher probability (p=0.1) - linear should be fine here
         group.bench_function(BenchmarkId::new("filter_p0.1", num_qubits), |b| {
             let mut rng = PecosRng::seed_from_u64(42);
-            b.iter(|| black_box(filter_by_probability(&qubits, 0.1, &mut rng)));
+            b.iter(|| black_box(filter_by_probability(&qubits, 0.1, &mut rng).expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")));
         });
     }
 
     // Compare filter_range (no pre-allocated vec) at 1M
     group.bench_function("filter_range_1M_p0.001", |b| {
         let mut rng = PecosRng::seed_from_u64(42);
-        b.iter(|| black_box(filter_range_by_probability(0, 1_000_000, 0.001, &mut rng)));
+        b.iter(|| black_box(filter_range_by_probability(0, 1_000_000, 0.001, &mut rng).expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")));
     });
 
     // Compare with RngProbabilityExt optimized version
     group.bench_function("rng_ext_filter_1M_p0.001", |b| {
         let mut rng = PecosRng::seed_from_u64(42);
-        let threshold = ProbabilityThreshold::new(0.001, &rng);
+        let threshold = ProbabilityThreshold::new(0.001, &rng)
+            .expect("benchmark noise parameters are fixed valid probabilities and weights");
         b.iter(|| black_box(filter_by_probability_fast(1_000_000, &threshold, &mut rng)));
     });
 
     group.bench_function("rng_ext_noise_1q_1M_p0.001", |b| {
         let mut rng = PecosRng::seed_from_u64(42);
-        let threshold = ProbabilityThreshold::new(0.001, &rng);
+        let threshold = ProbabilityThreshold::new(0.001, &rng)
+            .expect("benchmark noise parameters are fixed valid probabilities and weights");
         b.iter(|| black_box(sample_noise_1q_batch(1_000_000, &threshold, &mut rng)));
     });
 
@@ -1048,7 +1120,7 @@ fn bench_batch_filtering(c: &mut Criterion) {
         group.bench_function(BenchmarkId::new("geometric_p1e-4", num_qubits), |b| {
             let qubits: Vec<_> = (0..num_qubits).map(QubitId).collect();
             let mut rng = PecosRng::seed_from_u64(42);
-            b.iter(|| black_box(filter_by_probability(&qubits, 1e-4, &mut rng)));
+            b.iter(|| black_box(filter_by_probability(&qubits, 1e-4, &mut rng).expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")));
         });
     }
 
@@ -1057,19 +1129,19 @@ fn bench_batch_filtering(c: &mut Criterion) {
         group.bench_function(BenchmarkId::new("geometric_p1e-5", num_qubits), |b| {
             let qubits: Vec<_> = (0..num_qubits).map(QubitId).collect();
             let mut rng = PecosRng::seed_from_u64(42);
-            b.iter(|| black_box(filter_by_probability(&qubits, 1e-5, &mut rng)));
+            b.iter(|| black_box(filter_by_probability(&qubits, 1e-5, &mut rng).expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")));
         });
     }
 
     // Compare: filter_range (avoids vec allocation) at low probabilities
     group.bench_function("filter_range_1M_p1e-4", |b| {
         let mut rng = PecosRng::seed_from_u64(42);
-        b.iter(|| black_box(filter_range_by_probability(0, 1_000_000, 1e-4, &mut rng)));
+        b.iter(|| black_box(filter_range_by_probability(0, 1_000_000, 1e-4, &mut rng).expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")));
     });
 
     group.bench_function("filter_range_1M_p1e-5", |b| {
         let mut rng = PecosRng::seed_from_u64(42);
-        b.iter(|| black_box(filter_range_by_probability(0, 1_000_000, 1e-5, &mut rng)));
+        b.iter(|| black_box(filter_range_by_probability(0, 1_000_000, 1e-5, &mut rng).expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")));
     });
 
     // Benchmark BatchState operations at scale
@@ -1138,13 +1210,14 @@ fn bench_batch_processor(c: &mut Criterion) {
 
             let mut ctx = NoiseContext::new();
             let mut rng = PecosRng::seed_from_u64(42);
-            let processor = fast_depolarizing(1e-4, pauli());
+            let processor = fast_depolarizing(1e-4, pauli()).expect("fixed benchmark and example noise parameters satisfy their probability and time bounds");
 
             b.iter(|| black_box(processor.process_all(&state, &mut ctx, &mut rng)));
         });
 
         // BatchCompositeChannel (geometric sampling via NoiseChannel interface)
-        let batch_channel = CompositeChannelBuilder::batch_single_qubit("batch", 1e-4, pauli());
+        let batch_channel =
+            CompositeChannelBuilder::batch_single_qubit("batch", 1e-4, pauli()).expect("fixed benchmark and example noise parameters satisfy their probability and time bounds");
         group.bench_function(BenchmarkId::new("batch_channel_p1e-4", num_qubits), |b| {
             let mut ctx = NoiseContext::new();
             let mut rng = PecosRng::seed_from_u64(42);
@@ -1153,6 +1226,11 @@ fn bench_batch_processor(c: &mut Criterion) {
                 qubits: &qubits,
                 angles: &angles,
                 gate_id: None,
+                group_size: pecos_neo::noise::gate_group_size(
+                    GateType::H.quantum_arity(),
+                    qubits.len(),
+                ),
+                leaked_suppressed: &[],
             };
             b.iter(|| black_box(batch_channel.apply(&event, &mut ctx, &mut rng)));
         });
@@ -1160,6 +1238,7 @@ fn bench_batch_processor(c: &mut Criterion) {
         // CompositeChannel with probability (geometric sampling - new consolidated API)
         let composite_with_prob = CompositeChannel::new("composite_fast", pauli())
             .with_probability(1e-4)
+            .expect("fixed benchmark and example noise parameters satisfy their probability and time bounds")
             .with_filter(CompositeEventFilter::SingleQubitGate);
         group.bench_function(
             BenchmarkId::new("composite_with_prob_p1e-4", num_qubits),
@@ -1171,6 +1250,11 @@ fn bench_batch_processor(c: &mut Criterion) {
                     qubits: &qubits,
                     angles: &angles,
                     gate_id: None,
+                    group_size: pecos_neo::noise::gate_group_size(
+                        GateType::H.quantum_arity(),
+                        qubits.len(),
+                    ),
+                    leaked_suppressed: &[],
                 };
                 b.iter(|| black_box(composite_with_prob.apply(&event, &mut ctx, &mut rng)));
             },
@@ -1179,7 +1263,7 @@ fn bench_batch_processor(c: &mut Criterion) {
         // CompositeChannel (linear, no probability) - skip for 1M (too slow)
         if num_qubits <= 100_000 {
             let composite_channel =
-                CompositeChannelBuilder::single_qubit("composite", prob(1e-4, pauli()));
+                CompositeChannelBuilder::single_qubit("composite", prob(1e-4, pauli()).expect("fixed benchmark and example noise parameters satisfy their probability and time bounds"));
             group.bench_function(
                 BenchmarkId::new("composite_linear_p1e-4", num_qubits),
                 |b| {
@@ -1190,6 +1274,11 @@ fn bench_batch_processor(c: &mut Criterion) {
                         qubits: &qubits,
                         angles: &angles,
                         gate_id: None,
+                        group_size: pecos_neo::noise::gate_group_size(
+                            GateType::H.quantum_arity(),
+                            qubits.len(),
+                        ),
+                        leaked_suppressed: &[],
                     };
                     b.iter(|| black_box(composite_channel.apply(&event, &mut ctx, &mut rng)));
                 },
@@ -1217,7 +1306,7 @@ fn bench_batch_processor(c: &mut Criterion) {
 
                 let mut ctx = NoiseContext::new();
                 let mut rng = PecosRng::seed_from_u64(42);
-                let processor = fast_depolarizing(1e-4, pauli());
+                let processor = fast_depolarizing(1e-4, pauli()).expect("fixed benchmark and example noise parameters satisfy their probability and time bounds");
 
                 b.iter(|| black_box(processor.process_all(&state, &mut ctx, &mut rng)));
             },
@@ -1227,84 +1316,34 @@ fn bench_batch_processor(c: &mut Criterion) {
     group.finish();
 }
 
-/// Compare trait object dispatch vs compiled enum dispatch for composite primitives
-fn bench_dispatch_comparison(c: &mut Criterion) {
-    use pecos_neo::noise::NoiseContext;
+/// Geometric single-pass preparation noise without scanning all operands.
+fn bench_geometric_preparation(c: &mut Criterion) {
+    use pecos_neo::noise::composite::BatchCompositeChannel;
     use pecos_neo::noise::composite::prelude::*;
-    use pecos_neo::noise::composite::{CompiledAction, CompiledCondition, CompiledPrimitive};
+    use pecos_neo::noise::{NoiseChannel, NoiseContext};
 
-    let mut group = c.benchmark_group("dispatch_comparison");
+    let mut group = c.benchmark_group("geometric_preparation");
+    let qubits: Vec<_> = (0..1_000_000).map(QubitId).collect();
+    let event = NoiseEvent::AfterPreparation {
+        gate_type: GateType::PZ,
+        qubits: &qubits,
+    };
+    let composite = CompositeChannel::new("preparation", pauli())
+        .with_probability(1e-4)
+        .expect("benchmark probability 1e-4 is within [0, 1]");
+    let batch = BatchCompositeChannel::new("preparation", 1e-4, pauli())
+        .expect("benchmark probability 1e-4 is within [0, 1]");
 
-    // Create equivalent noise trees: trait-object and compiled versions
-
-    // Simple probability + pauli
-    let trait_simple: Box<dyn Primitive> = Box::new(prob(0.01, pauli()));
-    let compiled_simple = CompiledPrimitive::prob(
-        0.01,
-        CompiledPrimitive::action(CompiledAction::Pauli(PauliWeights::uniform())),
-    );
-
-    // More complex tree with conditions
-    let trait_complex = seq![skip_if_leaked(), prob(0.01, when_leaked(seep(), pauli())),];
-    let compiled_complex = CompiledPrimitive::seq(vec![
-        CompiledPrimitive::skip_if(CompiledCondition::Leaked),
-        CompiledPrimitive::prob(
-            0.01,
-            CompiledPrimitive::when(
-                CompiledCondition::Leaked,
-                CompiledPrimitive::action(CompiledAction::Seep(PauliWeights::uniform())),
-                CompiledPrimitive::action(CompiledAction::Pauli(PauliWeights::uniform())),
-            ),
-        ),
-    ]);
-
-    // Benchmark simple tree
-    group.bench_function("trait_simple_pauli", |b| {
+    group.bench_function("composite_with_probability_1M_p1e-4", |b| {
         let mut ctx = NoiseContext::new();
         let mut rng = PecosRng::seed_from_u64(42);
-        b.iter(|| black_box(trait_simple.apply(QubitId(0), &mut ctx, &mut rng)));
+        b.iter(|| black_box(composite.apply(&event, &mut ctx, &mut rng)));
     });
-
-    group.bench_function("compiled_simple_pauli", |b| {
+    group.bench_function("batch_composite_1M_p1e-4", |b| {
         let mut ctx = NoiseContext::new();
         let mut rng = PecosRng::seed_from_u64(42);
-        b.iter(|| black_box(compiled_simple.apply(QubitId(0), &mut ctx, &mut rng)));
+        b.iter(|| black_box(batch.apply(&event, &mut ctx, &mut rng)));
     });
-
-    // Benchmark complex tree
-    group.bench_function("trait_complex_tree", |b| {
-        let mut ctx = NoiseContext::new();
-        let mut rng = PecosRng::seed_from_u64(42);
-        b.iter(|| black_box(trait_complex.apply(QubitId(0), &mut ctx, &mut rng)));
-    });
-
-    group.bench_function("compiled_complex_tree", |b| {
-        let mut ctx = NoiseContext::new();
-        let mut rng = PecosRng::seed_from_u64(42);
-        b.iter(|| black_box(compiled_complex.apply(QubitId(0), &mut ctx, &mut rng)));
-    });
-
-    // Benchmark many iterations to amortize setup
-    group.bench_function("trait_1000_iterations", |b| {
-        let mut ctx = NoiseContext::new();
-        let mut rng = PecosRng::seed_from_u64(42);
-        b.iter(|| {
-            for _ in 0..1000 {
-                black_box(trait_complex.apply(QubitId(0), &mut ctx, &mut rng));
-            }
-        });
-    });
-
-    group.bench_function("compiled_1000_iterations", |b| {
-        let mut ctx = NoiseContext::new();
-        let mut rng = PecosRng::seed_from_u64(42);
-        b.iter(|| {
-            for _ in 0..1000 {
-                black_box(compiled_complex.apply(QubitId(0), &mut ctx, &mut rng));
-            }
-        });
-    });
-
     group.finish();
 }
 
@@ -1322,7 +1361,7 @@ criterion_group!(
     bench_composite_vs_channel_noise,
     bench_batch_filtering,
     bench_batch_processor,
-    bench_dispatch_comparison,
+    bench_geometric_preparation,
 );
 
 criterion_main!(benches);

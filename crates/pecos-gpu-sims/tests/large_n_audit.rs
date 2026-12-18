@@ -10,8 +10,8 @@
 //! workgroup dispatch / indexing at state sizes 2 MB, 8 MB, and 32 MB where
 //! any 2^N overflow, workgroup-stride, or buffer-layout bug would surface.
 //!
-//! Reference: CPU `StateVecSoA`. Tolerance: f64 1e-5 (f32 gate constants limit
-//! precision regardless of backend), f32 5e-3.
+//! Reference: CPU `StateVecSoA`. Tolerance: f64 1e-10 (roundoff only; any f32
+//! value leaking into the f64 path shows up at 1e-8 or worse), f32 5e-3.
 
 use pecos_core::{Angle64, QubitId};
 use pecos_gpu_sims::{GpuStateVec32, GpuStateVec64};
@@ -56,7 +56,7 @@ fn apply_cpu(sim: &mut StateVecSoA, op: Op) {
             sim.h(&[QubitId(q)]);
         }
         Op::Rz(q, t) => {
-            sim.rz(Angle64::from_radians(t), &[QubitId(q)]);
+            sim.rz(Angle64::try_from_radians(t).unwrap(), &[QubitId(q)]);
         }
         Op::Cx(a, b) => {
             sim.cx(&[(QubitId(a), QubitId(b))]);
@@ -73,7 +73,7 @@ fn apply_gpu32(sim: &mut GpuStateVec32, op: Op) {
             sim.h(&[QubitId(q)]);
         }
         Op::Rz(q, t) => {
-            sim.rz(Angle64::from_radians(t), &[QubitId(q)]);
+            sim.rz(Angle64::try_from_radians(t).unwrap(), &[QubitId(q)]);
         }
         Op::Cx(a, b) => {
             sim.cx(&[(QubitId(a), QubitId(b))]);
@@ -90,7 +90,7 @@ fn apply_gpu64(sim: &mut GpuStateVec64, op: Op) {
             sim.h(&[QubitId(q)]);
         }
         Op::Rz(q, t) => {
-            sim.rz(Angle64::from_radians(t), &[QubitId(q)]);
+            sim.rz(Angle64::try_from_radians(t).unwrap(), &[QubitId(q)]);
         }
         Op::Cx(a, b) => {
             sim.cx(&[(QubitId(a), QubitId(b))]);
@@ -134,7 +134,7 @@ fn run_cross_check(n: usize, gates: usize, seed: u64) {
         }
         let s = g64.state();
         let d = max_diff(&s, &cpu_state);
-        assert!(d < 1e-5, "N={n} G={gates} seed={seed} f64 diff={d:.3e}");
+        assert!(d < 1e-10, "N={n} G={gates} seed={seed} f64 diff={d:.3e}");
     }
 }
 

@@ -18,6 +18,7 @@
 //! # Example
 //!
 //! ```
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use pecos_neo::noise::{CategoryBasedChannel, ComposableNoiseModel};
 //! use pecos_neo::extensible::{GateCategory, GateDefinitions};
 //!
@@ -26,13 +27,16 @@
 //! let noise = ComposableNoiseModel::new()
 //!     .with_gate_definitions(gates)
 //!     .add_channel(CategoryBasedChannel::new()
-//!         .with_category(GateCategory::SingleQubitUnitary, 0.001)
-//!         .with_category(GateCategory::TwoQubitUnitary, 0.01));
+//!         .with_category(GateCategory::SingleQubitUnitary, 0.001)?
+//!         .with_category(GateCategory::TwoQubitUnitary, 0.01)?);
+//! # Ok(())
+//! # }
 //! ```
 
 use super::{NoiseChannel, NoiseContext, NoiseEvent, NoiseResponse, PauliWeights};
 use crate::command::GateCommand;
 use crate::extensible::GateCategory;
+use crate::noise::validation::{ValidationResult, validate_probability};
 use pecos_random::PecosRng;
 use rand::RngExt;
 use smallvec::SmallVec;
@@ -55,12 +59,15 @@ struct CategoryConfig {
 /// # Example
 ///
 /// ```
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// # use pecos_neo::noise::CategoryBasedChannel;
 /// # use pecos_neo::extensible::GateCategory;
 /// let channel = CategoryBasedChannel::new()
-///     .with_category(GateCategory::SingleQubitUnitary, 0.001)
-///     .with_category(GateCategory::TwoQubitUnitary, 0.01)
-///     .with_category(GateCategory::Measurement, 0.005);
+///     .with_category(GateCategory::SingleQubitUnitary, 0.001)?
+///     .with_category(GateCategory::TwoQubitUnitary, 0.01)?
+///     .with_category(GateCategory::Measurement, 0.005)?;
+/// # Ok(())
+/// # }
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct CategoryBasedChannel {
@@ -78,35 +85,49 @@ impl CategoryBasedChannel {
     }
 
     /// Set error probability for a category.
-    #[must_use]
-    pub fn with_category(mut self, category: GateCategory, error_probability: f64) -> Self {
+    ///
+    /// # Errors
+    /// Returns an error naming an invalid probability or sampling weight and its remedy.
+    pub fn with_category(
+        mut self,
+        category: GateCategory,
+        error_probability: f64,
+    ) -> ValidationResult<Self> {
+        validate_probability(error_probability, "error_probability")?;
         self.category_configs[category_to_index(category)] = Some(CategoryConfig {
             error_probability,
             pauli_weights: PauliWeights::uniform(),
         });
-        self
+        Ok(self)
     }
 
     /// Set error probability and Pauli weights for a category.
-    #[must_use]
+    ///
+    /// # Errors
+    /// Returns an error for invalid probabilities or weights.
     pub fn with_category_weights(
         mut self,
         category: GateCategory,
         error_probability: f64,
         pauli_weights: PauliWeights,
-    ) -> Self {
+    ) -> ValidationResult<Self> {
+        validate_probability(error_probability, "error_probability")?;
+        pauli_weights.validate()?;
         self.category_configs[category_to_index(category)] = Some(CategoryConfig {
             error_probability,
             pauli_weights,
         });
-        self
+        Ok(self)
     }
 
     /// Set default error probability for unconfigured categories.
-    #[must_use]
-    pub fn with_default(mut self, error_probability: f64) -> Self {
+    ///
+    /// # Errors
+    /// Returns an error naming an invalid probability or sampling weight and its remedy.
+    pub fn with_default(mut self, error_probability: f64) -> ValidationResult<Self> {
+        validate_probability(error_probability, "error_probability")?;
         self.default_error = Some(error_probability);
-        self
+        Ok(self)
     }
 
     /// Get config for a category.
@@ -124,6 +145,10 @@ impl CategoryBasedChannel {
 }
 
 impl NoiseChannel for CategoryBasedChannel {
+    fn event_kinds(&self) -> super::EventKinds {
+        super::EventKinds::of(super::NoiseEventKind::AfterGate)
+    }
+
     fn responds_to(&self, event: &NoiseEvent<'_>) -> bool {
         // We respond to AfterGate events, but we need context to check category.
         // Return true here and do the check in apply().
@@ -137,17 +162,14 @@ impl NoiseChannel for CategoryBasedChannel {
         rng: &mut PecosRng,
     ) -> NoiseResponse {
         let NoiseEvent::AfterGate {
-            gate_type,
-            qubits,
-            gate_id,
-            ..
+            qubits, gate_id, ..
         } = event
         else {
             return NoiseResponse::None;
         };
 
         // Skip noiseless gates
-        if ctx.is_noiseless(*gate_type) {
+        if ctx.is_noiseless_operation(event) {
             return NoiseResponse::None;
         }
 
@@ -229,7 +251,9 @@ mod tests {
     fn test_category_channel_single_qubit() {
         let channel = CategoryBasedChannel::new()
             .with_category(GateCategory::SingleQubitUnitary, 1.0)
-            .with_category(GateCategory::TwoQubitUnitary, 0.0);
+            .unwrap()
+            .with_category(GateCategory::TwoQubitUnitary, 0.0)
+            .unwrap();
 
         let gates_def = GateDefinitions::new();
         let mut ctx = NoiseContext::new();
@@ -245,6 +269,8 @@ mod tests {
             qubits: &qubits,
             angles: &angles,
             gate_id: Some(gates::H),
+            group_size: crate::noise::gate_group_size(GateType::H.quantum_arity(), qubits.len()),
+            leaked_suppressed: &[],
         };
 
         let response = channel.apply(&h_event, &mut ctx, &mut rng);
@@ -255,7 +281,9 @@ mod tests {
     fn test_category_channel_two_qubit() {
         let channel = CategoryBasedChannel::new()
             .with_category(GateCategory::SingleQubitUnitary, 0.0)
-            .with_category(GateCategory::TwoQubitUnitary, 1.0);
+            .unwrap()
+            .with_category(GateCategory::TwoQubitUnitary, 1.0)
+            .unwrap();
 
         let gates_def = GateDefinitions::new();
         let mut ctx = NoiseContext::new();
@@ -271,6 +299,8 @@ mod tests {
             qubits: &qubits,
             angles: &angles,
             gate_id: Some(gates::CX),
+            group_size: crate::noise::gate_group_size(GateType::CX.quantum_arity(), qubits.len()),
+            leaked_suppressed: &[],
         };
 
         let response = channel.apply(&cx_event, &mut ctx, &mut rng);
@@ -288,7 +318,9 @@ mod tests {
                 .with_category(GateCategory::TwoQubitUnitary),
         );
 
-        let channel = CategoryBasedChannel::new().with_category(GateCategory::TwoQubitUnitary, 1.0);
+        let channel = CategoryBasedChannel::new()
+            .with_category(GateCategory::TwoQubitUnitary, 1.0)
+            .unwrap();
 
         let mut ctx = NoiseContext::new();
         ctx.set_gate_definitions(gates_def);
@@ -303,6 +335,8 @@ mod tests {
             qubits: &qubits,
             angles: &angles,
             gate_id: Some(my_gate),
+            group_size: crate::noise::gate_group_size(GateType::I.quantum_arity(), qubits.len()),
+            leaked_suppressed: &[],
         };
 
         let response = channel.apply(&event, &mut ctx, &mut rng);
@@ -311,8 +345,9 @@ mod tests {
 
     #[test]
     fn test_category_channel_no_definitions() {
-        let channel =
-            CategoryBasedChannel::new().with_category(GateCategory::SingleQubitUnitary, 1.0);
+        let channel = CategoryBasedChannel::new()
+            .with_category(GateCategory::SingleQubitUnitary, 1.0)
+            .unwrap();
 
         // No gate definitions set
         let mut ctx = NoiseContext::new();
@@ -326,6 +361,8 @@ mod tests {
             qubits: &qubits,
             angles: &angles,
             gate_id: Some(gates::H),
+            group_size: crate::noise::gate_group_size(GateType::H.quantum_arity(), qubits.len()),
+            leaked_suppressed: &[],
         };
 
         // Without definitions, should return None (can't determine category)

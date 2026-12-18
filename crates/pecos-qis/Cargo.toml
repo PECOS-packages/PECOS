@@ -11,6 +11,9 @@ license.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[package.metadata.pecos]
+runtime-libraries = ["pecos_qis_ffi", "selene_simple_runtime", "selene_soft_rz_runtime"]
+
 [lib]
 # Just a rlib - the cdylib with __quantum__rt__* symbols is in pecos-qis-ffi
 crate-type = ["rlib"]
@@ -19,8 +22,6 @@ crate-type = ["rlib"]
 default = ["selene"]
 # LLVM support for QIS programs
 llvm = ["dep:inkwell"]
-# HUGR compilation requires LLVM - enables compiling HUGR programs to QIS
-hugr = ["llvm", "pecos-hugr-qis", "pecos-hugr-qis?/llvm"]
 # Selene implementation (QisHeliosInterface, SeleneRuntime, etc.)
 selene = ["selene-runtimes"]
 # Selene runtime variants (requires selene feature)
@@ -34,13 +35,11 @@ pecos-core.workspace = true
 pecos-engines.workspace = true
 pecos-programs.workspace = true
 pecos-random.workspace = true
+pecos-selene-runtime = { version = "0.2.0-dev.0", path = "../pecos-selene-runtime" }
 
 # QIS FFI infrastructure
 pecos-qis-ffi-types.workspace = true
 pecos-qis-ffi.workspace = true  # Ensures cdylib gets built for runtime dlopen
-
-# HUGR support (optional)
-pecos-hugr-qis = { workspace = true, optional = true }
 
 # External dependencies
 log.workspace = true
@@ -49,8 +48,8 @@ tempfile.workspace = true
 rand.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+regex.workspace = true
 sha2.workspace = true
-crossbeam-channel.workspace = true
 libloading.workspace = true
 
 # Inkwell for LLVM support (optional)
@@ -71,6 +70,16 @@ optional = true
 [dependencies.selene-core]
 git = "https://github.com/Quantinuum/selene.git"
 rev = "458d640dc4cf84a7a7988ea65ce5a9f7bcb8c511"
+
+[target.'cfg(unix)'.dependencies]
+# Raw errno values that mean the program cache filesystem cannot lock.
+libc.workspace = true
+
+[dev-dependencies]
+pecos-selene-runtime-plugin = { path = "../../python/selene-plugins/pecos-selene-runtime-plugin" }
+pecos-simulators.workspace = true
+num-complex.workspace = true
+pecos-qis-test-runtime = { path = "tests/fixtures/runtime-descriptor" }
 
 [build-dependencies]
 pecos-build.workspace = true

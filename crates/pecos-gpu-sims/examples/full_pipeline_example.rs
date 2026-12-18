@@ -84,7 +84,10 @@ fn main() {
     println!("   Circuit built: {} gates", circuit.gate_count());
 
     // Build influence map with a tracked Z Pauli (sensitive to X errors)
-    let builder = InfluenceBuilder::new(&circuit).with_z(&[0, 1, 2]);
+    let builder = InfluenceBuilder::new(&circuit)
+        .expect("benchmark circuit uses supported Clifford gates")
+        .with_z(&[0, 1, 2])
+        .expect("benchmark support is a literal list or enumerated range of distinct qubits");
 
     let influence_map = builder.build().expect("circuit is replayable");
     println!("   Locations: {}", influence_map.locations.len());
@@ -108,7 +111,9 @@ fn main() {
         dem_output_data_y,
         dem_output_offsets_z,
         dem_output_data_z,
-    ) = influence_map.export_csr();
+    ) = influence_map
+        .export_csr()
+        .expect("example circuit has valid noise metadata");
 
     println!(
         "   Exported CSR: {num_locations} locations, {num_detectors} detectors, {num_dem_outputs} DEM outputs"
@@ -159,7 +164,10 @@ fn main() {
     println!("   Circuit built: {} gates", circuit.gate_count());
 
     // Build influence map with a tracked X Pauli (sensitive to Z errors on this plaquette)
-    let builder = InfluenceBuilder::new(&circuit).with_x(&[0, 1, 2, 3]);
+    let builder = InfluenceBuilder::new(&circuit)
+        .expect("benchmark circuit uses supported Clifford gates")
+        .with_x(&[0, 1, 2, 3])
+        .expect("benchmark support is a literal list or enumerated range of distinct qubits");
 
     let influence_map = builder.build().expect("circuit is replayable");
     println!("   Locations: {}", influence_map.locations.len());
@@ -182,7 +190,9 @@ fn main() {
         dem_output_data_y,
         dem_output_offsets_z,
         dem_output_data_z,
-    ) = influence_map.export_csr();
+    ) = influence_map
+        .export_csr()
+        .expect("example circuit has valid noise metadata");
 
     let gpu_map = GpuInfluenceMapData::from_csr(
         num_locations,
@@ -223,7 +233,10 @@ fn main() {
 
     for num_rounds in [1, 2, 4, 8] {
         let circuit = build_repetition_code_circuit(num_rounds);
-        let builder = InfluenceBuilder::new(&circuit).with_z(&[0, 1, 2]);
+        let builder = InfluenceBuilder::new(&circuit)
+            .expect("benchmark circuit uses supported Clifford gates")
+            .with_z(&[0, 1, 2])
+            .expect("benchmark support is a literal list or enumerated range of distinct qubits");
         let influence_map = builder.build().expect("circuit is replayable");
 
         let (
@@ -242,7 +255,9 @@ fn main() {
             dem_output_data_y,
             dem_output_offsets_z,
             dem_output_data_z,
-        ) = influence_map.export_csr();
+        ) = influence_map
+            .export_csr()
+            .expect("example circuit has valid noise metadata");
 
         let gpu_map = GpuInfluenceMapData::from_csr(
             num_locations,

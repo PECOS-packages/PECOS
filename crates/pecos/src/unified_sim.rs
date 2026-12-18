@@ -36,14 +36,7 @@ pub enum SimStack {
     Engines,
     /// The data-oriented `pecos-neo` stack (experimental).
     ///
-    /// Requires building pecos with the `neo` cargo feature. Routes QASM and
-    /// HUGR programs with the default quantum backend. HUGR runs through the
-    /// PHIR engine, so its results use the same named-register contract as the
-    /// engines/QASM path with no Selene/LLVM dependency -- but only for the
-    /// PHIR converter's STRAIGHT-LINE subset; HUGR with classical control flow
-    /// (loops, conditionals) is rejected (use `SimStack::Engines` for those).
-    /// (Note: the engines stack runs HUGR through QIS/Selene, a different and
-    /// broader HUGR engine -- a consideration for the eventual default flip.)
+    /// Requires the `neo` cargo feature. Routes QASM with the default quantum backend.
     /// The translated noise surface is the depolarizing family
     /// (`PassThroughNoise`, `DepolarizingNoise`, `BiasedDepolarizingNoise`,
     /// and their builders) and the `GeneralNoiseModel` simple-probability
@@ -63,7 +56,6 @@ pub trait SimBuilderExt {
     /// This method inspects the program type and selects:
     /// - QASM programs → QASM engine
     /// - QIS programs → QIS control engine (Selene Helios interface)
-    /// - HUGR programs → QIS control engine (Selene Helios interface)
     /// - WASM/WAT programs → Error (not yet supported)
     /// - PHIR JSON programs → Error (not yet supported)
     ///
@@ -134,20 +126,6 @@ impl ProgrammedSimBuilder {
                     let _ = qis;
                     Err(PecosError::Generic(
                         "QIS programs require Selene and LLVM support. Please rebuild with --features selene,llvm".to_string()
-                    ))
-                }
-            }
-            Program::Hugr(hugr) => {
-                #[cfg(feature = "qis")]
-                {
-                    let engine_builder = build_qis_engine(hugr)?;
-                    Ok(self.base_builder.classical(engine_builder))
-                }
-                #[cfg(not(feature = "qis"))]
-                {
-                    let _ = hugr;
-                    Err(PecosError::Generic(
-                        "HUGR programs require Selene and LLVM support. Please rebuild with --features selene,llvm".to_string()
                     ))
                 }
             }
@@ -267,7 +245,7 @@ impl ProgrammedSimBuilder {
     /// Run the program on the pecos-neo stack.
     #[cfg(feature = "neo")]
     fn run_neo(self, shots: usize) -> Result<pecos_engines::shot_results::ShotVec, PecosError> {
-        use pecos_neo::tool::{monte_carlo, sim_neo, sim_neo_builder};
+        use pecos_neo::tool::{monte_carlo, sim_neo};
 
         if self.override_classical {
             return Err(PecosError::Input(
@@ -296,29 +274,11 @@ impl ProgrammedSimBuilder {
             sampler = sampler.auto_workers();
         }
 
-        // QASM auto-selects the QASM engine. HUGR is routed through the PHIR
-        // engine (HUGR -> PHIR), which emits the program's NAMED classical
-        // register (e.g. "c") -- matching the engines/QASM result contract --
-        // and needs no Selene/LLVM. (neo's own `hugr_engine` would instead emit
-        // per-qubit `q0`/`q1` and a `measurements` array, which is not
-        // drop-in compatible; the named-register PHIR path is, so it is the one
-        // routed here.) The PHIR converter is STRAIGHT-LINE only: HUGR with
-        // classical control flow is rejected by `from_hugr_bytes` below (and
-        // any residual empty-result shape is caught by the contract guard after
-        // `run`).
         let configured = match self.program {
             Program::Qasm(qasm) => sim_neo(qasm).auto(),
-            Program::Hugr(hugr) => {
-                let phir_engine = pecos_phir::phir_engine()
-                    .from_hugr_bytes(&hugr.hugr)
-                    .map_err(|e| {
-                        PecosError::Generic(format!("Failed to load HUGR program: {e}"))
-                    })?;
-                sim_neo_builder().with_engine(phir_engine).auto()
-            }
             _ => {
                 return Err(PecosError::Input(
-                    "Only QASM and HUGR programs are routed to the neo stack so far; \
+                    "Only QASM programs are routed to the neo stack so far; \
                      use .stack(SimStack::Engines) for other program types."
                         .to_string(),
                 ));
@@ -333,10 +293,14 @@ impl ProgrammedSimBuilder {
             builder = builder.qubits(qubits);
         }
         if let Some(noise) = neo_noise {
-            builder = builder.noise(noise);
+            builder = builder.noise(
+                noise
+                    .build()
+                    .map_err(|error| PecosError::Input(error.to_string()))?,
+            );
         }
 
-        let results = builder.run();
+        let results = builder.run()?;
         let shot_vec = results.shots.ok_or_else(|| {
             PecosError::Generic(
                 "The neo stack produced no register results for a classical-engine program; \
@@ -345,20 +309,6 @@ impl ProgrammedSimBuilder {
             )
         })?;
 
-        // Result-contract guard. A HUGR shape the straight-line PHIR converter
-        // cannot represent can yield shots with NO register data instead of a
-        // clean load error (e.g. an op silently skipped during conversion).
-        // Surface that as an error rather than returning empty results that
-        // look like a successful run. (QASM always carries its cregs, so this
-        // never trips there.)
-        if !shot_vec.shots.is_empty() && shot_vec.shots.iter().all(|shot| shot.data.is_empty()) {
-            return Err(PecosError::Input(
-                "The neo stack produced empty results (no register data) for this program. \
-                 If it is a HUGR program, it likely uses features the straight-line PHIR \
-                 route does not support; use .stack(SimStack::Engines)."
-                    .to_string(),
-            ));
-        }
         Ok(shot_vec)
     }
 
@@ -403,8 +353,8 @@ fn map_noise_to_neo(
     noise: &(dyn std::any::Any + Send),
 ) -> Result<Option<pecos_neo::noise::GeneralNoiseModelBuilder>, PecosError> {
     use pecos_engines::noise::{
-        BiasedDepolarizingNoiseModelBuilder, DepolarizingNoiseModelBuilder,
-        PassThroughNoiseModelBuilder,
+        BiasedDepolarizingNoiseModel, BiasedDepolarizingNoiseModelBuilder, DepolarizingNoiseModel,
+        DepolarizingNoiseModelBuilder, PassThroughNoiseModelBuilder,
     };
     use pecos_engines::{BiasedDepolarizingNoise, DepolarizingNoise, PassThroughNoise};
     use pecos_neo::noise::{AngleScaling, GeneralNoiseModelBuilder};
@@ -440,27 +390,29 @@ fn map_noise_to_neo(
         return Ok(None);
     }
     if let Some(depolarizing) = noise.downcast_ref::<DepolarizingNoise>() {
-        let p = depolarizing.p;
-        return Ok(Some(uniform(p, p, p, p)));
+        let (p_prep, p_meas, p1, p2) =
+            DepolarizingNoiseModel::try_new_uniform(depolarizing.p)?.probabilities();
+        return Ok(Some(uniform(p_prep, p_meas, p1, p2)));
     }
     if let Some(builder) = noise.downcast_ref::<DepolarizingNoiseModelBuilder>() {
-        // Resolve the configured probabilities via the built model; this
-        // enforces the same all-probabilities-set requirement the engines
-        // path would.
-        let (p_prep, p_meas, p1, p2) = builder.clone().build().probabilities();
+        // Resolve probabilities fallibly, reporting missing fields and invalid
+        // values with the same input errors as the engines path.
+        let (p_prep, p_meas, p1, p2) = builder.clone().try_build()?.probabilities();
         return Ok(Some(uniform(p_prep, p_meas, p1, p2)));
     }
     if let Some(biased_noise) = noise.downcast_ref::<BiasedDepolarizingNoise>() {
-        // `BiasedDepolarizingNoise { p }` builds `new_uniform(p)`: every rate is
-        // `p`, with symmetric measurement bias.
-        let p = biased_noise.p;
-        return Ok(Some(biased(p, p, p, p, p)));
+        let (p_prep, p_meas_0, p_meas_1, p1, p2) =
+            BiasedDepolarizingNoiseModel::try_new_uniform(biased_noise.p)?.probabilities();
+        return Ok(Some(biased(p_prep, p_meas_0, p_meas_1, p1, p2)));
     }
     if let Some(builder) = noise.downcast_ref::<BiasedDepolarizingNoiseModelBuilder>() {
-        let (p_prep, p_meas_0, p_meas_1, p1, p2) = builder.clone().build().probabilities();
+        let (p_prep, p_meas_0, p_meas_1, p1, p2) = builder.clone().try_build()?.probabilities();
         return Ok(Some(biased(p_prep, p_meas_0, p_meas_1, p1, p2)));
     }
     if let Some(builder) = noise.downcast_ref::<pecos_engines::noise::GeneralNoiseModelBuilder>() {
+        builder
+            .validate_configuration()
+            .map_err(PecosError::Input)?;
         // The stored p1/p2 are already in standard depolarizing convention
         // (the with_average_* setters convert on the way in), so they map
         // one-to-one onto neo's builder. Angle-dependent two-qubit scaling and
@@ -472,7 +424,7 @@ fn map_noise_to_neo(
             return Err(PecosError::Input(
                 "This GeneralNoiseModel configuration uses features beyond the simple \
                  probability subset (leakage, seepage, idle, crosstalk, scales, custom \
-                 emission distributions, or noiseless gates), which are not yet mapped to \
+                 emission distributions, readout matrices, qubit loss, or noiseless gates), which are not yet mapped to \
                  the neo stack. Use .stack(SimStack::Engines) or configure sim_neo() \
                  directly with a neo noise model."
                     .to_string(),
@@ -618,7 +570,6 @@ impl ProgrammedSimBuilder {
 ///
 /// - QASM programs → QASM engine
 /// - QIS programs → QIS control engine (Selene Helios interface)
-/// - HUGR programs → QIS control engine (Selene Helios interface)
 /// - Other formats → Error (not yet supported)
 ///
 /// # Examples

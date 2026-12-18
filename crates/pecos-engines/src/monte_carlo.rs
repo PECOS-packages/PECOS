@@ -14,4 +14,7 @@ pub mod builder;
 pub mod engine;
 
 pub use builder::MonteCarloEngineBuilder;
-pub use engine::{MonteCarloEngine, MonteCarloRunResult};
+pub use engine::{MonteCarloEngine, MonteCarloRunResult, SeedReport, WorkerSeedRecord};
+
+pub mod worker_scope;
+pub use worker_scope::{DirectWorkerScope, WorkerScope};

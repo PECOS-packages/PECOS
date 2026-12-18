@@ -93,7 +93,7 @@ fn gate_label(gate_type: GateType, angles: &[pecos_core::Angle64]) -> String {
         GateType::RY => "RY",
         GateType::RZ => "RZ",
         GateType::U => "U",
-        GateType::R1XY => "R1XY",
+        GateType::RXY1Q => "RXY1Q",
         GateType::CX => "CX",
         GateType::CY => "CY",
         GateType::CZ => "CZ",
@@ -101,7 +101,6 @@ fn gate_label(gate_type: GateType, angles: &[pecos_core::Angle64]) -> String {
         GateType::SZZ => "SZZ",
         GateType::SZZdg => "SZZ+",
         GateType::SWAP => "SW",
-        GateType::CRZ => "CRZ",
         GateType::RXX => "RXX",
         GateType::RYY => "RYY",
         GateType::RZZ => "RZZ",
@@ -418,12 +417,7 @@ mod tests {
 
     #[test]
     fn test_gate_label_parameterized() {
-        let label = gate_label(
-            GateType::RZ,
-            &[pecos_core::Angle64::from_radians(
-                std::f64::consts::FRAC_PI_2,
-            )],
-        );
+        let label = gate_label(GateType::RZ, &[pecos_core::Angle64::QUARTER_TURN]);
         assert!(label.starts_with("RZ("));
     }
 

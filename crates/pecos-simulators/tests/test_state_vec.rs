@@ -4,7 +4,7 @@ mod advanced_gates {
     use crate::helpers::assert_states_equal;
     use pecos_core::{Angle64, QubitId};
     use pecos_simulators::{ArbitraryRotationGateable, CliffordGateable, StateVec, qid};
-    use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, FRAC_PI_6, PI};
+    use std::f64::consts::{FRAC_PI_3, FRAC_PI_4, FRAC_PI_6, PI};
 
     #[test]
     fn test_rotation_composition() {
@@ -13,11 +13,11 @@ mod advanced_gates {
 
         // Test that rotation decompositions work
         // RY(θ) = RX(π/2)RZ(θ)RX(-π/2)
-        q1.ry(Angle64::from_radians(FRAC_PI_3), &qid(0));
+        q1.ry(pecos_core::radians!(FRAC_PI_3), &qid(0));
 
-        q2.rx(Angle64::from_radians(FRAC_PI_2), &qid(0))
-            .rz(Angle64::from_radians(FRAC_PI_3), &qid(0))
-            .rx(Angle64::from_radians(-FRAC_PI_2), &qid(0));
+        q2.rx(Angle64::QUARTER_TURN, &qid(0))
+            .rz(pecos_core::radians!(FRAC_PI_3), &qid(0))
+            .rx(Angle64::THREE_QUARTERS_TURN, &qid(0));
 
         assert_states_equal(q1.state(), q2.state());
     }
@@ -36,12 +36,12 @@ mod advanced_gates {
 
         // Method 1: Two separate rotations
         let mut q1 = q.clone();
-        q1.ry(Angle64::from_radians(theta1), &qid(0))
-            .ry(Angle64::from_radians(theta2), &qid(0));
+        q1.ry(Angle64::try_from_radians(theta1).unwrap(), &qid(0))
+            .ry(Angle64::try_from_radians(theta2).unwrap(), &qid(0));
 
         // Method 2: Combined rotation
         let mut q2 = q.clone();
-        q2.ry(Angle64::from_radians(theta1 + theta2), &qid(0));
+        q2.ry(Angle64::try_from_radians(theta1 + theta2).unwrap(), &qid(0));
 
         assert_states_equal(q1.state(), q2.state());
     }
@@ -61,8 +61,14 @@ mod advanced_gates {
         let theta = PI / 3.0;
 
         // Test RYY symmetry
-        q1.ryy(Angle64::from_radians(theta), &[(QubitId(0), QubitId(1))]);
-        q2.ryy(Angle64::from_radians(theta), &[(QubitId(1), QubitId(0))]);
+        q1.ryy(
+            Angle64::try_from_radians(theta).unwrap(),
+            &[(QubitId(0), QubitId(1))],
+        );
+        q2.ryy(
+            Angle64::try_from_radians(theta).unwrap(),
+            &[(QubitId(1), QubitId(0))],
+        );
 
         for (a, b) in q1.state().iter().zip(q2.state().iter()) {
             assert!((a - b).norm() < 1e-10);
@@ -76,8 +82,14 @@ mod advanced_gates {
         q2.h(&qid(0));
         q2.h(&qid(1));
 
-        q1.rzz(Angle64::from_radians(theta), &[(QubitId(0), QubitId(1))]);
-        q2.rzz(Angle64::from_radians(theta), &[(QubitId(1), QubitId(0))]);
+        q1.rzz(
+            Angle64::try_from_radians(theta).unwrap(),
+            &[(QubitId(0), QubitId(1))],
+        );
+        q2.rzz(
+            Angle64::try_from_radians(theta).unwrap(),
+            &[(QubitId(1), QubitId(0))],
+        );
 
         for (a, b) in q1.state().iter().zip(q2.state().iter()) {
             assert!((a - b).norm() < 1e-10);
@@ -94,10 +106,10 @@ mod advanced_gates {
         let phi = FRAC_PI_4; // π/4
 
         // Apply in different orders
-        q1.rx(Angle64::from_radians(theta), &qid(0))
-            .ry(Angle64::from_radians(phi), &qid(0));
-        q2.ry(Angle64::from_radians(phi), &qid(0))
-            .rx(Angle64::from_radians(theta), &qid(0));
+        q1.rx(Angle64::try_from_radians(theta).unwrap(), &qid(0))
+            .ry(Angle64::try_from_radians(phi).unwrap(), &qid(0));
+        q2.ry(Angle64::try_from_radians(phi).unwrap(), &qid(0))
+            .rx(Angle64::try_from_radians(theta).unwrap(), &qid(0));
 
         println!("RY(π/4)RX(π/3)|0⟩ = {:?}", q1.state());
         println!("RX(π/3)RY(π/4)|0⟩ = {:?}", q2.state());
@@ -121,8 +133,8 @@ mod advanced_gates {
         println!("After H: q1 = {:?}", q1.state());
 
         // H via rotations - changed order and added negative sign to RZ angle
-        q2.ry(Angle64::from_radians(-FRAC_PI_2), &qid(0))
-            .rz(Angle64::from_radians(-PI), &qid(0));
+        q2.ry(Angle64::THREE_QUARTERS_TURN, &qid(0))
+            .rz(Angle64::HALF_TURN, &qid(0));
         println!("After RZ(-π)RY(-π/2): q2 = {:?}", q2.state());
 
         // Compare up to global phase by looking at ratios between components
@@ -144,7 +156,7 @@ mod quantum_states {
     use pecos_simulators::{
         ArbitraryRotationGateable, CliffordGateable, QuantumSimulator, StateVec, qid,
     };
-    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
+    use std::f64::consts::FRAC_1_SQRT_2;
 
     #[test]
     fn test_bell_state_entanglement() {
@@ -198,7 +210,7 @@ mod quantum_states {
 
         // Method 2: Rotations
         q.reset();
-        q.ry(Angle64::from_radians(FRAC_PI_2), &qid(0))
+        q.ry(Angle64::QUARTER_TURN, &qid(0))
             .cx(&[(QubitId(0), QubitId(1))]); // Remove rz(PI) since it just adds phase
 
         // Compare probability distributions
@@ -260,8 +272,172 @@ mod quantum_states {
 
 mod gate_sequences {
     use crate::helpers::assert_states_equal;
+    use num_complex::Complex64;
     use pecos_core::QubitId;
-    use pecos_simulators::{ArbitraryRotationGateable, CliffordGateable, StateVec, qid};
+    use pecos_simulators::state_vector_test_utils::StateVectorSimulator;
+    use pecos_simulators::{
+        ArbitraryRotationGateable, CliffordGateable, SparseStateVecAoS, StabVec, StateVec,
+        StateVecAoS, StateVecSoA, StateVecSoA32, qid,
+    };
+
+    type SimulatorIdentityCheck = (&'static str, fn(f64), f64);
+
+    fn assert_conventional_t_amplitudes(state: &[Complex64]) {
+        let expected = [
+            Complex64::new(std::f64::consts::FRAC_1_SQRT_2, 0.0),
+            Complex64::new(0.5, 0.5),
+        ];
+        for (index, (actual, expected)) in state.iter().zip(expected).enumerate() {
+            assert!(
+                (actual - expected).norm() < 1e-10,
+                "amplitude {index} differs: actual={actual}, expected={expected}"
+            );
+        }
+    }
+
+    fn assert_state_slices_componentwise_equal(
+        lhs: &[Complex64],
+        rhs: &[Complex64],
+        context: &str,
+    ) {
+        assert_eq!(lhs.len(), rhs.len());
+        for (index, (lhs, rhs)) in lhs.iter().zip(rhs).enumerate() {
+            assert!(
+                (lhs - rhs).norm() < 1e-10,
+                "{context}, basis {index}: lhs={lhs}, rhs={rhs}"
+            );
+        }
+    }
+
+    fn assert_amplitudes_componentwise_equal<S: StateVectorSimulator>(
+        lhs: &mut S,
+        rhs: &mut S,
+        num_qubits: usize,
+        tolerance: f64,
+        context: &str,
+    ) {
+        for basis_state in 0..(1 << num_qubits) {
+            let lhs_amplitude = lhs.get_amplitude(basis_state);
+            let rhs_amplitude = rhs.get_amplitude(basis_state);
+            assert!(
+                (lhs_amplitude - rhs_amplitude).norm() < tolerance,
+                "{context}, basis {basis_state}: lhs={lhs_amplitude}, rhs={rhs_amplitude}"
+            );
+        }
+    }
+
+    fn verify_exact_t_identities<S: StateVectorSimulator + ArbitraryRotationGateable>(
+        tolerance: f64,
+    ) {
+        const NUM_QUBITS: usize = 2;
+        let q0 = qid(0);
+        let q1 = qid(1);
+        let both = [QubitId(0), QubitId(1)];
+
+        let prepare = |sim: &mut S| {
+            sim.h(&both).sz(&q1).cx(&[(QubitId(0), QubitId(1))]);
+        };
+
+        let mut t_squared = S::with_seed(NUM_QUBITS, 41);
+        let mut sz = S::with_seed(NUM_QUBITS, 41);
+        prepare(&mut t_squared);
+        prepare(&mut sz);
+        t_squared.t(&q0).t(&q0);
+        sz.sz(&q0);
+        assert_amplitudes_componentwise_equal(
+            &mut t_squared,
+            &mut sz,
+            NUM_QUBITS,
+            tolerance,
+            "T^2 must equal SZ without quotienting global phase",
+        );
+
+        let mut t_eighth = S::with_seed(NUM_QUBITS, 42);
+        let mut identity = S::with_seed(NUM_QUBITS, 42);
+        prepare(&mut t_eighth);
+        prepare(&mut identity);
+        for _ in 0..8 {
+            t_eighth.t(&q0);
+        }
+        assert_amplitudes_componentwise_equal(
+            &mut t_eighth,
+            &mut identity,
+            NUM_QUBITS,
+            tolerance,
+            "T^8 must equal I without quotienting global phase",
+        );
+
+        let mut batched = S::with_seed(NUM_QUBITS, 43);
+        let mut separate = S::with_seed(NUM_QUBITS, 43);
+        prepare(&mut batched);
+        prepare(&mut separate);
+        batched.t(&both);
+        separate.t(&q0).t(&q1);
+        assert_amplitudes_componentwise_equal(
+            &mut batched,
+            &mut separate,
+            NUM_QUBITS,
+            tolerance,
+            "batched T must accumulate its global phase once per target",
+        );
+
+        let mut odd_tdg = S::with_seed(1, 44);
+        odd_tdg.h(&q0).tdg(&q0);
+        let expected = [
+            Complex64::new(std::f64::consts::FRAC_1_SQRT_2, 0.0),
+            Complex64::new(0.5, -0.5),
+        ];
+        for (basis_state, expected) in expected.into_iter().enumerate() {
+            let actual = odd_tdg.get_amplitude(basis_state);
+            assert!(
+                (actual - expected).norm() < tolerance,
+                "odd Tdg, basis {basis_state}: actual={actual}, expected={expected}"
+            );
+        }
+
+        let mut tdg_squared = S::with_seed(NUM_QUBITS, 45);
+        let mut szdg = S::with_seed(NUM_QUBITS, 45);
+        prepare(&mut tdg_squared);
+        prepare(&mut szdg);
+        tdg_squared.tdg(&q0).tdg(&q0);
+        szdg.szdg(&q0);
+        assert_amplitudes_componentwise_equal(
+            &mut tdg_squared,
+            &mut szdg,
+            NUM_QUBITS,
+            tolerance,
+            "Tdg^2 must equal SZdg without quotienting global phase",
+        );
+
+        let mut tdg_eighth = S::with_seed(NUM_QUBITS, 46);
+        let mut identity = S::with_seed(NUM_QUBITS, 46);
+        prepare(&mut tdg_eighth);
+        prepare(&mut identity);
+        for _ in 0..8 {
+            tdg_eighth.tdg(&q0);
+        }
+        assert_amplitudes_componentwise_equal(
+            &mut tdg_eighth,
+            &mut identity,
+            NUM_QUBITS,
+            tolerance,
+            "Tdg^8 must equal I without quotienting global phase",
+        );
+
+        let mut batched_tdg = S::with_seed(NUM_QUBITS, 47);
+        let mut separate_tdg = S::with_seed(NUM_QUBITS, 47);
+        prepare(&mut batched_tdg);
+        prepare(&mut separate_tdg);
+        batched_tdg.tdg(&both);
+        separate_tdg.tdg(&q0).tdg(&q1);
+        assert_amplitudes_componentwise_equal(
+            &mut batched_tdg,
+            &mut separate_tdg,
+            NUM_QUBITS,
+            tolerance,
+            "batched Tdg must accumulate its global phase once per target",
+        );
+    }
 
     #[test]
     fn test_operation_chains() {
@@ -309,7 +485,92 @@ mod gate_sequences {
         q1.sz(&qid(0)); // S gate
         q2.t(&qid(0)).t(&qid(0)); // Two T gates
 
-        assert_states_equal(q1.state(), q2.state());
+        assert_state_slices_componentwise_equal(
+            &q1.state(),
+            &q2.state(),
+            "T^2 must equal SZ exactly",
+        );
+    }
+
+    #[test]
+    fn test_odd_t_absolute_amplitudes_match_across_cpu_simulators() {
+        let mut sparse_soa = StateVec::new(1);
+        sparse_soa.h(&qid(0)).t(&qid(0));
+        assert_conventional_t_amplitudes(&sparse_soa.state());
+
+        let mut dense_aos = StateVecAoS::new(1);
+        dense_aos.h(&qid(0)).t(&qid(0));
+        assert_conventional_t_amplitudes(dense_aos.state());
+
+        let mut dense_soa = StateVecSoA::new(1);
+        dense_soa.h(&qid(0)).t(&qid(0));
+        assert_conventional_t_amplitudes(&dense_soa.state());
+
+        let mut sparse_aos = SparseStateVecAoS::new(1);
+        sparse_aos.h(&qid(0)).t(&qid(0));
+        let sparse_aos_state = [sparse_aos.get_amplitude(0), sparse_aos.get_amplitude(1)];
+        assert_conventional_t_amplitudes(&sparse_aos_state);
+
+        let mut dense_soa32 = StateVecSoA32::new(1);
+        dense_soa32.h(&qid(0)).t(&qid(0));
+        let dense_soa32_state = [0, 1].map(|index| {
+            let amplitude = dense_soa32.get_amplitude(index);
+            Complex64::new(f64::from(amplitude.re), f64::from(amplitude.im))
+        });
+        for (index, (actual, expected)) in dense_soa32_state
+            .iter()
+            .zip([
+                Complex64::new(std::f64::consts::FRAC_1_SQRT_2, 0.0),
+                Complex64::new(0.5, 0.5),
+            ])
+            .enumerate()
+        {
+            assert!(
+                (actual - expected).norm() < 1e-6,
+                "f32 amplitude {index} differs: actual={actual}, expected={expected}"
+            );
+        }
+
+        let mut stab_vec = StabVec::new(1);
+        stab_vec.h(&qid(0)).t(&qid(0));
+        assert_conventional_t_amplitudes(&stab_vec.state_vector());
+    }
+
+    #[test]
+    fn test_exact_t_identities_across_amplitude_exposing_cpu_simulators() {
+        let simulators: &[SimulatorIdentityCheck] = &[
+            (
+                "SparseStateVecSoA",
+                verify_exact_t_identities::<StateVec>,
+                1e-10,
+            ),
+            (
+                "StateVecAoS",
+                verify_exact_t_identities::<StateVecAoS>,
+                1e-10,
+            ),
+            (
+                "StateVecSoA",
+                verify_exact_t_identities::<StateVecSoA>,
+                1e-10,
+            ),
+            (
+                "SparseStateVecAoS",
+                verify_exact_t_identities::<SparseStateVecAoS>,
+                1e-10,
+            ),
+            (
+                "StateVecSoA32",
+                verify_exact_t_identities::<StateVecSoA32>,
+                1e-5,
+            ),
+            ("StabVec", verify_exact_t_identities::<StabVec>, 1e-10),
+        ];
+
+        for &(name, verify, tolerance) in simulators {
+            eprintln!("checking {name}");
+            verify(tolerance);
+        }
     }
     #[test]
     fn test_gate_decompositions() {
@@ -351,7 +612,7 @@ mod gate_sequences {
 mod numerical_properties {
     use pecos_core::{Angle64, QubitId};
     use pecos_simulators::{ArbitraryRotationGateable, CliffordGateable, StateVec, qid};
-    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, FRAC_PI_6};
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_3, FRAC_PI_6};
 
     #[test]
     fn test_state_normalization() {
@@ -377,9 +638,9 @@ mod numerical_properties {
 
         // Apply many rotations to test numerical stability
         for _ in 0..100 {
-            q.rx(Angle64::from_radians(FRAC_PI_3), &qid(0))
-                .ry(Angle64::from_radians(FRAC_PI_4), &qid(1))
-                .rz(Angle64::from_radians(FRAC_PI_6), &qid(2))
+            q.rx(pecos_core::radians!(FRAC_PI_3), &qid(0))
+                .ry(Angle64::from_turn_ratio(1, 8), &qid(1))
+                .rz(pecos_core::radians!(FRAC_PI_6), &qid(2))
                 .cx(&[(QubitId(0), QubitId(3))]);
         }
 
@@ -394,9 +655,9 @@ mod numerical_properties {
 
         // Apply series of phase rotations that should cancel
         q.h(&qid(0)) // Create superposition
-            .rz(Angle64::from_radians(FRAC_PI_4), &qid(0))
-            .rz(Angle64::from_radians(FRAC_PI_4), &qid(0))
-            .rz(Angle64::from_radians(-FRAC_PI_2), &qid(0)); // Should cancel
+            .rz(Angle64::from_turn_ratio(1, 8), &qid(0))
+            .rz(Angle64::from_turn_ratio(1, 8), &qid(0))
+            .rz(Angle64::THREE_QUARTERS_TURN, &qid(0)); // Should cancel
 
         // Should be back to |+⟩
         assert!((q.state()[0].re - FRAC_1_SQRT_2).abs() < 1e-10);
@@ -448,7 +709,7 @@ mod numerical_properties {
 mod locality_tests {
     use pecos_core::{Angle64, QubitId};
     use pecos_simulators::{ArbitraryRotationGateable, CliffordGateable, StateVec, qid};
-    use std::f64::consts::{FRAC_1_SQRT_2, PI};
+    use std::f64::consts::FRAC_1_SQRT_2;
 
     #[test]
     fn test_single_qubit_locality() {
@@ -546,7 +807,7 @@ mod locality_tests {
         }
 
         // Apply rotation to qubit 1
-        q.rx(Angle64::from_radians(PI / 2.0), &qid(1));
+        q.rx(Angle64::QUARTER_TURN, &qid(1));
 
         println!("\nAfter RX on qubit 1:");
         for i in 0..8 {
@@ -585,13 +846,12 @@ mod edge_cases {
     use crate::helpers::assert_states_equal;
     use pecos_core::Angle64;
     use pecos_simulators::{ArbitraryRotationGateable, CliffordGateable, StateVec, qid};
-    use std::f64::consts::PI;
 
     #[test]
     fn test_small_angle_rotations() {
         let mut q = StateVec::new(1);
         let small_angle = 1e-6;
-        q.rx(Angle64::from_radians(small_angle), &qid(0));
+        q.rx(Angle64::try_from_radians(small_angle).unwrap(), &qid(0));
         let total_prob: f64 = q.state().iter().map(num_complex::Complex::norm_sqr).sum();
         assert!((total_prob - 1.0).abs() < 1e-10);
     }
@@ -612,7 +872,7 @@ mod edge_cases {
 
         // Test small angle rotations
         let small_angle = 1e-6;
-        q.rx(Angle64::from_radians(small_angle), &qid(0));
+        q.rx(Angle64::try_from_radians(small_angle).unwrap(), &qid(0));
 
         // Check that probabilities sum to 1
         let total_prob: f64 = q.state().iter().map(num_complex::Complex::norm_sqr).sum();
@@ -625,33 +885,33 @@ mod edge_cases {
 
         // Test RX(0): Should be identity
         let initial = q.state().clone();
-        q.rx(Angle64::from_radians(0.0), &qid(0));
+        q.rx(Angle64::ZERO, &qid(0));
         assert_states_equal(q.state(), &initial);
 
         // Test RX(2π): Should also be identity up to global phase
-        q.rx(Angle64::from_radians(2.0 * PI), &qid(0));
+        q.rx(Angle64::ZERO, &qid(0));
         assert_states_equal(q.state(), &initial);
 
         // Test RY(0): Should be identity
-        q.ry(Angle64::from_radians(0.0), &qid(0));
+        q.ry(Angle64::ZERO, &qid(0));
         assert_states_equal(q.state(), &initial);
 
         // Test RY(2π): Should also be identity up to global phase
-        q.ry(Angle64::from_radians(2.0 * PI), &qid(0));
+        q.ry(Angle64::ZERO, &qid(0));
         assert_states_equal(q.state(), &initial);
 
         // Test RZ(0): Should be identity
-        q.rz(Angle64::from_radians(0.0), &qid(0));
+        q.rz(Angle64::ZERO, &qid(0));
         assert_states_equal(q.state(), &initial);
 
         // Test RZ(2π): Should also be identity up to global phase
-        q.rz(Angle64::from_radians(2.0 * PI), &qid(0));
+        q.rz(Angle64::ZERO, &qid(0));
         assert_states_equal(q.state(), &initial);
     }
 }
 
 mod large_systems {
-    use pecos_core::{Angle64, QubitId};
+    use pecos_core::QubitId;
     use pecos_simulators::{ArbitraryRotationGateable, CliffordGateable, StateVec, qid};
 
     #[test]
@@ -661,7 +921,7 @@ mod large_systems {
         // Apply a sequence of random gates
         state_vec.h(&qid(0));
         state_vec.cx(&[(QubitId(0), QubitId(1))]);
-        state_vec.rz(Angle64::from_radians(std::f64::consts::PI / 3.0), &qid(2));
+        state_vec.rz(pecos_core::radians!(std::f64::consts::PI / 3.0), &qid(2));
         state_vec.swap(&[(QubitId(1), QubitId(2))]);
 
         // Check if the state is still normalized
@@ -687,20 +947,20 @@ mod detailed_sq_gate_cases {
         let mut q = StateVec::new(1);
 
         // Step 1: RX(0) should be identity
-        q.rx(Angle64::from_radians(0.0), &qid(0));
+        q.rx(Angle64::ZERO, &qid(0));
         assert!((q.state()[0].re - 1.0).abs() < 1e-10);
         assert!(q.state()[1].norm() < 1e-10);
 
         // Step 2: RX(π) on |0⟩ should give -i|1⟩
         let mut q = StateVec::new(1);
-        q.rx(Angle64::from_radians(PI), &qid(0));
+        q.rx(Angle64::HALF_TURN, &qid(0));
         println!("RX(π)|0⟩ = {:?}", q.state()); // Debug output
         assert!(q.state()[0].norm() < 1e-10);
         assert!((q.state()[1].im + 1.0).abs() < 1e-10);
 
         // Step 3: RX(π/2) on |0⟩ should give (|0⟩ - i|1⟩)/√2
         let mut q = StateVec::new(1);
-        q.rx(Angle64::from_radians(FRAC_PI_2), &qid(0));
+        q.rx(Angle64::QUARTER_TURN, &qid(0));
         println!("RX(π/2)|0⟩ = {:?}", q.state()); // Debug output
         let expected_amp = 1.0 / 2.0_f64.sqrt();
         assert!((q.state()[0].re - expected_amp).abs() < 1e-10);
@@ -711,21 +971,21 @@ mod detailed_sq_gate_cases {
     fn test_ry_step_by_step() {
         // Step 1: RY(0) should be identity
         let mut q = StateVec::new(1);
-        q.ry(Angle64::from_radians(0.0), &qid(0));
+        q.ry(Angle64::ZERO, &qid(0));
         println!("RY(0)|0⟩ = {:?}", q.state());
         assert!((q.state()[0].re - 1.0).abs() < 1e-10);
         assert!(q.state()[1].norm() < 1e-10);
 
         // Step 2: RY(π) on |0⟩ should give |1⟩
         let mut q = StateVec::new(1);
-        q.ry(Angle64::from_radians(PI), &qid(0));
+        q.ry(Angle64::HALF_TURN, &qid(0));
         println!("RY(π)|0⟩ = {:?}", q.state());
         assert!(q.state()[0].norm() < 1e-10);
         assert!((q.state()[1].re - 1.0).abs() < 1e-10);
 
         // Step 3: RY(π/2) on |0⟩ should give (|0⟩ + |1⟩)/√2
         let mut q = StateVec::new(1);
-        q.ry(Angle64::from_radians(FRAC_PI_2), &qid(0));
+        q.ry(Angle64::QUARTER_TURN, &qid(0));
         println!("RY(π/2)|0⟩ = {:?}", q.state());
         let expected_amp = 1.0 / 2.0_f64.sqrt();
         assert!((q.state()[0].re - expected_amp).abs() < 1e-10);
@@ -733,7 +993,7 @@ mod detailed_sq_gate_cases {
 
         // Step 4: RY(-π/2) on |0⟩ should give (|0⟩ - |1⟩)/√2
         let mut q = StateVec::new(1);
-        q.ry(Angle64::from_radians(-FRAC_PI_2), &qid(0));
+        q.ry(Angle64::THREE_QUARTERS_TURN, &qid(0));
         println!("RY(-π/2)|0⟩ = {:?}", q.state());
         assert!((q.state()[0].re - expected_amp).abs() < 1e-10);
         assert!((q.state()[1].re + expected_amp).abs() < 1e-10);
@@ -743,7 +1003,7 @@ mod detailed_sq_gate_cases {
     fn test_rz_step_by_step() {
         // Step 1: RZ(0) should be identity
         let mut q = StateVec::new(1);
-        q.rz(Angle64::from_radians(0.0), &qid(0));
+        q.rz(Angle64::ZERO, &qid(0));
         println!("RZ(0)|0⟩ = {:?}", q.state());
         assert!((q.state()[0].re - 1.0).abs() < 1e-10);
         assert!(q.state()[1].norm() < 1e-10);
@@ -751,7 +1011,7 @@ mod detailed_sq_gate_cases {
         // Step 2: RZ(π/2) on |+⟩ should give |+i⟩ = (|0⟩ + i|1⟩)/√2
         let mut q = StateVec::new(1);
         q.h(&qid(0)); // Create |+⟩
-        q.rz(Angle64::from_radians(FRAC_PI_2), &qid(0));
+        q.rz(Angle64::QUARTER_TURN, &qid(0));
         println!("RZ(π/2)|+⟩ = {:?}", q.state());
         let expected_amp = 1.0 / 2.0_f64.sqrt();
         assert!((q.state()[0].norm() - expected_amp).abs() < 1e-10);
@@ -772,9 +1032,9 @@ mod detailed_sq_gate_cases {
         // Step 3: Two RZ(π/2) operations should equal one RZ(π)
         let mut q1 = StateVec::new(1);
         let mut q2 = StateVec::new(1);
-        q1.rz(Angle64::from_radians(PI), &qid(0));
-        q2.rz(Angle64::from_radians(FRAC_PI_2), &qid(0));
-        q2.rz(Angle64::from_radians(FRAC_PI_2), &qid(0));
+        q1.rz(Angle64::HALF_TURN, &qid(0));
+        q2.rz(Angle64::QUARTER_TURN, &qid(0));
+        q2.rz(Angle64::QUARTER_TURN, &qid(0));
         println!("RZ(π)|0⟩ vs RZ(π/2)RZ(π/2)|0⟩:");
         println!("q1 = {:?}", q1.state());
         println!("q2 = {:?}", q2.state());
@@ -791,11 +1051,11 @@ mod detailed_sq_gate_cases {
 
     #[test]
     fn test_sq_standard_gate_decompositions() {
-        // Test S = RZ(π/2)
+        // Test SZ = exp(iπ/4) RZ(π/2) projectively.
         let mut q1 = StateVec::new(1);
         let mut q2 = StateVec::new(1);
         q1.sz(&qid(0));
-        q2.rz(Angle64::from_radians(FRAC_PI_2), &qid(0));
+        q2.rz(Angle64::QUARTER_TURN, &qid(0));
         println!("S|0⟩ = {:?}", q1.state());
         println!("RZ(π/2)|0⟩ = {:?}", q2.state());
         assert_states_equal(q1.state(), q2.state());
@@ -804,7 +1064,7 @@ mod detailed_sq_gate_cases {
         let mut q1 = StateVec::new(1);
         let mut q2 = StateVec::new(1);
         q1.x(&qid(0));
-        q2.rx(Angle64::from_radians(PI), &qid(0));
+        q2.rx(Angle64::HALF_TURN, &qid(0));
         println!("X|0⟩ = {:?}", q1.state());
         println!("RX(π)|0⟩ = {:?}", q2.state());
         assert_states_equal(q1.state(), q2.state());
@@ -813,7 +1073,7 @@ mod detailed_sq_gate_cases {
         let mut q1 = StateVec::new(1);
         let mut q2 = StateVec::new(1);
         q1.y(&qid(0));
-        q2.ry(Angle64::from_radians(PI), &qid(0));
+        q2.ry(Angle64::HALF_TURN, &qid(0));
         println!("Y|0⟩ = {:?}", q1.state());
         println!("RY(π)|0⟩ = {:?}", q2.state());
         assert_states_equal(q1.state(), q2.state());
@@ -822,7 +1082,7 @@ mod detailed_sq_gate_cases {
         let mut q1 = StateVec::new(1);
         let mut q2 = StateVec::new(1);
         q1.z(&qid(0));
-        q2.rz(Angle64::from_radians(PI), &qid(0));
+        q2.rz(Angle64::HALF_TURN, &qid(0));
         println!("Z|0⟩ = {:?}", q1.state());
         println!("RZ(π)|0⟩ = {:?}", q2.state());
         assert_states_equal(q1.state(), q2.state());
@@ -831,7 +1091,7 @@ mod detailed_sq_gate_cases {
         let mut q1 = StateVec::new(1);
         let mut q2 = StateVec::new(1);
         q1.sx(&qid(0));
-        q2.rx(Angle64::from_radians(FRAC_PI_2), &qid(0));
+        q2.rx(Angle64::QUARTER_TURN, &qid(0));
         println!("√X|0⟩ = {:?}", q1.state());
         println!("RX(π/2)|0⟩ = {:?}", q2.state());
         assert_states_equal(q1.state(), q2.state());
@@ -840,7 +1100,7 @@ mod detailed_sq_gate_cases {
         let mut q1 = StateVec::new(1);
         let mut q2 = StateVec::new(1);
         q1.sy(&qid(0));
-        q2.ry(Angle64::from_radians(FRAC_PI_2), &qid(0));
+        q2.ry(Angle64::QUARTER_TURN, &qid(0));
         println!("√Y|0⟩ = {:?}", q1.state());
         println!("RY(π/2)|0⟩ = {:?}", q2.state());
         assert_states_equal(q1.state(), q2.state());
@@ -848,8 +1108,8 @@ mod detailed_sq_gate_cases {
         // Test S = TT as RZ(π/4)RZ(π/4)
         let mut q1 = StateVec::new(1);
         let mut q2 = StateVec::new(1);
-        q2.rz(Angle64::from_radians(FRAC_PI_4), &qid(0))
-            .rz(Angle64::from_radians(FRAC_PI_4), &qid(0));
+        q2.rz(Angle64::from_turn_ratio(1, 8), &qid(0))
+            .rz(Angle64::from_turn_ratio(1, 8), &qid(0));
         q1.sz(&qid(0));
         println!("S|0⟩ = {:?}", q1.state());
         println!("T²|0⟩ = RZ(π/4)RZ(π/4)|0⟩ = {:?}", q2.state());
@@ -859,8 +1119,8 @@ mod detailed_sq_gate_cases {
         let mut q1 = StateVec::new(1);
         let mut q2 = StateVec::new(1);
         q1.h(&qid(0));
-        q2.ry(Angle64::from_radians(FRAC_PI_2), &qid(0))
-            .rx(Angle64::from_radians(PI), &qid(0));
+        q2.ry(Angle64::QUARTER_TURN, &qid(0))
+            .rx(Angle64::HALF_TURN, &qid(0));
         println!("H|0⟩ = {:?}", q1.state());
         println!("RX(π)RY(π/2)|0⟩ = {:?}", q2.state());
         assert_states_equal(q1.state(), q2.state());
@@ -873,8 +1133,8 @@ mod detailed_sq_gate_cases {
         let theta = FRAC_PI_3;
 
         // Apply forward then reverse rotations
-        q.rx(Angle64::from_radians(theta), &qid(0))
-            .rx(Angle64::from_radians(-theta), &qid(0));
+        q.rx(Angle64::try_from_radians(theta).unwrap(), &qid(0))
+            .rx(Angle64::try_from_radians(-theta).unwrap(), &qid(0));
 
         // Should get back to |0⟩ up to global phase
         assert!(q.state()[1].norm() < 1e-10);
@@ -888,8 +1148,8 @@ mod detailed_sq_gate_cases {
         let theta = FRAC_PI_3;
 
         // Apply forward then reverse rotations
-        q.ry(Angle64::from_radians(theta), &qid(0))
-            .ry(Angle64::from_radians(-theta), &qid(0));
+        q.ry(Angle64::try_from_radians(theta).unwrap(), &qid(0))
+            .ry(Angle64::try_from_radians(-theta).unwrap(), &qid(0));
 
         // Should get back to |0⟩ up to global phase
         assert!(q.state()[1].norm() < 1e-10);
@@ -903,8 +1163,8 @@ mod detailed_sq_gate_cases {
         let theta = FRAC_PI_3;
 
         // Apply forward then reverse rotations
-        q.rz(Angle64::from_radians(theta), &qid(0))
-            .rz(Angle64::from_radians(-theta), &qid(0));
+        q.rz(Angle64::try_from_radians(theta).unwrap(), &qid(0))
+            .rz(Angle64::try_from_radians(-theta).unwrap(), &qid(0));
 
         // Should get back to |0⟩ up to global phase
         assert!(q.state()[1].norm() < 1e-10);
@@ -923,18 +1183,18 @@ mod detailed_sq_gate_cases {
 
         // Apply `u` from the StateVec implementation.
         state_vec_u.u(
-            Angle64::from_radians(theta),
-            Angle64::from_radians(phi),
-            Angle64::from_radians(lambda),
+            Angle64::try_from_radians(theta).unwrap(),
+            Angle64::try_from_radians(phi).unwrap(),
+            Angle64::try_from_radians(lambda).unwrap(),
             &qid(0),
         );
 
         // Apply `u` from the ArbitraryRotationGateable trait.
         ArbitraryRotationGateable::u(
             &mut trait_u,
-            Angle64::from_radians(theta),
-            Angle64::from_radians(phi),
-            Angle64::from_radians(lambda),
+            Angle64::try_from_radians(theta).unwrap(),
+            Angle64::try_from_radians(phi).unwrap(),
+            Angle64::try_from_radians(lambda).unwrap(),
             &qid(0),
         );
 
@@ -942,27 +1202,27 @@ mod detailed_sq_gate_cases {
     }
 
     #[test]
-    fn test_r1xy_vs_u() {
-        let mut state_r1xy = StateVec::new(1);
+    fn test_rxy1q_vs_u() {
+        let mut state_rxy1q = StateVec::new(1);
         let mut state_u = StateVec::new(1);
 
         let theta = FRAC_PI_3;
         let phi = FRAC_PI_4;
 
-        // Apply r1xy and equivalent u gates
-        state_r1xy.r1xy(
-            Angle64::from_radians(theta),
-            Angle64::from_radians(phi),
+        // Apply rxy1q and equivalent u gates
+        state_rxy1q.rxy1q(
+            Angle64::try_from_radians(theta).unwrap(),
+            Angle64::try_from_radians(phi).unwrap(),
             &qid(0),
         );
         state_u.u(
-            Angle64::from_radians(theta),
-            Angle64::from_radians(phi - FRAC_PI_2),
-            Angle64::from_radians(FRAC_PI_2 - phi),
+            Angle64::try_from_radians(theta).unwrap(),
+            Angle64::try_from_radians(phi - FRAC_PI_2).unwrap(),
+            Angle64::try_from_radians(FRAC_PI_2 - phi).unwrap(),
             &qid(0),
         );
 
-        assert_states_equal(state_r1xy.state(), state_u.state());
+        assert_states_equal(state_rxy1q.state(), state_u.state());
     }
 
     #[test]
@@ -973,11 +1233,11 @@ mod detailed_sq_gate_cases {
         let theta = FRAC_PI_3;
 
         // Apply rz and u gates
-        state_rz.rz(Angle64::from_radians(theta), &qid(0));
+        state_rz.rz(Angle64::try_from_radians(theta).unwrap(), &qid(0));
         state_u.u(
-            Angle64::from_radians(0.0),
-            Angle64::from_radians(0.0),
-            Angle64::from_radians(theta),
+            Angle64::ZERO,
+            Angle64::ZERO,
+            Angle64::try_from_radians(theta).unwrap(),
             &qid(0),
         );
 
@@ -995,76 +1255,64 @@ mod detailed_sq_gate_cases {
 
         // Apply U gate
         state_u.u(
-            Angle64::from_radians(theta),
-            Angle64::from_radians(phi),
-            Angle64::from_radians(lambda),
+            Angle64::try_from_radians(theta).unwrap(),
+            Angle64::try_from_radians(phi).unwrap(),
+            Angle64::try_from_radians(lambda).unwrap(),
             &qid(0),
         );
 
         // Apply the decomposed gates
-        state_decomposed.rz(Angle64::from_radians(lambda), &qid(0));
-        state_decomposed.r1xy(
-            Angle64::from_radians(theta),
-            Angle64::from_radians(FRAC_PI_2),
+        state_decomposed.rz(Angle64::try_from_radians(lambda).unwrap(), &qid(0));
+        state_decomposed.rxy1q(
+            Angle64::try_from_radians(theta).unwrap(),
+            Angle64::QUARTER_TURN,
             &qid(0),
         );
-        state_decomposed.rz(Angle64::from_radians(phi), &qid(0));
+        state_decomposed.rz(Angle64::try_from_radians(phi).unwrap(), &qid(0));
 
         // Assert that the states are equal
         assert_states_equal(state_u.state(), state_decomposed.state());
     }
 
     #[test]
-    fn test_x_vs_r1xy() {
+    fn test_x_vs_rxy1q() {
         let mut state = StateVec::new(1);
         state.x(&qid(0));
         let mut state_after_x = state.clone();
 
         state.reset();
-        state.r1xy(
-            Angle64::from_radians(PI),
-            Angle64::from_radians(0.0),
-            &qid(0),
-        );
-        let mut state_after_r1xy = state.clone();
+        state.rxy1q(Angle64::HALF_TURN, Angle64::ZERO, &qid(0));
+        let mut state_after_rxy1q = state.clone();
 
-        assert_states_equal(state_after_x.state(), state_after_r1xy.state());
+        assert_states_equal(state_after_x.state(), state_after_rxy1q.state());
     }
 
     #[test]
-    fn test_y_vs_r1xy() {
+    fn test_y_vs_rxy1q() {
         let mut state = StateVec::new(1);
         state.y(&qid(0));
         let mut state_after_y = state.clone();
 
         state.reset();
-        state.r1xy(
-            Angle64::from_radians(PI),
-            Angle64::from_radians(FRAC_PI_2),
-            &qid(0),
-        );
-        let mut state_after_r1xy = state.clone();
+        state.rxy1q(Angle64::HALF_TURN, Angle64::QUARTER_TURN, &qid(0));
+        let mut state_after_rxy1q = state.clone();
 
-        assert_states_equal(state_after_y.state(), state_after_r1xy.state());
+        assert_states_equal(state_after_y.state(), state_after_rxy1q.state());
     }
 
     #[test]
-    fn test_h_vs_r1xy_rz() {
+    fn test_h_vs_rxy1q_rz() {
         let mut state = StateVec::new(1);
         state.h(&qid(0)); // Apply the H gate
         let mut state_after_h = state.clone();
 
         state.reset(); // Reset state to |0⟩
         state
-            .r1xy(
-                Angle64::from_radians(FRAC_PI_2),
-                Angle64::from_radians(-FRAC_PI_2),
-                &qid(0),
-            )
-            .rz(Angle64::from_radians(PI), &qid(0));
-        let mut state_after_r1xy_rz = state.clone();
+            .rxy1q(Angle64::QUARTER_TURN, Angle64::THREE_QUARTERS_TURN, &qid(0))
+            .rz(Angle64::HALF_TURN, &qid(0));
+        let mut state_after_rxy1q_rz = state.clone();
 
-        assert_states_equal(state_after_h.state(), state_after_r1xy_rz.state());
+        assert_states_equal(state_after_h.state(), state_after_rxy1q_rz.state());
     }
 
     #[test]
@@ -1072,9 +1320,9 @@ mod detailed_sq_gate_cases {
         // Test 1: U(π, 0, π) should be X gate
         let mut q = StateVec::new(1);
         q.u(
-            Angle64::from_radians(PI),
-            Angle64::from_radians(0.0),
-            Angle64::from_radians(PI),
+            Angle64::HALF_TURN,
+            Angle64::ZERO,
+            Angle64::HALF_TURN,
             &qid(0),
         );
         assert!(q.state()[0].norm() < 1e-10);
@@ -1084,9 +1332,9 @@ mod detailed_sq_gate_cases {
         // H = U(π/2, 0, π)
         let mut q = StateVec::new(1);
         q.u(
-            Angle64::from_radians(PI / 2.0),
-            Angle64::from_radians(0.0),
-            Angle64::from_radians(PI),
+            Angle64::QUARTER_TURN,
+            Angle64::ZERO,
+            Angle64::HALF_TURN,
             &qid(0),
         );
         assert!((q.state()[0].re - FRAC_1_SQRT_2).abs() < 1e-10);
@@ -1096,21 +1344,16 @@ mod detailed_sq_gate_cases {
         let mut q = StateVec::new(1);
         q.h(&qid(0)); // First put in superposition
         let initial = q.state().clone();
-        q.u(
-            Angle64::from_radians(0.0),
-            Angle64::from_radians(0.0),
-            Angle64::from_radians(PI),
-            &qid(0),
-        );
+        q.u(Angle64::ZERO, Angle64::ZERO, Angle64::HALF_TURN, &qid(0));
         assert!((q.state()[0] - initial[0]).norm() < 1e-10);
         assert!((q.state()[1] + initial[1]).norm() < 1e-10);
 
         // Additional test: U3(π/2, π/2, -π/2) should be S†H
         let mut q = StateVec::new(1);
         q.u(
-            Angle64::from_radians(PI / 2.0),
-            Angle64::from_radians(PI / 2.0),
-            Angle64::from_radians(-PI / 2.0),
+            Angle64::QUARTER_TURN,
+            Angle64::QUARTER_TURN,
+            Angle64::THREE_QUARTERS_TURN,
             &qid(0),
         );
         // This creates the state (|0⟩ + i|1⟩)/√2
@@ -1125,15 +1368,15 @@ mod detailed_sq_gate_cases {
 
         // Two U gates that should multiply to identity
         q1.u(
-            Angle64::from_radians(PI / 3.0),
-            Angle64::from_radians(PI / 4.0),
-            Angle64::from_radians(PI / 6.0),
+            pecos_core::radians!(PI / 3.0),
+            Angle64::from_turn_ratio(1, 8),
+            pecos_core::radians!(PI / 6.0),
             &qid(0),
         );
         q1.u(
-            Angle64::from_radians(-PI / 3.0),
-            Angle64::from_radians(-PI / 6.0),
-            Angle64::from_radians(-PI / 4.0),
+            pecos_core::radians!(-PI / 3.0),
+            pecos_core::radians!(-PI / 6.0),
+            Angle64::from_turn_ratio(7, 8),
             &qid(0),
         );
 
@@ -1155,7 +1398,14 @@ mod detailed_sq_gate_cases {
         let mut q2 = q.clone();
         q2.sz(&qid(0));
 
-        assert_states_equal(q1.state(), q2.state());
+        let state1 = q1.state();
+        let state2 = q2.state();
+        for (index, (actual, expected)) in state1.iter().zip(state2).enumerate() {
+            assert!(
+                (*actual - expected).norm() < 1e-10,
+                "T^2 must equal SZ exactly, basis {index}: actual={actual}, expected={expected}"
+            );
+        }
     }
 
     #[test]
@@ -1387,8 +1637,8 @@ mod detailed_sq_gate_cases {
     }
 
     #[test]
-    fn test_r1xy_vs_decomposition() {
-        // R1XY(theta, phi) = RZ(-phi + pi/2).RY(theta).RZ(phi - pi/2)
+    fn test_rxy1q_vs_decomposition() {
+        // RXY1Q(theta, phi) = RZ(-phi + pi/2).RY(theta).RZ(phi - pi/2)
         let theta = FRAC_PI_3;
         let phi = FRAC_PI_4;
 
@@ -1396,15 +1646,18 @@ mod detailed_sq_gate_cases {
         let mut direct = StateVec::new(1);
         let mut decomposed = StateVec::new(1);
 
-        direct.r1xy(
-            Angle64::from_radians(theta),
-            Angle64::from_radians(phi),
+        direct.rxy1q(
+            Angle64::try_from_radians(theta).unwrap(),
+            Angle64::try_from_radians(phi).unwrap(),
             &qid(0),
         );
         decomposed
-            .rz(Angle64::from_radians(-phi + FRAC_PI_2), &qid(0))
-            .ry(Angle64::from_radians(theta), &qid(0))
-            .rz(Angle64::from_radians(phi - FRAC_PI_2), &qid(0));
+            .rz(
+                Angle64::try_from_radians(-phi + FRAC_PI_2).unwrap(),
+                &qid(0),
+            )
+            .ry(Angle64::try_from_radians(theta).unwrap(), &qid(0))
+            .rz(Angle64::try_from_radians(phi - FRAC_PI_2).unwrap(), &qid(0));
 
         assert_states_equal(direct.state(), decomposed.state());
 
@@ -1414,15 +1667,18 @@ mod detailed_sq_gate_cases {
         direct.x(&qid(0));
         decomposed.x(&qid(0));
 
-        direct.r1xy(
-            Angle64::from_radians(theta),
-            Angle64::from_radians(phi),
+        direct.rxy1q(
+            Angle64::try_from_radians(theta).unwrap(),
+            Angle64::try_from_radians(phi).unwrap(),
             &qid(0),
         );
         decomposed
-            .rz(Angle64::from_radians(-phi + FRAC_PI_2), &qid(0))
-            .ry(Angle64::from_radians(theta), &qid(0))
-            .rz(Angle64::from_radians(phi - FRAC_PI_2), &qid(0));
+            .rz(
+                Angle64::try_from_radians(-phi + FRAC_PI_2).unwrap(),
+                &qid(0),
+            )
+            .ry(Angle64::try_from_radians(theta).unwrap(), &qid(0))
+            .rz(Angle64::try_from_radians(phi - FRAC_PI_2).unwrap(), &qid(0));
 
         assert_states_equal(direct.state(), decomposed.state());
 
@@ -1432,15 +1688,18 @@ mod detailed_sq_gate_cases {
         direct.h(&qid(0));
         decomposed.h(&qid(0));
 
-        direct.r1xy(
-            Angle64::from_radians(theta),
-            Angle64::from_radians(phi),
+        direct.rxy1q(
+            Angle64::try_from_radians(theta).unwrap(),
+            Angle64::try_from_radians(phi).unwrap(),
             &qid(0),
         );
         decomposed
-            .rz(Angle64::from_radians(-phi + FRAC_PI_2), &qid(0))
-            .ry(Angle64::from_radians(theta), &qid(0))
-            .rz(Angle64::from_radians(phi - FRAC_PI_2), &qid(0));
+            .rz(
+                Angle64::try_from_radians(-phi + FRAC_PI_2).unwrap(),
+                &qid(0),
+            )
+            .ry(Angle64::try_from_radians(theta).unwrap(), &qid(0))
+            .rz(Angle64::try_from_radians(phi - FRAC_PI_2).unwrap(), &qid(0));
 
         assert_states_equal(direct.state(), decomposed.state());
 
@@ -1452,15 +1711,18 @@ mod detailed_sq_gate_cases {
                 direct.h(&qid(0));
                 decomposed.h(&qid(0));
 
-                direct.r1xy(
-                    Angle64::from_radians(theta),
-                    Angle64::from_radians(phi),
+                direct.rxy1q(
+                    Angle64::try_from_radians(theta).unwrap(),
+                    Angle64::try_from_radians(phi).unwrap(),
                     &qid(0),
                 );
                 decomposed
-                    .rz(Angle64::from_radians(-phi + FRAC_PI_2), &qid(0))
-                    .ry(Angle64::from_radians(theta), &qid(0))
-                    .rz(Angle64::from_radians(phi - FRAC_PI_2), &qid(0));
+                    .rz(
+                        Angle64::try_from_radians(-phi + FRAC_PI_2).unwrap(),
+                        &qid(0),
+                    )
+                    .ry(Angle64::try_from_radians(theta).unwrap(), &qid(0))
+                    .rz(Angle64::try_from_radians(phi - FRAC_PI_2).unwrap(), &qid(0));
 
                 assert_states_equal(direct.state(), decomposed.state());
             }
@@ -1550,7 +1812,7 @@ mod detailed_sq_gate_cases {
 
     #[test]
     fn test_f_vs_decomposition() {
-        // F = SX.SZ decomposition (apply sx then sz)
+        // F = i * SZ * SX (apply SX first, then SZ).
         // Test on |0⟩
         let mut direct = StateVec::new(1);
         let mut decomposed = StateVec::new(1);
@@ -1602,7 +1864,7 @@ mod detailed_sq_gate_cases {
 
     #[test]
     fn test_fdg_vs_decomposition() {
-        // FDG = SZDG.SXDG decomposition (apply szdg then sxdg)
+        // Fdg = -i * SXdg * SZdg (apply SZdg first, then SXdg).
         // Test on |0⟩
         let mut direct = StateVec::new(1);
         let mut decomposed = StateVec::new(1);
@@ -1664,7 +1926,7 @@ mod detailed_sq_gate_cases {
 
     #[test]
     fn test_f2_vs_decomposition() {
-        // F2 = SXDG.SY (apply SXDG first, then SY)
+        // F2 = -SY * SXdg (apply SXdg first, then SY).
         let mut direct = StateVec::new(1);
         let mut decomposed = StateVec::new(1);
         direct.f2(&qid(0));
@@ -1692,7 +1954,7 @@ mod detailed_sq_gate_cases {
 
     #[test]
     fn test_f2dg_vs_decomposition() {
-        // F2DG = SYDG.SX (apply SYDG first, then SX)
+        // F2dg = -SX * SYdg (apply SYdg first, then SX).
         let mut direct = StateVec::new(1);
         let mut decomposed = StateVec::new(1);
         direct.f2dg(&qid(0));
@@ -1711,7 +1973,7 @@ mod detailed_sq_gate_cases {
 
     #[test]
     fn test_f3_vs_decomposition() {
-        // F3 = SXDG.SZ (apply SXDG first, then SZ)
+        // F3 = -SZ * SXdg (apply SXdg first, then SZ).
         let mut direct = StateVec::new(1);
         let mut decomposed = StateVec::new(1);
         direct.f3(&qid(0));
@@ -1739,7 +2001,7 @@ mod detailed_sq_gate_cases {
 
     #[test]
     fn test_f3dg_vs_decomposition() {
-        // F3DG = SZDG.SX (apply SZDG first, then SX)
+        // F3dg = -SX * SZdg (apply SZdg first, then SX).
         let mut direct = StateVec::new(1);
         let mut decomposed = StateVec::new(1);
         direct.f3dg(&qid(0));
@@ -1758,7 +2020,7 @@ mod detailed_sq_gate_cases {
 
     #[test]
     fn test_f4_vs_decomposition() {
-        // F4 = SZ.SX (apply SZ first, then SX)
+        // F4 = i * SX * SZ (apply SZ first, then SX).
         let mut direct = StateVec::new(1);
         let mut decomposed = StateVec::new(1);
         direct.f4(&qid(0));
@@ -1786,7 +2048,7 @@ mod detailed_sq_gate_cases {
 
     #[test]
     fn test_f4dg_vs_decomposition() {
-        // F4DG = SXDG.SZDG (apply SXDG first, then SZDG)
+        // F4dg = -i * SZdg * SXdg (apply SXdg first, then SZdg).
         let mut direct = StateVec::new(1);
         let mut decomposed = StateVec::new(1);
         direct.f4dg(&qid(0));
@@ -2332,69 +2594,69 @@ mod detailed_sq_gate_cases {
 
     #[test]
     fn test_sqrt_gates_vs_rotations() {
-        // SX = RX(π/2)
+        // SX = exp(iπ/4) RX(π/2), compared projectively here.
         let mut q1 = StateVec::new(1);
         let mut q2 = StateVec::new(1);
         q1.h(&qid(0));
         q2.h(&qid(0));
 
         q1.sx(&qid(0));
-        q2.rx(Angle64::from_radians(FRAC_PI_2), &qid(0));
+        q2.rx(Angle64::QUARTER_TURN, &qid(0));
 
         assert_states_equal(q1.state(), q2.state());
 
-        // SXDG = RX(-π/2)
+        // SXdg = exp(-iπ/4) RX(-π/2), compared projectively here.
         let mut q1 = StateVec::new(1);
         let mut q2 = StateVec::new(1);
         q1.h(&qid(0));
         q2.h(&qid(0));
 
         q1.sxdg(&qid(0));
-        q2.rx(Angle64::from_radians(-FRAC_PI_2), &qid(0));
+        q2.rx(Angle64::THREE_QUARTERS_TURN, &qid(0));
 
         assert_states_equal(q1.state(), q2.state());
 
-        // SY = RY(π/2)
+        // SY = exp(iπ/4) RY(π/2), compared projectively here.
         let mut q1 = StateVec::new(1);
         let mut q2 = StateVec::new(1);
         q1.h(&qid(0));
         q2.h(&qid(0));
 
         q1.sy(&qid(0));
-        q2.ry(Angle64::from_radians(FRAC_PI_2), &qid(0));
+        q2.ry(Angle64::QUARTER_TURN, &qid(0));
 
         assert_states_equal(q1.state(), q2.state());
 
-        // SYDG = RY(-π/2)
+        // SYdg = exp(-iπ/4) RY(-π/2), compared projectively here.
         let mut q1 = StateVec::new(1);
         let mut q2 = StateVec::new(1);
         q1.h(&qid(0));
         q2.h(&qid(0));
 
         q1.sydg(&qid(0));
-        q2.ry(Angle64::from_radians(-FRAC_PI_2), &qid(0));
+        q2.ry(Angle64::THREE_QUARTERS_TURN, &qid(0));
 
         assert_states_equal(q1.state(), q2.state());
 
-        // SZ = RZ(π/2)
+        // SZ = exp(iπ/4) RZ(π/2), compared projectively here.
         let mut q1 = StateVec::new(1);
         let mut q2 = StateVec::new(1);
         q1.h(&qid(0));
         q2.h(&qid(0));
 
         q1.sz(&qid(0));
-        q2.rz(Angle64::from_radians(FRAC_PI_2), &qid(0));
+        q2.rz(Angle64::QUARTER_TURN, &qid(0));
 
         assert_states_equal(q1.state(), q2.state());
 
-        // SZDG = RZ(-π/2)
+        // SZdg = exp(-iπ/4) RZ(-π/2), compared projectively here.
         let mut q1 = StateVec::new(1);
         let mut q2 = StateVec::new(1);
         q1.h(&qid(0));
         q2.h(&qid(0));
 
         q1.szdg(&qid(0));
-        q2.rz(Angle64::from_radians(-FRAC_PI_2), &qid(0));
+        q2.rz(Angle64::THREE_QUARTERS_TURN, &qid(0));
 
         assert_states_equal(q1.state(), q2.state());
     }
@@ -2405,7 +2667,7 @@ mod detailed_tq_gate_cases {
     use num_complex::Complex64;
     use pecos_core::{Angle64, QubitId};
     use pecos_simulators::{ArbitraryRotationGateable, CliffordGateable, StateVec, qid};
-    use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, FRAC_PI_6, PI};
+    use std::f64::consts::{FRAC_PI_3, FRAC_PI_4, PI};
 
     #[test]
     fn test_cx_decomposition() {
@@ -2419,22 +2681,18 @@ mod detailed_tq_gate_cases {
         state_cx.cx(&[(QubitId(control), QubitId(target))]);
 
         // Apply the decomposed gates
-        state_decomposed.r1xy(
-            Angle64::from_radians(-FRAC_PI_2),
-            Angle64::from_radians(FRAC_PI_2),
+        state_decomposed.rxy1q(
+            Angle64::THREE_QUARTERS_TURN,
+            Angle64::QUARTER_TURN,
             &qid(target),
         );
         state_decomposed.rzz(
-            Angle64::from_radians(FRAC_PI_2),
+            Angle64::QUARTER_TURN,
             &[(QubitId(control), QubitId(target))],
         );
-        state_decomposed.rz(Angle64::from_radians(-FRAC_PI_2), &qid(control));
-        state_decomposed.r1xy(
-            Angle64::from_radians(FRAC_PI_2),
-            Angle64::from_radians(PI),
-            &qid(target),
-        );
-        state_decomposed.rz(Angle64::from_radians(-FRAC_PI_2), &qid(target));
+        state_decomposed.rz(Angle64::THREE_QUARTERS_TURN, &qid(control));
+        state_decomposed.rxy1q(Angle64::QUARTER_TURN, Angle64::HALF_TURN, &qid(target));
+        state_decomposed.rz(Angle64::THREE_QUARTERS_TURN, &qid(target));
 
         // Assert that the states are equal
         assert_states_equal(state_cx.state(), state_decomposed.state());
@@ -2450,96 +2708,30 @@ mod detailed_tq_gate_cases {
 
         // Apply RXX gate
         state_rxx.rxx(
-            Angle64::from_radians(FRAC_PI_4),
+            Angle64::from_turn_ratio(1, 8),
             &[(QubitId(control), QubitId(target))],
         );
 
         // Apply the decomposed gates
-        state_decomposed.r1xy(
-            Angle64::from_radians(FRAC_PI_2),
-            Angle64::from_radians(FRAC_PI_2),
-            &qid(control),
-        );
-        state_decomposed.r1xy(
-            Angle64::from_radians(FRAC_PI_2),
-            Angle64::from_radians(FRAC_PI_2),
-            &qid(target),
-        );
+        state_decomposed.rxy1q(Angle64::QUARTER_TURN, Angle64::QUARTER_TURN, &qid(control));
+        state_decomposed.rxy1q(Angle64::QUARTER_TURN, Angle64::QUARTER_TURN, &qid(target));
         state_decomposed.rzz(
-            Angle64::from_radians(FRAC_PI_4),
+            Angle64::from_turn_ratio(1, 8),
             &[(QubitId(control), QubitId(target))],
         );
-        state_decomposed.r1xy(
-            Angle64::from_radians(FRAC_PI_2),
-            Angle64::from_radians(-FRAC_PI_2),
+        state_decomposed.rxy1q(
+            Angle64::QUARTER_TURN,
+            Angle64::THREE_QUARTERS_TURN,
             &qid(control),
         );
-        state_decomposed.r1xy(
-            Angle64::from_radians(FRAC_PI_2),
-            Angle64::from_radians(-FRAC_PI_2),
+        state_decomposed.rxy1q(
+            Angle64::QUARTER_TURN,
+            Angle64::THREE_QUARTERS_TURN,
             &qid(target),
         );
 
         // Assert that the states are equal
         assert_states_equal(state_rxx.state(), state_decomposed.state());
-    }
-
-    #[test]
-    fn test_crz_decomposition() {
-        // Cross-codegen: default crz impl is (I o RZ(theta/2)) . RZZ(-theta/2).
-        // Verify the 1-RZZ default matches direct controlled-RZ semantics:
-        //   c=0: identity on target (no rotation applied)
-        //   c=1: target gets RZ(theta)
-        let theta = Angle64::from_radians(FRAC_PI_3);
-
-        // c=0: |00> stays |00> (no rotation when control = 0).
-        let mut crz_c0 = StateVec::new(2);
-        let mut baseline_c0 = StateVec::new(2);
-        crz_c0.crz(theta, &[(QubitId(0), QubitId(1))]);
-        assert_states_equal(crz_c0.state(), baseline_c0.state());
-
-        // c=1: |10> -> |1, RZ(theta)|0>> -- target receives exactly RZ(theta).
-        let mut crz_c1 = StateVec::new(2);
-        let mut direct_rz = StateVec::new(2);
-        crz_c1.x(&qid(0)).crz(theta, &[(QubitId(0), QubitId(1))]);
-        direct_rz.x(&qid(0)).rz(theta, &qid(1));
-        assert_states_equal(crz_c1.state(), direct_rz.state());
-    }
-
-    #[test]
-    fn test_crx_decomposition() {
-        // Cross-codegen: default crx impl is (I o H) . CRZ . (I o H).
-        let theta = Angle64::from_radians(FRAC_PI_4);
-
-        let mut crx_c0 = StateVec::new(2);
-        let mut baseline_c0 = StateVec::new(2);
-        crx_c0.crx(theta, &[(QubitId(0), QubitId(1))]);
-        assert_states_equal(crx_c0.state(), baseline_c0.state());
-
-        // c=1: target gets RX(theta).
-        let mut crx_c1 = StateVec::new(2);
-        let mut direct_rx = StateVec::new(2);
-        crx_c1.x(&qid(0)).crx(theta, &[(QubitId(0), QubitId(1))]);
-        direct_rx.x(&qid(0)).rx(theta, &qid(1));
-        assert_states_equal(crx_c1.state(), direct_rx.state());
-    }
-
-    #[test]
-    fn test_cry_decomposition() {
-        // Cross-codegen: default cry impl is (I o S.H) . CRZ . (I o H.Sdg).
-        let theta = Angle64::from_radians(FRAC_PI_6);
-
-        let mut cry_c0 = StateVec::new(2);
-        let mut baseline_c0 = StateVec::new(2);
-        cry_c0.cry(theta, &[(QubitId(0), QubitId(1))]);
-        assert_states_equal(cry_c0.state(), baseline_c0.state());
-
-        // c=1: target gets RY(theta).
-        let mut cry_c1 = StateVec::new(2);
-        let mut direct_ry = StateVec::new(2);
-        cry_c1.x(&qid(0)).cry(theta, &[(QubitId(0), QubitId(1))]);
-        direct_ry.x(&qid(0)).ry(theta, &qid(1));
-        assert_states_equal(cry_c1.state(), direct_ry.state());
     }
 
     #[test]
@@ -2636,14 +2828,8 @@ mod detailed_tq_gate_cases {
         q2.h(&qid(1));
 
         // Apply RXX with different qubit orders
-        q1.rxx(
-            Angle64::from_radians(FRAC_PI_3),
-            &[(QubitId(0), QubitId(1))],
-        );
-        q2.rxx(
-            Angle64::from_radians(FRAC_PI_3),
-            &[(QubitId(1), QubitId(0))],
-        );
+        q1.rxx(pecos_core::radians!(FRAC_PI_3), &[(QubitId(0), QubitId(1))]);
+        q2.rxx(pecos_core::radians!(FRAC_PI_3), &[(QubitId(1), QubitId(0))]);
 
         // Results should be identical
         for (a, b) in q1.state().iter().zip(q2.state().iter()) {
@@ -2661,8 +2847,14 @@ mod detailed_tq_gate_cases {
         q1.h(&qid(0)).x(&qid(1)); // Random state
         q2.h(&qid(0)).x(&qid(1)); // Same initial state
 
-        q1.ryy(Angle64::from_radians(theta), &[(QubitId(0), QubitId(1))]);
-        q2.ryy(Angle64::from_radians(theta), &[(QubitId(1), QubitId(0))]);
+        q1.ryy(
+            Angle64::try_from_radians(theta).unwrap(),
+            &[(QubitId(0), QubitId(1))],
+        );
+        q2.ryy(
+            Angle64::try_from_radians(theta).unwrap(),
+            &[(QubitId(1), QubitId(0))],
+        );
 
         // States should be exactly equal
         for (a, b) in q1.state().iter().zip(q2.state().iter()) {
@@ -2682,7 +2874,10 @@ mod detailed_tq_gate_cases {
         q.h(&qid(0)).h(&qid(1)).h(&qid(2)).h(&qid(3)).h(&qid(4)); // Superposition state
 
         // Apply RYY on qubits 2 and 4
-        q.ryy(Angle64::from_radians(theta), &[(QubitId(2), QubitId(4))]);
+        q.ryy(
+            Angle64::try_from_radians(theta).unwrap(),
+            &[(QubitId(2), QubitId(4))],
+        );
 
         // Ensure state vector normalization is preserved
         let norm: f64 = q.state().iter().map(num_complex::Complex::norm_sqr).sum();
@@ -2697,7 +2892,7 @@ mod detailed_tq_gate_cases {
         let mut q = StateVec::new(2);
 
         // Apply RYY gate
-        q.ryy(Angle64::from_radians(PI), &[(QubitId(0), QubitId(1))]);
+        q.ryy(Angle64::HALF_TURN, &[(QubitId(0), QubitId(1))]);
 
         // Define the expected result for RYY(π)
         let expected = vec![
@@ -2715,7 +2910,7 @@ mod detailed_tq_gate_cases {
     fn test_ryy_global_phase() {
         let mut q = StateVec::new(2);
 
-        q.ryy(Angle64::from_radians(PI), &[(QubitId(0), QubitId(1))]);
+        q.ryy(Angle64::HALF_TURN, &[(QubitId(0), QubitId(1))]);
 
         // Define the expected result for RYY(π)
         let expected = vec![
@@ -2736,7 +2931,10 @@ mod detailed_tq_gate_cases {
 
         // Initialize |00⟩
         let initial = q.state().clone();
-        q.ryy(Angle64::from_radians(theta), &[(QubitId(0), QubitId(1))]);
+        q.ryy(
+            Angle64::try_from_radians(theta).unwrap(),
+            &[(QubitId(0), QubitId(1))],
+        );
 
         // Expect state to remain close to the initial state
         for (a, b) in q.state().iter().zip(initial.iter()) {
@@ -2762,8 +2960,14 @@ mod detailed_tq_gate_cases {
         q2.h(&qid(0)).h(&qid(1));
 
         // Apply RYY with random qubit order
-        q1.ryy(Angle64::from_radians(theta), &[(QubitId(0), QubitId(1))]);
-        q2.ryy(Angle64::from_radians(theta), &[(QubitId(1), QubitId(0))]);
+        q1.ryy(
+            Angle64::try_from_radians(theta).unwrap(),
+            &[(QubitId(0), QubitId(1))],
+        );
+        q2.ryy(
+            Angle64::try_from_radians(theta).unwrap(),
+            &[(QubitId(1), QubitId(0))],
+        );
 
         // Compare states
         for (a, b) in q1.state().iter().zip(q2.state().iter()) {
@@ -2776,7 +2980,7 @@ mod detailed_tq_gate_cases {
 
     #[test]
     fn test_szz_equivalence() {
-        // Test that SZZ is equivalent to RZZ(π/2)
+        // Test that SZZ is projectively equivalent to RZZ(π/2)
         let mut q1 = StateVec::new(2);
         let mut q2 = StateVec::new(2);
 
@@ -2786,10 +2990,7 @@ mod detailed_tq_gate_cases {
 
         // Compare direct SZZ vs RZZ(π/2)
         q1.szz(&[(QubitId(0), QubitId(1))]);
-        q2.rzz(
-            Angle64::from_radians(FRAC_PI_2),
-            &[(QubitId(0), QubitId(1))],
-        );
+        q2.rzz(Angle64::QUARTER_TURN, &[(QubitId(0), QubitId(1))]);
 
         assert_states_equal(q1.state(), q2.state());
 
@@ -2816,11 +3017,7 @@ mod detailed_tq_gate_cases {
 
         // Compare CliffordGateable trait szz vs ArbitraryRotationGateable trait rzz(π/2)
         CliffordGateable::szz(&mut q1, &[(QubitId(0), QubitId(1))]);
-        ArbitraryRotationGateable::rzz(
-            &mut q2,
-            Angle64::from_radians(PI / 2.0),
-            &[(QubitId(0), QubitId(1))],
-        );
+        ArbitraryRotationGateable::rzz(&mut q2, Angle64::QUARTER_TURN, &[(QubitId(0), QubitId(1))]);
 
         assert_states_equal(q1.state(), q2.state());
     }
@@ -3092,7 +3289,7 @@ mod detailed_tq_gate_cases {
 
     #[test]
     fn test_sxx_squared() {
-        // SXX^2 = XX (the Pauli XX gate, up to global phase)
+        // SXX^2 = XX exactly.
         // XX = X⊗X swaps |00⟩↔|11⟩ and |01⟩↔|10⟩
         let mut q = StateVec::new(2);
         q.h(&qid(0)).h(&qid(1));
@@ -3103,14 +3300,12 @@ mod detailed_tq_gate_cases {
         q_xx.h(&qid(0)).h(&qid(1));
         q_xx.x(&qid(0)).x(&qid(1)); // X⊗X
 
-        // States should match up to global phase
-        // Check that probabilities match
-        let prob_match = q
+        let exact_match = q
             .state()
             .iter()
             .zip(q_xx.state().iter())
-            .all(|(a, b)| (a.norm_sqr() - b.norm_sqr()).abs() < 1e-10);
-        assert!(prob_match, "SXX^2 should give XX (up to global phase)");
+            .all(|(a, b)| (a - b).norm() < 1e-10);
+        assert!(exact_match, "SXX^2 should equal XX exactly");
     }
 
     #[test]
@@ -3202,7 +3397,7 @@ mod detailed_tq_gate_cases {
 
     #[test]
     fn test_syy_squared() {
-        // SYY^2 = YY (the Pauli YY gate, up to global phase)
+        // SYY^2 = YY exactly.
         let mut q = StateVec::new(2);
         q.h(&qid(0)).h(&qid(1));
         q.syy(&[(QubitId(0), QubitId(1))])
@@ -3212,13 +3407,12 @@ mod detailed_tq_gate_cases {
         q_yy.h(&qid(0)).h(&qid(1));
         q_yy.y(&qid(0)).y(&qid(1)); // Y⊗Y
 
-        // States should match up to global phase
-        let prob_match = q
+        let exact_match = q
             .state()
             .iter()
             .zip(q_yy.state().iter())
-            .all(|(a, b)| (a.norm_sqr() - b.norm_sqr()).abs() < 1e-10);
-        assert!(prob_match, "SYY^2 should give YY (up to global phase)");
+            .all(|(a, b)| (a - b).norm() < 1e-10);
+        assert!(exact_match, "SYY^2 should equal YY exactly");
     }
 
     #[test]
@@ -3310,7 +3504,7 @@ mod detailed_tq_gate_cases {
 
     #[test]
     fn test_szz_squared() {
-        // SZZ^2 = ZZ (the Pauli ZZ gate, up to global phase)
+        // SZZ^2 = ZZ exactly.
         let mut q = StateVec::new(2);
         q.h(&qid(0)).h(&qid(1));
         q.szz(&[(QubitId(0), QubitId(1))])
@@ -3320,13 +3514,12 @@ mod detailed_tq_gate_cases {
         q_zz.h(&qid(0)).h(&qid(1));
         q_zz.z(&qid(0)).z(&qid(1)); // Z⊗Z
 
-        // States should match up to global phase
-        let prob_match = q
+        let exact_match = q
             .state()
             .iter()
             .zip(q_zz.state().iter())
-            .all(|(a, b)| (a.norm_sqr() - b.norm_sqr()).abs() < 1e-10);
-        assert!(prob_match, "SZZ^2 should give ZZ (up to global phase)");
+            .all(|(a, b)| (a - b).norm() < 1e-10);
+        assert!(exact_match, "SZZ^2 should equal ZZ exactly");
     }
 
     #[test]

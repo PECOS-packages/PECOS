@@ -10,10 +10,10 @@
 // express or implied. See the License for the specific language governing permissions and
 // limitations under the License.
 
-use pecos_core::{Angle64, QubitId};
+use pecos_core::QubitId;
+use pecos_simulators::stab_tn::mps::MpsConfig;
+use pecos_simulators::stab_tn::stab_mps::mast::{Mast, ProjectionOrder};
 use pecos_simulators::{ArbitraryRotationGateable, CliffordGateable, QuantumSimulator};
-use pecos_stab_tn::mps::MpsConfig;
-use pecos_stab_tn::stab_mps::mast::{Mast, ProjectionOrder};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PySet, PyTuple};
 
@@ -54,16 +54,15 @@ pub struct PyMast {
 
 impl PyMast {
     fn check_qubit(&self, q: isize, method: &str) -> PyResult<usize> {
+        let num_qubits = self.inner.num_qubits();
         let Ok(q) = usize::try_from(q) else {
             return Err(PyErr::new::<pyo3::exceptions::PyIndexError, _>(format!(
-                "{method}: qubit {q} out of bounds (num_qubits={})",
-                self.inner.num_qubits()
+                "{method}: qubit {q} out of bounds (num_qubits={num_qubits}); use an index in 0..{num_qubits}"
             )));
         };
-        if q >= self.inner.num_qubits() {
+        if q >= num_qubits {
             return Err(PyErr::new::<pyo3::exceptions::PyIndexError, _>(format!(
-                "{method}: qubit {q} out of bounds (num_qubits={})",
-                self.inner.num_qubits()
+                "{method}: qubit {q} out of bounds (num_qubits={num_qubits}); use an index in 0..{num_qubits}"
             )));
         }
         Ok(q)
@@ -390,11 +389,11 @@ impl PyMast {
                 Ok(None)
             }
             "T" => {
-                self.inner.rz(Angle64::QUARTER_TURN / 2u64, q);
+                self.inner.t(q);
                 Ok(None)
             }
             "Tdg" => {
-                self.inner.rz(-(Angle64::QUARTER_TURN / 2u64), q);
+                self.inner.tdg(q);
                 Ok(None)
             }
             "PZ" | "Init" | "init |0>" => {

@@ -24,7 +24,7 @@ pub fn get_pecos_cuda_dir() -> Result<PathBuf> {
 
 /// Get the legacy CUDA installation directory (`~/.pecos/cuda/`)
 fn get_legacy_cuda_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".pecos").join("cuda"))
+    std::env::home_dir().map(|h| h.join(".pecos").join("cuda"))
 }
 
 /// Find CUDA installation, checking local first, then system
@@ -111,11 +111,7 @@ pub fn is_valid_cuda_installation(path: &Path) -> bool {
 
     // Check for cuda_runtime.h
     let runtime_header = path.join("include").join("cuda_runtime.h");
-    if !runtime_header.exists() {
-        return false;
-    }
-
-    true
+    runtime_header.exists()
 }
 
 /// Get CUDA version from an installation
@@ -126,10 +122,11 @@ pub fn get_cuda_version(cuda_path: &Path) -> Result<String> {
     let exe_ext = if cfg!(windows) { ".exe" } else { "" };
     let nvcc = cuda_path.join("bin").join(format!("nvcc{exe_ext}"));
 
-    let output = Command::new(&nvcc)
-        .arg("--version")
-        .output()
-        .map_err(|e| Error::Cuda(format!("Failed to execute nvcc: {e}")))?;
+    // nvcc may have been copied into place moments ago by the installer, so
+    // this can be its first execution and races the copy. The helper returns
+    // the successful run's output, so nvcc is launched once, not twice.
+    let output = crate::executable::run_when_executable(&nvcc, &["--version"])
+        .map_err(|e| Error::Cuda(format!("Failed to execute {}: {e}", nvcc.display())))?;
 
     if !output.status.success() {
         return Err(Error::Cuda("nvcc --version failed".into()));

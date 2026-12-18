@@ -11,7 +11,10 @@ pub mod prelude;
 pub mod quantum;
 pub mod quantum_engine_builder;
 pub mod quantum_system;
+pub mod runtime_frame;
 pub mod sampling;
+pub mod scheduled_events;
+pub mod scheduled_frame;
 pub mod shot_results;
 pub mod sim_builder;
 
@@ -28,8 +31,8 @@ pub use faults::{FaultCatalog, FaultHistory, FaultOutcome, FaultSite, SampledFau
 pub use hybrid::HybridEngine;
 pub use monte_carlo::{MonteCarloEngine, MonteCarloRunResult};
 pub use noise::{
-    DepolarizingNoiseModel, GeneralNoiseModel, GeneralNoiseModelBuilder, NoiseModel,
-    PassThroughNoiseModel, PassThroughNoiseModelBuilder,
+    DepolarizingNoiseModel, GeneralNoiseConfig, GeneralNoiseModel, GeneralNoiseModelBuilder,
+    NoiseModel, PassThroughNoiseModel, PassThroughNoiseModelBuilder,
 };
 pub use pecos_core::errors::PecosError;
 pub use quantum::{
@@ -46,8 +49,8 @@ pub use quantum_system::QuantumSystem;
 pub use sampling::MonteCarloBuilder;
 pub use shot_results::data_vec::DataVecType;
 pub use shot_results::{
-    BitVecDisplayFormat, Data, DataVec, Shot, ShotMap, ShotMapDisplay, ShotMapDisplayExt,
-    ShotMapDisplayOptions, ShotVec,
+    BitVecDisplayFormat, Data, DataVec, ProgramExit, Shot, ShotMap, ShotMapDisplay,
+    ShotMapDisplayExt, ShotMapDisplayOptions, ShotVec,
 };
 pub use sim_builder::{
     BiasedDepolarizingNoise, DepolarizingNoise, PassThroughNoise, SimBuilder, SimConfig,

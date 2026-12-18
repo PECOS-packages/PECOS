@@ -24,24 +24,28 @@
 
 pub mod adaptive;
 pub mod advanced;
-pub mod bp;
 pub mod bp_matching;
+pub mod clifford_frame;
 pub mod config;
 pub mod correlated_decoder;
 pub mod correlated_reweighting;
 pub mod correlation_table;
 pub mod decode_budget;
 pub mod dem;
+pub mod dem_views;
 pub mod ensemble;
 pub mod erasure;
 pub mod errors;
+pub mod feasibility;
 pub mod ghost_protocol;
+pub mod graphlike_projection;
 pub mod k_mwpm;
 pub mod logical_algorithm;
 pub mod logical_subgraph;
 pub mod matrix;
 pub mod multi_decoder;
 pub mod obs_mask;
+pub mod outcome;
 pub mod pauli_frame;
 pub mod perturbed;
 pub mod preprocessor;
@@ -49,6 +53,7 @@ pub mod results;
 pub mod streaming;
 pub mod telemetry;
 pub mod two_pass_decoder;
+pub mod window;
 
 use ndarray::ArrayView1;
 
@@ -62,9 +67,11 @@ pub use config::{
 };
 pub use dem::{
     CheckMatrixObservableDecoder, DemCheckMatrix, DemConfig, DemConfigBuilder, DemDecoder, DemInfo,
-    DemMatchingGraph, DetectorCoord, MatchingEdge, parse_detector_coords,
+    DemMatchingGraph, DemSupport, DetectorCoord, MatchingEdge, parse_detector_coords,
 };
-pub use errors::{ConfigError, DecoderError, ErrorConvert, GraphError, MatrixError};
+pub use errors::{
+    ConfigError, DecoderError, ErrorConvert, GraphError, MatrixError, check_syndrome_length,
+};
 pub use matrix::{CheckMatrixConfig, CheckMatrixDecoder, SparseCheckMatrix};
 pub use results::{
     BatchDecodingResult, DecodingResultTrait, ResultBuilder, StandardDecodingResult,
@@ -191,6 +198,18 @@ pub trait ObservableDecoder {
     /// Returns [`DecoderError`] if decoding fails.
     fn decode_obs(&mut self, syndrome: &[u8]) -> Result<crate::obs_mask::ObsMask, DecoderError>;
 
+    /// Decode with explicit recovery metadata. The default wraps `decode_obs`.
+    ///
+    /// # Errors
+    /// Propagates decoder failures. Opt-in reporting may instead return no prediction.
+    fn decode_outcome(
+        &mut self,
+        syndrome: &[u8],
+    ) -> Result<crate::outcome::ObservableDecodeOutcome, DecoderError> {
+        self.decode_obs(syndrome)
+            .map(crate::outcome::ObservableDecodeOutcome::decoded)
+    }
+
     /// Narrowing convenience over [`Self::decode_obs`]: the predicted observable
     /// flips packed into a `u64` (bit `i` = observable `i`).
     ///
@@ -225,6 +244,22 @@ pub trait ObservableDecoder {
             results.push(self.decode_obs(syn)?);
         }
         Ok(results)
+    }
+}
+
+/// Complete correction in the edge order established by a commit-window builder.
+pub trait EdgeDecoder {
+    /// Return every selected window-local edge, including any preprocessing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the syndrome cannot be decoded.
+    fn decode_to_edges(&mut self, syndrome: &[u8]) -> Result<Vec<usize>, DecoderError>;
+}
+
+impl<D: EdgeDecoder + ?Sized> EdgeDecoder for Box<D> {
+    fn decode_to_edges(&mut self, syndrome: &[u8]) -> Result<Vec<usize>, DecoderError> {
+        (**self).decode_to_edges(syndrome)
     }
 }
 

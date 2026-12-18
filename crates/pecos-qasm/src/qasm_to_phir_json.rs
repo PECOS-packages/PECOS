@@ -25,7 +25,14 @@ use crate::parser::{Program, QASMParser};
 ///
 /// Returns an error if parsing or conversion fails.
 pub fn qasm_to_phir_json(qasm_str: &str) -> Result<Value, String> {
-    let program = QASMParser::parse_str(qasm_str).map_err(|e| format!("QASM parse error: {e}"))?;
+    let config = crate::parser::ParseConfig {
+        expand_gates: false,
+        ..Default::default()
+    };
+    let mut program = QASMParser::parse_with_config(qasm_str, &config)
+        .map_err(|e| format!("QASM parse error: {e}"))?;
+    crate::parser::utils::expand_gates_for_export(&mut program)
+        .map_err(|e| format!("QASM expansion error: {e}"))?;
     program_to_phir_json(&program)
 }
 
@@ -56,10 +63,16 @@ fn classical_register_dtype(size: usize) -> Result<&'static str, String> {
 /// Returns an error if the program contains unsupported operations or a
 /// classical register is too large for a 64-bit backing type.
 pub fn program_to_phir_json(program: &Program) -> Result<Value, String> {
+    program
+        .validate_classical_references()
+        .map_err(|e| format!("QASM validation error: {e}"))?;
     let mut ops: Vec<Value> = Vec::new();
 
     // 1) Quantum register definitions
     for (name, qubit_ids) in &program.quantum_registers {
+        if qubit_ids.is_empty() {
+            continue;
+        }
         ops.push(json!({
             "data": "qvar_define",
             "data_type": "qubits",
@@ -74,6 +87,9 @@ pub fn program_to_phir_json(program: &Program) -> Result<Value, String> {
     // a signed register would need size + 1 <= N and could not represent 64
     // bits at all).
     for (name, size) in &program.classical_registers {
+        if *size == 0 {
+            continue;
+        }
         let dtype = classical_register_dtype(*size)?;
         ops.push(json!({
             "data": "cvar_define",
@@ -91,8 +107,9 @@ pub fn program_to_phir_json(program: &Program) -> Result<Value, String> {
     // 4) Export all classical variables
     let cvar_names: Vec<&str> = program
         .classical_registers
-        .keys()
-        .map(String::as_str)
+        .iter()
+        .filter(|(_, size)| **size > 0)
+        .map(|(name, _)| name.as_str())
         .collect();
     if !cvar_names.is_empty() {
         ops.push(json!({
@@ -121,6 +138,9 @@ fn convert_op(
             qubits,
         } => {
             let phir_name = qasm_gate_to_phir(name)?;
+            if phir_name == "RXYXY2Q" && parameters.len() != 2 {
+                return Err("RXYXY2Q requires exactly two angles".to_string());
+            }
             let num_qubits_per_gate = gate_arity(&phir_name);
             let args = qubit_args(qubits, qubit_map, num_qubits_per_gate)?;
 
@@ -144,6 +164,14 @@ fn convert_op(
                 return Ok(());
             }
 
+            if gate.angles.len() != gate.gate_type.angle_arity() {
+                return Err(format!(
+                    "Gate {} requires {} angles, got {}",
+                    gate.gate_type,
+                    gate.gate_type.angle_arity(),
+                    gate.angles.len()
+                ));
+            }
             let phir_name = gate_type_to_phir(gate.gate_type)?;
             let num_qubits_per_gate = gate_arity(&phir_name);
             let global_ids: Vec<usize> = gate.qubits.iter().map(|q| q.0).collect();
@@ -151,7 +179,8 @@ fn convert_op(
 
             let mut qop = json!({"qop": phir_name, "args": args});
             if !gate.angles.is_empty() {
-                let radians: Vec<f64> = gate.angles.iter().map(Angle64::to_radians).collect();
+                let radians: Vec<f64> =
+                    gate.angles.iter().map(Angle64::to_radians_signed).collect();
                 qop["angles"] = json!([radians, "rad"]);
             }
             ops.push(qop);
@@ -219,13 +248,12 @@ fn convert_op(
 
         Operation::ClassicalAssignment {
             target,
-            is_indexed,
             index,
             expression,
         } => {
             let expr = convert_expr(expression)?;
-            let returns = if *is_indexed {
-                json!([[target, index.unwrap_or(0)]])
+            let returns = if let Some(index) = index {
+                json!([[target, index]])
             } else {
                 json!([target])
             };
@@ -262,9 +290,15 @@ fn convert_op(
 fn convert_expr(expr: &Expression) -> Result<Value, String> {
     match expr {
         Expression::Integer(bv) => {
-            // QASM integers are non-negative, but we output as i64
-            // for PHIR-JSON compatibility
-            let val = bitvec::to_i64(bv);
+            // Preserve non-negative QASM literals within PHIR's signed i64 range.
+            let val = bitvec::to_u64(bv)
+                .and_then(|value| i64::try_from(value).ok())
+                .ok_or_else(|| {
+                    format!(
+                        "Integer literal {} cannot be represented as a PHIR-JSON i64",
+                        bitvec::to_decimal_string(bv)
+                    )
+                })?;
             Ok(json!(val))
         }
         Expression::Float(f) => Ok(json!(f)),
@@ -291,6 +325,9 @@ fn convert_expr(expr: &Expression) -> Result<Value, String> {
 
 /// Map a QASM gate name string to PHIR gate name.
 fn qasm_gate_to_phir(name: &str) -> Result<String, String> {
+    if let Some(native) = crate::parser::native_gates::parse_native_gate(name) {
+        return gate_type_to_phir(native);
+    }
     let phir = match name.to_lowercase().as_str() {
         "h" => "H",
         "x" => "X",
@@ -303,12 +340,19 @@ fn qasm_gate_to_phir(name: &str) -> Result<String, String> {
         "cx" | "cnot" => "CX",
         "cy" => "CY",
         "cz" => "CZ",
+        "sxx" => "SXX",
+        "sxxdg" => "SXXdg",
+        "syy" => "SYY",
+        "syydg" => "SYYdg",
+        "szz" => "SZZ",
+        "szzdg" => "SZZdg",
         "swap" => "SWAP",
         "rx" => "RX",
         "ry" => "RY",
         "rz" => "RZ",
         "rzz" | "zzphase" => "RZZ",
-        "r1xy" | "u1q" => "R1XY",
+        "rxyxy2q" => "RXYXY2Q",
+        "rxy1q" | "r1xy" | "u1q" => "R1XY",
         "u" | "u3" => "U",
         "reset" => "Init",
         other => return Err(format!("Unsupported QASM gate: {other}")),
@@ -337,7 +381,8 @@ fn gate_type_to_phir(gt: GateType) -> Result<String, String> {
         GateType::RX => "RX",
         GateType::RY => "RY",
         GateType::RZ => "RZ",
-        GateType::R1XY => "R1XY",
+        GateType::RXY1Q => "R1XY",
+        GateType::RXYXY2Q => "RXYXY2Q",
         GateType::U => "U",
         GateType::CX => "CX",
         GateType::CY => "CY",
@@ -363,7 +408,7 @@ fn gate_type_to_phir(gt: GateType) -> Result<String, String> {
 fn gate_arity(phir_name: &str) -> usize {
     match phir_name {
         "CX" | "CY" | "CZ" | "SWAP" | "SXX" | "SXXdg" | "SYY" | "SYYdg" | "SZZ" | "SZZdg"
-        | "RXX" | "RYY" | "RZZ" | "R2XXYYZZ" | "RXXYYZZ" => 2,
+        | "RXX" | "RYY" | "RZZ" | "RXYXY2Q" | "R2XXYYZZ" | "RXXYYZZ" => 2,
         "CCX" => 3,
         _ => 1,
     }
@@ -390,6 +435,12 @@ fn qubit_args(
         })
         .collect::<Result<_, String>>()?;
 
+    if global_ids.is_empty() || !global_ids.len().is_multiple_of(qubits_per_gate) {
+        return Err(format!(
+            "Gate requires groups of {qubits_per_gate} qubits, got {}",
+            global_ids.len()
+        ));
+    }
     if qubits_per_gate == 1 {
         Ok(Value::Array(refs))
     } else {
@@ -424,6 +475,48 @@ mod tests {
         phir["ops"].as_array().expect("ops should be an array")
     }
 
+    macro_rules! unsigned_literal_exports {
+        ($($name:ident: ($literal:literal, $expected:expr)),+ $(,)?) => {
+            $(
+                #[test]
+                fn $name() {
+                    let expr = Expression::Integer(
+                        crate::parser::expressions::parse_integer_to_bitvec($literal).unwrap(),
+                    );
+                    assert_eq!(convert_expr(&expr).unwrap(), json!($expected));
+                    let phir = convert(&format!(
+                        "OPENQASM 2.0; creg c[64]; c = {};", $literal,
+                    ));
+                    let assignment = get_ops(&phir).iter().find(|op| op["cop"] == "=").unwrap();
+                    assert_eq!(assignment["args"][0], json!($expected));
+                }
+            )+
+        };
+    }
+
+    unsigned_literal_exports! {
+        unsigned_literal_8_export: ("8", 8),
+        unsigned_literal_9_export: ("9", 9),
+        unsigned_literal_1_export: ("1", 1),
+        unsigned_literal_i64_max_export: ("9223372036854775807", i64::MAX),
+    }
+
+    #[test]
+    fn unsigned_literal_export_out_of_range() {
+        for literal in [
+            "18446744073709551615",
+            "9223372036854775808",
+            "18446744073709551616",
+        ] {
+            let expr = Expression::Integer(
+                crate::parser::expressions::parse_integer_to_bitvec(literal).unwrap(),
+            );
+            assert!(convert_expr(&expr).unwrap_err().contains(literal));
+            let qasm = format!("OPENQASM 2.0; creg c[64]; c = {literal};");
+            assert!(qasm_to_phir_json(&qasm).unwrap_err().contains(literal));
+        }
+    }
+
     #[test]
     fn basic_structure() {
         let phir = convert(
@@ -437,6 +530,19 @@ mod tests {
         assert_eq!(phir["format"], "PHIR/JSON");
         assert_eq!(phir["version"], "0.1.0");
         assert!(phir["ops"].is_array());
+    }
+
+    #[test]
+    fn empty_registers_are_not_declared_or_exported() {
+        let mut program = Program::default();
+        program.quantum_registers.insert("empty_q".into(), vec![]);
+        program.classical_registers.insert("empty_c".into(), 0);
+        assert_eq!(program_to_phir_json(&program).unwrap()["ops"], json!([]));
+        program.quantum_registers.insert("q".into(), vec![0]);
+        program.classical_registers.insert("c".into(), 1);
+        let phir = program_to_phir_json(&program).unwrap();
+        assert_eq!(phir["ops"].as_array().unwrap().len(), 3);
+        assert_eq!(phir["ops"][2]["variables"], json!(["c"]));
     }
 
     #[test]
@@ -505,6 +611,30 @@ mod tests {
         let cx_op = ops.iter().find(|o| o["qop"] == "CX").unwrap();
         // Multi-qubit: args is list of tuples
         assert_eq!(cx_op["args"], json!([[["q", 0], ["q", 1]]]));
+    }
+
+    #[test]
+    fn all_named_two_qubit_roots_convert_to_phir_json() {
+        let phir = convert(
+            r"
+            OPENQASM 2.0;
+            qreg q[2];
+            SXX q[0],q[1];
+            SXXDG q[0],q[1];
+            SYY q[0],q[1];
+            SYYDG q[0],q[1];
+            SZZ q[0],q[1];
+            SZZDG q[0],q[1];
+        ",
+        );
+        let roots: Vec<_> = get_ops(&phir)
+            .iter()
+            .filter_map(|op| op.get("qop").and_then(Value::as_str))
+            .collect();
+        assert_eq!(roots, ["SXX", "SXXdg", "SYY", "SYYdg", "SZZ", "SZZdg"]);
+        for op in get_ops(&phir).iter().filter(|op| op.get("qop").is_some()) {
+            assert_eq!(op["args"], json!([[["q", 0], ["q", 1]]]));
+        }
     }
 
     #[test]
@@ -661,6 +791,39 @@ mod tests {
         let ops = get_ops(&phir);
         let rz = ops.iter().find(|o| o["qop"] == "RZ").unwrap();
         assert!(rz.get("angles").is_some());
+    }
+
+    #[test]
+    fn xy_plane_rotation_aliases_emit_phir_json_r1xy() {
+        let programs = [
+            r#"
+                OPENQASM 2.0;
+                include "pecos.inc";
+                qreg q[1];
+                rxy1q(pi/2, 0) q[0];
+            "#,
+            r#"
+                OPENQASM 2.0;
+                include "pecos.inc";
+                qreg q[1];
+                r1xy(pi/2, 0) q[0];
+            "#,
+            r#"
+                OPENQASM 2.0;
+                include "hqslib1.inc";
+                qreg q[1];
+                U1q(pi/2, 0) q[0];
+            "#,
+        ];
+
+        for qasm in programs {
+            let phir = convert(qasm);
+            let qop = get_ops(&phir)
+                .iter()
+                .find_map(|op| op.get("qop").and_then(Value::as_str))
+                .unwrap();
+            assert_eq!(qop, "R1XY");
+        }
     }
 
     #[test]

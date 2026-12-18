@@ -136,6 +136,7 @@ impl BlockExecutor {
     /// # Errors
     /// Returns an error if the operation cannot be processed.
     pub fn process_operation(&mut self, op: &Operation) -> Result<(), PecosError> {
+        super::declarations::validate_operations(std::slice::from_ref(op))?;
         match op {
             Operation::VariableDefinition {
                 data,
@@ -144,20 +145,32 @@ impl BlockExecutor {
                 size,
             } => {
                 debug!("Processing variable definition: {data_type} {variable}");
-                self.processor.handle_variable_definition(
-                    data,
-                    data_type,
-                    variable,
-                    crate::v0_1::ast::infer_size(data_type, *size),
-                )?;
+                // Explicit exports hoisted these declarations in prepare_exports.
+                if self.processor.environment.exports.is_none() {
+                    self.processor.handle_variable_definition(
+                        data,
+                        data_type,
+                        variable,
+                        super::ast::declaration_size(data, data_type, variable, *size)?,
+                    )?;
+                }
             }
             Operation::QuantumOp {
-                qop, angles, args, ..
+                qop,
+                angles,
+                args,
+                returns,
+                ..
             } => {
                 debug!("Processing quantum operation: {qop}");
                 let (gate_type, qubit_args, angle_args) =
                     self.processor
                         .process_quantum_op(qop, angles.as_ref(), args)?;
+
+                if qop == "Measure" {
+                    self.processor
+                        .record_measurement_returns(qubit_args.len(), returns)?;
+                }
 
                 // Add to byte message builder if we have one
                 if let Some(builder) = &mut self.builder {
@@ -236,6 +249,7 @@ impl BlockExecutor {
     /// # Errors
     /// Returns an error if any operation in the sequence fails.
     pub fn execute_sequence(&mut self, operations: &[Operation]) -> Result<(), PecosError> {
+        super::declarations::validate_operations(operations)?;
         debug!(
             "Executing sequence block with {} operations",
             operations.len()
@@ -275,6 +289,9 @@ impl BlockExecutor {
         true_branch: &[Operation],
         false_branch: Option<&[Operation]>,
     ) -> Result<(), PecosError> {
+        let mut declarations = super::declarations::Declarations::default();
+        declarations.validate_operations(true_branch)?;
+        declarations.validate_operations(false_branch.unwrap_or_default())?;
         debug!("Executing conditional block");
 
         // Evaluate the condition
@@ -307,6 +324,7 @@ impl BlockExecutor {
     /// - A qubit is used more than once
     /// - Any operation fails to process
     pub fn execute_qparallel(&mut self, operations: &[Operation]) -> Result<(), PecosError> {
+        super::declarations::validate_operations(operations)?;
         debug!(
             "Executing quantum parallel block with {} operations",
             operations.len()
@@ -315,7 +333,9 @@ impl BlockExecutor {
         // Verify all operations are quantum operations or meta instructions
         for op in operations {
             match op {
-                Operation::QuantumOp { .. } | Operation::MetaInstruction { .. } => {
+                Operation::QuantumOp { .. }
+                | Operation::MetaInstruction { .. }
+                | Operation::DataExport { .. } => {
                     // These are allowed in qparallel
                 }
                 _ => {
@@ -485,6 +505,38 @@ impl BlockExecutor {
         self.processor.process_export_mappings()
     }
 
+    /// Prepare static directives once at the whole-program boundary.
+    pub(crate) fn prepare_exports<'a>(
+        &mut self,
+        program: impl IntoIterator<Item = &'a Operation>,
+    ) -> Result<(), PecosError> {
+        let operations: Vec<_> = program.into_iter().collect();
+        self.processor.environment.exports = super::exports::collect(operations.iter().copied())?;
+        super::exports::prepare_results(
+            operations.iter().copied(),
+            &mut self.processor.environment,
+        )?;
+        if self.processor.environment.exports.is_some() {
+            for op in super::exports::declarations(operations.iter().copied(), true) {
+                if let Operation::VariableDefinition {
+                    data,
+                    data_type,
+                    variable,
+                    size,
+                } = op
+                {
+                    self.processor.handle_variable_definition(
+                        data,
+                        data_type,
+                        variable,
+                        super::ast::declaration_size(data, data_type, variable, *size)?,
+                    )?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Execute a complete PHIR program
     ///
     /// # Errors
@@ -493,10 +545,12 @@ impl BlockExecutor {
         &mut self,
         program: &[Operation],
     ) -> Result<BTreeMap<String, u64>, PecosError> {
+        super::declarations::validate_operations(program)?;
         debug!("Executing PHIR program with {} operations", program.len());
 
         // Reset state before execution
         self.reset();
+        self.prepare_exports(program)?;
 
         // Initialize a new builder if none exists
         if self.builder.is_none() {
@@ -792,7 +846,8 @@ mod tests {
         // Define measurement results
         let measurements = vec![1]; // Index 0, value 1
 
-        // Handle measurements
+        // Queue the measurement before delivering its positional outcome.
+        executor.process_operation(&operations[0]).unwrap();
         let result = executor.handle_measurements(&measurements, &operations);
         assert!(result.is_ok());
 

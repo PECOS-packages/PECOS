@@ -189,7 +189,7 @@ The optimizer is conservative to ensure correctness:
 
 ### Control Flow
 
-Parallel blocks containing control flow (`If`, `Repeat`) are not optimized:
+Parallel blocks containing control flow (`If`, `Repeat`, `For`, `While`) are not optimized:
 
 ```python
 from pecos.slr import Parallel, QReg, CReg, If
@@ -271,7 +271,7 @@ Here's a more complex example showing parallel phase gates:
 
 ```python
 import math
-from pecos.slr import Main, Parallel, QReg, rad
+from pecos.slr import Main, Parallel, QReg
 from pecos.slr.qeclib import qubit as qb
 
 
@@ -280,7 +280,7 @@ def qft_layer(q, n, k):
     operations = []
     for j in range(k + 1, n):
         angle = math.pi / (2 ** (j - k))
-        operations.append(qb.CRZ(rad(angle), q[j], q[k]))
+        operations.append(qb.CRZ(angle, q[j], q[k]))
     return Parallel(*operations) if len(operations) > 1 else operations[0]
 
 

@@ -32,7 +32,7 @@
 use crate::{ArbitraryRotationGateable, CliffordGateable, QuantumSimulator};
 use num_complex::Complex64;
 use pecos_core::{Angle64, QubitId};
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI};
+use std::f64::consts::FRAC_1_SQRT_2;
 
 // --- State Vector Simulator Marker Trait ---
 
@@ -160,6 +160,63 @@ macro_rules! full_state_vector_test_suite {
 // --- Helper Functions ---
 
 const TOLERANCE: f64 = 1e-9;
+
+/// Compare every complex amplitude directly, without removing global phase.
+///
+/// # Panics
+///
+/// Panics if the states have different lengths or any complex amplitude differs
+/// by more than `tolerance`.
+pub fn assert_phase_exact_state_matches(
+    actual: &[Complex64],
+    expected: &[Complex64],
+    tolerance: f64,
+    label: &str,
+) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{label}: state-vector lengths differ"
+    );
+    for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
+        let error = (actual - expected).norm();
+        assert!(
+            error <= tolerance,
+            "{label}: amplitude[{index}] differs by {error:e}: \
+             actual={actual:?}, expected={expected:?}"
+        );
+    }
+}
+
+/// Return the normalized Z projection of a dense reference state.
+///
+/// # Panics
+///
+/// Panics if the selected outcome has zero probability.
+#[must_use]
+pub fn normalized_z_projection(
+    input: &[Complex64],
+    measured_qubit: usize,
+    outcome: bool,
+    label: &str,
+) -> Vec<Complex64> {
+    let mut projected = input.to_vec();
+    for (basis, amplitude) in projected.iter_mut().enumerate() {
+        if (((basis >> measured_qubit) & 1) != 0) != outcome {
+            *amplitude = Complex64::new(0.0, 0.0);
+        }
+    }
+    let norm = projected
+        .iter()
+        .map(Complex64::norm_sqr)
+        .sum::<f64>()
+        .sqrt();
+    assert!(norm > 0.0, "{label}: selected an impossible projection");
+    for amplitude in &mut projected {
+        *amplitude /= norm;
+    }
+    projected
+}
 
 fn qid(n: usize) -> [QubitId; 1] {
     [QubitId(n)]
@@ -650,7 +707,7 @@ pub fn verify_iswap_gate<S: StateVectorSimulator>(sim: &mut S) {
 pub fn verify_rx_gate<S: StateVectorSimulator + ArbitraryRotationGateable>(sim: &mut S) {
     // RX(π)|0⟩ = -i|1⟩
     sim.reset();
-    sim.rx(Angle64::from_radians(PI), &qid(0));
+    sim.rx(Angle64::HALF_TURN, &qid(0));
     assert_amplitude_near_zero(sim.get_amplitude(0), "RX(π)|0⟩: |0⟩");
     assert_amplitude_eq(
         sim.get_amplitude(1),
@@ -660,7 +717,7 @@ pub fn verify_rx_gate<S: StateVectorSimulator + ArbitraryRotationGateable>(sim: 
 
     // RX(π/2)|0⟩ = (|0⟩ - i|1⟩)/√2
     sim.reset();
-    sim.rx(Angle64::from_radians(FRAC_PI_2), &qid(0));
+    sim.rx(Angle64::QUARTER_TURN, &qid(0));
     let expected_0 = Complex64::new(FRAC_1_SQRT_2, 0.0);
     let expected_1 = Complex64::new(0.0, -FRAC_1_SQRT_2);
     assert_amplitude_eq(sim.get_amplitude(0), expected_0, "RX(π/2)|0⟩: |0⟩");
@@ -671,7 +728,7 @@ pub fn verify_rx_gate<S: StateVectorSimulator + ArbitraryRotationGateable>(sim: 
 pub fn verify_ry_gate<S: StateVectorSimulator + ArbitraryRotationGateable>(sim: &mut S) {
     // RY(π)|0⟩ = |1⟩
     sim.reset();
-    sim.ry(Angle64::from_radians(PI), &qid(0));
+    sim.ry(Angle64::HALF_TURN, &qid(0));
     assert_amplitude_near_zero(sim.get_amplitude(0), "RY(π)|0⟩: |0⟩");
     assert_amplitude_eq(
         sim.get_amplitude(1),
@@ -681,7 +738,7 @@ pub fn verify_ry_gate<S: StateVectorSimulator + ArbitraryRotationGateable>(sim: 
 
     // RY(π/2)|0⟩ = (|0⟩ + |1⟩)/√2
     sim.reset();
-    sim.ry(Angle64::from_radians(FRAC_PI_2), &qid(0));
+    sim.ry(Angle64::QUARTER_TURN, &qid(0));
     let expected = Complex64::new(FRAC_1_SQRT_2, 0.0);
     assert_amplitude_eq(sim.get_amplitude(0), expected, "RY(π/2)|0⟩: |0⟩");
     assert_amplitude_eq(sim.get_amplitude(1), expected, "RY(π/2)|0⟩: |1⟩");
@@ -691,7 +748,7 @@ pub fn verify_ry_gate<S: StateVectorSimulator + ArbitraryRotationGateable>(sim: 
 pub fn verify_rz_gate<S: StateVectorSimulator + ArbitraryRotationGateable>(sim: &mut S) {
     // RZ on |0⟩ only adds global phase
     sim.reset();
-    sim.rz(Angle64::from_radians(PI), &qid(0));
+    sim.rz(Angle64::HALF_TURN, &qid(0));
     // |amplitude|^2 should still be 1 at |0⟩
     let amp = sim.get_amplitude(0);
     assert_probability_eq(amp.norm_sqr(), 1.0, "RZ(π)|0⟩: probability at |0⟩");
@@ -699,7 +756,7 @@ pub fn verify_rz_gate<S: StateVectorSimulator + ArbitraryRotationGateable>(sim: 
     // RZ on |+⟩ gives rotation
     sim.reset();
     sim.h(&qid(0));
-    sim.rz(Angle64::from_radians(PI), &qid(0));
+    sim.rz(Angle64::HALF_TURN, &qid(0));
     // Should give |-⟩ up to global phase
     let amp0 = sim.get_amplitude(0);
     let amp1 = sim.get_amplitude(1);
@@ -716,7 +773,7 @@ pub fn verify_rxx_gate<S: StateVectorSimulator + ArbitraryRotationGateable>(sim:
 
     // RXX(π/2) on |00⟩
     sim.reset();
-    sim.rxx(Angle64::from_radians(FRAC_PI_2), &qid2(0, 1));
+    sim.rxx(Angle64::QUARTER_TURN, &qid2(0, 1));
 
     // Should create entanglement
     let amp00 = sim.get_amplitude(0b00);
@@ -736,7 +793,7 @@ pub fn verify_ryy_gate<S: StateVectorSimulator + ArbitraryRotationGateable>(sim:
     }
 
     sim.reset();
-    sim.ryy(Angle64::from_radians(FRAC_PI_2), &qid2(0, 1));
+    sim.ryy(Angle64::QUARTER_TURN, &qid2(0, 1));
 
     // Should create entanglement
     let amp00 = sim.get_amplitude(0b00);
@@ -756,7 +813,7 @@ pub fn verify_rzz_gate<S: StateVectorSimulator + ArbitraryRotationGateable>(sim:
 
     // RZZ on |00⟩ only adds global phase
     sim.reset();
-    sim.rzz(Angle64::from_radians(PI), &qid2(0, 1));
+    sim.rzz(Angle64::HALF_TURN, &qid2(0, 1));
     let amp = sim.get_amplitude(0);
     assert_probability_eq(amp.norm_sqr(), 1.0, "RZZ(π)|00⟩: probability at |00⟩");
 
@@ -764,7 +821,7 @@ pub fn verify_rzz_gate<S: StateVectorSimulator + ArbitraryRotationGateable>(sim:
     sim.reset();
     sim.h(&qid(0));
     sim.cx(&qid2(0, 1));
-    sim.rzz(Angle64::from_radians(PI), &qid2(0, 1));
+    sim.rzz(Angle64::HALF_TURN, &qid2(0, 1));
 
     // Bell state (|00⟩ + |11⟩)/√2 after RZZ(π) should have relative phase
     let amp00 = sim.get_amplitude(0b00);
@@ -1265,7 +1322,7 @@ pub fn verify_batch_rotation_gates<S: StateVectorSimulator + ArbitraryRotationGa
     }
 
     let qubits_batch = [QubitId(0), QubitId(1), QubitId(2)];
-    let theta = Angle64::from_radians(FRAC_PI_4);
+    let theta = Angle64::from_turn_ratio(1, 8);
 
     // Test RX gate: batch vs sequential
     sim.reset();
@@ -1349,7 +1406,7 @@ pub fn verify_batch_two_qubit_rotation_gates<
     }
 
     let pairs_batch = [(QubitId(0), QubitId(1)), (QubitId(2), QubitId(3))];
-    let theta = Angle64::from_radians(FRAC_PI_4);
+    let theta = Angle64::from_turn_ratio(1, 8);
 
     // Test RZZ gate: batch vs sequential
     sim.reset();
@@ -1402,7 +1459,7 @@ pub fn verify_rotation_identities<S: StateVectorSimulator + ArbitraryRotationGat
 ) {
     // RX(π) ≈ -iX (up to global phase)
     sim.reset();
-    sim.rx(Angle64::from_radians(PI), &qid(0));
+    sim.rx(Angle64::HALF_TURN, &qid(0));
     let amp1_rx = sim.get_amplitude(1);
 
     sim.reset();
@@ -1417,7 +1474,7 @@ pub fn verify_rotation_identities<S: StateVectorSimulator + ArbitraryRotationGat
 
     // RY(π) ≈ iY (up to global phase), which means RY(π)|0⟩ = |1⟩
     sim.reset();
-    sim.ry(Angle64::from_radians(PI), &qid(0));
+    sim.ry(Angle64::HALF_TURN, &qid(0));
     assert_amplitude_near_zero(sim.get_amplitude(0), "RY(π)|0⟩: |0⟩");
     assert!(
         (sim.get_amplitude(1).norm() - 1.0).abs() < TOLERANCE,
@@ -1429,7 +1486,7 @@ pub fn verify_rotation_identities<S: StateVectorSimulator + ArbitraryRotationGat
     sim.h(&qid(0)); // Create superposition to detect phase
     let amp0_before = sim.get_amplitude(0);
     let amp1_before = sim.get_amplitude(1);
-    sim.rz(Angle64::from_radians(2.0 * PI), &qid(0));
+    sim.rz(Angle64::ZERO, &qid(0));
     let amp0_after = sim.get_amplitude(0);
     let amp1_after = sim.get_amplitude(1);
 
@@ -1444,12 +1501,77 @@ pub fn verify_rotation_identities<S: StateVectorSimulator + ArbitraryRotationGat
 /// U(θ, φ, λ) = [[cos(θ/2), -e^(iλ)sin(θ/2)],
 ///               [e^(iφ)sin(θ/2), e^(i(φ+λ))cos(θ/2)]]
 pub fn verify_u_gate<S: StateVectorSimulator + ArbitraryRotationGateable>(sim: &mut S) {
+    // Pin the phase-fixed diagonal family exactly, not merely up to global
+    // phase. This exercises direct U kernels as well as inherited defaults.
+    for (lambda, expected_high, label) in [
+        (Angle64::ZERO, Complex64::new(1.0, 0.0), "I"),
+        (
+            Angle64::QUARTER_TURN / 2u64,
+            Complex64::new(FRAC_1_SQRT_2, FRAC_1_SQRT_2),
+            "T",
+        ),
+        (Angle64::QUARTER_TURN, Complex64::new(0.0, 1.0), "SZ"),
+        (Angle64::HALF_TURN, Complex64::new(-1.0, 0.0), "Z"),
+    ] {
+        sim.reset();
+        sim.u(Angle64::ZERO, Angle64::ZERO, lambda, &qid(0));
+        assert_amplitude_eq(
+            sim.get_amplitude(0),
+            Complex64::new(1.0, 0.0),
+            &format!("U(0,0,{lambda})|0> = {label}|0>"),
+        );
+        assert_amplitude_near_zero(sim.get_amplitude(1), &format!("U(0,0,{lambda})|0>: |1>"));
+
+        sim.reset();
+        sim.x(&qid(0));
+        sim.u(Angle64::ZERO, Angle64::ZERO, lambda, &qid(0));
+        assert_amplitude_near_zero(sim.get_amplitude(0), &format!("U(0,0,{lambda})|1>: |0>"));
+        assert_amplitude_eq(
+            sim.get_amplitude(1),
+            expected_high,
+            &format!("U(0,0,{lambda})|1> = {label}|1>"),
+        );
+    }
+
+    let theta = pecos_core::radians!(0.73);
+    let phi = pecos_core::radians!(-0.41);
+    let lambda = pecos_core::radians!(1.17);
+    let theta_rad = theta.to_radians_signed();
+    let phi_rad = phi.to_radians_signed();
+    let lambda_rad = lambda.to_radians_signed();
+    let cos = (theta_rad / 2.0).cos();
+    let sin = (theta_rad / 2.0).sin();
+    let expected_columns = [
+        [
+            Complex64::new(cos, 0.0),
+            Complex64::from_polar(sin, phi_rad),
+        ],
+        [
+            -Complex64::from_polar(sin, lambda_rad),
+            Complex64::from_polar(cos, phi_rad + lambda_rad),
+        ],
+    ];
+    for (basis, expected) in expected_columns.iter().enumerate() {
+        sim.reset();
+        if basis == 1 {
+            sim.x(&qid(0));
+        }
+        sim.u(theta, phi, lambda, &qid(0));
+        for (row, &expected_amplitude) in expected.iter().enumerate() {
+            assert_amplitude_eq(
+                sim.get_amplitude(row),
+                expected_amplitude,
+                &format!("documented U matrix column={basis}, row={row}"),
+            );
+        }
+    }
+
     // U(π, 0, π) = X (Pauli X gate)
     sim.reset();
     sim.u(
-        Angle64::from_radians(PI),
-        Angle64::from_radians(0.0),
-        Angle64::from_radians(PI),
+        Angle64::HALF_TURN,
+        Angle64::ZERO,
+        Angle64::HALF_TURN,
         &qid(0),
     );
 
@@ -1462,9 +1584,9 @@ pub fn verify_u_gate<S: StateVectorSimulator + ArbitraryRotationGateable>(sim: &
     // U(π, π/2, π/2) = Y (Pauli Y gate, up to global phase)
     sim.reset();
     sim.u(
-        Angle64::from_radians(PI),
-        Angle64::from_radians(FRAC_PI_2),
-        Angle64::from_radians(FRAC_PI_2),
+        Angle64::HALF_TURN,
+        Angle64::QUARTER_TURN,
+        Angle64::QUARTER_TURN,
         &qid(0),
     );
 
@@ -1478,12 +1600,7 @@ pub fn verify_u_gate<S: StateVectorSimulator + ArbitraryRotationGateable>(sim: &
     sim.reset();
     sim.x(&qid(0)); // Prepare |1⟩
     let amp_before = sim.get_amplitude(1);
-    sim.u(
-        Angle64::from_radians(0.0),
-        Angle64::from_radians(0.0),
-        Angle64::from_radians(PI),
-        &qid(0),
-    );
+    sim.u(Angle64::ZERO, Angle64::ZERO, Angle64::HALF_TURN, &qid(0));
     let amp_after = sim.get_amplitude(1);
 
     // Magnitude should be preserved
@@ -1496,9 +1613,9 @@ pub fn verify_u_gate<S: StateVectorSimulator + ArbitraryRotationGateable>(sim: &
     sim.reset();
     sim.h(&qid(0)); // Start with superposition
     sim.u(
-        Angle64::from_radians(1.23),
-        Angle64::from_radians(0.45),
-        Angle64::from_radians(0.67),
+        pecos_core::radians!(1.23),
+        pecos_core::radians!(0.45),
+        pecos_core::radians!(0.67),
         &qid(0),
     ); // Apply U with arbitrary angles
 
@@ -1512,59 +1629,47 @@ pub fn verify_u_gate<S: StateVectorSimulator + ArbitraryRotationGateable>(sim: &
     );
 }
 
-/// Verify R1XY gate.
+/// Verify RXY1Q gate.
 ///
-/// R1XY(θ, φ) applies a rotation in the XY plane of the Bloch sphere.
-pub fn verify_r1xy_gate<S: StateVectorSimulator + ArbitraryRotationGateable>(sim: &mut S) {
-    // R1XY(π, 0) should act like X (flip |0⟩ to |1⟩)
+/// RXY1Q(θ, φ) applies a rotation in the XY plane of the Bloch sphere.
+pub fn verify_rxy1q_gate<S: StateVectorSimulator + ArbitraryRotationGateable>(sim: &mut S) {
+    // RXY1Q(π, 0) should act like X (flip |0⟩ to |1⟩)
     sim.reset();
-    sim.r1xy(
-        Angle64::from_radians(PI),
-        Angle64::from_radians(0.0),
-        &qid(0),
-    );
+    sim.rxy1q(Angle64::HALF_TURN, Angle64::ZERO, &qid(0));
 
-    assert_amplitude_near_zero(sim.get_amplitude(0), "R1XY(π,0)|0⟩: |0⟩");
+    assert_amplitude_near_zero(sim.get_amplitude(0), "RXY1Q(π,0)|0⟩: |0⟩");
     assert!(
         (sim.get_amplitude(1).norm() - 1.0).abs() < TOLERANCE,
-        "R1XY(π,0)|0⟩: |1⟩ magnitude should be 1"
+        "RXY1Q(π,0)|0⟩: |1⟩ magnitude should be 1"
     );
 
-    // R1XY(π, π/2) should act like Y (up to global phase)
+    // RXY1Q(π, π/2) should act like Y (up to global phase)
     sim.reset();
-    sim.r1xy(
-        Angle64::from_radians(PI),
-        Angle64::from_radians(FRAC_PI_2),
-        &qid(0),
-    );
+    sim.rxy1q(Angle64::HALF_TURN, Angle64::QUARTER_TURN, &qid(0));
 
-    assert_amplitude_near_zero(sim.get_amplitude(0), "R1XY(π,π/2)|0⟩: |0⟩");
+    assert_amplitude_near_zero(sim.get_amplitude(0), "RXY1Q(π,π/2)|0⟩: |0⟩");
     assert!(
         (sim.get_amplitude(1).norm() - 1.0).abs() < TOLERANCE,
-        "R1XY(π,π/2)|0⟩: |1⟩ magnitude should be 1"
+        "RXY1Q(π,π/2)|0⟩: |1⟩ magnitude should be 1"
     );
 
-    // R1XY(π/2, 0) should create superposition like a Hadamard-like rotation
+    // RXY1Q(π/2, 0) should create superposition like a Hadamard-like rotation
     sim.reset();
-    sim.r1xy(
-        Angle64::from_radians(FRAC_PI_2),
-        Angle64::from_radians(0.0),
-        &qid(0),
-    );
+    sim.rxy1q(Angle64::QUARTER_TURN, Angle64::ZERO, &qid(0));
 
     // Both amplitudes should have equal magnitude
     let amp0 = sim.get_amplitude(0);
     let amp1 = sim.get_amplitude(1);
     assert!(
         (amp0.norm() - amp1.norm()).abs() < TOLERANCE,
-        "R1XY(π/2,0)|0⟩: equal superposition magnitudes"
+        "RXY1Q(π/2,0)|0⟩: equal superposition magnitudes"
     );
 
     // Verify unitarity
     let norm_sq = amp0.norm_sqr() + amp1.norm_sqr();
     assert!(
         (norm_sq - 1.0).abs() < TOLERANCE,
-        "R1XY preserves normalization"
+        "RXY1Q preserves normalization"
     );
 }
 
@@ -1573,11 +1678,17 @@ pub fn verify_single_qubit_rotation<S: StateVectorSimulator + ArbitraryRotationG
     sim: &mut S,
 ) {
     // Test rotation composition: RZ(α)·RY(β)·RZ(γ) decomposition
-    let angles = [0.0, FRAC_PI_4, FRAC_PI_2, PI, 3.0 * FRAC_PI_2];
+    let angles = [
+        Angle64::ZERO,
+        Angle64::from_turn_ratio(1, 8),
+        Angle64::QUARTER_TURN,
+        Angle64::HALF_TURN,
+        Angle64::THREE_QUARTERS_TURN,
+    ];
 
     for &theta in &angles {
         sim.reset();
-        sim.ry(Angle64::from_radians(theta), &qid(0));
+        sim.ry(theta, &qid(0));
 
         // Verify normalization after rotation
         let amp0 = sim.get_amplitude(0);
@@ -1591,8 +1702,8 @@ pub fn verify_single_qubit_rotation<S: StateVectorSimulator + ArbitraryRotationG
 
         // Verify expected probabilities for RY
         // RY(θ)|0⟩ = cos(θ/2)|0⟩ + sin(θ/2)|1⟩
-        let expected_p0 = (theta / 2.0).cos().powi(2);
-        let expected_p1 = (theta / 2.0).sin().powi(2);
+        let expected_p0 = (theta.to_radians() / 2.0).cos().powi(2);
+        let expected_p1 = (theta.to_radians() / 2.0).sin().powi(2);
 
         assert!(
             (amp0.norm_sqr() - expected_p0).abs() < TOLERANCE,
@@ -2262,34 +2373,19 @@ pub fn verify_face_gates<S: StateVectorSimulator>(sim: &mut S) {
         );
     }
 
-    // F^3 = I (up to global phase): F cycles X->Y->Z->X, so 3 applications = identity
+    // The phase-fixed F/F1 representative has exact order three.
     sim.reset();
     sim.h(&qid(0));
     let before: Vec<_> = (0..n).map(|i| sim.get_amplitude(i)).collect();
     sim.f(&qid(0));
     sim.f(&qid(0));
     sim.f(&qid(0));
-    // Check global phase equivalence
-    let mut phase_ratio = None;
     for (i, &bef) in before.iter().enumerate() {
         let after = sim.get_amplitude(i);
-        if bef.norm() < TOLERANCE && after.norm() < TOLERANCE {
-            continue;
-        }
         assert!(
-            bef.norm() > TOLERANCE && after.norm() > TOLERANCE,
-            "F^3: index {i} zero mismatch"
+            (after - bef).norm() < TOLERANCE,
+            "F^3 = I: amplitude {i} differs phase-exactly: after={after:?}, before={bef:?}"
         );
-        let ratio = after / bef;
-        match phase_ratio {
-            None => phase_ratio = Some(ratio),
-            Some(expected) => {
-                assert!(
-                    (ratio - expected).norm() < TOLERANCE,
-                    "F^3: inconsistent phase at index {i}: {ratio:?} vs {expected:?}"
-                );
-            }
-        }
     }
 }
 
@@ -2541,22 +2637,22 @@ pub fn verify_rotation_circuit_inverse<S: StateVectorSimulator + ArbitraryRotati
     let before: Vec<_> = (0..n).map(|i| sim.get_amplitude(i)).collect();
 
     // Forward rotation sequence
-    sim.rx(Angle64::from_radians(0.7), &qid(0));
-    sim.ry(Angle64::from_radians(1.3), &qid(1));
-    sim.rz(Angle64::from_radians(2.1), &qid(2));
-    sim.rzz(Angle64::from_radians(0.5), &qid2(0, 1));
-    sim.rxx(Angle64::from_radians(1.1), &qid2(1, 2));
-    sim.ry(Angle64::from_radians(0.9), &qid(1));
-    sim.rzz(Angle64::from_radians(2.3), &qid2(0, 2));
+    sim.rx(pecos_core::radians!(0.7), &qid(0));
+    sim.ry(pecos_core::radians!(1.3), &qid(1));
+    sim.rz(pecos_core::radians!(2.1), &qid(2));
+    sim.rzz(pecos_core::radians!(0.5), &qid2(0, 1));
+    sim.rxx(pecos_core::radians!(1.1), &qid2(1, 2));
+    sim.ry(pecos_core::radians!(0.9), &qid(1));
+    sim.rzz(pecos_core::radians!(2.3), &qid2(0, 2));
 
     // Reverse: R(theta)^-1 = R(-theta)
-    sim.rzz(Angle64::from_radians(-2.3), &qid2(0, 2));
-    sim.ry(Angle64::from_radians(-0.9), &qid(1));
-    sim.rxx(Angle64::from_radians(-1.1), &qid2(1, 2));
-    sim.rzz(Angle64::from_radians(-0.5), &qid2(0, 1));
-    sim.rz(Angle64::from_radians(-2.1), &qid(2));
-    sim.ry(Angle64::from_radians(-1.3), &qid(1));
-    sim.rx(Angle64::from_radians(-0.7), &qid(0));
+    sim.rzz(pecos_core::radians!(-2.3), &qid2(0, 2));
+    sim.ry(pecos_core::radians!(-0.9), &qid(1));
+    sim.rxx(pecos_core::radians!(-1.1), &qid2(1, 2));
+    sim.rzz(pecos_core::radians!(-0.5), &qid2(0, 1));
+    sim.rz(pecos_core::radians!(-2.1), &qid(2));
+    sim.ry(pecos_core::radians!(-1.3), &qid(1));
+    sim.rx(pecos_core::radians!(-0.7), &qid(0));
 
     for (i, amp_before) in before.iter().enumerate() {
         assert_amplitude_eq(
@@ -2663,7 +2759,7 @@ pub fn run_rotation_test_suite<S: StateVectorSimulator + ArbitraryRotationGateab
     verify_rzz_gate(sim);
     verify_rotation_identities(sim);
     verify_u_gate(sim);
-    verify_r1xy_gate(sim);
+    verify_rxy1q_gate(sim);
     verify_single_qubit_rotation(sim);
 
     // State preparation requiring rotations
@@ -2704,7 +2800,9 @@ pub fn run_full_state_vector_test_suite<S: StateVectorSimulator + ArbitraryRotat
 
 // --- Trait Implementations ---
 
-use crate::{SparseStateVecAoS, SparseStateVecSoA, StateVecAoS, StateVecSoA};
+use crate::{
+    SparseStateVecAoS, SparseStateVecSoA, StabVec, StateVecAoS, StateVecSoA, StateVecSoA32,
+};
 
 impl StateVectorSimulator for StateVecAoS {
     fn with_seed(num_qubits: usize, seed: u64) -> Self {
@@ -2748,11 +2846,32 @@ impl StateVectorSimulator for SparseStateVecSoA {
     }
 }
 
+impl StateVectorSimulator for StateVecSoA32 {
+    fn with_seed(num_qubits: usize, seed: u64) -> Self {
+        StateVecSoA32::with_seed(num_qubits, seed)
+    }
+
+    fn get_amplitude(&mut self, basis_state: usize) -> Complex64 {
+        let amplitude = StateVecSoA32::get_amplitude(self, basis_state);
+        Complex64::new(f64::from(amplitude.re), f64::from(amplitude.im))
+    }
+}
+
+impl StateVectorSimulator for StabVec {
+    fn with_seed(num_qubits: usize, seed: u64) -> Self {
+        StabVec::new_with_seed(num_qubits, seed)
+    }
+
+    fn get_amplitude(&mut self, basis_state: usize) -> Complex64 {
+        self.state_vector()[basis_state]
+    }
+}
+
 // --- Module Tests ---
 
 #[cfg(test)]
 mod tests {
-    use crate::{SparseStateVecAoS, SparseStateVecSoA, StateVecAoS, StateVecSoA};
+    use crate::{SparseStateVecAoS, SparseStateVecSoA, StabVec, StateVecAoS, StateVecSoA};
 
     // Dense simulators with rotation gate support
     full_state_vector_test_suite!(StateVecAoS, 4);
@@ -2761,4 +2880,10 @@ mod tests {
     // Sparse simulators (now with rotation gate support)
     full_state_vector_test_suite!(SparseStateVecAoS, 4);
     full_state_vector_test_suite!(SparseStateVecSoA, 4);
+
+    #[test]
+    fn stab_vec_u_gate_is_phase_exact() {
+        let mut sim = StabVec::new_with_seed(1, 42);
+        super::verify_u_gate(&mut sim);
+    }
 }

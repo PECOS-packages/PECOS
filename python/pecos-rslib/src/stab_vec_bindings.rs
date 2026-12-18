@@ -10,9 +10,11 @@
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
-use crate::dtypes::AngleParam;
 use crate::prelude::*;
-use pecos_simulators::StabVec;
+use crate::simulator_utils::{
+    SymbolEntry, extract_angle, extract_angles, supports_exact, validate_gate_locations,
+};
+use pecos_simulators::{ArbitraryRotationGateable, StabVec};
 use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList, PySet, PyTuple};
@@ -22,6 +24,78 @@ pub struct PyStabVec {
     inner: StabVec,
 }
 
+fn supports(entry: &SymbolEntry) -> bool {
+    supports_exact! { entry;
+        I => ["I"];
+        X => ["X"];
+        Y => ["Y"];
+        Z => ["Z"];
+        H => ["H", "H1", "H+z+x"];
+        H2 => ["H2", "H-z-x"];
+        H3 => ["H3", "H+y-z"];
+        H4 => ["H4", "H-y-z"];
+        H5 => ["H5", "H-x+y"];
+        H6 => ["H6", "H-x-y"];
+        F => ["F", "F1"];
+        Fdg => ["Fdg", "F1d", "F1dg"];
+        F2 => ["F2"];
+        F2dg => ["F2dg", "F2d"];
+        F3 => ["F3"];
+        F3dg => ["F3dg", "F3d"];
+        F4 => ["F4"];
+        F4dg => ["F4dg", "F4d"];
+        Sx => ["Q", "SX", "SqrtX"];
+        Sxdg => ["Qd", "SXdg", "SqrtXd", "SqrtXdg"];
+        Sy => ["R", "SY", "SqrtY"];
+        Sydg => ["Rd", "SYdg", "SqrtYd", "SqrtYdg"];
+        Sz => ["S", "SZ", "SqrtZ"];
+        Szdg => ["Sd", "SZdg", "SqrtZd", "SqrtZdg"];
+        T => ["T"];
+        Tdg => ["Tdg"];
+        Pz => ["PZ"];
+        Pnz => ["PNZ"];
+        Px => ["PX"];
+        Pnx => ["PNX"];
+        Py => ["PY"];
+        Pny => ["PNY"];
+        InitZ => ["Init", "Init +Z", "init |0>", "leak", "leak |0>", "unleak |0>"];
+        InitNz => ["Init -Z", "init |1>", "leak |1>", "unleak |1>"];
+        InitX => ["Init +X", "init |+>"];
+        InitNx => ["Init -X", "init |->"];
+        InitY => ["Init +Y", "init |+i>"];
+        InitNy => ["Init -Y", "init |-i>"];
+        Mz => ["MZ"];
+        MeasureZ => ["Measure", "measure Z", "Measure +Z"];
+        Mx => ["MX", "Measure +X"];
+        My => ["MY", "Measure +Y"];
+        Rx => ["RX"];
+        Ry => ["RY"];
+        Rz => ["RZ"];
+        Rxy1q => ["RXY1Q", "R1XY"];
+        U => ["U"];
+        Cx => ["CX", "CNOT"];
+        Cy => ["CY"];
+        Cz => ["CZ"];
+        Sxx => ["SXX", "SqrtXX"];
+        Sxxdg => ["SXXdg", "SqrtXXd", "SqrtXXdg"];
+        Syy => ["SYY", "SqrtYY"];
+        Syydg => ["SYYdg", "SqrtYYd", "SqrtYYdg"];
+        Szz => ["SZZ", "SqrtZZ"];
+        Szzdg => ["SZZdg", "SqrtZZd", "SqrtZZdg"];
+        Swap => ["SWAP"];
+        G => ["G", "G2"];
+        Gdg => ["Gdg"];
+        Iswap => ["ISWAP"];
+        Iswapdg => ["ISWAPdg"];
+        Rxx => ["RXX"];
+        Ryy => ["RYY"];
+        Rzz => ["RZZ"];
+        Rxyxy2q => ["RXYXY2Q"];
+        RxxRyyRzz => ["RXXRYYRZZ", "RZZRYYRXX", "R2XXYYZZ", "RXXYYZZ"];
+        Ii => ["II"];
+    }
+}
+
 #[pymethods]
 impl PyStabVec {
     /// Create a new Clifford+RZ simulator.
@@ -29,33 +103,36 @@ impl PyStabVec {
     /// Args:
     ///     `num_qubits`: Number of qubits
     ///     seed: Optional RNG seed for reproducibility
-    ///     `pruning_threshold`: Relative pruning threshold (default 1e-8)
-    ///     `mc_threshold`: Monte Carlo measurement threshold. Positive integer = MC for
-    ///         T > threshold. None = exact measurement only. Default: 2048.
+    ///     `pruning_threshold`: Finite relative pruning threshold in [0.0, 1.0) (default 1e-8)
+    ///
+    /// Raises:
+    ///     ValueError: If the pruning threshold is outside the valid range.
     #[new]
-    #[pyo3(signature = (num_qubits, seed=None, pruning_threshold=None, mc_threshold=Some(2048)))]
-    fn new(
-        num_qubits: usize,
-        seed: Option<u64>,
-        pruning_threshold: Option<f64>,
-        mc_threshold: Option<usize>,
-    ) -> Self {
+    #[pyo3(signature = (num_qubits, seed=None, pruning_threshold=None))]
+    fn new(num_qubits: usize, seed: Option<u64>, pruning_threshold: Option<f64>) -> PyResult<Self> {
         let mut builder = StabVec::builder(num_qubits);
         if let Some(s) = seed {
             builder = builder.seed(s);
         }
         if let Some(pt) = pruning_threshold {
-            builder = builder.pruning_threshold(pt);
+            builder = builder
+                .pruning_threshold(pt)
+                .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
         }
-        builder = builder.mc_threshold(mc_threshold);
-        PyStabVec {
+        Ok(PyStabVec {
             inner: builder.build(),
-        }
+        })
     }
 
     fn reset(mut slf: PyRefMut<'_, Self>) -> PyRefMut<'_, Self> {
         slf.inner.reset();
         slf
+    }
+
+    /// Fixed register capacity, or None for a growable simulator.
+    #[getter]
+    fn gate_capacity(&self) -> Option<usize> {
+        self.inner.qubit_capacity()
     }
 
     #[getter]
@@ -82,6 +159,7 @@ impl PyStabVec {
         location: usize,
         params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Option<u8>> {
+        crate::simulator_utils::validate_qubit(symbol, location, self.inner.qubit_capacity())?;
         let q = &[QubitId(location)];
         match symbol {
             "I" => Ok(None),
@@ -203,6 +281,16 @@ impl PyStabVec {
                 self.inner.rz(angle, q);
                 Ok(None)
             }
+            "RXY1Q" | "R1XY" => {
+                let angles = extract_angles(params, "RXY1Q", GateType::RXY1Q.angle_arity())?;
+                self.inner.rxy1q(angles[0], angles[1], q);
+                Ok(None)
+            }
+            "U" => {
+                let angles = extract_angles(params, "U", GateType::U.angle_arity())?;
+                self.inner.u(angles[0], angles[1], angles[2], q);
+                Ok(None)
+            }
 
             // Preparations
             "PZ" | "Init" | "Init +Z" | "init |0>" | "leak" | "leak |0>" | "unleak |0>" => {
@@ -240,6 +328,24 @@ impl PyStabVec {
                     .expect("measurement returned no results");
                 Ok(Some(u8::from(result.outcome)))
             }
+            "MX" | "Measure +X" => {
+                let result = self
+                    .inner
+                    .mx(q)
+                    .into_iter()
+                    .next()
+                    .expect("measurement returned no results");
+                Ok(Some(u8::from(result.outcome)))
+            }
+            "MY" | "Measure +Y" => {
+                let result = self
+                    .inner
+                    .my(q)
+                    .into_iter()
+                    .next()
+                    .expect("measurement returned no results");
+                Ok(Some(u8::from(result.outcome)))
+            }
 
             _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
                 "Unsupported single-qubit gate: {symbol}"
@@ -251,87 +357,17 @@ impl PyStabVec {
     fn run_2q_gate(
         &mut self,
         symbol: &str,
-        location: &Bound<'_, PyTuple>,
+        location: &Bound<'_, PyAny>,
         params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Option<u8>> {
-        if location.len() != 2 {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "Two-qubit gate requires exactly 2 qubit locations",
-            ));
-        }
-
-        let q1: usize = location.get_item(0)?.extract()?;
-        let q2: usize = location.get_item(1)?.extract()?;
-        let pair = &[(QubitId(q1), QubitId(q2))];
-
-        match symbol {
-            "CX" | "CNOT" => {
-                self.inner.cx(pair);
-                Ok(None)
-            }
-            "CY" => {
-                self.inner.cy(pair);
-                Ok(None)
-            }
-            "CZ" => {
-                self.inner.cz(pair);
-                Ok(None)
-            }
-            "SXX" | "SqrtXX" => {
-                self.inner.sxx(pair);
-                Ok(None)
-            }
-            "SXXdg" | "SqrtXXd" | "SqrtXXdg" => {
-                self.inner.sxxdg(pair);
-                Ok(None)
-            }
-            "SYY" | "SqrtYY" => {
-                self.inner.syy(pair);
-                Ok(None)
-            }
-            "SYYdg" | "SqrtYYd" | "SqrtYYdg" => {
-                self.inner.syydg(pair);
-                Ok(None)
-            }
-            "SZZ" | "SqrtZZ" => {
-                self.inner.szz(pair);
-                Ok(None)
-            }
-            "SZZdg" | "SqrtZZd" | "SqrtZZdg" => {
-                self.inner.szzdg(pair);
-                Ok(None)
-            }
-            "SWAP" => {
-                self.inner.swap(pair);
-                Ok(None)
-            }
-            "G2" | "G" => {
-                self.inner.g(pair);
-                Ok(None)
-            }
-            "II" => Ok(None),
-
-            // Two-qubit rotation gates
-            "RXX" => {
-                let angle = extract_angle(params, "RXX")?;
-                self.inner.rxx(angle, pair);
-                Ok(None)
-            }
-            "RYY" => {
-                let angle = extract_angle(params, "RYY")?;
-                self.inner.ryy(angle, pair);
-                Ok(None)
-            }
-            "RZZ" => {
-                let angle = extract_angle(params, "RZZ")?;
-                self.inner.rzz(angle, pair);
-                Ok(None)
-            }
-
-            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                "Unsupported two-qubit gate: {symbol}"
-            ))),
-        }
+        let pair = crate::simulator_utils::extract_pair(symbol, location)?;
+        crate::simulator_utils::validate_pair(
+            symbol,
+            pair.0.0,
+            pair.1.0,
+            self.inner.qubit_capacity(),
+        )?;
+        self.dispatch_2q_gate(symbol, pair, params)
     }
 
     #[pyo3(signature = (symbol, location, params=None))]
@@ -353,6 +389,7 @@ impl PyStabVec {
         }
     }
 
+    /// Unsupported symbols raise for empty locations; supported symbols return an empty result.
     #[pyo3(signature = (symbol, locations, **params))]
     fn run_gate(
         &mut self,
@@ -373,6 +410,13 @@ impl PyStabVec {
         py: Python<'_>,
     ) -> PyResult<Py<PyDict>> {
         let output = PyDict::new(py);
+        let locations_set: Bound<PySet> = locations.clone().cast_into()?;
+        let crate::simulator_utils::ValidatedLocations { qubits, pairs } = validate_gate_locations(
+            symbol,
+            &locations_set,
+            supports,
+            self.inner.qubit_capacity(),
+        )?;
 
         if let Some(p) = params
             && let Ok(Some(sg)) = p.get_item("simulate_gate")
@@ -381,7 +425,6 @@ impl PyStabVec {
             return Ok(output.into());
         }
 
-        let locations_set: Bound<PySet> = locations.clone().cast_into()?;
         if locations_set.is_empty() {
             return Ok(output.into());
         }
@@ -392,7 +435,8 @@ impl PyStabVec {
             && let Some(result) = crate::simulator_utils::try_clifford_batch_dispatch(
                 &mut self.inner,
                 symbol,
-                &locations_set,
+                &qubits,
+                pairs.as_deref(),
                 py,
             )?
         {
@@ -400,14 +444,17 @@ impl PyStabVec {
         }
 
         // Fallback: per-location dispatch
-        for location in locations_set.iter() {
-            let loc_tuple: Bound<'_, PyTuple> = if location.is_instance_of::<PyTuple>() {
-                location.clone().cast_into()?
-            } else {
-                PyTuple::new(py, std::slice::from_ref(&location))?
-            };
+        if let Some(pairs) = pairs {
+            for pair in pairs {
+                if let Some(value) = self.dispatch_2q_gate(symbol, pair, params)? {
+                    output.set_item((pair.0.0, pair.1.0), value)?;
+                }
+            }
+            return Ok(output.into());
+        }
 
-            let result = self.run_gate_internal(symbol, &loc_tuple, params)?;
+        for (&qubit, location) in qubits.iter().zip(locations_set.iter()) {
+            let result = self.run_1q_gate(symbol, qubit, params)?;
 
             if let Some(value) = result {
                 output.set_item(location, value)?;
@@ -465,26 +512,121 @@ impl PyStabVec {
     fn bindings(slf: PyRef<'_, Self>) -> PyResult<crate::simulator_utils::GateBindingsDict> {
         let py = slf.py();
         let sim_obj: Py<PyAny> = slf.into_bound_py_any(py)?.unbind();
-        Ok(crate::simulator_utils::GateBindingsDict::new(sim_obj))
+        Ok(crate::simulator_utils::GateBindingsDict::new(
+            sim_obj, supports,
+        ))
     }
 }
 
-/// Extract an angle from params dict under the "angle" key.
-fn extract_angle(params: Option<&Bound<'_, PyDict>>, gate_name: &str) -> PyResult<Angle64> {
-    let params = params.ok_or_else(|| {
-        PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-            "{gate_name} requires params with 'angle'"
-        ))
-    })?;
-    let py_any = params.get_item("angle")?.ok_or_else(|| {
-        PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-            "{gate_name} requires an 'angle' parameter"
-        ))
-    })?;
-    let angle: AngleParam = py_any.extract().map_err(|_| {
-        PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-            "Expected a valid angle parameter for {gate_name}"
-        ))
-    })?;
-    Ok(angle.0)
+#[cfg(test)]
+crate::simulator_utils::direct_surface_test!(
+    direct_surface_matches_predicate,
+    { PyStabVec::new(2, None, None).unwrap() },
+    ignored_forcing = (
+        |seed| PyStabVec::new(2, Some(seed), None).unwrap(),
+        |sim: &mut PyStabVec| sim.inner.state_vector()
+    )
+);
+
+impl PyStabVec {
+    // Operands have already been extracted and validated for the entire batch.
+    fn dispatch_2q_gate(
+        &mut self,
+        symbol: &str,
+        operands: (QubitId, QubitId),
+        params: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Option<u8>> {
+        let pair = &[operands];
+        match symbol {
+            "CX" | "CNOT" => {
+                self.inner.cx(pair);
+                Ok(None)
+            }
+            "CY" => {
+                self.inner.cy(pair);
+                Ok(None)
+            }
+            "CZ" => {
+                self.inner.cz(pair);
+                Ok(None)
+            }
+            "SXX" | "SqrtXX" => {
+                self.inner.sxx(pair);
+                Ok(None)
+            }
+            "SXXdg" | "SqrtXXd" | "SqrtXXdg" => {
+                self.inner.sxxdg(pair);
+                Ok(None)
+            }
+            "SYY" | "SqrtYY" => {
+                self.inner.syy(pair);
+                Ok(None)
+            }
+            "SYYdg" | "SqrtYYd" | "SqrtYYdg" => {
+                self.inner.syydg(pair);
+                Ok(None)
+            }
+            "SZZ" | "SqrtZZ" => {
+                self.inner.szz(pair);
+                Ok(None)
+            }
+            "SZZdg" | "SqrtZZd" | "SqrtZZdg" => {
+                self.inner.szzdg(pair);
+                Ok(None)
+            }
+            "SWAP" => {
+                self.inner.swap(pair);
+                Ok(None)
+            }
+            "G2" | "G" => {
+                self.inner.g(pair);
+                Ok(None)
+            }
+            "Gdg" => {
+                self.inner.gdg(pair);
+                Ok(None)
+            }
+            "ISWAP" => {
+                self.inner.iswap(pair);
+                Ok(None)
+            }
+            "ISWAPdg" => {
+                self.inner.iswapdg(pair);
+                Ok(None)
+            }
+            "II" => Ok(None),
+
+            // Two-qubit rotation gates
+            "RXX" => {
+                let angle = extract_angle(params, "RXX")?;
+                self.inner.rxx(angle, pair);
+                Ok(None)
+            }
+            "RYY" => {
+                let angle = extract_angle(params, "RYY")?;
+                self.inner.ryy(angle, pair);
+                Ok(None)
+            }
+            "RXYXY2Q" => {
+                let angles = extract_angles(params, "RXYXY2Q", GateType::RXYXY2Q.angle_arity())?;
+                self.inner.rxyxy2q(angles[0], angles[1], pair);
+                Ok(None)
+            }
+            "RZZ" => {
+                let angle = extract_angle(params, "RZZ")?;
+                self.inner.rzz(angle, pair);
+                Ok(None)
+            }
+            "RXXRYYRZZ" | "RZZRYYRXX" | "R2XXYYZZ" | "RXXYYZZ" => {
+                let angles =
+                    extract_angles(params, "RXXRYYRZZ", GateType::RXXRYYRZZ.angle_arity())?;
+                self.inner.rxxryyrzz(angles[0], angles[1], angles[2], pair);
+                Ok(None)
+            }
+
+            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "Unsupported two-qubit gate: {symbol}"
+            ))),
+        }
+    }
 }

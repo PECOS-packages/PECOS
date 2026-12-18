@@ -18,7 +18,7 @@
 //!
 //! - **Typed Commands**: [`GateCommand`] and [`CommandQueue`] replacing `ByteMessage`
 //! - **Composable Noise**: Event-driven channels that can be freely combined
-//! - **Plugin System**: Bevy-inspired architecture for bundling functionality
+//! - **Reusable Simulations**: Owned state with seeded sequential and parallel shot loops
 //! - **Simple `CircuitRunner`**: Direct simulator execution via [`CircuitRunner`]
 //!
 //! ## Architecture
@@ -36,9 +36,10 @@
 //!
 //! let noise = ComposableNoiseModel::new()
 //!     .add_plugin(&CorePlugin)
-//!     .add_channel(SingleQubitChannel::depolarizing(0.001))
-//!     .add_channel(TwoQubitChannel::depolarizing(0.01))
-//!     .add_channel(MeasurementChannel::asymmetric(0.02, 0.03));
+//!     .add_channel(SingleQubitChannel::depolarizing(0.001)?)
+//!     .add_channel(TwoQubitChannel::depolarizing(0.01)?)
+//!     .add_channel(MeasurementChannel::asymmetric(0.02, 0.03)?);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! ### 2. Convenience Builders (Familiar API)
@@ -50,7 +51,8 @@
 //!     .with_p1(0.001)
 //!     .with_p2(0.01)
 //!     .with_p_meas(0.02, 0.03)
-//!     .build();
+//!     .build()?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! ### 3. Mixed Approach (Best of Both)
@@ -62,9 +64,10 @@
 //! let noise = GeneralNoiseModelBuilder::new()
 //!     .with_p1(0.001)
 //!     .with_p2(0.01)
-//!     .build()
+//!     .build()?
 //!     .add_channel(CrosstalkChannel::new()
-//!         .with_global_rate(0.001));
+//!         .with_global_rate(0.001)?);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! ## Running Simulations
@@ -110,15 +113,16 @@
 //!
 //! // Add depolarizing noise
 //! let noise = ComposableNoiseModel::new()
-//!     .add_channel(SingleQubitChannel::depolarizing(0.01))
-//!     .add_channel(MeasurementChannel::symmetric(0.005));
+//!     .add_channel(SingleQubitChannel::depolarizing(0.01)?)
+//!     .add_channel(MeasurementChannel::symmetric(0.005)?);
 //!
 //! let mut state = SparseStab::new(1);
 //! let mut runner = CircuitRunner::<SparseStab>::new()
 //!     .with_noise(noise)
 //!     .with_seed(42);
 //!
-//! let outcomes = runner.apply_circuit(&mut state, &commands).unwrap();
+//! let outcomes = runner.apply_circuit(&mut state, &commands)?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 //!
 //! ## With Rotation Gates (Universal Simulation)
@@ -149,7 +153,6 @@ pub mod adapter;
 pub mod circuit;
 pub mod command;
 pub mod ecs;
-pub mod engines;
 pub mod extensible;
 pub mod inline_channel;
 pub mod noise;
@@ -160,8 +163,11 @@ pub mod sampling;
 pub mod tool;
 
 // Re-export main types at crate root
-pub use command::{CommandBuilder, CommandQueue, GateCommand, GateType};
-pub use engines::{CommandQueueEngine, DagCircuitEngine, TickCircuitEngine};
+pub use circuit::CircuitConversionError;
+pub use command::{
+    CommandBuilder, CommandQueue, GateCommand, GateCommandAngleArityError, GateCommandError,
+    GatePayload, GateType,
+};
 pub use extensible::{
     AdaptedGate,
     // Extended operations for stabilizer measurements/preparations
@@ -224,9 +230,9 @@ pub use extensible::{
     stabilizer_gates,
 };
 pub use noise::{
-    ComposableNoiseModel, ContextObserver, EventHandler, GeneralNoiseModelBuilder, NoiseChannel,
-    NoiseContext, NoiseEvent, NoiseModelConfig, NoisePlugin, NoiseResponse, PauliWeights,
-    TwoQubitPauliWeights,
+    ComposableNoiseModel, ContextObserver, EventHandler, EventKinds, GeneralNoiseModelBuilder,
+    NoiseChannel, NoiseContext, NoiseEvent, NoiseEventKind, NoiseModelConfig, NoisePlugin,
+    NoiseResponse, PauliWeights, TwoQubitPauliWeights,
     context::QubitState,
     correlated::{CorrelatedNoiseChannel, CorrelationStats},
     crosstalk::CrosstalkChannel,
@@ -264,7 +270,11 @@ pub use adapter::{
 /// use pecos_neo::prelude::*;
 /// ```
 pub mod prelude {
-    pub use crate::command::{CommandBuilder, CommandQueue, GateCommand, GateType};
+    pub use crate::circuit::CircuitConversionError;
+    pub use crate::command::{
+        CommandBuilder, CommandQueue, GateCommand, GateCommandAngleArityError, GateCommandError,
+        GatePayload, GateType,
+    };
     pub use crate::extensible::{
         // Extended operations
         AdaptedOp,
@@ -302,9 +312,9 @@ pub mod prelude {
         stabilizer_gates,
     };
     pub use crate::noise::{
-        ComposableNoiseModel, ContextObserver, EventHandler, GeneralNoiseModelBuilder,
-        NoiseChannel, NoiseContext, NoiseEvent, NoiseModelConfig, NoisePlugin, NoiseResponse,
-        PauliWeights, TwoQubitPauliWeights,
+        ComposableNoiseModel, ContextObserver, EventHandler, EventKinds, GeneralNoiseModelBuilder,
+        NoiseChannel, NoiseContext, NoiseEvent, NoiseEventKind, NoiseModelConfig, NoisePlugin,
+        NoiseResponse, PauliWeights, TwoQubitPauliWeights,
         context::QubitState,
         correlated::{CorrelatedNoiseChannel, CorrelationStats},
         crosstalk::CrosstalkChannel,
@@ -323,7 +333,7 @@ pub mod prelude {
     pub use crate::runner::{CircuitRunner, EventHandlers, ExecutionError, GateOverrides};
 
     // Re-export commonly used types from dependencies
-    pub use pecos_core::{Angle64, QubitId};
+    pub use pecos_core::{Angle64, NonFiniteAngleError, QubitId};
 }
 
 #[cfg(test)]
@@ -356,8 +366,8 @@ mod tests {
             .build();
 
         let noise = ComposableNoiseModel::new()
-            .add_channel(SingleQubitChannel::depolarizing(0.0))
-            .add_channel(TwoQubitChannel::depolarizing(0.0));
+            .add_channel(SingleQubitChannel::depolarizing(0.0).unwrap())
+            .add_channel(TwoQubitChannel::depolarizing(0.0).unwrap());
 
         let mut state = SparseStab::with_seed(2, 42);
         let mut runner = CircuitRunner::<SparseStab>::new()
@@ -385,8 +395,8 @@ mod tests {
         let noise = ComposableNoiseModel::new()
             .add_plugin(&CorePlugin)
             .add_plugin(&LeakagePlugin::new())
-            .add_plugin(&DepolarizingPlugin::new(0.0, 0.0))
-            .add_plugin(&MeasurementNoisePlugin::symmetric(0.0));
+            .add_plugin(&DepolarizingPlugin::new(0.0, 0.0).unwrap())
+            .add_plugin(&MeasurementNoisePlugin::symmetric(0.0).unwrap());
 
         let mut state = SparseStab::with_seed(2, 42);
         let mut runner = CircuitRunner::<SparseStab>::new()

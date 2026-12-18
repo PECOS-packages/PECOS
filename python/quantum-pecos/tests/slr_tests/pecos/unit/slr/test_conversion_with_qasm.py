@@ -9,18 +9,10 @@ sys.path.insert(
 )
 
 import pytest
+import stim
 from pecos.slr import CReg, Main, Parallel, QReg, Repeat, Return, SlrConverter
 from pecos.slr.gen_codes.gen_quantum_circuit import QuantumCircuitGenerator
 from pecos.slr.qeclib import qubit
-
-# Check if stim is available for additional testing
-try:
-    import stim
-
-    STIM_AVAILABLE = True
-except ImportError:
-    STIM_AVAILABLE = False
-    stim = None
 
 
 def _return_declared_cregs(prog: Main) -> Main:
@@ -43,8 +35,8 @@ class TestConversionConsistency:
             qubit.PZ(q[1]),
             qubit.H(q[0]),
             qubit.CX(q[0], q[1]),
-            qubit.Measure(q[0]) > c[0],
-            qubit.Measure(q[1]) > c[1],
+            qubit.MeasureZ(q[0]) > c[0],
+            qubit.MeasureZ(q[1]) > c[1],
             Return(c),
         )
 
@@ -73,7 +65,6 @@ class TestConversionConsistency:
             cx in qc_qasm.lower() for cx in cx_variants
         ), f"CX variants {cx_variants} missing from QuantumCircuit QASM"
 
-    @pytest.mark.skipif(not STIM_AVAILABLE, reason="Stim not installed")
     def test_stim_slr_qasm_consistency(self) -> None:
         """Test consistency between Stim and SLR through QASM."""
         # Create a Stim circuit
@@ -253,9 +244,9 @@ class TestConversionConsistency:
             qubit.CX(q[0], q[1]),
             qubit.CX(q[1], q[2]),
             # Measure all qubits
-            qubit.Measure(q[0]) > c[0],
-            qubit.Measure(q[1]) > c[1],
-            qubit.Measure(q[2]) > c[2],
+            qubit.MeasureZ(q[0]) > c[0],
+            qubit.MeasureZ(q[1]) > c[1],
+            qubit.MeasureZ(q[2]) > c[2],
             Return(c),
         )
 
@@ -280,7 +271,6 @@ class TestConversionConsistency:
         assert reset_count >= 3
         assert measure_count >= 3
 
-    @pytest.mark.skipif(not STIM_AVAILABLE, reason="Stim not installed")
     def test_noise_instruction_handling(self) -> None:
         """Test that noise instructions are properly handled (as comments)."""
         stim_circuit = stim.Circuit(
@@ -318,9 +308,9 @@ class TestQASMValidation:
             qubit.H(q[0]),
             qubit.CX(q[0], q[1]),
             qubit.CX(q[1], q[2]),
-            qubit.Measure(q[0]) > c[0],
-            qubit.Measure(q[1]) > c[1],
-            qubit.Measure(q[2]) > c[2],
+            qubit.MeasureZ(q[0]) > c[0],
+            qubit.MeasureZ(q[1]) > c[1],
+            qubit.MeasureZ(q[2]) > c[2],
             Return(c),
         )
 
@@ -356,8 +346,8 @@ class TestQASMValidation:
             c2 := CReg("syndrome", 2),
             qubit.H(q1[0]),
             qubit.CX(q1[0], q2[0]),
-            qubit.Measure(q1[0]) > c1[0],
-            qubit.Measure(q2[0]) > c2[0],
+            qubit.MeasureZ(q1[0]) > c1[0],
+            qubit.MeasureZ(q2[0]) > c2[0],
             Return(c1, c2),
         )
 

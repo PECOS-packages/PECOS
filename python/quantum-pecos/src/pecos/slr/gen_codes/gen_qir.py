@@ -18,7 +18,8 @@ from typing import TYPE_CHECKING
 
 from pecos_rslib_llvm import binding, ir
 
-from pecos.slr import Angle, Block, If, Repeat
+from pecos.slr import Angle, Block, For, If, Repeat, While
+from pecos.slr._qubit_args import gate_target_groups
 from pecos.slr.cops import (
     NEG,
     NOT,
@@ -26,6 +27,7 @@ from pecos.slr.cops import (
     BinOp,
     UnaryOp,
 )
+from pecos.slr.gen_codes._permutation import reject_permute_in_region
 from pecos.slr.gen_codes.generator import Generator
 from pecos.slr.gen_codes.qir_gate_mapping import QIRGateMetadata
 from pecos.slr.misc import Barrier, Comment, Permute
@@ -274,8 +276,8 @@ class QIRGenerator(Generator):
             "|": self._builder.or_,
             "+": self._builder.add,
             "-": self._builder.sub,
-            ">>": self._builder.lshr,
-            "<<": self._builder.shl,
+            ">>": lambda lhs, rhs: self._shift(lhs, rhs, left=False),
+            "<<": lambda lhs, rhs: self._shift(lhs, rhs, left=True),
         }
 
     def create_creg(self, creg: CReg):
@@ -388,6 +390,11 @@ class QIRGenerator(Generator):
 
         block (Block): the current SLR block to convert into a QIR block."""
 
+        if isinstance(block, For | While):
+            msg = f"QIRGenerator does not support {type(block).__name__}; use SlrConverter(...).qir()."
+            raise NotImplementedError(msg)
+        if isinstance(block, If):
+            reject_permute_in_region(block, "QIRGenerator", classical_runtime=True)
         self._current_block = block
         repeat_times = block.cond if isinstance(block, Repeat) else 1
 
@@ -395,6 +402,7 @@ class QIRGenerator(Generator):
             for block_or_op in block.ops:
                 match block_or_op:
                     case If():
+                        reject_permute_in_region(block_or_op, "QIRGenerator", classical_runtime=True)
                         pred = self._convert_cond_to_pred(block_or_op.cond)
                         if block_or_op.else_block:
                             with self._builder.if_else(pred) as (then, otherwise):
@@ -554,6 +562,13 @@ class QIRGenerator(Generator):
             )
         msg = f"SET operation not implemented for {op.left} (type: {type(op.left)})"
         raise NotImplementedError(msg)
+
+    def _shift(self, lhs, rhs, *, left):
+        """Saturate oversized counts; LLVM shifts themselves retain raw semantics."""
+        width = ir.Constant(rhs.type, lhs.type.width)
+        oversized = self._builder.icmp_unsigned(">=", rhs, width)
+        shifted = self._builder.shl(lhs, rhs) if left else self._builder.lshr(lhs, rhs)
+        return self._builder.select(oversized, ir.Constant(lhs.type, 0), shifted)
 
     def _convert_binary_op(self, op):
         """Converts an SLR binary operation to a QIR arithmetic instruction"""
@@ -716,7 +731,7 @@ class QIRGenerator(Generator):
         to transform into a QIR Gate"""
 
         match type(gate).__name__:
-            case "Measure":
+            case "MeasureZ":
                 creg_or_bit = gate.cout[0]
                 if isinstance(creg_or_bit, CReg):
                     ll_creg = self._creg_dict[creg_or_bit.sym][0]
@@ -749,6 +764,13 @@ class QIRGenerator(Generator):
 
         gate (QGate): a quantum gate to generate as QIR."""
 
+        for group in gate_target_groups(gate.qargs, gate.qsize, gate.sym):
+            application = gate.copy()
+            application.qargs = group
+            self._emit_qgate_call(application)
+
+    def _emit_qgate_call(self, gate: qgate_base.QGate) -> None:
+        """Emit one validated application, expanding any gate decomposition."""
         qgate_meta = QIRGateMetadata[gate.sym]
         # If theres a decomposition lambda, invoke that with the gate to generate
         # the decomposed gates needed in the circuit. The lambda defines any
@@ -760,35 +782,6 @@ class QIRGenerator(Generator):
             for decomposed_gate in decomposed_gates:
                 self._create_qgate_call(decomposed_gate)
             return
-
-        if isinstance(gate.qargs[0], QReg):
-            for qubit in gate.qargs[0].elems:
-                new_gate = gate.copy()
-                new_gate.qargs = [qubit]
-                self._create_qgate_call(new_gate)
-            return
-        if (
-            isinstance(gate.qargs, tuple)
-            and len(gate.qargs) != gate.qsize
-            and all(isinstance(q, Qubit) for q in gate.qargs)
-        ):
-            for qubit in gate.qargs:
-                new_gate = gate.copy()
-                new_gate.qargs = [qubit]
-                self._create_qgate_call(new_gate)
-            return
-        if isinstance(gate.qargs, tuple) and all(isinstance(e, tuple) for e in gate.qargs):
-            for pair in gate.qargs:
-                new_gate = gate.copy()
-                new_gate.qargs = pair
-                self._create_qgate_call(new_gate)
-            return
-        qargs = gate.qargs
-        if len(qargs) != gate.qsize:
-            msg = f"Gate {gate.sym} expects {gate.qsize} qubits, but {len(qargs)} were provided."
-            raise ValueError(
-                msg,
-            )
 
         if gate.sym not in self._gate_declaration_cache:
             declare_args = []
@@ -813,7 +806,7 @@ class QIRGenerator(Generator):
                 )
                 for param in gate.params
             ]
-        gate_args.extend([self._qarg_to_qubit_ptr(qarg) for qarg in qargs])
+        gate_args.extend([self._qarg_to_qubit_ptr(qarg) for qarg in gate.qargs])
 
         # Create the actual invocation on the builder using the args passed in
         gate_declaration.create_call(self._builder, gate_args, name="")
@@ -948,6 +941,16 @@ class QIRGenerator(Generator):
             and hasattr(elems_f, "__iter__")
         ):
             # Element-wise permutation
+            refs = [*elems_i, *elems_f]
+            if refs and not (
+                all(isinstance(getattr(ref, "reg", None), QReg) for ref in refs)
+                or all(isinstance(getattr(ref, "reg", None), CReg) for ref in refs)
+            ):
+                msg = (
+                    "QIRGenerator does not support Permute with mixed quantum/classical or unknown elements; "
+                    "use SlrConverter(...).qir(), whose AST backend applies a static relabel."
+                )
+                raise NotImplementedError(msg)
             if len(elems_i) != len(elems_f):
                 msg = f"Cannot permute different numbers of elements: {len(elems_i)} and {len(elems_f)}"
                 raise ValueError(msg)
@@ -1022,37 +1025,20 @@ class QIRGenerator(Generator):
                     if len(cycle) > 1:
                         cycles.append(cycle)
 
-                # Create a temporary bit if needed
-                if cycles:
-                    temp_var = "_bit_swap"
-                    if temp_var not in self._creg_dict:
-                        temp_ptr = self._creg_funcs.create_creg_func.create_call(
-                            self._builder,
-                            [ir.Constant(self._types.int_type, 1)],
-                            temp_var,
-                        )
-                        self._creg_dict[temp_var] = (temp_ptr, False)
-                    else:
-                        temp_ptr = self._creg_dict[temp_var][0]
-
                 # Process each cycle
                 for cycle in cycles:
-                    # Use the temporary bit for all cycles
+                    # Keep the saved value in SSA within this branch. A
+                    # cached temporary register allocated in another branch
+                    # would not dominate its uses here.
                     first = cycle[0]
                     first_ptr = self._creg_dict[first.reg.sym][0]
 
-                    # Save the first element's value to the temporary bit
+                    # Save the first element's value before overwriting it.
                     first_val = self._creg_funcs.get_creg_bit_func.create_call(
                         self._builder,
                         [first_ptr, ir.Constant(self._types.int_type, first.index)],
                         "",
                     )
-                    self._creg_funcs.set_creg_bit_func.create_call(
-                        self._builder,
-                        [temp_ptr, ir.Constant(self._types.int_type, 0), first_val],
-                        "",
-                    )
-
                     # Move each element's value to its predecessor in the cycle
                     for i in range(len(cycle) - 1):
                         curr = cycle[i]
@@ -1078,20 +1064,15 @@ class QIRGenerator(Generator):
                             "",
                         )
 
-                    # Assign the temporary bit to the last element
+                    # Assign the saved value to the last element
                     last = cycle[-1]
                     last_ptr = self._creg_dict[last.reg.sym][0]
-                    temp_val = self._creg_funcs.get_creg_bit_func.create_call(
-                        self._builder,
-                        [temp_ptr, ir.Constant(self._types.int_type, 0)],
-                        "",
-                    )
                     self._creg_funcs.set_creg_bit_func.create_call(
                         self._builder,
                         [
                             last_ptr,
                             ir.Constant(self._types.int_type, last.index),
-                            temp_val,
+                            first_val,
                         ],
                         "",
                     )
@@ -1105,6 +1086,10 @@ class QIRGenerator(Generator):
                 # For classical bit permutations, we're physically moving the values,
                 # so we don't need to update the permutation map.
                 # The operations should still refer to the original bits.
+
+        else:
+            msg = "QIRGenerator does not support this Permute operand shape; use SlrConverter(...).qir()."
+            raise NotImplementedError(msg)
 
     def _compose_permutation_maps(self, new_perm_map):
         """Compose a new permutation map with the existing one.

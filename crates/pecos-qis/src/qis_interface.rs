@@ -13,8 +13,6 @@ pub enum ProgramFormat {
     LlvmIrText,
     /// LLVM bitcode
     LlvmBitcode,
-    /// HUGR bytes
-    HugrBytes,
     /// QIS bitcode (Selene format)
     QisBitcode,
 }
@@ -28,7 +26,6 @@ impl ProgramFormat {
         match self {
             Self::LlvmIrText => "llvm-ir-text",
             Self::LlvmBitcode => "llvm-bitcode",
-            Self::HugrBytes => "hugr-bytes",
             Self::QisBitcode => "qis-bitcode",
         }
     }
@@ -44,6 +41,8 @@ pub enum InterfaceError {
     LoadError(String),
     /// Execution error
     ExecutionError(String),
+    /// Typed program termination, including cooperative cancellation.
+    ProgramError(pecos_qis_ffi_types::ProgramError),
     /// Invalid program format
     InvalidFormat(String),
     /// Other error
@@ -56,6 +55,7 @@ impl std::fmt::Display for InterfaceError {
             Self::LoadError(msg) => write!(f, "Load error: {msg}"),
             Self::ExecutionError(msg) => write!(f, "Execution error: {msg}"),
             Self::InvalidFormat(msg) => write!(f, "Invalid format: {msg}"),
+            Self::ProgramError(error) => error.fmt(f),
             Self::Other(msg) => write!(f, "{msg}"),
         }
     }
@@ -78,7 +78,7 @@ pub trait QisInterface: Send + Sync {
     ///
     /// The format depends on the implementation:
     /// - JIT: LLVM IR text or bitcode
-    /// - Helios: QIS bitcode or HUGR bytes
+    /// - Helios: LLVM IR text or QIS bitcode
     ///
     /// # Errors
     /// Returns an error if the program cannot be loaded or parsed.
@@ -97,6 +97,37 @@ pub trait QisInterface: Send + Sync {
     /// Returns an error if the program execution fails.
     fn collect_operations(&mut self) -> Result<OperationCollector, InterfaceError>;
 
+    /// Whether this interface can service requests synchronously on the caller.
+    fn supports_scoped_execution(&self) -> bool {
+        false
+    }
+
+    /// Execute on the caller's stack, servicing each outstanding request before
+    /// continuing the program. Dynamic mode and the response handle must already
+    /// be configured. Before entry, acquire `get_sync_handle`; each callback must
+    /// drain its pending operations, process the emitted work and all feedback,
+    /// store the requested outcome, and signal readiness before returning `Ok`.
+    /// Pending operations are not part of the terminal collector returned here.
+    /// Keep the handle exclusive to this invocation, except for cancellation.
+    /// A failed scope requires reset and a fresh dynamic context before reuse.
+    ///
+    /// The callback cannot escape this invocation. Implementations
+    /// must catch callback panics before crossing a foreign ABI and may resume
+    /// them only after the program and registration guards have returned.
+    ///
+    /// This mode cannot detach an unresponsive program.
+    ///
+    /// # Errors
+    /// Returns an error if unsupported, execution fails, or a request fails.
+    fn collect_operations_scoped(
+        &mut self,
+        _request: &mut dyn FnMut(u64) -> Result<(), InterfaceError>,
+    ) -> Result<OperationCollector, InterfaceError> {
+        Err(InterfaceError::Other(
+            "Scoped execution is not supported".into(),
+        ))
+    }
+
     /// Execute with measurement results
     ///
     /// This runs the program with specific measurement results to handle
@@ -108,6 +139,11 @@ pub trait QisInterface: Send + Sync {
         &mut self,
         measurements: BTreeMap<usize, bool>,
     ) -> Result<OperationCollector, InterfaceError>;
+
+    /// Assign the job-wide index for the next program execution. This is not a
+    /// seed or the native runtime's per-worker shot ID. Interfaces without a
+    /// program-visible shot query may ignore it.
+    fn set_program_shot(&mut self, _shot: u64) {}
 
     /// Get metadata about the implementation
     fn metadata(&self) -> BTreeMap<String, String> {
@@ -147,6 +183,15 @@ pub trait QisInterface: Send + Sync {
         Err(InterfaceError::Other(
             "Dynamic execution not supported by this interface".to_string(),
         ))
+    }
+
+    /// Select native Selene handles when the execution runtime speaks that protocol.
+    /// Interfaces without a Selene ABI need no configuration.
+    ///
+    /// # Errors
+    /// Returns an error if the interface cannot configure its execution context.
+    fn set_native_selene_handles(&mut self, _enabled: bool) -> Result<(), InterfaceError> {
+        Ok(())
     }
 
     /// Disable dynamic execution mode
@@ -256,7 +301,7 @@ pub trait QisInterface: Send + Sync {
     /// The handle uses the same library instance (singleton) as the worker thread,
     /// ensuring TLS is consistent across threads (important on macOS).
     ///
-    /// Returns None if dynamic execution is not supported.
+    /// Returns None if dynamic execution is unsupported or not yet enabled.
     fn get_sync_handle(&self) -> Option<Box<dyn DynamicSyncHandle>> {
         None
     }
@@ -272,6 +317,9 @@ pub trait DynamicSyncHandle: Send + Sync {
     /// Wait for the worker to need a measurement result
     ///
     /// Returns `Some(result_id)` if worker needs a result, None on timeout or completion.
+    /// A zero timeout is a non-blocking, non-consuming peek of the outstanding
+    /// request. Repeated peeks return the same ID until ready is signalled or
+    /// the worker completes.
     fn wait_for_need_result(&self, timeout_ms: u64) -> Option<u64>;
 
     /// Set a measurement result for the running program
@@ -316,19 +364,43 @@ pub trait DynamicSyncHandle: Send + Sync {
 
     /// Get named results from the execution context
     ///
-    /// Returns a map of result names to their boolean values.
-    /// Named results are stored by `print_bool` and `print_bool_arr` FFI calls.
+    /// Returns a map of result names to their typed values.
+    /// Named results are stored by the scalar and array `print_*` FFI calls.
     ///
     /// # Errors
     /// Returns an error if the FFI call fails or JSON parsing fails.
     fn get_named_results(
         &self,
-    ) -> Result<std::collections::BTreeMap<String, Vec<bool>>, InterfaceError>;
+    ) -> Result<std::collections::BTreeMap<String, pecos_qis_ffi_types::NamedResult>, InterfaceError>;
+
+    /// Get the ordinary exit diagnostic from the owned execution context.
+    /// Backends that do not report exits return `None`.
+    ///
+    /// # Errors
+    /// Returns an error if the context cannot be read or contains a fatal error.
+    fn get_program_exit(
+        &self,
+    ) -> Result<Option<pecos_engines::shot_results::ProgramExit>, InterfaceError> {
+        Ok(None)
+    }
+
+    /// Get raw-result aliases, separate from audited source measurement IDs.
+    /// Interfaces without native source normalization return `None`.
+    ///
+    /// # Errors
+    /// Returns an error if the execution context cannot be read.
+    fn get_measurement_layout(
+        &self,
+    ) -> Result<Option<pecos_qis_ffi_types::MeasurementLayout>, InterfaceError> {
+        Ok(None)
+    }
 
     /// Get named result provenance from the execution context.
     ///
-    /// Returns one record per `result(...)` output call, including the runtime
-    /// measurement result IDs read to produce that output.
+    /// Returns one record per bool output or scalar integer 0/1 call.
+    /// Integer arrays never produce traces.
+    /// Only real bool calls attach runtime measurement result IDs; integer
+    /// detector traces have empty IDs and leave pending reads for bool calls.
     ///
     /// # Errors
     /// Returns an error if the FFI call fails or JSON parsing fails.

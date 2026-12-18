@@ -1,14 +1,16 @@
 //! Fused sampling and planned decoding for `DemSampler.decode`.
 
-use super::batch_decode::{BatchExecutionError, BatchExecutionOutput, decode_model};
-use super::decoder_scoring::{DecodeRangeResult, ShotDecodeError};
+use super::batch_decode::{BatchExecutionError, BatchExecutionOutput};
+use crate::batch_decoder_spec::BatchDecoderSpec as DecoderSpec;
+use crate::batch_decoder_spec::DecoderBuildError;
 use pecos_decoder_core::obs_mask::ObsMask;
 use pecos_decoder_core::{DecoderError, ObservableDecoder};
+use pecos_decoders::DecodeModel;
+use pecos_decoders::batch::{DecodeRangeResult, DecoderFactory, ShotDecodeError};
 use pecos_decoders::batch::{
     ExecutionPath, ExecutionPlan, IndexedChunk, SAMPLING_CHUNK_SHOTS, assemble_indexed_chunks,
     for_each_canonical_sample, sampling_chunks,
 };
-use pecos_decoders::{DecodeModel, DecoderSpec};
 use pecos_qec::fault_tolerance::dem_builder::DemSampler;
 use pecos_random::PecosRng;
 use rayon::prelude::*;
@@ -93,18 +95,17 @@ impl<'a> ShotSampler<'a> {
     ) -> Result<(), ShotDecodeError> {
         let truth = self.sample_shot(rng, syndrome, shot_index)?;
         let decode_start = options.timing.then(std::time::Instant::now);
-        let decoded = decoder.decode_obs(syndrome);
+        let decoded = decoder.decode_outcome(syndrome);
         if let Some(decode_start) = decode_start {
             result
                 .per_shot_seconds
                 .push(decode_start.elapsed().as_secs_f64());
         }
         let mut prediction = decoded.map_err(|source| ShotDecodeError::new(shot_index, source))?;
-        prediction &= &self.observable_mask;
-        result.mismatches += usize::from(prediction != truth);
-        if options.predictions {
-            result.predictions.push(prediction);
+        if let Some(mask) = &mut prediction.prediction {
+            *mask &= &self.observable_mask;
         }
+        result.record_outcome(shot_index, prediction, &truth, options.predictions);
         Ok(())
     }
 }
@@ -115,7 +116,8 @@ fn preflight_dimensions(
 ) -> Result<(), BatchExecutionError> {
     let decoder_detectors = decoder.num_detectors().ok_or_else(|| {
         BatchExecutionError::Runtime(
-            "decoder specification did not report its detector dimension".to_string(),
+            pecos_decoders::batch::BatchDecodeError::<DecoderError>::MissingDetectorDimension
+                .to_string(),
         )
     })?;
     if decoder_detectors != sampler.num_detectors() {
@@ -130,6 +132,7 @@ fn preflight_dimensions(
 fn empty_result(num_shots: usize, options: DecodeOptions) -> DecodeRangeResult {
     DecodeRangeResult {
         mismatches: 0,
+        recovery: Vec::new(),
         predictions: if options.predictions {
             Vec::with_capacity(num_shots)
         } else {
@@ -228,15 +231,6 @@ fn combine_chunk_results(
                 | BatchExecutionError::Runtime(_)
                 | BatchExecutionError::SamplerDimension { .. },
             ) => {}
-            Err(BatchExecutionError::Dimension {
-                batch_detectors,
-                decoder_detectors,
-            }) => {
-                return Err(BatchExecutionError::Dimension {
-                    batch_detectors,
-                    decoder_detectors,
-                });
-            }
         }
     }
     if let Some(error) = build_error {
@@ -265,6 +259,7 @@ fn combine_chunk_results(
     let mut combined = empty_result(num_shots, options);
     for mut result in successes {
         combined.mismatches += result.mismatches;
+        combined.recovery.append(&mut result.recovery);
         combined.predictions.append(&mut result.predictions);
         combined
             .per_shot_seconds
@@ -297,7 +292,7 @@ fn parallel(
         chunks
             .into_par_iter()
             .map_init(
-                || spec.build(model).map_err(|error| error.to_string()),
+                || spec.build(model),
                 |decoder, (chunk_index, range)| {
                     // `map_init` state belongs to one Rayon job, not one OS
                     // worker. That is sufficient: stateless chunk results depend
@@ -312,9 +307,16 @@ fn parallel(
                             seed,
                             options,
                         ),
-                        Err(message) => Err(BatchExecutionError::Runtime(format!(
-                            "parallel decoder construction failed: {message}"
-                        ))),
+                        Err(DecoderBuildError::Decoder(error)) => {
+                            Err(BatchExecutionError::Runtime(format!(
+                                "parallel decoder construction failed: {error}"
+                            )))
+                        }
+                        Err(DecoderBuildError::Python(error)) => {
+                            Err(BatchExecutionError::Build(DecoderBuildError::Python(
+                                pyo3::Python::attach(|py| error.clone_ref(py)),
+                            )))
+                        }
                     };
                     IndexedChunk { chunk_index, value }
                 },
@@ -412,7 +414,7 @@ fn native_batch(
             prediction &= &shot_sampler.observable_mask;
             result.mismatches += usize::from(prediction != truth);
             if predictions {
-                result.predictions.push(prediction);
+                result.predictions.push(Some(prediction));
             }
         }
     }
@@ -421,14 +423,16 @@ fn native_batch(
 
 pub(super) fn execute(
     sampler: &DemSampler,
-    dem: &str,
+    dem: &super::DemInput,
     spec: &DecoderSpec,
     plan: &ExecutionPlan,
     num_shots: usize,
     seed: u64,
     options: DecodeOptions,
 ) -> Result<BatchExecutionOutput, BatchExecutionError> {
-    let model = decode_model(spec, dem);
+    // The prepared model is used only for decoding; sampling uses the existing sampler.
+    let prepared = dem.prepare(spec).map_err(BatchExecutionError::Build)?;
+    let model = prepared.model;
     // The wall clock deliberately starts immediately before decoder
     // construction, and therefore includes preflight, sampling, decoding, and
     // scoring while excluding the later conversion into Python objects.
@@ -472,9 +476,14 @@ pub(super) fn execute(
             )?
         }
     };
+    let (predictions, partial_predictions) =
+        pecos_decoders::batch::split_predictions(options.predictions.then_some(scored.predictions));
     Ok(BatchExecutionOutput {
+        projection: prepared.projection,
         num_errors: scored.mismatches,
-        predictions: options.predictions.then_some(scored.predictions),
+        predictions,
+        partial_predictions,
+        recovery: scored.recovery,
         per_shot_seconds: options.timing.then_some(scored.per_shot_seconds),
         wall_elapsed: wall_start.elapsed().as_secs_f64(),
     })

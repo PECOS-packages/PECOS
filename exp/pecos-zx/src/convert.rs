@@ -36,26 +36,46 @@ pub enum ConvertError {
 
 /// Convert an `Angle64` (full turns) to a QuiZX `Phase` (half turns, i.e. multiples of pi).
 ///
-/// PECOS stores angles as fractions of a full turn (2pi radians).
-/// QuiZX stores phases as multiples of pi (half turns).
-/// Conversion: `half_turns = 2.0 * full_turns`.
+/// Export uses a grid with denominator 2^61 in half turns (reduction may lower
+/// the denominator), leaving headroom for QuiZX's phase addition and normalization.
+/// Fractions divisible by four are exact; others round to the nearest grid point.
+/// The maximum error is two ticks (2^-63 turn). Halfway values round away from
+/// zero on the signed principal representative in (-pi, pi]. A half turn is
+/// positive; QuiZX normalizes a rounded -pi to the equivalent +1 half turn.
 fn angle_to_phase(angle: Angle64) -> Phase {
-    let full_turns = angle.to_radians() / std::f64::consts::TAU;
-    let half_turns = 2.0 * full_turns;
-    Phase::from_f64(half_turns)
+    let fraction = angle.fraction();
+    let negative = fraction > (1_u64 << 63);
+    let magnitude = if negative {
+        fraction.wrapping_neg()
+    } else {
+        fraction
+    };
+    // A grid point is four ticks. Adding two resolves ties away from zero.
+    let numerator = i64::try_from((magnitude + 2) / 4)
+        .expect("the rounded principal half-turn numerator is at most 2^61 and fits i64");
+    Phase::new((if negative { -numerator } else { numerator }, 1_i64 << 61))
 }
 
-/// Convert a QuiZX `Phase` (half turns) to an `Angle64` (full turns).
+/// Convert the exact rational phase to ticks, rounding once (ties away from zero).
 fn phase_to_angle(phase: Phase) -> Angle64 {
-    let half_turns = phase.to_f64();
-    let full_turns = half_turns / 2.0;
-    Angle64::from_turns(full_turns)
+    let rational = phase.to_rational();
+    let numerator = u128::from(rational.numer().unsigned_abs());
+    let denominator = u128::from(rational.denom().unsigned_abs());
+    // Rational64's numerator occupies at most 64 bits, so shifting by 63 fits.
+    let ticks = ((numerator << 63) + denominator / 2) / denominator;
+    let fraction = u64::try_from(ticks & u128::from(u64::MAX))
+        .expect("mask restricts the rational phase to 64 fraction bits");
+    Angle64::new(if rational.numer().is_negative() {
+        fraction.wrapping_neg()
+    } else {
+        fraction
+    })
 }
 
 /// Emit the best-matching PECOS gate for a `ZPhase` with the given phase.
 ///
 /// Recognizes common rational multiples of pi and emits the specific gate
-/// (S, Sdg, T, Tdg, Z) instead of a generic RZ.
+/// (S, Sdg, T, Tdg, Z) instead of a generic phase-shaped U.
 fn zphase_to_dag_gate(dag: &mut DagCircuit, phase: Phase, q: usize) {
     if phase == Phase::new((1, 2)) {
         dag.sz(&[q]);
@@ -68,7 +88,7 @@ fn zphase_to_dag_gate(dag: &mut DagCircuit, phase: Phase, q: usize) {
     } else if phase == Phase::one() {
         dag.z(&[q]);
     } else {
-        dag.rz(phase_to_angle(phase), &[q]);
+        dag.u(Angle64::ZERO, Angle64::ZERO, phase_to_angle(phase), &[q]);
     }
 }
 
@@ -120,6 +140,14 @@ pub fn dag_to_zx_circuit(dag: &DagCircuit) -> Result<ZxCircuit, ConvertError> {
         for chunk in qubits.chunks(arity) {
             let qs: Vec<usize> = chunk.iter().map(|q| usize::from(*q)).collect();
 
+            if let Some(lambda) = gate.phase_angle() {
+                zx_circ.push(ZxGate::new_with_phase(
+                    GType::ZPhase,
+                    qs,
+                    angle_to_phase(lambda),
+                ));
+                continue;
+            }
             match gate.gate_type {
                 // Single-qubit Clifford gates
                 GateType::H => {
@@ -322,6 +350,7 @@ pub fn zx_circuit_to_dag(zx_circ: &ZxCircuit) -> Result<DagCircuit, ConvertError
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pecos_core::Gate;
     use quizx::graph::GraphLike;
 
     #[test]
@@ -331,6 +360,99 @@ mod tests {
         let roundtrip = phase_to_angle(phase);
         let diff = (angle.to_radians() - roundtrip.to_radians()).abs();
         assert!(diff < 1e-6, "roundtrip error: {diff}");
+    }
+
+    #[test]
+    fn phase_conversion_rounds_to_safe_grid() {
+        let half = 1_u64 << 63;
+        let d = 1_i64 << 61;
+        // Independent integer pins: four ticks per grid point, tie at two ticks.
+        for (fraction, numerator, divisor, rounded) in [
+            (1, 0, 1, 0),
+            (2, 1, d, 4),
+            (3, 1, d, 4),
+            (5, 1, d, 4),
+            (6, 1, d / 2, 8),
+            (u64::MAX, 0, 1, 0),
+            (u64::MAX - 1, -1, d, u64::MAX - 3),
+            (u64::MAX - 2, -1, d, u64::MAX - 3),
+            (u64::MAX - 4, -1, d, u64::MAX - 3),
+            (u64::MAX - 5, -1, d / 2, u64::MAX - 7),
+            (half - 1, 1, 1, half),
+            (half + 1, 1, 1, half),
+            (half - 2, 1, 1, half),
+            (half + 2, 1, 1, half),
+            (half - 3, d - 1, d, half - 4),
+            (half + 3, 1 - d, d, half + 4),
+        ] {
+            let phase = angle_to_phase(Angle64::new(fraction));
+            let rational = phase.to_rational();
+            assert_eq!(
+                (*rational.numer(), *rational.denom()),
+                (numerator, divisor),
+                "fraction {fraction}"
+            );
+            assert_eq!(
+                phase_to_angle(phase).fraction(),
+                rounded,
+                "fraction {fraction}"
+            );
+        }
+    }
+
+    #[test]
+    fn phase_conversion_preserves_multiples_of_four() {
+        let half = 1_u64 << 63;
+        let denominator = 1_i64 << 61;
+        for (fraction, numerator, divisor) in [
+            (0, 0, 1),
+            (4, 1, denominator),
+            (12, 3, denominator),
+            (half / 2, 1, 2),
+            (half, 1, 1),
+            (half + half / 2, -1, 2),
+            (half - 4, denominator - 1, denominator),
+            (half + 4, 1 - denominator, denominator),
+            (u64::MAX - 3, -1, denominator),
+        ] {
+            let angle = Angle64::new(fraction);
+            let phase = angle_to_phase(angle);
+            let rational = phase.to_rational();
+            assert_eq!(
+                (*rational.numer(), *rational.denom()),
+                (numerator, divisor),
+                "fraction {fraction}"
+            );
+            assert_eq!(phase_to_angle(phase), angle);
+        }
+        // Exercise every bit position with both signs, including both sides of pi.
+        for bit in 2..64 {
+            for fraction in [1_u64 << bit, (1_u64 << bit) - 4] {
+                for angle in [Angle64::new(fraction), -Angle64::new(fraction)] {
+                    assert_eq!(phase_to_angle(angle_to_phase(angle)), angle);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phase_conversion_rounds_all_export_paths() {
+        for (fraction, numerator) in [(2, 1), (u64::MAX - 1, -1)] {
+            let angle = Angle64::new(fraction);
+            let mut dag = DagCircuit::new();
+            dag.u(Angle64::ZERO, Angle64::ZERO, angle, &[0]);
+            dag.rx(angle, &[1]);
+            dag.rz(angle, &[2]);
+            let circuit = dag_to_zx_circuit(&dag).expect("every Angle64 can be exported");
+            assert_eq!(circuit.gates.len(), 3);
+            for gate in &circuit.gates {
+                let rational = gate.phase.to_rational();
+                assert_eq!(
+                    (*rational.numer(), *rational.denom()),
+                    (numerator, 1_i64 << 61)
+                );
+            }
+        }
     }
 
     #[test]
@@ -361,6 +483,23 @@ mod tests {
         let zx_circ = dag_to_zx_circuit(&dag).expect("conversion should succeed");
         assert_eq!(zx_circ.num_qubits(), 2);
         assert_eq!(zx_circ.num_gates(), 4);
+    }
+
+    #[test]
+    fn rejected_dag_update_leaves_zx_conversion_safe() {
+        let mut dag = DagCircuit::new();
+        let rotation = dag.add_gate_auto_wire(Gate::rz(Angle64::QUARTER_TURN, &[0]));
+        let before = dag.gate(rotation).cloned().expect("rotation exists");
+
+        let error = dag
+            .update_gate(rotation, |gate| gate.angles.clear())
+            .expect_err("a stored RZ cannot lose its required angle");
+        assert_eq!(
+            error.to_string(),
+            "Invalid gate at DAG node 0: Gate RZ expected 1 angle parameters, got 0"
+        );
+        assert_eq!(dag.gate(rotation), Some(&before));
+        dag_to_zx_circuit(&dag).expect("the refused update must leave valid ZX input");
     }
 
     #[test]
@@ -437,8 +576,8 @@ mod tests {
     }
 
     #[test]
-    fn test_zphase_fallback_to_rz() {
-        // Non-special ZPhase values should fall through to RZ
+    fn test_zphase_generic_preserves_phase() {
+        // Generic ZPhase values retain the exact diagonal phase convention.
         let mut zx_circ = ZxCircuit::new(1);
         zx_circ.push(ZxGate::new_with_phase(
             GType::ZPhase,
@@ -449,7 +588,10 @@ mod tests {
         let dag = zx_circuit_to_dag(&zx_circ).expect("conversion");
         let gates: Vec<_> = dag.iter_gates_topo().collect();
         assert_eq!(gates.len(), 1);
-        assert_eq!(gates[0].1.gate_type, GateType::RZ);
+        assert_eq!(
+            gates[0].1.phase_angle(),
+            Some(phase_to_angle(Phase::new((1, 3))))
+        );
     }
 
     #[test]

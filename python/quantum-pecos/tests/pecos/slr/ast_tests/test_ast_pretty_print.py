@@ -20,6 +20,7 @@ from pecos.slr.ast.nodes import (
     BitRef,
     GateKind,
     GateOp,
+    IfStmt,
     LiteralExpr,
     SlotRef,
     UnaryExpr,
@@ -180,7 +181,7 @@ class TestPrettyPrintMeasure:
         prog = Main(
             q := QReg("q", 1),
             c := CReg("c", 1),
-            qb.Measure(q[0]) > c[0],
+            qb.MeasureZ(q[0]) > c[0],
         )
         ast = slr_to_ast(prog)
 
@@ -424,7 +425,7 @@ class TestPrettyPrintQEC:
             c := CReg("c", 1),
             qb.CX(data[0], ancilla[0]),
             qb.CX(data[1], ancilla[0]),
-            qb.Measure(ancilla[0]) > c[0],
+            qb.MeasureZ(ancilla[0]) > c[0],
         )
         ast = slr_to_ast(prog)
 
@@ -556,9 +557,9 @@ class TestEdgeCases:
     """Edge case tests."""
 
     def test_empty_if_body(self) -> None:
-        """Test If with no operations in then body (unusual but valid)."""
-        # This would require manual AST construction since SLR requires content
-        # Skip - SLR requires at least one statement
+        """An empty AST branch still renders a complete conditional."""
+        statement = IfStmt(condition=LiteralExpr(value=True), then_body=())
+        assert format_statement(statement) == "If(True).Then(\n)"
 
     def test_multiple_allocators(self) -> None:
         """Multiple allocators are rendered correctly."""

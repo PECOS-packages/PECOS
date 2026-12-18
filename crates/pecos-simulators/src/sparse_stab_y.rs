@@ -26,7 +26,7 @@
 //!   (W-convention has no sign update for CX)
 //! - Measurement: needs additional `n_Y` accounting via `signs_i`
 
-use crate::{CliffordGateable, GensGeneric, MeasurementResult, QuantumSimulator};
+use crate::{CliffordGateable, GensGeneric, MeasurementResult, PauliConvention, QuantumSimulator};
 use core::fmt::Debug;
 use core::mem;
 use pecos_core::{BitSet, IndexSet, QubitId, RngManageable, SortedVecSet, VecSet};
@@ -37,6 +37,9 @@ use pecos_random::{PecosRng, Rng, SeedableRng};
 ///
 /// Same structure as `SparseStabGeneric` but with Y-convention sign rules:
 /// both X and Z bits set = Y = iXZ (not W = XZ).
+///
+/// Two-qubit gates panic if both operands name the same qubit, in debug and release
+/// builds. The panic identifies the repeated qubit.
 #[derive(Clone, Debug)]
 pub struct SparseStabYGeneric<S: IndexSet = BitSet, R: SeedableRng + Rng + Debug = PecosRng> {
     pub(crate) num_qubits: usize,
@@ -120,12 +123,21 @@ where
         self.num_qubits
     }
 
+    /// Panics before any gate mutates the tableau if a pair repeats a qubit or names a
+    /// qubit outside the register.
+    fn validate_pairs(&self, pairs: &[(QubitId, QubitId)], gate: &str) {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, gate);
+        for &(a, b) in pairs {
+            self.validate_qubits(&[a, b]);
+        }
+    }
+
     #[inline]
     pub fn with_rng(num_qubits: usize, rng: R) -> Self {
         let mut stab = Self {
             num_qubits,
-            stabs: GensGeneric::<S>::new(num_qubits),
-            destabs: GensGeneric::<S>::new(num_qubits),
+            stabs: GensGeneric::<S>::with_convention(num_qubits, PauliConvention::Y),
+            destabs: GensGeneric::<S>::with_convention(num_qubits, PauliConvention::Y),
             rng,
             track_destab_signs: false,
         };
@@ -334,9 +346,12 @@ where
         for stab_id in anticom_stabs_col.iter() {
             let weight = self.stabs.row_x[stab_id].len() + self.stabs.row_z[stab_id].len();
 
-            if weight < smallest_wt {
+            if (weight, stab_id) < (smallest_wt, removed_id.unwrap_or(usize::MAX)) {
                 smallest_wt = weight;
                 removed_id = Some(stab_id);
+                // Weight 1 here forces row_x = {q}, row_z = {}: X_q up to phase.
+                // Independent generators cannot contain two such rows, so this
+                // is the unique minimum regardless of iteration order.
                 if weight == 1 {
                     break;
                 }
@@ -460,7 +475,7 @@ where
     pub fn pz_forced(&mut self, q: usize, forced_outcome: bool) -> &mut Self {
         let result = self.mz_forced(q, forced_outcome);
         if result.outcome {
-            self.stabs.signs_minus.xor_assign(&self.stabs.col_z[q]);
+            self.x(&[QubitId(q)]);
         }
         self
     }
@@ -498,6 +513,17 @@ where
     S: IndexSet,
     R: SeedableRng + Rng + Debug,
 {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        for &qubit in qubits {
+            assert!(
+                qubit.index() < self.num_qubits,
+                "qubit {} is outside the {}-qubit sparse stabilizer register",
+                qubit.index(),
+                self.num_qubits
+            );
+        }
+    }
+
     /// Pauli X gate. X -> X, Z -> -Z
     /// Same as W-convention.
     #[inline]
@@ -761,6 +787,14 @@ where
                 .xor_symmetric_difference_into(&self.stabs.col_z[qu], &mut self.stabs.signs_minus);
             self.stabs.col_x[qu]
                 .xor_intersection_into(&self.stabs.col_z[qu], &mut self.stabs.signs_minus);
+            if self.track_destab_signs {
+                self.destabs.col_x[qu].xor_symmetric_difference_into(
+                    &self.destabs.col_z[qu],
+                    &mut self.destabs.signs_minus,
+                );
+                self.destabs.col_x[qu]
+                    .xor_intersection_into(&self.destabs.col_z[qu], &mut self.destabs.signs_minus);
+            }
             for g in [&mut self.stabs, &mut self.destabs] {
                 for i in g.col_x[qu].iter() {
                     if !g.col_z[qu].contains(i) {
@@ -789,6 +823,11 @@ where
             self.stabs.signs_minus.xor_assign(&self.stabs.col_z[qu]);
             self.stabs.col_x[qu]
                 .xor_intersection_into(&self.stabs.col_z[qu], &mut self.stabs.signs_minus);
+            if self.track_destab_signs {
+                self.destabs.signs_minus.xor_assign(&self.destabs.col_z[qu]);
+                self.destabs.col_x[qu]
+                    .xor_intersection_into(&self.destabs.col_z[qu], &mut self.destabs.signs_minus);
+            }
             for g in [&mut self.stabs, &mut self.destabs] {
                 g.col_z[qu].xor_assign(&g.col_x[qu]);
                 for i in g.col_x[qu].iter() {
@@ -809,6 +848,14 @@ where
                 .xor_symmetric_difference_into(&self.stabs.col_z[qu], &mut self.stabs.signs_minus);
             self.stabs.col_x[qu]
                 .xor_intersection_into(&self.stabs.col_z[qu], &mut self.stabs.signs_minus);
+            if self.track_destab_signs {
+                self.destabs.col_x[qu].xor_symmetric_difference_into(
+                    &self.destabs.col_z[qu],
+                    &mut self.destabs.signs_minus,
+                );
+                self.destabs.col_x[qu]
+                    .xor_intersection_into(&self.destabs.col_z[qu], &mut self.destabs.signs_minus);
+            }
             for g in [&mut self.stabs, &mut self.destabs] {
                 g.col_z[qu].xor_assign(&g.col_x[qu]);
                 for i in g.col_x[qu].iter() {
@@ -828,6 +875,11 @@ where
             self.stabs.signs_minus.xor_assign(&self.stabs.col_x[qu]);
             self.stabs.col_x[qu]
                 .xor_intersection_into(&self.stabs.col_z[qu], &mut self.stabs.signs_minus);
+            if self.track_destab_signs {
+                self.destabs.signs_minus.xor_assign(&self.destabs.col_x[qu]);
+                self.destabs.col_x[qu]
+                    .xor_intersection_into(&self.destabs.col_z[qu], &mut self.destabs.signs_minus);
+            }
             for g in [&mut self.stabs, &mut self.destabs] {
                 g.col_x[qu].xor_assign(&g.col_z[qu]);
                 for i in g.col_z[qu].iter() {
@@ -848,6 +900,14 @@ where
                 .xor_symmetric_difference_into(&self.stabs.col_z[qu], &mut self.stabs.signs_minus);
             self.stabs.col_x[qu]
                 .xor_intersection_into(&self.stabs.col_z[qu], &mut self.stabs.signs_minus);
+            if self.track_destab_signs {
+                self.destabs.col_x[qu].xor_symmetric_difference_into(
+                    &self.destabs.col_z[qu],
+                    &mut self.destabs.signs_minus,
+                );
+                self.destabs.col_x[qu]
+                    .xor_intersection_into(&self.destabs.col_z[qu], &mut self.destabs.signs_minus);
+            }
             for g in [&mut self.stabs, &mut self.destabs] {
                 g.col_x[qu].xor_assign(&g.col_z[qu]);
                 for i in g.col_z[qu].iter() {
@@ -927,6 +987,9 @@ where
         for &q in qubits {
             let qu = q.index();
             self.stabs.signs_minus.xor_assign(&self.stabs.col_x[qu]);
+            if self.track_destab_signs {
+                self.destabs.signs_minus.xor_assign(&self.destabs.col_x[qu]);
+            }
             // Data: col_x ^= col_z, then swap.
             for g in [&mut self.stabs, &mut self.destabs] {
                 g.col_x[qu].xor_assign(&g.col_z[qu]);
@@ -959,6 +1022,12 @@ where
             let qu = q.index();
             self.stabs.col_x[qu]
                 .xor_symmetric_difference_into(&self.stabs.col_z[qu], &mut self.stabs.signs_minus);
+            if self.track_destab_signs {
+                self.destabs.col_x[qu].xor_symmetric_difference_into(
+                    &self.destabs.col_z[qu],
+                    &mut self.destabs.signs_minus,
+                );
+            }
             // Data: col_z ^= col_x, then swap.
             for g in [&mut self.stabs, &mut self.destabs] {
                 g.col_z[qu].xor_assign(&g.col_x[qu]);
@@ -990,6 +1059,9 @@ where
         for &q in qubits {
             let qu = q.index();
             self.stabs.signs_minus.xor_assign(&self.stabs.col_z[qu]);
+            if self.track_destab_signs {
+                self.destabs.signs_minus.xor_assign(&self.destabs.col_z[qu]);
+            }
             // Data: col_z ^= col_x, then swap.
             for g in [&mut self.stabs, &mut self.destabs] {
                 g.col_z[qu].xor_assign(&g.col_x[qu]);
@@ -1022,6 +1094,12 @@ where
             let qu = q.index();
             self.stabs.col_x[qu]
                 .xor_symmetric_difference_into(&self.stabs.col_z[qu], &mut self.stabs.signs_minus);
+            if self.track_destab_signs {
+                self.destabs.col_x[qu].xor_symmetric_difference_into(
+                    &self.destabs.col_z[qu],
+                    &mut self.destabs.signs_minus,
+                );
+            }
             // Data: col_x ^= col_z, then swap.
             for g in [&mut self.stabs, &mut self.destabs] {
                 g.col_x[qu].xor_assign(&g.col_z[qu]);
@@ -1053,6 +1131,9 @@ where
         for &q in qubits {
             let qu = q.index();
             self.stabs.signs_minus.xor_assign(&self.stabs.col_z[qu]);
+            if self.track_destab_signs {
+                self.destabs.signs_minus.xor_assign(&self.destabs.col_z[qu]);
+            }
             // Data: col_x ^= col_z, then swap.
             for g in [&mut self.stabs, &mut self.destabs] {
                 g.col_x[qu].xor_assign(&g.col_z[qu]);
@@ -1084,6 +1165,9 @@ where
         for &q in qubits {
             let qu = q.index();
             self.stabs.signs_minus.xor_assign(&self.stabs.col_x[qu]);
+            if self.track_destab_signs {
+                self.destabs.signs_minus.xor_assign(&self.destabs.col_x[qu]);
+            }
             // Data: col_z ^= col_x, then swap.
             for g in [&mut self.stabs, &mut self.destabs] {
                 g.col_z[qu].xor_assign(&g.col_x[qu]);
@@ -1119,10 +1203,10 @@ where
     ///   i.e., (X,Z) or (Y,Y) on (q1,q2) -- exactly the cases where `n_Y` changes by +/-2.
     #[inline]
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        self.validate_pairs(pairs, "CX");
         for &(control, target) in pairs {
             let q1 = control.index();
             let q2 = target.index();
-            debug_assert_ne!(q1, q2, "CX requires distinct qubits");
 
             // Y-convention sign update
             // Toggle signs_minus where: col_x[q1] AND col_z[q2] AND NOT(col_z[q1] XOR col_x[q2])
@@ -1156,23 +1240,23 @@ where
 
             // Data update: identical to W-convention
             for g in &mut [&mut self.stabs, &mut self.destabs] {
-                unsafe {
-                    let col_x_q1 = g.col_x.get_unchecked(q1);
-                    for i in col_x_q1.iter() {
-                        g.row_x.get_unchecked_mut(i).toggle(q2);
-                    }
-                    let col_x_q1 = std::ptr::from_ref::<S>(g.col_x.get_unchecked(q1));
-                    let col_x_q2 = g.col_x.get_unchecked_mut(q2);
-                    col_x_q2.xor_assign(&*col_x_q1);
-
-                    let col_z_q2 = g.col_z.get_unchecked(q2);
-                    for i in col_z_q2.iter() {
-                        g.row_z.get_unchecked_mut(i).toggle(q1);
-                    }
-                    let col_z_q2 = std::ptr::from_ref::<S>(g.col_z.get_unchecked(q2));
-                    let col_z_q1 = g.col_z.get_unchecked_mut(q1);
-                    col_z_q1.xor_assign(&*col_z_q2);
+                let [col_x_q1, col_x_q2] =
+                    g.col_x.get_disjoint_mut([q1, q2]).unwrap_or_else(|error| {
+                        panic!("CX: cannot borrow qubits {q1} and {q2}: {error:?}")
+                    });
+                for i in col_x_q1.iter() {
+                    g.row_x[i].toggle(q2);
                 }
+                col_x_q2.xor_assign(col_x_q1);
+
+                let [col_z_q1, col_z_q2] =
+                    g.col_z.get_disjoint_mut([q1, q2]).unwrap_or_else(|error| {
+                        panic!("CX: cannot borrow qubits {q1} and {q2}: {error:?}")
+                    });
+                for i in col_z_q2.iter() {
+                    g.row_z[i].toggle(q1);
+                }
+                col_z_q1.xor_assign(col_z_q2);
             }
         }
         self
@@ -1185,10 +1269,10 @@ where
     /// because removing Y's implicit i requires a stored phase correction.
     #[inline]
     fn sxx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        self.validate_pairs(pairs, "SXX");
         for &(qa, qb) in pairs {
             let q1 = qa.index();
             let q2 = qb.index();
-            debug_assert_ne!(q1, q2, "SXX requires distinct qubits");
 
             // Sign update: Q -> i*Q*XX. Per-qubit phase from
             // right-multiplying by X: Z*X=iY (c=+i), Y*X=-iZ (c=-i).
@@ -1220,38 +1304,19 @@ where
 
             // Pauli update (both stabs and destabs): toggle X on q1,q2 for odd-Z generators.
             for tab in [&mut self.stabs, &mut self.destabs] {
-                unsafe {
-                    let col_z_q1 = std::ptr::from_ref::<S>(tab.col_z.get_unchecked(q1));
-                    let col_z_q2 = std::ptr::from_ref::<S>(tab.col_z.get_unchecked(q2));
-                    let col_x_q1 = tab.col_x.get_unchecked_mut(q1);
-                    let old_col_x_q1 = col_x_q1.clone();
-                    col_x_q1.xor_assign(&*col_z_q1);
-                    col_x_q1.xor_assign(&*col_z_q2);
-                    for i in old_col_x_q1.iter() {
-                        if !tab.col_x.get_unchecked(q1).contains(i) {
-                            tab.row_x.get_unchecked_mut(i).remove(q1);
+                for qubit in [q1, q2] {
+                    let column = &mut tab.col_x[qubit];
+                    let old_column = column.clone();
+                    column.xor_assign(&tab.col_z[q1]);
+                    column.xor_assign(&tab.col_z[q2]);
+                    for i in old_column.iter() {
+                        if !column.contains(i) {
+                            tab.row_x[i].remove(qubit);
                         }
                     }
-                    for i in tab.col_x.get_unchecked(q1).iter() {
-                        if !old_col_x_q1.contains(i) {
-                            tab.row_x.get_unchecked_mut(i).insert(q1);
-                        }
-                    }
-
-                    let col_z_q1 = std::ptr::from_ref::<S>(tab.col_z.get_unchecked(q1));
-                    let col_z_q2 = std::ptr::from_ref::<S>(tab.col_z.get_unchecked(q2));
-                    let col_x_q2 = tab.col_x.get_unchecked_mut(q2);
-                    let old_col_x_q2 = col_x_q2.clone();
-                    col_x_q2.xor_assign(&*col_z_q1);
-                    col_x_q2.xor_assign(&*col_z_q2);
-                    for i in old_col_x_q2.iter() {
-                        if !tab.col_x.get_unchecked(q2).contains(i) {
-                            tab.row_x.get_unchecked_mut(i).remove(q2);
-                        }
-                    }
-                    for i in tab.col_x.get_unchecked(q2).iter() {
-                        if !old_col_x_q2.contains(i) {
-                            tab.row_x.get_unchecked_mut(i).insert(q2);
+                    for i in column.iter() {
+                        if !old_column.contains(i) {
+                            tab.row_x[i].insert(qubit);
                         }
                     }
                 }
@@ -1263,6 +1328,7 @@ where
     /// Adjoint of square root of XX gate. `SXXdg` = X(q1).X(q2).SXX
     #[inline]
     fn sxxdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        self.validate_pairs(pairs, "SXXDG");
         let q1s: Vec<QubitId> = pairs.iter().map(|&(q1, _)| q1).collect();
         let q2s: Vec<QubitId> = pairs.iter().map(|&(_, q2)| q2).collect();
         self.x(&q1s).x(&q2s).sxx(pairs)
@@ -1274,12 +1340,12 @@ where
     /// Sign update: toggle `signs_minus` when the odd-X qubit had Y (both x,z set).
     #[inline]
     fn szz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        self.validate_pairs(pairs, "SZZ");
         for &(qa, qb) in pairs {
             let q1 = qa.index();
             let q2 = qb.index();
-            debug_assert_ne!(q1, q2, "SZZ requires distinct qubits");
 
-            // Sign update (stabs only): Q -> i*Q*ZZ. Per-qubit phase from
+            // Sign update: Q -> i*Q*ZZ. Per-qubit phase from
             // right-multiplying by Z: X*Z=-iY (c=-i), Y*Z=iX (c=+i).
             // For odd-X generators (x=1 at one qubit), total = i*c_q:
             //   x=1 qubit is X (z=0): i*(-i) = +1 -> no toggle
@@ -1295,39 +1361,33 @@ where
                 }
             }
 
-            for tab in [&mut self.stabs, &mut self.destabs] {
-                unsafe {
-                    let col_x_q1 = std::ptr::from_ref::<S>(tab.col_x.get_unchecked(q1));
-                    let col_x_q2 = std::ptr::from_ref::<S>(tab.col_x.get_unchecked(q2));
-                    let col_z_q1 = tab.col_z.get_unchecked_mut(q1);
-                    let old_col_z_q1 = col_z_q1.clone();
-                    col_z_q1.xor_assign(&*col_x_q1);
-                    col_z_q1.xor_assign(&*col_x_q2);
-                    for i in old_col_z_q1.iter() {
-                        if !tab.col_z.get_unchecked(q1).contains(i) {
-                            tab.row_z.get_unchecked_mut(i).remove(q1);
-                        }
+            if self.track_destab_signs {
+                for g in self.destabs.col_x[q1].iter() {
+                    if !self.destabs.col_x[q2].contains(g) && self.destabs.col_z[q1].contains(g) {
+                        self.destabs.signs_minus.toggle(g);
                     }
-                    for i in tab.col_z.get_unchecked(q1).iter() {
-                        if !old_col_z_q1.contains(i) {
-                            tab.row_z.get_unchecked_mut(i).insert(q1);
-                        }
+                }
+                for g in self.destabs.col_x[q2].iter() {
+                    if !self.destabs.col_x[q1].contains(g) && self.destabs.col_z[q2].contains(g) {
+                        self.destabs.signs_minus.toggle(g);
                     }
+                }
+            }
 
-                    let col_x_q1 = std::ptr::from_ref::<S>(tab.col_x.get_unchecked(q1));
-                    let col_x_q2 = std::ptr::from_ref::<S>(tab.col_x.get_unchecked(q2));
-                    let col_z_q2 = tab.col_z.get_unchecked_mut(q2);
-                    let old_col_z_q2 = col_z_q2.clone();
-                    col_z_q2.xor_assign(&*col_x_q1);
-                    col_z_q2.xor_assign(&*col_x_q2);
-                    for i in old_col_z_q2.iter() {
-                        if !tab.col_z.get_unchecked(q2).contains(i) {
-                            tab.row_z.get_unchecked_mut(i).remove(q2);
+            for tab in [&mut self.stabs, &mut self.destabs] {
+                for qubit in [q1, q2] {
+                    let column = &mut tab.col_z[qubit];
+                    let old_column = column.clone();
+                    column.xor_assign(&tab.col_x[q1]);
+                    column.xor_assign(&tab.col_x[q2]);
+                    for i in old_column.iter() {
+                        if !column.contains(i) {
+                            tab.row_z[i].remove(qubit);
                         }
                     }
-                    for i in tab.col_z.get_unchecked(q2).iter() {
-                        if !old_col_z_q2.contains(i) {
-                            tab.row_z.get_unchecked_mut(i).insert(q2);
+                    for i in column.iter() {
+                        if !old_column.contains(i) {
+                            tab.row_z[i].insert(qubit);
                         }
                     }
                 }
@@ -1339,6 +1399,7 @@ where
     /// Adjoint of square root of ZZ gate. `SZZdg` = Z(q1).Z(q2).SZZ
     #[inline]
     fn szzdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        self.validate_pairs(pairs, "SZZDG");
         let q1s: Vec<QubitId> = pairs.iter().map(|&(q1, _)| q1).collect();
         let q2s: Vec<QubitId> = pairs.iter().map(|&(_, q2)| q2).collect();
         self.z(&q1s).z(&q2s).szz(pairs)
@@ -1350,12 +1411,12 @@ where
     /// Sign update: toggle `signs_minus` when the non-anticommuting qubit had Y (both x,z set).
     #[inline]
     fn syy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        self.validate_pairs(pairs, "SYY");
         for &(qa, qb) in pairs {
             let q1 = qa.index();
             let q2 = qb.index();
-            debug_assert_ne!(q1, q2, "SYY requires distinct qubits");
 
-            // Sign update (stabs only): Q -> i*Q*YY. Per-qubit phase from
+            // Sign update: Q -> i*Q*YY. Per-qubit phase from
             // right-multiplying by Y: X*Y=iZ (c=+i), Z*Y=-iX (c=-i).
             // For the anticommuting qubit (x!=z), total = i*c:
             //   X (x=1,z=0): i*(+i) = -1 -> toggle signs_minus
@@ -1409,66 +1470,40 @@ where
             }
 
             for tab in [&mut self.stabs, &mut self.destabs] {
-                unsafe {
-                    // Compute affected set: generators where (x1^z1) XOR (x2^z2) = 1
-                    let mut anti_y_q1 = tab.col_x.get_unchecked(q1).clone();
-                    anti_y_q1.xor_assign(tab.col_z.get_unchecked(q1));
-                    let mut anti_y_q2 = tab.col_x.get_unchecked(q2).clone();
-                    anti_y_q2.xor_assign(tab.col_z.get_unchecked(q2));
-                    let mut affected = anti_y_q1;
-                    affected.xor_assign(&anti_y_q2);
+                // Compute the affected generators before changing either column.
+                let mut affected = tab.col_x[q1].clone();
+                affected.xor_assign(&tab.col_z[q1]);
+                let mut anti_y_q2 = tab.col_x[q2].clone();
+                anti_y_q2.xor_assign(&tab.col_z[q2]);
+                affected.xor_assign(&anti_y_q2);
 
-                    // Toggle X bits at q1 and q2
-                    let old_col_x_q1 = tab.col_x.get_unchecked(q1).clone();
-                    tab.col_x.get_unchecked_mut(q1).xor_assign(&affected);
-                    for i in old_col_x_q1.iter() {
-                        if !tab.col_x.get_unchecked(q1).contains(i) {
-                            tab.row_x.get_unchecked_mut(i).remove(q1);
+                for qubit in [q1, q2] {
+                    let column = &mut tab.col_x[qubit];
+                    let old_column = column.clone();
+                    column.xor_assign(&affected);
+                    for i in old_column.iter() {
+                        if !column.contains(i) {
+                            tab.row_x[i].remove(qubit);
                         }
                     }
-                    for i in tab.col_x.get_unchecked(q1).iter() {
-                        if !old_col_x_q1.contains(i) {
-                            tab.row_x.get_unchecked_mut(i).insert(q1);
+                    for i in column.iter() {
+                        if !old_column.contains(i) {
+                            tab.row_x[i].insert(qubit);
                         }
                     }
-
-                    let old_col_x_q2 = tab.col_x.get_unchecked(q2).clone();
-                    tab.col_x.get_unchecked_mut(q2).xor_assign(&affected);
-                    for i in old_col_x_q2.iter() {
-                        if !tab.col_x.get_unchecked(q2).contains(i) {
-                            tab.row_x.get_unchecked_mut(i).remove(q2);
+                }
+                for qubit in [q1, q2] {
+                    let column = &mut tab.col_z[qubit];
+                    let old_column = column.clone();
+                    column.xor_assign(&affected);
+                    for i in old_column.iter() {
+                        if !column.contains(i) {
+                            tab.row_z[i].remove(qubit);
                         }
                     }
-                    for i in tab.col_x.get_unchecked(q2).iter() {
-                        if !old_col_x_q2.contains(i) {
-                            tab.row_x.get_unchecked_mut(i).insert(q2);
-                        }
-                    }
-
-                    // Toggle Z bits at q1 and q2
-                    let old_col_z_q1 = tab.col_z.get_unchecked(q1).clone();
-                    tab.col_z.get_unchecked_mut(q1).xor_assign(&affected);
-                    for i in old_col_z_q1.iter() {
-                        if !tab.col_z.get_unchecked(q1).contains(i) {
-                            tab.row_z.get_unchecked_mut(i).remove(q1);
-                        }
-                    }
-                    for i in tab.col_z.get_unchecked(q1).iter() {
-                        if !old_col_z_q1.contains(i) {
-                            tab.row_z.get_unchecked_mut(i).insert(q1);
-                        }
-                    }
-
-                    let old_col_z_q2 = tab.col_z.get_unchecked(q2).clone();
-                    tab.col_z.get_unchecked_mut(q2).xor_assign(&affected);
-                    for i in old_col_z_q2.iter() {
-                        if !tab.col_z.get_unchecked(q2).contains(i) {
-                            tab.row_z.get_unchecked_mut(i).remove(q2);
-                        }
-                    }
-                    for i in tab.col_z.get_unchecked(q2).iter() {
-                        if !old_col_z_q2.contains(i) {
-                            tab.row_z.get_unchecked_mut(i).insert(q2);
+                    for i in column.iter() {
+                        if !old_column.contains(i) {
+                            tab.row_z[i].insert(qubit);
                         }
                     }
                 }
@@ -1480,6 +1515,7 @@ where
     /// Adjoint of square root of YY gate. `SYYdg` = Y(q1).Y(q2).SYY
     #[inline]
     fn syydg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        self.validate_pairs(pairs, "SYYDG");
         let q1s: Vec<QubitId> = pairs.iter().map(|&(q1, _)| q1).collect();
         let q2s: Vec<QubitId> = pairs.iter().map(|&(_, q2)| q2).collect();
         self.y(&q1s).y(&q2s).syy(pairs)

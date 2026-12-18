@@ -30,6 +30,9 @@ except PackageNotFoundError:
 import sys
 from typing import TYPE_CHECKING
 
+if TYPE_CHECKING:
+    from pecos_selene_wasm import WasmOptions
+
 import pecos_rslib
 from pecos_rslib import (
     AngleSource,  # Angle source specification for gate decomposition
@@ -86,6 +89,7 @@ from pecos_rslib import (
     kron,  # Kronecker product
     ln,  # Natural logarithm
     log,  # Logarithm with base
+    lower_clifford_rotation,  # Lower table-backed Clifford-angle rotations
     max,  # Maximum value
     mean,  # Mean/average
     min,  # Minimum value
@@ -238,6 +242,13 @@ from pecos import (
 
 
 def __getattr__(name: str):
+    if name == "WasmOptions":
+        try:
+            from pecos_selene_wasm import WasmOptions
+        except ImportError as error:
+            msg = "Guppy WASM lowering requires the pecos-selene-wasm package (quantum-pecos[wasm])"
+            raise ImportError(msg) from error
+        return WasmOptions
     if name == "tools":
         # Lazy import -- tools/__init__.py emits the deprecation warning
         import importlib
@@ -275,7 +286,7 @@ from pecos._engine_builders import (
 )
 
 # Simulation entry point
-from pecos._sim import get_guppy_backends, sim
+from pecos._sim import sim
 from pecos.circuits.quantum_circuit import QuantumCircuit
 from pecos.engines import circuit_runners
 from pecos.engines.cvm import (
@@ -311,10 +322,17 @@ stabilizer = pecos_rslib.stabilizer
 sparse_stab = pecos_rslib.sparse_stab
 stab_vec = pecos_rslib.stab_vec
 density_matrix = pecos_rslib.density_matrix
-hugr_engine = pecos_rslib.hugr_engine
 
 # Re-export noise model builder classes for direct instantiation
 GeneralNoiseModelBuilder = pecos_rslib.GeneralNoiseModelBuilder
+PauliLeakageDict = pecos_rslib.PauliLeakageDict
+PauliLeakageChannel = pecos_rslib.PauliLeakageChannel
+TwoQubitPauliLeakageChannel = pecos_rslib.TwoQubitPauliLeakageChannel
+P2PauliLeakageStep = pecos_rslib.P2PauliLeakageStep
+TransitionDict = pecos_rslib.TransitionDict
+StateTransitionChannel = pecos_rslib.StateTransitionChannel
+TwoQubitStateTransitionChannel = pecos_rslib.TwoQubitStateTransitionChannel
+P2TransitionStep = pecos_rslib.P2TransitionStep
 
 
 __all__ = [
@@ -347,7 +365,11 @@ __all__ = [
     "Nanoseconds",
     "NoiseParameters",
     "Numeric",
+    "P2PauliLeakageStep",
+    "P2TransitionStep",
     "Pauli",
+    "PauliLeakageChannel",
+    "PauliLeakageDict",
     "PauliString",
     "PhirJson",
     "PhirJsonEngineBuilder",
@@ -361,7 +383,11 @@ __all__ = [
     "ShotMap",
     "ShotVec",
     "SignedInteger",
+    "StateTransitionChannel",
     "TimeUnits",
+    "TransitionDict",
+    "TwoQubitPauliLeakageChannel",
+    "TwoQubitStateTransitionChannel",
     "UnsignedClassicalSemantics",
     "UnsignedInteger",
     "Wasm",
@@ -415,11 +441,9 @@ __all__ = [
     "f64",
     "floor",
     "general_noise",
-    "get_guppy_backends",
     "graph",
     "guppy",  # Deprecated alias for guppy_gen, resolved lazily via __getattr__
     "guppy_gen",
-    "hugr_engine",
     "i8",
     "i16",
     "i32",
@@ -432,6 +456,7 @@ __all__ = [
     "linspace",
     "ln",
     "log",
+    "lower_clifford_rotation",
     "math",
     "max",
     "mean",

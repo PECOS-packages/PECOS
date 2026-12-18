@@ -27,14 +27,15 @@ use pecos_quantum::{DagCircuit, TickCircuit};
 use pecos_simulators::SparseStab;
 use std::collections::HashMap;
 
-fn main() {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== Circuit Integration Examples ===\n");
 
     example_tick_circuit_execution();
     example_dag_circuit_execution();
-    example_tick_with_noise();
+    example_tick_with_noise()?;
     example_round_trip();
-    example_qec_style_circuit();
+    example_qec_style_circuit()?;
+    Ok(())
 }
 
 /// Execute a `TickCircuit` directly
@@ -53,7 +54,8 @@ fn example_tick_circuit_execution() {
     println!("  TickCircuit with {} ticks", circuit.num_ticks());
 
     // Convert to CommandQueue and execute
-    let commands = pecos_neo::command::CommandQueue::from(&circuit);
+    let commands = pecos_neo::command::CommandQueue::try_from(&circuit)
+        .expect("TickCircuit should convert to pecos-neo commands");
     let mut state = SparseStab::new(2);
     let mut runner = CircuitRunner::<SparseStab>::new().with_seed(42);
 
@@ -93,7 +95,8 @@ fn example_dag_circuit_execution() {
     println!("  DagCircuit with {} gates", dag.topological_order().len());
 
     // Convert to CommandQueue and execute
-    let commands = pecos_neo::command::CommandQueue::from(&dag);
+    let commands = pecos_neo::command::CommandQueue::try_from(&dag)
+        .expect("DagCircuit should convert to pecos-neo commands");
     let mut state = SparseStab::new(3);
     let mut runner = CircuitRunner::<SparseStab>::new().with_seed(42);
 
@@ -121,7 +124,7 @@ fn example_dag_circuit_execution() {
 }
 
 /// Execute `TickCircuit` with noise
-fn example_tick_with_noise() {
+fn example_tick_with_noise() -> Result<(), Box<dyn std::error::Error>> {
     println!("--- TickCircuit with Noise ---");
 
     let mut circuit = TickCircuit::new();
@@ -135,8 +138,8 @@ fn example_tick_with_noise() {
     // Add depolarizing noise
     let noise = ComposableNoiseModel::new()
         .add_plugin(&CorePlugin)
-        .add_channel(SingleQubitChannel::depolarizing(0.01))
-        .add_channel(TwoQubitChannel::depolarizing(0.02));
+        .add_channel(SingleQubitChannel::depolarizing(0.01)?)
+        .add_channel(TwoQubitChannel::depolarizing(0.02)?);
 
     let mut state = SparseStab::new(2);
     let mut runner = CircuitRunner::<SparseStab>::new()
@@ -146,7 +149,8 @@ fn example_tick_with_noise() {
     let mut correlated = 0;
     let mut anti_correlated = 0;
 
-    let commands = pecos_neo::command::CommandQueue::from(&circuit);
+    let commands = pecos_neo::command::CommandQueue::try_from(&circuit)
+        .expect("TickCircuit should convert to pecos-neo commands");
     for _ in 0..1000 {
         state.reset();
         let outcomes = runner.apply_circuit(&mut state, &commands).unwrap();
@@ -167,6 +171,7 @@ fn example_tick_with_noise() {
         f64::from(anti_correlated) / 10.0
     );
     println!();
+    Ok(())
 }
 
 /// Demonstrate round-trip conversion
@@ -186,14 +191,16 @@ fn example_round_trip() {
     println!("  Original CommandQueue: {} commands", original.len());
 
     // Convert to TickCircuit
-    let tick_circuit = TickCircuit::from(&original);
+    let tick_circuit =
+        TickCircuit::try_from(&original).expect("CommandQueue should convert to TickCircuit");
     println!(
         "  Converted to TickCircuit: {} ticks",
         tick_circuit.num_ticks()
     );
 
     // Convert back to CommandQueue
-    let back = pecos_neo::command::CommandQueue::from(&tick_circuit);
+    let back = pecos_neo::command::CommandQueue::try_from(&tick_circuit)
+        .expect("TickCircuit should convert back to commands");
     println!("  Converted back to CommandQueue: {} commands", back.len());
 
     // Both should produce statistically identical results
@@ -233,7 +240,7 @@ fn example_round_trip() {
 }
 
 /// QEC-style circuit using `TickCircuit`'s parallel structure
-fn example_qec_style_circuit() {
+fn example_qec_style_circuit() -> Result<(), Box<dyn std::error::Error>> {
     println!("--- QEC-Style Syndrome Extraction ---");
 
     // Build a simple repetition code syndrome extraction round
@@ -271,9 +278,9 @@ fn example_qec_style_circuit() {
     // Run with noise
     let noise = ComposableNoiseModel::new()
         .add_plugin(&CorePlugin)
-        .add_channel(SingleQubitChannel::depolarizing(0.005))
-        .add_channel(TwoQubitChannel::depolarizing(0.01))
-        .add_channel(MeasurementChannel::symmetric(0.005));
+        .add_channel(SingleQubitChannel::depolarizing(0.005)?)
+        .add_channel(TwoQubitChannel::depolarizing(0.01)?)
+        .add_channel(MeasurementChannel::symmetric(0.005)?);
 
     let mut state = SparseStab::new(5);
     let mut runner = CircuitRunner::<SparseStab>::new()
@@ -282,7 +289,8 @@ fn example_qec_style_circuit() {
 
     let mut syndrome_counts: HashMap<String, usize> = HashMap::new();
 
-    let commands = pecos_neo::command::CommandQueue::from(&circuit);
+    let commands = pecos_neo::command::CommandQueue::try_from(&circuit)
+        .expect("TickCircuit should convert to pecos-neo commands");
     for _ in 0..1000 {
         state.reset();
         let outcomes = runner.apply_circuit(&mut state, &commands).unwrap();
@@ -302,4 +310,5 @@ fn example_qec_style_circuit() {
     }
     println!("  (00 = no detected errors, others indicate errors)");
     println!();
+    Ok(())
 }

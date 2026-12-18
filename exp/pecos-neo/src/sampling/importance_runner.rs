@@ -32,6 +32,7 @@
 //! ## Example
 //!
 //! ```no_run
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use pecos_neo::sampling::ImportanceSamplingRunner;
 //! use pecos_neo::sampling::weight::WeightedStatistics;
 //! use pecos_neo::prelude::*;
@@ -41,8 +42,8 @@
 //!
 //! // True error rate: 0.001, boost by 10x for proposal
 //! let mut runner = ImportanceSamplingRunner::new(SparseStab::new(7))
-//!     .with_single_qubit_boost(0.001, 10.0)
-//!     .with_two_qubit_boost(0.01, 5.0)
+//!     .with_single_qubit_boost(0.001, 10.0)?
+//!     .with_two_qubit_boost(0.01, 5.0)?
 //!     .with_seed(42);
 //!
 //! let mut stats = WeightedStatistics::new();
@@ -54,10 +55,13 @@
 //! }
 //!
 //! println!("Estimated logical error rate: {}", stats.mean());
+//! # Ok(())
+//! # }
 //! ```
 
 use crate::command::{CommandQueue, GateCommand, GateType};
-use crate::noise::{ComposableNoiseModel, NoiseEvent, NoiseResponse};
+use crate::noise::validation::{ValidationError, ValidationResult, validate_probability};
+use crate::noise::{ComposableNoiseModel, NoiseEvent, NoiseResponse, partition_gate_qubits};
 use crate::outcome::{MeasurementOutcome, MeasurementOutcomes};
 use crate::sampling::importance::ImportanceConfig;
 use crate::sampling::weight::SampleWeight;
@@ -67,6 +71,8 @@ use pecos_random::PecosRng;
 use pecos_simulators::{CliffordGateable, ForcedMeasurement};
 use rand::RngExt;
 use rand_core::SeedableRng;
+use smallvec::SmallVec;
+use std::borrow::Cow;
 
 /// Configuration for biasing measurement outcomes.
 ///
@@ -83,39 +89,53 @@ use rand_core::SeedableRng;
 /// use pecos_neo::sampling::OutcomeBiasConfig;
 ///
 /// // Bias toward outcome 1 with 80% probability (for exploring rare branches)
-/// let config = OutcomeBiasConfig::bias_toward_one(0.8);
+/// let config = OutcomeBiasConfig::bias_toward_one(0.8).unwrap();
 ///
 /// // Or bias toward outcome 0 with 90% probability
-/// let config = OutcomeBiasConfig::bias_toward_zero(0.9);
+/// let config = OutcomeBiasConfig::bias_toward_zero(0.9).unwrap();
 /// ```
 #[derive(Debug, Clone)]
 pub struct OutcomeBiasConfig {
     /// Probability of choosing outcome 1 in the proposal distribution.
     /// 0.5 = no bias (true distribution), 1.0 = always 1, 0.0 = always 0.
-    pub p_one_proposal: f64,
+    p_one_proposal: f64,
 }
 
 impl OutcomeBiasConfig {
+    /// Return the configured `p_one_proposal`.
+    #[must_use]
+    pub fn p_one_proposal(&self) -> f64 {
+        self.p_one_proposal
+    }
+
     /// Create a config that biases toward outcome 1.
     ///
     /// # Arguments
     /// * `p` - Probability of choosing outcome 1 in proposal (0.5 = no bias)
-    #[must_use]
-    pub fn bias_toward_one(p: f64) -> Self {
-        Self {
-            p_one_proposal: p.clamp(0.01, 0.99), // Avoid 0/1 to prevent infinite weights
+    ///
+    /// # Errors
+    /// Returns an error unless both proposal outcome probabilities are strictly between 0 and 1.
+    pub fn bias_toward_one(p: f64) -> ValidationResult<Self> {
+        validate_probability(p, "p")?;
+        if p <= 0.0 || p >= 1.0 {
+            return Err(ValidationError::new(
+                "p",
+                "proposal probability must be strictly between 0 and 1",
+            ));
         }
+        Ok(Self { p_one_proposal: p })
     }
 
     /// Create a config that biases toward outcome 0.
     ///
     /// # Arguments
     /// * `p` - Probability of choosing outcome 0 in proposal (0.5 = no bias)
-    #[must_use]
-    pub fn bias_toward_zero(p: f64) -> Self {
-        Self {
-            p_one_proposal: (1.0 - p).clamp(0.01, 0.99),
-        }
+    ///
+    /// # Errors
+    /// Returns an error unless both proposal outcome probabilities are strictly between 0 and 1.
+    pub fn bias_toward_zero(p: f64) -> ValidationResult<Self> {
+        validate_probability(p, "p")?;
+        Self::bias_toward_one(1.0 - p)
     }
 
     /// Sample an outcome from the proposal distribution.
@@ -134,6 +154,28 @@ impl OutcomeBiasConfig {
         (outcome_one, p_true, p_proposal)
     }
 }
+
+/// Error from validating or executing an importance-sampled circuit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportanceSamplingError {
+    /// A command has invalid payload or qubit support.
+    InvalidCommand(crate::command::GateCommandError),
+    /// This runner cannot execute the circuit gate.
+    UnsupportedGate { gate_type: GateType },
+}
+
+impl std::fmt::Display for ImportanceSamplingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidCommand(error) => error.fmt(f),
+            Self::UnsupportedGate { gate_type } => write!(
+                f,
+                "ImportanceSamplingRunner cannot execute circuit gate {gate_type:?}"
+            ),
+        }
+    }
+}
+impl std::error::Error for ImportanceSamplingError {}
 
 /// Result of an importance-sampled shot.
 #[derive(Debug, Clone)]
@@ -159,7 +201,7 @@ pub struct ImportanceSampledShot {
 /// use pecos_simulators::SparseStab;
 ///
 /// let runner = ImportanceSamplingRunner::new(SparseStab::new(7))
-///     .with_outcome_bias(OutcomeBiasConfig::bias_toward_one(0.8))
+///     .with_outcome_bias(OutcomeBiasConfig::bias_toward_one(0.8).unwrap())
 ///     .with_seed(42);
 /// ```
 ///
@@ -183,6 +225,42 @@ pub struct ImportanceSamplingRunner<S: CliffordGateable> {
 }
 
 impl<S: CliffordGateable> ImportanceSamplingRunner<S> {
+    /// Whether this runner can execute a well-formed static circuit command.
+    pub(crate) fn supports(command: &GateCommand) -> bool {
+        command.has_valid_shape()
+            && matches!(
+                command.gate_type,
+                GateType::I
+                    | GateType::X
+                    | GateType::Y
+                    | GateType::Z
+                    | GateType::H
+                    | GateType::F
+                    | GateType::Fdg
+                    | GateType::SX
+                    | GateType::SXdg
+                    | GateType::SY
+                    | GateType::SYdg
+                    | GateType::SZ
+                    | GateType::SZdg
+                    | GateType::CX
+                    | GateType::CY
+                    | GateType::CZ
+                    | GateType::SZZ
+                    | GateType::SZZdg
+                    | GateType::SXX
+                    | GateType::SXXdg
+                    | GateType::SYY
+                    | GateType::SYYdg
+                    | GateType::SWAP
+                    | GateType::MZ
+                    | GateType::MeasureLeaked
+                    | GateType::MeasureFree
+                    | GateType::PZ
+                    | GateType::QAlloc
+            )
+    }
+
     /// Create a new importance sampling runner with the given simulator.
     pub fn new(simulator: S) -> Self {
         Self {
@@ -228,24 +306,42 @@ impl<S: CliffordGateable> ImportanceSamplingRunner<S> {
     /// # Arguments
     /// * `p_true` - True error probability
     /// * `boost_factor` - How much to multiply the error rate for the proposal
-    #[must_use]
-    pub fn with_single_qubit_boost(mut self, p_true: f64, boost_factor: f64) -> Self {
-        self.single_qubit_config = Some(ImportanceConfig::with_boost(p_true, boost_factor));
-        self
+    ///
+    /// # Errors
+    /// Returns an error naming an invalid probability or sampling weight and its remedy.
+    pub fn with_single_qubit_boost(
+        mut self,
+        p_true: f64,
+        boost_factor: f64,
+    ) -> ValidationResult<Self> {
+        self.single_qubit_config = Some(ImportanceConfig::with_boost(p_true, boost_factor)?);
+        Ok(self)
     }
 
     /// Configure importance sampling for two-qubit gates.
-    #[must_use]
-    pub fn with_two_qubit_boost(mut self, p_true: f64, boost_factor: f64) -> Self {
-        self.two_qubit_config = Some(ImportanceConfig::with_boost(p_true, boost_factor));
-        self
+    ///
+    /// # Errors
+    /// Returns an error naming an invalid probability or sampling weight and its remedy.
+    pub fn with_two_qubit_boost(
+        mut self,
+        p_true: f64,
+        boost_factor: f64,
+    ) -> ValidationResult<Self> {
+        self.two_qubit_config = Some(ImportanceConfig::with_boost(p_true, boost_factor)?);
+        Ok(self)
     }
 
     /// Configure importance sampling for measurement errors.
-    #[must_use]
-    pub fn with_measurement_boost(mut self, p_true: f64, boost_factor: f64) -> Self {
-        self.measurement_config = Some(ImportanceConfig::with_boost(p_true, boost_factor));
-        self
+    ///
+    /// # Errors
+    /// Returns an error naming an invalid probability or sampling weight and its remedy.
+    pub fn with_measurement_boost(
+        mut self,
+        p_true: f64,
+        boost_factor: f64,
+    ) -> ValidationResult<Self> {
+        self.measurement_config = Some(ImportanceConfig::with_boost(p_true, boost_factor)?);
+        Ok(self)
     }
 
     /// Configure biasing of measurement outcomes for branch exploration.
@@ -262,7 +358,7 @@ impl<S: CliffordGateable> ImportanceSamplingRunner<S> {
     ///
     /// // Bias toward measuring 1 (80% of the time for non-deterministic measurements)
     /// let runner = ImportanceSamplingRunner::new(SparseStab::new(7))
-    ///     .with_outcome_bias(OutcomeBiasConfig::bias_toward_one(0.8))
+    ///     .with_outcome_bias(OutcomeBiasConfig::bias_toward_one(0.8).unwrap())
     ///     .with_seed(42);
     /// ```
     ///
@@ -302,15 +398,35 @@ impl<S: CliffordGateable> ImportanceSamplingRunner<S> {
     ///
     /// Panics if the circuit or an injected noise response contains a gate
     /// that `ImportanceSamplingRunner` cannot execute. Declared noise
-    /// requirements are validated by [`Self::with_noise`].
+    /// requirements are validated by [`Self::with_noise`]. Use [`Self::try_run_shot`]
+    /// to handle malformed command payloads as errors.
     pub fn run_shot(&mut self, commands: &CommandQueue) -> ImportanceSampledShot {
+        self.try_run_shot(commands)
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Run a shot after validating the command payloads.
+    ///
+    /// # Errors
+    /// Returns an invalid-command error before changing simulator or shot state,
+    /// or an unsupported-gate error during execution.
+    ///
+    /// # Panics
+    /// Panics if an injected noise response violates its declared requirements.
+    pub fn try_run_shot(
+        &mut self,
+        commands: &CommandQueue,
+    ) -> Result<ImportanceSampledShot, ImportanceSamplingError> {
+        commands
+            .validate_for_execution()
+            .map_err(ImportanceSamplingError::InvalidCommand)?;
         // Reset for new shot
         self.weight = SampleWeight::one();
         self.outcomes.clear();
 
         // Execute all commands
         for command in commands {
-            self.execute_command(command);
+            self.execute_command(command)?;
         }
 
         // Take outcomes and weight
@@ -322,7 +438,7 @@ impl<S: CliffordGateable> ImportanceSamplingRunner<S> {
             noise.reset();
         }
 
-        ImportanceSampledShot { outcomes, weight }
+        Ok(ImportanceSampledShot { outcomes, weight })
     }
 
     /// Run a shot with simulator reset - optimized for Monte Carlo.
@@ -345,25 +461,40 @@ impl<S: CliffordGateable> ImportanceSamplingRunner<S> {
     }
 
     /// Execute a single command with importance-weighted noise.
-    fn execute_command(&mut self, command: &GateCommand) {
-        let qubits: Vec<QubitId> = command.qubits.iter().copied().collect();
-
-        // Check for gate skip (e.g., due to leakage)
-        if self.emit_before_gate(command) {
-            return;
+    fn execute_command(&mut self, command: &GateCommand) -> Result<(), ImportanceSamplingError> {
+        let skipped = self.emit_before_gate(command);
+        let surviving = partition_gate_qubits(
+            &command.qubits,
+            crate::noise::gate_group_size(command.gate_type.quantum_arity(), command.qubits.len()),
+            &skipped,
+            None,
+        )
+        .executed;
+        if !command.qubits.is_empty() && surviving.is_empty() {
+            return Ok(());
         }
+        let mut filtered;
+        let command = match surviving {
+            Cow::Borrowed(_) => command,
+            Cow::Owned(qubits) => {
+                filtered = command.clone();
+                filtered.qubits = qubits.into_iter().collect();
+                &filtered
+            }
+        };
+        let qubits = command.qubits.as_slice();
 
         // Execute the gate
         match command.gate_type {
             // Preparation
             GateType::PZ | GateType::QAlloc => {
-                self.simulator.pz(&qubits);
-                self.emit_after_preparation(&qubits);
+                self.simulator.pz(qubits);
+                self.emit_after_preparation(command.gate_type, qubits);
             }
 
             // Measurement
             GateType::MZ | GateType::MeasureLeaked | GateType::MeasureFree => {
-                let results = self.simulator.mz(&qubits);
+                let results = self.simulator.mz(qubits);
                 let mut outcomes: Vec<bool> = results.iter().map(|r| r.outcome).collect();
 
                 // Apply importance-sampled measurement errors
@@ -382,14 +513,15 @@ impl<S: CliffordGateable> ImportanceSamplingRunner<S> {
 
             // Gate execution with importance-weighted noise
             _ => {
-                assert!(
-                    self.execute_clifford_gate(command),
-                    "ImportanceSamplingRunner cannot execute circuit gate {:?}",
-                    command.gate_type
-                );
+                if !self.execute_clifford_gate(command) {
+                    return Err(ImportanceSamplingError::UnsupportedGate {
+                        gate_type: command.gate_type,
+                    });
+                }
                 self.apply_importance_sampled_gate_noise(command);
             }
         }
+        Ok(())
     }
 
     /// Sample gate noise with importance weighting.
@@ -546,26 +678,26 @@ impl<S: CliffordGateable> ImportanceSamplingRunner<S> {
     }
 
     /// Emit a before-gate noise event (for leakage handling, etc.).
-    fn emit_before_gate(&mut self, command: &GateCommand) -> bool {
+    fn emit_before_gate(&mut self, command: &GateCommand) -> SmallVec<[QubitId; 4]> {
         if let Some(ref mut noise) = self.noise {
             // Use helper constructor for zero-allocation access
             let event = NoiseEvent::before_gate(
                 command.gate_type,
                 command.qubits.as_slice(),
-                command.angles.as_slice(),
+                command.angles(),
             );
             let response = noise.emit(&event, &mut self.rng);
-            let should_skip = response.should_skip_gate();
+            let skipped = response.skipped_qubits();
             self.apply_noise_response(response);
-            return should_skip;
+            return skipped;
         }
-        false
+        SmallVec::new()
     }
 
     /// Emit an after-preparation noise event.
-    fn emit_after_preparation(&mut self, qubits: &[QubitId]) {
+    fn emit_after_preparation(&mut self, gate_type: GateType, qubits: &[QubitId]) {
         if let Some(ref mut noise) = self.noise {
-            let event = NoiseEvent::AfterPreparation { qubits };
+            let event = NoiseEvent::AfterPreparation { gate_type, qubits };
             let response = noise.emit(&event, &mut self.rng);
             self.apply_noise_response(response);
         }
@@ -575,7 +707,7 @@ impl<S: CliffordGateable> ImportanceSamplingRunner<S> {
     fn apply_noise_response(&mut self, response: NoiseResponse) {
         match response {
             NoiseResponse::None
-            | NoiseResponse::SkipGate
+            | NoiseResponse::SkipGate(_)
             | NoiseResponse::MarkLeaked(_)
             | NoiseResponse::MarkUnleaked(_) => {}
 
@@ -618,6 +750,9 @@ impl<S: CliffordGateable> ImportanceSamplingRunner<S> {
     /// Panics if the simulator cannot execute the injected gate. Configuration
     /// validation should make this unreachable for declared noise mechanisms.
     fn execute_noise_gate(&mut self, gate: &GateCommand) {
+        if let Err(error) = crate::runner::validate_angle_arity(gate.gate_type, gate.angles()) {
+            panic!("ImportanceSamplingRunner invariant violated: injected noise {error}");
+        }
         let arity = gate.gate_type.quantum_arity();
         assert!(
             !gate.qubits.is_empty() && gate.qubits.len().is_multiple_of(arity),
@@ -626,6 +761,9 @@ impl<S: CliffordGateable> ImportanceSamplingRunner<S> {
             gate.gate_type,
             gate.qubits.len()
         );
+        if let Err(error) = gate.validate() {
+            panic!("ImportanceSamplingRunner invariant violated: injected noise {error}");
+        }
         assert!(
             self.execute_clifford_gate(gate),
             "ImportanceSamplingRunner invariant violated: injected noise gate {:?} could not be \
@@ -836,7 +974,7 @@ where
     ///
     /// let commands = CommandBuilder::new().pz(&[0]).h(&[0]).mz(&[0]).build();
     /// let mut runner = ImportanceSamplingRunner::new(SparseStab::new(7))
-    ///     .with_outcome_bias(OutcomeBiasConfig::bias_toward_one(0.8))
+    ///     .with_outcome_bias(OutcomeBiasConfig::bias_toward_one(0.8).unwrap())
     ///     .with_seed(42);
     ///
     /// // This will bias non-deterministic measurements toward outcome 1
@@ -854,15 +992,35 @@ where
     /// # Panics
     ///
     /// Panics if the circuit or an injected noise response contains a gate
-    /// that `ImportanceSamplingRunner` cannot execute.
+    /// that `ImportanceSamplingRunner` cannot execute. Use [`Self::try_run_shot_biased`]
+    /// to handle malformed command payloads as errors.
     pub fn run_shot_biased(&mut self, commands: &CommandQueue) -> ImportanceSampledShot {
+        self.try_run_shot_biased(commands)
+            .unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// Run a shot after validating the command payloads.
+    ///
+    /// # Errors
+    /// Returns an invalid-command error before changing simulator or shot state,
+    /// or an unsupported-gate error during execution.
+    ///
+    /// # Panics
+    /// Panics if an injected noise response violates its declared requirements.
+    pub fn try_run_shot_biased(
+        &mut self,
+        commands: &CommandQueue,
+    ) -> Result<ImportanceSampledShot, ImportanceSamplingError> {
+        commands
+            .validate_for_execution()
+            .map_err(ImportanceSamplingError::InvalidCommand)?;
         // Reset for new shot
         self.weight = SampleWeight::one();
         self.outcomes.clear();
 
         // Execute all commands with biased measurements
         for command in commands {
-            self.execute_command_biased(command);
+            self.execute_command_biased(command)?;
         }
 
         // Take outcomes and weight
@@ -874,29 +1032,47 @@ where
             noise.reset();
         }
 
-        ImportanceSampledShot { outcomes, weight }
+        Ok(ImportanceSampledShot { outcomes, weight })
     }
 
     /// Execute a single command with biased measurement outcomes.
-    fn execute_command_biased(&mut self, command: &GateCommand) {
-        let qubits: Vec<QubitId> = command.qubits.iter().copied().collect();
-
-        // Check for gate skip (e.g., due to leakage)
-        if self.emit_before_gate(command) {
-            return;
+    fn execute_command_biased(
+        &mut self,
+        command: &GateCommand,
+    ) -> Result<(), ImportanceSamplingError> {
+        let skipped = self.emit_before_gate(command);
+        let surviving = partition_gate_qubits(
+            &command.qubits,
+            crate::noise::gate_group_size(command.gate_type.quantum_arity(), command.qubits.len()),
+            &skipped,
+            None,
+        )
+        .executed;
+        if !command.qubits.is_empty() && surviving.is_empty() {
+            return Ok(());
         }
+        let mut filtered;
+        let command = match surviving {
+            Cow::Borrowed(_) => command,
+            Cow::Owned(qubits) => {
+                filtered = command.clone();
+                filtered.qubits = qubits.into_iter().collect();
+                &filtered
+            }
+        };
+        let qubits = command.qubits.as_slice();
 
         // Execute the gate
         match command.gate_type {
             // Preparation
             GateType::PZ | GateType::QAlloc => {
-                self.simulator.pz(&qubits);
-                self.emit_after_preparation(&qubits);
+                self.simulator.pz(qubits);
+                self.emit_after_preparation(command.gate_type, qubits);
             }
 
             // Measurement with outcome biasing
             GateType::MZ | GateType::MeasureLeaked | GateType::MeasureFree => {
-                for &qubit in &qubits {
+                for &qubit in qubits {
                     let (outcome, is_deterministic) = self.measure_biased(qubit.index());
 
                     // Apply importance-sampled measurement errors (bit flips)
@@ -916,14 +1092,15 @@ where
 
             // Gate execution with importance-weighted noise (same as unbiased)
             _ => {
-                assert!(
-                    self.execute_clifford_gate(command),
-                    "ImportanceSamplingRunner cannot execute circuit gate {:?}",
-                    command.gate_type
-                );
+                if !self.execute_clifford_gate(command) {
+                    return Err(ImportanceSamplingError::UnsupportedGate {
+                        gate_type: command.gate_type,
+                    });
+                }
                 self.apply_importance_sampled_gate_noise(command);
             }
         }
+        Ok(())
     }
 
     /// Perform a biased measurement using forced outcomes.
@@ -966,6 +1143,170 @@ mod tests {
     use crate::sampling::weight::WeightedStatistics;
     use pecos_simulators::SparseStab;
 
+    #[test]
+    fn test_importance_leakage_skip_is_pair_local() {
+        for biased in [false, true] {
+            let mut noise =
+                ComposableNoiseModel::new().add_channel(crate::noise::LeakageChannel::new());
+            noise.context_mut().mark_leaked(QubitId(0));
+            let commands = CommandBuilder::new()
+                .pz(&[0, 1, 2, 3])
+                .x(&[2])
+                .gate(GateCommand::new(
+                    GateType::CX,
+                    smallvec::smallvec![QubitId(0), QubitId(1), QubitId(2), QubitId(3)],
+                ))
+                .mz(&[2, 3])
+                .build();
+            let mut runner = ImportanceSamplingRunner::new(SparseStab::with_seed(4, 42))
+                .with_noise(noise)
+                .with_two_qubit_boost(0.0, 1.0)
+                .unwrap()
+                .with_seed(42);
+            let shot = if biased {
+                runner.try_run_shot_biased(&commands)
+            } else {
+                runner.try_run_shot(&commands)
+            }
+            .unwrap();
+            assert_eq!(shot.outcomes.get_bit(QubitId(2)), Some(true));
+            assert_eq!(shot.outcomes.get_bit(QubitId(3)), Some(true));
+        }
+    }
+
+    #[derive(Clone)]
+    struct SkipOperands {
+        gate_type: GateType,
+        skipped: SmallVec<[QubitId; 4]>,
+    }
+
+    impl NoiseChannel for SkipOperands {
+        fn responds_to(&self, event: &NoiseEvent<'_>) -> bool {
+            matches!(event, NoiseEvent::BeforeGate { gate_type, .. } if *gate_type == self.gate_type)
+        }
+
+        fn apply(
+            &self,
+            _event: &NoiseEvent<'_>,
+            _ctx: &mut NoiseContext,
+            _rng: &mut PecosRng,
+        ) -> NoiseResponse {
+            NoiseResponse::SkipGate(self.skipped.clone())
+        }
+
+        fn name(&self) -> &'static str {
+            "SkipOperands"
+        }
+
+        fn clone_box(&self) -> Box<dyn NoiseChannel> {
+            Box::new(self.clone())
+        }
+    }
+
+    #[test]
+    fn test_importance_skip_preparation_and_measurement_operands() {
+        for biased in [false, true] {
+            let noise = ComposableNoiseModel::new()
+                .add_channel(SkipOperands {
+                    gate_type: GateType::PZ,
+                    skipped: smallvec::smallvec![QubitId(0)],
+                })
+                .add_channel(SkipOperands {
+                    gate_type: GateType::MZ,
+                    skipped: smallvec::smallvec![QubitId(1)],
+                });
+            let mut runner =
+                ImportanceSamplingRunner::new(SparseStab::with_seed(2, 42)).with_noise(noise);
+            let commands = CommandBuilder::new()
+                .x(&[0, 1])
+                .gate(GateCommand::new(
+                    GateType::PZ,
+                    smallvec::smallvec![QubitId(0), QubitId(1)],
+                ))
+                .gate(GateCommand::new(
+                    GateType::MZ,
+                    smallvec::smallvec![QubitId(0), QubitId(1)],
+                ))
+                .build();
+            let shot = if biased {
+                runner.try_run_shot_biased(&commands)
+            } else {
+                runner.try_run_shot(&commands)
+            }
+            .unwrap();
+            assert_eq!(shot.outcomes.len(), 1);
+            assert_eq!(shot.outcomes.get_bit(QubitId(0)), Some(true));
+            assert_eq!(shot.outcomes.get_bit(QubitId(1)), None);
+            assert!(!runner.simulator.mz(&[QubitId(1)])[0].outcome);
+        }
+    }
+
+    #[test]
+    fn test_importance_noise_uses_only_surviving_operands() {
+        for biased in [false, true] {
+            for skip_all in [false, true] {
+                for x_basis in [false, true] {
+                    let qubits = [QubitId(0), QubitId(1), QubitId(2), QubitId(3)];
+                    let mut state = SparseStab::with_seed(4, 42);
+                    if x_basis {
+                        state.h(&qubits);
+                    }
+                    let skipped = if skip_all {
+                        smallvec::smallvec![QubitId(0), QubitId(2)]
+                    } else {
+                        smallvec::smallvec![QubitId(0)]
+                    };
+                    let noise = ComposableNoiseModel::new().add_channel(SkipOperands {
+                        gate_type: GateType::CX,
+                        skipped,
+                    });
+                    let mut runner = ImportanceSamplingRunner::new(state.clone())
+                        .with_noise(noise)
+                        .with_two_qubit_boost(0.25, 4.0)
+                        .unwrap()
+                        .with_seed(42);
+                    let commands = CommandBuilder::new()
+                        .gate(GateCommand::new(
+                            GateType::CX,
+                            smallvec::smallvec![QubitId(0), QubitId(1), QubitId(2), QubitId(3)],
+                        ))
+                        .build();
+                    if biased {
+                        runner.try_run_shot_biased(&commands)
+                    } else {
+                        runner.try_run_shot(&commands)
+                    }
+                    .unwrap();
+                    // Compare against identical sampled noise on the surviving pair.
+                    let mut expected = ImportanceSamplingRunner::new(state)
+                        .with_two_qubit_boost(0.25, 4.0)
+                        .unwrap()
+                        .with_seed(42);
+                    let expected_commands = if skip_all {
+                        CommandBuilder::new().build()
+                    } else {
+                        CommandBuilder::new().cx(&[(2, 3)]).build()
+                    };
+                    expected.try_run_shot(&expected_commands).unwrap();
+                    assert_eq!(
+                        runner.weight.log_weight().to_bits(),
+                        expected.weight.log_weight().to_bits()
+                    );
+                    if x_basis {
+                        runner.simulator.h(&qubits);
+                        expected.simulator.h(&qubits);
+                    }
+                    let actual = runner.simulator.mz(&qubits);
+                    let expected = expected.simulator.mz(&qubits);
+                    for (actual, expected) in actual.iter().zip(&expected) {
+                        assert!(actual.is_deterministic && expected.is_deterministic);
+                        assert_eq!(actual.outcome, expected.outcome);
+                    }
+                }
+            }
+        }
+    }
+
     #[derive(Clone)]
     struct AfterPreparationGateChannel(GateType);
 
@@ -980,7 +1321,7 @@ mod tests {
             _ctx: &mut NoiseContext,
             _rng: &mut PecosRng,
         ) -> NoiseResponse {
-            let NoiseEvent::AfterPreparation { qubits } = event else {
+            let NoiseEvent::AfterPreparation { qubits, .. } = event else {
                 return NoiseResponse::None;
             };
             NoiseResponse::inject_gate(GateCommand::new(self.0, smallvec::smallvec![qubits[0]]))
@@ -1009,7 +1350,7 @@ mod tests {
             _ctx: &mut NoiseContext,
             rng: &mut PecosRng,
         ) -> NoiseResponse {
-            let NoiseEvent::AfterPreparation { qubits } = event else {
+            let NoiseEvent::AfterPreparation { qubits, .. } = event else {
                 return NoiseResponse::None;
             };
             let gate_type = match rng.random_range(0..3) {
@@ -1043,6 +1384,74 @@ mod tests {
             .collect()
     }
 
+    fn well_formed_commands(gate_type: GateType) -> Vec<(&'static str, GateCommand)> {
+        if gate_type == GateType::Idle {
+            return vec![(
+                "duration",
+                GateCommand::idle(pecos_core::QubitId(0), pecos_core::TimeUnits::new(23)),
+            )];
+        }
+        let qubits = (0..gate_type.quantum_arity())
+            .map(QubitId)
+            .collect::<Vec<_>>();
+        let angle_arity = gate_type.angle_arity();
+        if angle_arity == 0 {
+            return vec![("no angles", GateCommand::new(gate_type, qubits))];
+        }
+        vec![
+            (
+                "Clifford angles",
+                GateCommand::with_angles(
+                    gate_type,
+                    qubits.clone(),
+                    vec![pecos_core::Angle64::QUARTER_TURN; angle_arity],
+                ),
+            ),
+            (
+                "non-Clifford angles",
+                GateCommand::with_angles(
+                    gate_type,
+                    qubits,
+                    vec![pecos_core::radians!(0.3); angle_arity],
+                ),
+            ),
+        ]
+    }
+
+    #[test]
+    fn supports_agrees_with_executor_for_every_gate_type() {
+        for &gate_type in GateType::ALL {
+            for (angle_case, command) in well_formed_commands(gate_type) {
+                let declared = ImportanceSamplingRunner::<SparseStab>::supports(&command);
+                let executed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let num_qubits = gate_type.quantum_arity();
+                    let mut runner =
+                        ImportanceSamplingRunner::new(SparseStab::with_seed(num_qubits, 42));
+                    runner.execute_command(&command).is_ok()
+                }))
+                .is_ok_and(|executed| executed);
+                assert_eq!(
+                    declared, executed,
+                    "ImportanceSamplingRunner support mismatch for {gate_type:?} with {angle_case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "injected noise Gate H expected 0 angle parameters, got 1")]
+    fn injected_noise_rejects_surplus_angles_in_importance_runner() {
+        let mut runner = ImportanceSamplingRunner::new(SparseStab::with_seed(1, 42));
+        let gate = GateCommand::with_angles(
+            GateType::H,
+            vec![QubitId(0)],
+            vec![pecos_core::Angle64::ZERO],
+        );
+        runner.apply_noise_response(NoiseResponse::InjectGates(Box::new(smallvec::smallvec![
+            gate
+        ])));
+    }
+
     #[test]
     fn test_importance_runner_basic() {
         let commands = CommandBuilder::new().pz(&[0]).h(&[0]).mz(&[0]).build();
@@ -1065,6 +1474,7 @@ mod tests {
 
         let mut runner = ImportanceSamplingRunner::new(SparseStab::with_seed(1, 42))
             .with_single_qubit_boost(0.001, 10.0)
+            .unwrap()
             .with_seed(42);
 
         let result = runner.run_shot(&commands);
@@ -1115,8 +1525,10 @@ mod tests {
     fn coherent_idle_is_rejected_by_importance_runner_during_configuration() {
         let noise = crate::noise::GeneralNoiseModelBuilder::new()
             .with_p_idle_quadratic(0.25)
+            .unwrap()
             .with_p_idle_coherent(true)
-            .build();
+            .build()
+            .unwrap();
 
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _ = ImportanceSamplingRunner::new(SparseStab::with_seed(1, 42)).with_noise(noise);
@@ -1213,6 +1625,7 @@ mod tests {
 
         let mut runner = ImportanceSamplingRunner::new(SparseStab::with_seed(1, 12345))
             .with_single_qubit_boost(true_rate, boost)
+            .unwrap()
             .with_seed(12345);
 
         let mut stats = WeightedStatistics::new();
@@ -1246,6 +1659,7 @@ mod tests {
 
         let mut runner = ImportanceSamplingRunner::new(SparseStab::with_seed(2, 42))
             .with_two_qubit_boost(0.01, 5.0)
+            .unwrap()
             .with_seed(42);
 
         let result = runner.run_shot(&commands);
@@ -1258,6 +1672,7 @@ mod tests {
 
         let mut runner = ImportanceSamplingRunner::new(SparseStab::with_seed(1, 42))
             .with_measurement_boost(0.001, 100.0)
+            .unwrap()
             .with_seed(42);
 
         // Run many shots to see measurement flips
@@ -1284,23 +1699,27 @@ mod tests {
 
     #[test]
     fn test_outcome_bias_config() {
-        let config = OutcomeBiasConfig::bias_toward_one(0.8);
+        let config = OutcomeBiasConfig::bias_toward_one(0.8).unwrap();
         assert!((config.p_one_proposal - 0.8).abs() < 1e-10);
 
-        let config = OutcomeBiasConfig::bias_toward_zero(0.9);
+        let config = OutcomeBiasConfig::bias_toward_zero(0.9).unwrap();
         assert!((config.p_one_proposal - 0.1).abs() < 1e-10);
 
-        // Test clamping
-        let config = OutcomeBiasConfig::bias_toward_one(1.0);
-        assert!(config.p_one_proposal < 1.0, "Should be clamped below 1.0");
-
-        let config = OutcomeBiasConfig::bias_toward_one(0.0);
-        assert!(config.p_one_proposal > 0.0, "Should be clamped above 0.0");
+        for p in [f64::NAN, -0.1, 1.1, 0.0, 1.0] {
+            assert_eq!(
+                OutcomeBiasConfig::bias_toward_one(p).err().unwrap().field,
+                "p"
+            );
+            assert_eq!(
+                OutcomeBiasConfig::bias_toward_zero(p).err().unwrap().field,
+                "p"
+            );
+        }
     }
 
     #[test]
     fn test_outcome_bias_sample() {
-        let config = OutcomeBiasConfig::bias_toward_one(0.9);
+        let config = OutcomeBiasConfig::bias_toward_one(0.9).unwrap();
         let mut rng = PecosRng::seed_from_u64(42);
 
         let mut ones = 0;
@@ -1354,7 +1773,7 @@ mod tests {
 
         for seed in 0..num_shots {
             let mut runner = ImportanceSamplingRunner::new(SparseStab::with_seed(1, seed))
-                .with_outcome_bias(OutcomeBiasConfig::bias_toward_one(0.8))
+                .with_outcome_bias(OutcomeBiasConfig::bias_toward_one(0.8).unwrap())
                 .with_seed(seed);
 
             let result = runner.run_shot_biased(&commands);
@@ -1398,7 +1817,7 @@ mod tests {
         let mut ones = 0;
         for seed in 0..num_shots {
             let mut runner = ImportanceSamplingRunner::new(SparseStab::with_seed(1, seed))
-                .with_outcome_bias(OutcomeBiasConfig::bias_toward_one(0.9))
+                .with_outcome_bias(OutcomeBiasConfig::bias_toward_one(0.9).unwrap())
                 .with_seed(seed);
 
             let result = runner.run_shot_biased(&commands);
@@ -1426,7 +1845,7 @@ mod tests {
             .build();
 
         let mut runner = ImportanceSamplingRunner::new(SparseStab::with_seed(1, 42))
-            .with_outcome_bias(OutcomeBiasConfig::bias_toward_one(0.99))
+            .with_outcome_bias(OutcomeBiasConfig::bias_toward_one(0.99).unwrap())
             .with_seed(42);
 
         // Should always get 0 regardless of bias (deterministic measurement)
@@ -1440,5 +1859,12 @@ mod tests {
                 "Weight should be 1 for deterministic measurement"
             );
         }
+    }
+    #[test]
+    #[should_panic(expected = "only an Idle command can carry a duration payload")]
+    fn injected_noise_rejects_duration_on_fixed_gate() {
+        let mut gate = GateCommand::h(QubitId(0));
+        gate.payload = crate::command::GatePayload::Duration(pecos_core::TimeUnits::new(23));
+        ImportanceSamplingRunner::new(SparseStab::with_seed(1, 42)).execute_noise_gate(&gate);
     }
 }

@@ -18,7 +18,9 @@ use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 
 const TOL_F32: f64 = 5e-3;
-const TOL_F64: f64 = 5e-5;
+// f64 roundoff only. Any f32 value leaking into the f64 path shows up at 1e-8
+// or worse, so a looser bound would hide exactly that defect.
+const TOL_F64: f64 = 1e-10;
 
 // --- RNG-driven gate emission applied to a generic simulator ---
 
@@ -176,13 +178,13 @@ fn apply_cpu(sim: &mut StateVecSoA, op: Op) {
             sim.tdg(&[QubitId(q)]);
         }
         Op::Rx(q, t) => {
-            sim.rx(Angle64::from_radians(t), &[QubitId(q)]);
+            sim.rx(Angle64::try_from_radians(t).unwrap(), &[QubitId(q)]);
         }
         Op::Ry(q, t) => {
-            sim.ry(Angle64::from_radians(t), &[QubitId(q)]);
+            sim.ry(Angle64::try_from_radians(t).unwrap(), &[QubitId(q)]);
         }
         Op::Rz(q, t) => {
-            sim.rz(Angle64::from_radians(t), &[QubitId(q)]);
+            sim.rz(Angle64::try_from_radians(t).unwrap(), &[QubitId(q)]);
         }
         Op::Cx(a, b) => {
             sim.cx(&[(QubitId(a), QubitId(b))]);
@@ -215,13 +217,22 @@ fn apply_cpu(sim: &mut StateVecSoA, op: Op) {
             sim.syydg(&[(QubitId(a), QubitId(b))]);
         }
         Op::Rxx(a, b, t) => {
-            sim.rxx(Angle64::from_radians(t), &[(QubitId(a), QubitId(b))]);
+            sim.rxx(
+                Angle64::try_from_radians(t).unwrap(),
+                &[(QubitId(a), QubitId(b))],
+            );
         }
         Op::Ryy(a, b, t) => {
-            sim.ryy(Angle64::from_radians(t), &[(QubitId(a), QubitId(b))]);
+            sim.ryy(
+                Angle64::try_from_radians(t).unwrap(),
+                &[(QubitId(a), QubitId(b))],
+            );
         }
         Op::Rzz(a, b, t) => {
-            sim.rzz(Angle64::from_radians(t), &[(QubitId(a), QubitId(b))]);
+            sim.rzz(
+                Angle64::try_from_radians(t).unwrap(),
+                &[(QubitId(a), QubitId(b))],
+            );
         }
     }
 }
@@ -267,13 +278,13 @@ macro_rules! apply_gpu_impl {
                     sim.tdg(&[QubitId(q)]);
                 }
                 Op::Rx(q, t) => {
-                    sim.rx(Angle64::from_radians(t), &[QubitId(q)]);
+                    sim.rx(Angle64::try_from_radians(t).unwrap(), &[QubitId(q)]);
                 }
                 Op::Ry(q, t) => {
-                    sim.ry(Angle64::from_radians(t), &[QubitId(q)]);
+                    sim.ry(Angle64::try_from_radians(t).unwrap(), &[QubitId(q)]);
                 }
                 Op::Rz(q, t) => {
-                    sim.rz(Angle64::from_radians(t), &[QubitId(q)]);
+                    sim.rz(Angle64::try_from_radians(t).unwrap(), &[QubitId(q)]);
                 }
                 Op::Cx(a, b) => {
                     sim.cx(&[(QubitId(a), QubitId(b))]);
@@ -306,13 +317,22 @@ macro_rules! apply_gpu_impl {
                     sim.syydg(&[(QubitId(a), QubitId(b))]);
                 }
                 Op::Rxx(a, b, t) => {
-                    sim.rxx(Angle64::from_radians(t), &[(QubitId(a), QubitId(b))]);
+                    sim.rxx(
+                        Angle64::try_from_radians(t).unwrap(),
+                        &[(QubitId(a), QubitId(b))],
+                    );
                 }
                 Op::Ryy(a, b, t) => {
-                    sim.ryy(Angle64::from_radians(t), &[(QubitId(a), QubitId(b))]);
+                    sim.ryy(
+                        Angle64::try_from_radians(t).unwrap(),
+                        &[(QubitId(a), QubitId(b))],
+                    );
                 }
                 Op::Rzz(a, b, t) => {
-                    sim.rzz(Angle64::from_radians(t), &[(QubitId(a), QubitId(b))]);
+                    sim.rzz(
+                        Angle64::try_from_radians(t).unwrap(),
+                        &[(QubitId(a), QubitId(b))],
+                    );
                 }
             }
         }
@@ -448,7 +468,7 @@ fn angle_edge_cases() {
     let gate_kind = ["rx", "ry", "rz", "rxx", "ryy", "rzz"];
     for (gi, gate) in gate_kind.iter().enumerate() {
         for (ai, &theta) in angles.iter().enumerate() {
-            let t = Angle64::from_radians(theta);
+            let t = Angle64::try_from_radians(theta).unwrap();
             let mut cpu = StateVecSoA::new(n);
             cpu.h(&qubits);
 
@@ -512,7 +532,7 @@ fn angle_edge_cases() {
                 let gs = g.state();
                 let d = max_diff(&gs, &cpu_s);
                 assert!(
-                    d < 1e-4,
+                    d < TOL_F64,
                     "angle {theta} gate {gate} ({gi},{ai}): f64 diff={d:.3e}"
                 );
             }

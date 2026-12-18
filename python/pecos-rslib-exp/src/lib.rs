@@ -28,12 +28,13 @@
 //!
 //! Exposes `StabMps` (stabilizer + MPS hybrid), `Mast` (magic state
 //! injection), and `StabMpsCompile` (compile-only tractability analysis)
-//! from `pecos-stab-tn`, plus the Frontier and BP-trellis decoders,
+//! from `pecos-simulators`, plus the Frontier and BP-trellis decoders,
 //! via `PyO3`.
 
 mod bp_trellis_bindings;
 mod coherent_idle_channel;
 mod compile_bindings;
+mod decoder_specs;
 mod eeg_bindings;
 mod frontier_bindings;
 mod mast_bindings;
@@ -42,7 +43,7 @@ mod stab_mps_bindings;
 pub mod stabmps_builder;
 
 use pecos_core::Angle64;
-use pecos_stab_tn::stab_mps::{MeasurementMode, StabMpsStats};
+use pecos_simulators::stab_tn::stab_mps::{MeasurementMode, StabMpsStats};
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -99,7 +100,8 @@ pub(crate) fn extract_angle(
             "Expected a float 'angle' parameter for {gate_name}"
         ))
     })?;
-    Ok(Angle64::from_radians(radians))
+    Angle64::try_from_radians(radians)
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
 }
 
 #[pymodule]
@@ -108,12 +110,16 @@ fn pecos_rslib_exp(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // version (CARGO_PKG_VERSION) is a different number -- it rides the Rust workspace train.
     m.add("__version__", env!("PECOS_PYTHON_VERSION"))?;
 
+    decoder_specs::register(m)?;
     m.add_class::<bp_trellis_bindings::PyBpTrellisDecoder>()?;
     m.add_class::<bp_trellis_bindings::PyBpTrellisResult>()?;
+    m.add_class::<bp_trellis_bindings::PyBpTrellisNoPath>()?;
     m.add_class::<bp_trellis_bindings::PyBpTrellisObservableFlips>()?;
     m.add_class::<frontier_bindings::PyFrontierDecoder>()?;
     m.add_class::<frontier_bindings::PyFrontierCommitteeDecoder>()?;
     m.add_class::<frontier_bindings::PyFrontierResult>()?;
+    m.add_class::<frontier_bindings::PyFrontierNoPath>()?;
+    m.add_class::<frontier_bindings::PyFrontierFallback>()?;
     m.add_class::<frontier_bindings::PyFrontierCommitteeResult>()?;
     m.add_class::<frontier_bindings::PyFrontierObservableFlips>()?;
     m.add_class::<stab_mps_bindings::PyStabMps>()?;
@@ -123,6 +129,10 @@ fn pecos_rslib_exp(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<sim_neo_bindings::PyStabMpsBuilder>()?;
     m.add_class::<sim_neo_bindings::PyNoiseModelBuilder>()?;
     m.add_function(wrap_pyfunction!(sim_neo_bindings::py_sim_neo, m)?)?;
+    m.add_function(wrap_pyfunction!(
+        sim_neo_bindings::neo_fallback_native_gates,
+        m
+    )?)?;
     m.add_class::<sim_neo_bindings::PyMonteCarloBuilder>()?;
     m.add_function(wrap_pyfunction!(sim_neo_bindings::monte_carlo, m)?)?;
     m.add_class::<sim_neo_bindings::PyPathEnumerationBuilder>()?;
@@ -140,6 +150,8 @@ fn pecos_rslib_exp(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<sim_neo_bindings::PyRawMeasurementResult>()?;
     m.add_function(wrap_pyfunction!(sim_neo_bindings::meas_sampling, m)?)?;
     m.add_class::<sim_neo_bindings::PyFaultCatalog>()?;
+    m.add_class::<sim_neo_bindings::PyFaultCountPmf>()?;
+    m.add_class::<sim_neo_bindings::PyStratifiedEstimate>()?;
     m.add_class::<sim_neo_bindings::PyFaultLocation>()?;
     m.add_class::<sim_neo_bindings::PyFaultAlternative>()?;
     m.add_class::<sim_neo_bindings::PyFaultConfiguration>()?;

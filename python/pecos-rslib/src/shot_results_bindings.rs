@@ -30,6 +30,19 @@ impl PyShotVec {
         self.inner.len()
     }
 
+    /// Ordinary exits in result-row order. Each item is None or a dictionary
+    /// with `code` and `message`. Available even when register conversion fails.
+    #[getter]
+    fn program_exits(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        program_exits_to_python(
+            py,
+            self.inner
+                .shots
+                .iter()
+                .map(|shot| shot.program_exit.as_ref()),
+        )
+    }
+
     /// Check if empty
     fn is_empty(&self) -> bool {
         self.inner.is_empty()
@@ -190,6 +203,12 @@ pub struct PyShotMap {
 
 #[pymethods]
 impl PyShotMap {
+    /// Ordinary exits in result-row order, separate from register data.
+    #[getter]
+    fn program_exits(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        program_exits_to_python(py, self.inner.program_exits().iter().map(Option::as_ref))
+    }
+
     /// Get all register names
     #[getter]
     fn register_names(&self) -> Vec<String> {
@@ -356,6 +375,11 @@ pub(crate) fn shot_map_to_dict_integers(py: Python<'_>, shot_map: &ShotMap) -> P
                 py_list.append(val)?;
             }
             py_dict.set_item(reg_name, py_list)?;
+        } else if let Ok(u64_values) = shot_map.try_u64s(reg_name) {
+            for val in u64_values {
+                py_list.append(val)?;
+            }
+            py_dict.set_item(reg_name, py_list)?;
         } else if let Ok(i64_values) = shot_map.try_i64s(reg_name) {
             for val in i64_values {
                 py_list.append(val)?;
@@ -381,6 +405,9 @@ pub(crate) fn shot_map_to_dict_integers(py: Python<'_>, shot_map: &ShotMap) -> P
                             py_inner_list.append(v)?;
                         }
                         Data::Bool(v) => {
+                            py_inner_list.append(v)?;
+                        }
+                        Data::U64(v) => {
                             py_inner_list.append(v)?;
                         }
                         Data::I64(v) => {
@@ -423,6 +450,11 @@ pub(crate) fn shot_map_to_dict_binary(py: Python<'_>, shot_map: &ShotMap) -> PyR
                 py_list.append(val)?;
             }
             py_dict.set_item(reg_name, py_list)?;
+        } else if let Ok(u64_values) = shot_map.try_u64s(reg_name) {
+            for val in u64_values {
+                py_list.append(val)?;
+            }
+            py_dict.set_item(reg_name, py_list)?;
         } else if let Ok(i64_values) = shot_map.try_i64s(reg_name) {
             for val in i64_values {
                 py_list.append(val)?;
@@ -455,4 +487,23 @@ impl From<ShotMap> for PyShotMap {
     fn from(shot_map: ShotMap) -> Self {
         PyShotMap { inner: shot_map }
     }
+}
+
+/// Convert diagnostics without inserting keys into the user's output namespace.
+fn program_exits_to_python<'a>(
+    py: Python<'_>,
+    exits: impl Iterator<Item = Option<&'a pecos_engines::shot_results::ProgramExit>>,
+) -> PyResult<Py<PyAny>> {
+    let result = PyList::empty(py);
+    for exit in exits {
+        if let Some(exit) = exit {
+            let value = PyDict::new(py);
+            value.set_item("code", exit.code)?;
+            value.set_item("message", &exit.message)?;
+            result.append(value)?;
+        } else {
+            result.append(py.None())?;
+        }
+    }
+    Ok(result.into_any().unbind())
 }

@@ -65,29 +65,45 @@ def _replay_qis_trace_into_tick_circuit(
     tick_circuit = TickCircuit()
     active_slots: dict[int, int] = {}
     free_slots: list[int] = []
+    needs_prep: set[int] = set()
+    released_handles: set[int] = set()
     next_slot = 0
 
     def allocate_slot(program_id: int) -> int:
         nonlocal next_slot
         if program_id in active_slots:
-            return active_slots[program_id]
+            msg = f"Traced QIS program qubit {program_id} is already allocated"
+            raise ValueError(msg)
         if free_slots:
             slot = heapq.heappop(free_slots)
         else:
             slot = next_slot
             next_slot += 1
         active_slots[program_id] = slot
+        needs_prep.add(program_id)
+        released_handles.discard(program_id)
         return slot
 
     def release_slot(program_id: int) -> None:
         slot = active_slots.pop(program_id, None)
         if slot is not None:
             heapq.heappush(free_slots, slot)
+            needs_prep.discard(program_id)
+            released_handles.add(program_id)
 
     def mapped_slot(program_id: int, op_name: str) -> int:
         if program_id not in active_slots:
-            msg = f"Traced QIS op {op_name!r} referenced unmapped program qubit {program_id}"
-            raise ValueError(msg)
+            if program_id in released_handles:
+                msg = (
+                    f"Traced QIS op {op_name!r} referenced program qubit {program_id}, "
+                    "which is not currently active; released without re-allocation"
+                )
+                raise ValueError(msg)
+            allocate_slot(program_id)
+        if program_id in needs_prep:
+            needs_prep.remove(program_id)
+            if op_name != "Reset":
+                tick_circuit.tick().pz([active_slots[program_id]])
         return active_slots[program_id]
 
     def scalar_arg(payload: object, op_name: str) -> int:
@@ -105,8 +121,7 @@ def _replay_qis_trace_into_tick_circuit(
     for operation in operations:
         if "AllocateQubit" in operation:
             program_id = int(operation["AllocateQubit"]["id"])
-            slot = allocate_slot(program_id)
-            tick_circuit.tick().pz([slot])
+            allocate_slot(program_id)
             continue
 
         if "ReleaseQubit" in operation:
@@ -122,6 +137,28 @@ def _replay_qis_trace_into_tick_circuit(
             raise ValueError(msg)
 
         op_name, payload = next(iter(quantum.items()))
+        # Materialize all targets and their deferred preps before the program tick.
+        if op_name in {"H", "X", "Y", "Z", "S", "Sdg", "T", "Tdg", "Reset"}:
+            targets = (scalar_arg(payload, op_name),)
+        elif op_name in {"RX", "RY", "RZ", "Idle"}:
+            targets = tuple_args(payload, op_name, 2)[1:]
+        elif op_name == "RXY":
+            targets = tuple_args(payload, op_name, 3)[2:]
+        elif op_name in {"CX", "CY", "CZ", "CH", "ZZ"}:
+            targets = tuple_args(payload, op_name, 2)
+        elif op_name in {"CRZ", "RZZ"}:
+            targets = tuple_args(payload, op_name, 3)[1:]
+        elif op_name == "CCX":
+            targets = tuple_args(payload, op_name, 3)
+        elif op_name == "RXYXY2Q":
+            targets = tuple_args(payload, op_name, 4)[2:]
+        elif op_name in {"Measure", "MeasureLeaked"}:
+            targets = tuple_args(payload, op_name, 2)[:1]
+        else:
+            msg = f"Unsupported traced QIS quantum op {op_name!r}"
+            raise ValueError(msg)
+        for program_id in targets:
+            mapped_slot(int(program_id), op_name)
         tick = tick_circuit.tick()
 
         if op_name == "H":
@@ -151,7 +188,7 @@ def _replay_qis_trace_into_tick_circuit(
             tick.rz(float(theta), [mapped_slot(int(program_id), op_name)])
         elif op_name == "RXY":
             theta, phi, program_id = tuple_args(payload, op_name, 3)
-            tick.r1xy(float(theta), float(phi), [mapped_slot(int(program_id), op_name)])
+            tick.rxy1q(float(theta), float(phi), [mapped_slot(int(program_id), op_name)])
         elif op_name == "Idle":
             duration, program_id = tuple_args(payload, op_name, 2)
             tick.idle(
@@ -194,6 +231,13 @@ def _replay_qis_trace_into_tick_circuit(
             theta, qubit_a, qubit_b = tuple_args(payload, op_name, 3)
             tick.rzz(
                 float(theta),
+                [(mapped_slot(int(qubit_a), op_name), mapped_slot(int(qubit_b), op_name))],
+            )
+        elif op_name == "RXYXY2Q":
+            theta, phi, qubit_a, qubit_b = tuple_args(payload, op_name, 4)
+            tick.rxyxy2q(
+                float(theta),
+                float(phi),
                 [(mapped_slot(int(qubit_a), op_name), mapped_slot(int(qubit_b), op_name))],
             )
         elif op_name in {"Measure", "MeasureLeaked"}:
@@ -313,6 +357,7 @@ def _replay_lowered_qis_trace_into_tick_circuit(
     chunks: list[dict[str, Any]],
     *,
     measurement_crosstalk_topology: str | None = None,
+    preserve_measurement_kinds: bool = False,
 ) -> TickCircuit:
     """Replay lowered post-runtime ByteMessage gate batches into a TickCircuit.
 
@@ -321,12 +366,12 @@ def _replay_lowered_qis_trace_into_tick_circuit(
     a tick --- matching the parallel structure of the abstract circuit.
 
     MeasIds flow from runtime-lowered measurement provenance:
-    ``lowered_quantum_ops`` MZ and MeasureLeaked entries must carry
-    ``measurement_result_ids``. MeasureLeaked is replayed as the Boolean MZ
-    component of the accepted no-leakage path; leakage probability remains
-    outside the Pauli circuit/DEM model. This avoids inferring lowered
-    measurement IDs from raw QIS operation order, which is not stable under
-    runtime scheduling or transport.
+    ``lowered_quantum_ops`` MZ and herald-measurement entries must carry
+    ``measurement_result_ids``. Analysis replay retains the Boolean MZ component
+    of the accepted no-leakage/no-loss path; herald probabilities remain outside
+    the Pauli circuit/DEM model. Visual replay preserves each measurement kind. This
+    avoids inferring lowered measurement IDs from raw QIS operation order,
+    which is not stable under runtime scheduling or transport.
     """
     measurement_crosstalk_topology = _validate_measurement_crosstalk_topology(
         measurement_crosstalk_topology,
@@ -350,6 +395,7 @@ def _replay_lowered_qis_trace_into_tick_circuit(
             angles = _trace_gate_float_list(gate, "angles", gate_type)
             params = _trace_gate_float_list(gate, "params", gate_type)
             metadata = _lowered_gate_metadata(gate)
+            first_emitted_tick = tick_circuit.num_ticks()
             tick = tick_circuit.tick()
 
             if gate_type == "H":
@@ -375,7 +421,7 @@ def _replay_lowered_qis_trace_into_tick_circuit(
                     msg = f"Lowered Idle gate expected one duration param, got {params!r}"
                     raise ValueError(msg)
                 tick.idle(_runtime_idle_seconds_to_time_units(params[0]), qubits)
-            elif gate_type in {"MZ", "MeasureLeaked"}:
+            elif gate_type in {"MZ", "MeasureLeaked", "MeasureZLeaked", "MeasureZLost", "MeasureZLeakedLost"}:
                 if not isinstance(gate.get("measurement_result_ids"), list):
                     msg = (
                         f"Lowered {gate_type} trace is missing measurement_result_ids; "
@@ -405,7 +451,16 @@ def _replay_lowered_qis_trace_into_tick_circuit(
                         "MeasCrosstalkGlobalPayload",
                         qubits,
                     )
-                tick.mz_with_ids(qubits, [int(meas_id) for meas_id in meas_ids])
+                if preserve_measurement_kinds and gate_type != "MZ":
+                    insert_measurement = {
+                        "MeasureLeaked": "measure_leaked_with_ids",
+                        "MeasureZLeaked": "measure_leaked_with_ids",
+                        "MeasureZLost": "measure_lost_with_ids",
+                        "MeasureZLeakedLost": "measure_leaked_lost_with_ids",
+                    }[gate_type]
+                    getattr(tick, insert_measurement)(qubits, meas_ids)
+                else:
+                    tick.mz_with_ids(qubits, meas_ids)
             elif gate_type == "MeasCrosstalkGlobalPayload":
                 tick.add_gate("MeasCrosstalkGlobalPayload", qubits)
             elif gate_type == "MeasCrosstalkLocalPayload":
@@ -419,9 +474,9 @@ def _replay_lowered_qis_trace_into_tick_circuit(
             elif gate_type == "RZ":
                 (theta,) = _require_gate_angles(angles, gate_type, 1)
                 tick.rz(theta, qubits)
-            elif gate_type == "R1XY":
+            elif gate_type in {"RXY1Q", "R1XY"}:
                 theta, phi = _require_gate_angles(angles, gate_type, 2)
-                tick.r1xy(theta, phi, qubits)
+                tick.rxy1q(theta, phi, qubits)
             elif gate_type == "CX":
                 tick.cx(_gate_pairs(qubits, gate_type))
             elif gate_type == "CY":
@@ -440,12 +495,35 @@ def _replay_lowered_qis_trace_into_tick_circuit(
             elif gate_type == "RZZ":
                 (theta,) = _require_gate_angles(angles, gate_type, 1)
                 tick.rzz(theta, _gate_pairs(qubits, gate_type))
+            elif gate_type == "RXYXY2Q":
+                theta, phi = _require_gate_angles(angles, gate_type, 2)
+                tick.rxyxy2q(theta, phi, _gate_pairs(qubits, gate_type))
             elif gate_type == "CCX":
                 tick.ccx(_gate_triples(qubits, gate_type))
             else:
                 msg = f"Unsupported lowered traced gate {gate_type!r}"
                 raise ValueError(msg)
-            _set_lowered_gate_metadata(tick, metadata)
+            if preserve_measurement_kinds:
+                # One lowered operation can emit several native stages (CRZ).
+                # Each operation starts at a new tick, so this interval contains
+                # only its emitted batches. Store origin on batches before ASAP
+                # compaction, which can merge ticks but preserves batch attrs.
+                origin = {
+                    "format": "pecos_qis_lowered_origin_v1",
+                    "engine_trace_id": chunk["engine_trace_id"],
+                    "shot_index": chunk["shot_index"],
+                    "chunk_index": chunk["chunk_index"],
+                    "lowered_op_index": gate_index,
+                }
+                for emitted_tick in range(first_emitted_tick, tick_circuit.num_ticks()):
+                    for batch_index in range(tick_circuit.get_tick(emitted_tick).gate_batch_count()):
+                        for key, value in metadata.items():
+                            tick_circuit.set_gate_meta(emitted_tick, batch_index, key, value)
+                        # Authoritative stream location wins over a metadata
+                        # collision. A dictionary preserves u64 IDs exactly.
+                        tick_circuit.set_gate_meta(emitted_tick, batch_index, "_pecos_trace_origin", origin)
+            else:
+                _set_lowered_gate_metadata(tick, metadata)
 
     # Compact: ASAP-schedule gates into minimal ticks
     tick_circuit.compact_ticks()
@@ -456,16 +534,11 @@ def _replay_lowered_qis_trace_into_tick_circuit(
 def _chunk_has_lowerable_op(chunk: dict[str, Any]) -> bool:
     """True if a chunk carries an operation that lowers to a TickCircuit gate.
 
-    A raw ``Quantum`` op (gate / measure / reset) lowers to a gate, and an
-    ``AllocateQubit`` lowers to a prep (``PZ``) -- both appear in
-    ``lowered_quantum_ops`` after Selene lowering, and both are emitted as
-    gates by the raw replay (see :func:`_replay_qis_trace_into_tick_circuit`).
-    ``AllocateResult``, ``RecordOutput``, ``Barrier``, and ``ReleaseQubit``
-    emit no gate and are pass-through bookkeeping, so a chunk containing only
-    those legitimately has no lowered ops.
+    Quantum operations and runtime requests can emit physical work. A runtime
+    request may also emit nothing; audited deferred chunks attest that explicitly.
     """
     return any(
-        isinstance(op, dict) and ("Quantum" in op or "AllocateQubit" in op) for op in (chunk.get("operations") or [])
+        isinstance(op, dict) and ("Quantum" in op or "RuntimeRequest" in op) for op in (chunk.get("operations") or [])
     )
 
 
@@ -475,7 +548,7 @@ def _reject_partially_lowered_trace(chunks: list[dict[str, Any]]) -> None:
     The lowered replay consumes a chunk's gates from ``lowered_quantum_ops``
     only (it reads ``operations`` solely for measurement result ids). So once
     *any* chunk is lowered, a chunk that carries a lowerable operation (a raw
-    ``Quantum`` gate/measure/reset, or an ``AllocateQubit`` prep) but an empty
+    ``Quantum`` gate/measure/reset) but an empty
     ``lowered_quantum_ops`` would have those gates silently dropped -- the
     resulting TickCircuit would be missing operations with no error. A dropped
     *measurement* is already caught downstream by the meas-count guard in
@@ -485,10 +558,16 @@ def _reject_partially_lowered_trace(chunks: list[dict[str, Any]]) -> None:
 
     This is the explicit trace-format contract for live
     ``capture_operation_trace()`` output: lowered and raw forms must not be
-    mixed across chunks. Per-chunk completeness of lowering is exercised by
-    the trace replay regressions.
+    mixed across chunks. Runtime-deferred chunks explicitly attest acceptance
+    without emission and require a final trace_complete drain attestation.
+    Their gates are consumed from later runtime output, never from raw QIS.
     """
+    if any(chunk.get("runtime_lowering_deferred") is True for chunk in chunks):
+        _validate_audited_trace_stream(chunks)
     for idx, chunk in enumerate(chunks):
+        if chunk.get("runtime_events_complete", True) is not True:
+            msg = "Audited trace replay rejects unhandled runtime custom events; configure a batch adapter"
+            raise ValueError(msg)
         if _chunk_has_lowerable_op(chunk) and chunk.get("lowered_quantum_ops_complete") is not True:
             msg = (
                 f"Traced chunk {idx} does not attest a complete lowered gate stream. "
@@ -498,9 +577,14 @@ def _reject_partially_lowered_trace(chunks: list[dict[str, Any]]) -> None:
             )
             raise ValueError(msg)
         if _chunk_has_lowerable_op(chunk) and not chunk.get("lowered_quantum_ops"):
+            if chunk.get("runtime_lowering_deferred") is True:
+                # A scheduler can hold a lazy measurement and its preceding
+                # gates until a later read. Only a complete, framed trace can
+                # attest that the deferred work was eventually drained.
+                continue
             msg = (
                 f"Traced chunk {idx} carries lowerable operations (a quantum "
-                "gate/measure/reset or an AllocateQubit prep) but no "
+                "gate/measure/reset) but no "
                 "lowered_quantum_ops while other chunks are lowered. This "
                 "mixed/partially-lowered trace would silently drop the chunk's "
                 "gates in the lowered replay; refusing to build from an "
@@ -514,6 +598,7 @@ def _replay_qis_trace_chunks_into_tick_circuit(
     *,
     measurement_crosstalk_topology: str | None = None,
     allow_raw_measurement_id_fallback: bool = False,
+    preserve_measurement_kinds: bool = False,
 ) -> TickCircuit:
     """Replay captured QIS operation trace chunks into a ``TickCircuit``."""
     if not isinstance(chunks, list):
@@ -544,6 +629,7 @@ def _replay_qis_trace_chunks_into_tick_circuit(
             return _replay_lowered_qis_trace_into_tick_circuit(
                 chunks,
                 measurement_crosstalk_topology=measurement_crosstalk_topology,
+                preserve_measurement_kinds=preserve_measurement_kinds,
             )
         except ValueError as exc:
             if "missing measurement_result_ids" not in str(exc):
@@ -624,7 +710,7 @@ def _validate_audited_trace_stream(chunks: list[dict[str, Any]]) -> None:
         )
         raise ValueError(msg)
     terminal = chunks[-1]
-    if terminal.get("operations") or terminal.get("lowered_quantum_ops") or terminal.get("named_result_traces"):
+    if any(terminal.get(key) for key in ("operations", "lowered_quantum_ops", "named_result_traces", "named_results")):
         msg = (
             "audited runtime trace terminal chunk must be empty; operations or "
             "results after the terminal marker cannot be certified"
@@ -648,14 +734,19 @@ def source_measurement_ids_from_operation_trace(chunks: list[dict[str, Any]]) ->
             if not isinstance(operation, Mapping):
                 continue
             quantum = operation.get("Quantum")
-            if not isinstance(quantum, Mapping):
-                continue
-            measure = quantum.get("Measure")
-            if measure is None:
-                measure = quantum.get("MeasureLeaked")
-            if not isinstance(measure, Sequence) or isinstance(measure, (str, bytes)) or len(measure) != 2:
-                continue
-            result_id = measure[1]
+            if isinstance(quantum, Mapping):
+                measure = quantum.get("Measure", quantum.get("MeasureLeaked"))
+                if not isinstance(measure, Sequence) or isinstance(measure, (str, bytes)) or len(measure) != 2:
+                    continue
+                result_id = measure[1]
+            else:
+                request = operation.get("RuntimeRequest")
+                request = request.get("request") if isinstance(request, Mapping) else None
+                native = request.get("Native") if isinstance(request, Mapping) else None
+                measure = native.get("Measure") if isinstance(native, Mapping) else None
+                if not isinstance(measure, Mapping):
+                    continue
+                result_id = measure.get("result_id")
             if isinstance(result_id, bool) or not isinstance(result_id, int):
                 msg = f"raw QIS measurement result id must be an integer, got {result_id!r}"
                 raise TypeError(msg)

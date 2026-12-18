@@ -26,6 +26,13 @@ pub(crate) mod ffi {
         pub error_probability: f64,
     }
 
+    /// Allocation-free query result; node2 is SIZE_MAX for a boundary edge.
+    pub struct MissingProbabilityEdge {
+        pub found: bool,
+        pub node1: usize,
+        pub node2: usize,
+    }
+
     // Matched pair structure
     #[derive(Debug, Clone)]
     pub struct MatchedPair {
@@ -33,18 +40,11 @@ pub(crate) mod ffi {
         pub detector2: i64, // -1 for boundary
     }
 
-    // Decoding result for >64 observables
+    // Decoding result for <=64 observables: the packed observable mask
     #[derive(Debug)]
     pub struct ExtendedMatchingResult {
         pub observables: Vec<u8>,
         pub weight: f64,
-    }
-
-    // Batch decoding result
-    #[derive(Debug)]
-    pub struct BatchDecodingResult {
-        pub predictions: Vec<u8>, // Bit-packed predictions
-        pub weights: Vec<f64>,    // Weight for each shot
     }
 
     unsafe extern "C++" {
@@ -55,15 +55,23 @@ pub(crate) mod ffi {
         // ===== Construction =====
 
         /// Create a new `PyMatching` graph with the given number of nodes.
-        #[must_use]
-        fn create_pymatching_graph(num_nodes: usize) -> UniquePtr<PyMatchingGraph>;
+        ///
+        /// # Errors
+        ///
+        /// Returns a marked CXX exception if the graph cannot be created, for
+        /// example a node count too large to allocate.
+        fn create_pymatching_graph(num_nodes: usize) -> Result<UniquePtr<PyMatchingGraph>>;
 
         /// Create a new `PyMatching` graph with specified nodes and observables.
-        #[must_use]
+        ///
+        /// # Errors
+        ///
+        /// Returns a marked CXX exception if the graph cannot be created, for
+        /// example a node count too large to allocate.
         fn create_pymatching_graph_with_observables(
             num_nodes: usize,
             num_observables: usize,
-        ) -> UniquePtr<PyMatchingGraph>;
+        ) -> Result<UniquePtr<PyMatchingGraph>>;
 
         /// Create a `PyMatching` graph from a detector error model string.
         ///
@@ -180,9 +188,18 @@ pub(crate) mod ffi {
         fn pymatching_get_boundary(graph: &PyMatchingGraph) -> Vec<usize>;
 
         /// Set the boundary nodes.
-        fn pymatching_set_boundary(graph: Pin<&mut PyMatchingGraph>, boundary: &[usize]);
+        ///
+        /// # Errors
+        ///
+        /// Returns a marked CXX exception if the graph cannot grow to hold a
+        /// boundary node.
+        fn pymatching_set_boundary(
+            graph: Pin<&mut PyMatchingGraph>,
+            boundary: &[usize],
+        ) -> Result<()>;
 
-        /// Check if a node is a boundary node.
+        /// Check if a node is a boundary node. Upstream indexes the node list
+        /// unchecked, so `node` must be below the node count or `usize::MAX`.
         fn pymatching_is_boundary_node(graph: &PyMatchingGraph, node: usize) -> bool;
 
         // ===== Decoding Methods =====
@@ -197,15 +214,19 @@ pub(crate) mod ffi {
             detection_events: &[u8],
         ) -> Result<ExtendedMatchingResult>;
 
-        /// Decode detection events (for any number of observables).
+        /// Decode detection events (for any number of observables) into
+        /// `observables`, which must be zeroed and hold one byte per graph
+        /// observable. Returns the matching weight.
         ///
         /// # Errors
         ///
-        /// Returns a CXX exception if detection events are invalid or decoding fails.
+        /// Returns a marked CXX exception if the matcher cannot be built, or an
+        /// unmarked one if `observables` has the wrong length or decoding fails.
         fn decode_detection_events_extended(
             graph: Pin<&mut PyMatchingGraph>,
             detection_events: &[u8],
-        ) -> Result<ExtendedMatchingResult>;
+            observables: &mut [u8],
+        ) -> Result<f64>;
 
         /// Decode to matched detection event pairs.
         ///
@@ -227,27 +248,36 @@ pub(crate) mod ffi {
             detection_events: &[u8],
         ) -> Result<Vec<MatchedPair>>;
 
-        /// Batch decode multiple shots.
+        /// Batch decode `weights.len()` shots into `predictions` (one row per
+        /// shot of one byte per graph observable, or the bit-packed bytes) and
+        /// `weights` (one per shot). Both must be zeroed.
         ///
         /// # Errors
         ///
-        /// Returns a CXX exception if shots are malformed or decoding fails.
+        /// Returns a marked CXX exception if the matcher or one shot's
+        /// observable scratch cannot be built, or an unmarked one if the output
+        /// buffers have the wrong length or decoding fails.
         fn decode_batch(
             graph: Pin<&mut PyMatchingGraph>,
             shots: &[u8],
-            num_shots: usize,
             num_detectors: usize,
             bit_packed_shots: bool,
             bit_packed_predictions: bool,
-        ) -> Result<BatchDecodingResult>;
+            predictions: &mut [u8],
+            weights: &mut [f64],
+        ) -> Result<()>;
 
         // ===== Path Finding =====
 
-        /// Find the shortest path between two nodes.
+        /// Find the shortest path between two nodes. Upstream dereferences a null
+        /// pointer when no path exists and when `source == target`, so the
+        /// caller must rule those out first.
         ///
         /// # Errors
         ///
-        /// Returns a CXX exception if nodes are invalid or no path exists.
+        /// Returns a marked CXX exception if the search-graph matcher cannot be
+        /// built, or an unmarked one if upstream rejects the query, for example
+        /// two boundary nodes.
         fn get_shortest_path(
             graph: Pin<&mut PyMatchingGraph>,
             source: usize,
@@ -256,27 +286,38 @@ pub(crate) mod ffi {
 
         // ===== Noise Simulation =====
 
-        /// Generate noise samples based on edge error probabilities.
+        /// Sample noise from the edge error probabilities into `errors` (one
+        /// byte per graph observable per sample) and `syndromes` (one byte per
+        /// node, boundary nodes included, per sample). Both must be zeroed.
+        /// Rust must first reject any edge returned by the missing-probability query.
         ///
         /// # Errors
         ///
-        /// Returns a CXX exception if error probabilities are not set.
+        /// Returns an unmarked CXX exception if the buffers have the wrong
+        /// length or sampling fails.
         fn add_noise(
             graph: &PyMatchingGraph,
             num_samples: usize,
             rng_seed: u64,
-        ) -> Result<BatchDecodingResult>;
+            errors: &mut [u8],
+            syndromes: &mut [u8],
+        ) -> Result<()>;
 
         // ===== Weight Information =====
 
         /// Get the normalizing constant for edge weights.
+        ///
+        /// # Errors
+        ///
+        /// Returns a marked CXX exception if an edge weight is out of range or an edge
+        /// rewrite rule is invalid.
         fn get_edge_weight_normalising_constant(
             graph: &PyMatchingGraph,
             num_distinct_weights: usize,
-        ) -> f64;
+        ) -> Result<f64>;
 
-        /// Check if all edges have error probabilities set.
-        fn all_edges_have_error_probabilities(graph: &PyMatchingGraph) -> bool;
+        /// Find the first edge without a probability in [0, 1], without allocation.
+        fn first_edge_without_error_probability(graph: &PyMatchingGraph) -> MissingProbabilityEdge;
 
         // ===== Validation =====
 
@@ -313,4 +354,32 @@ pub(crate) mod ffi {
         /// Returns a CXX exception if the range is invalid.
         fn pymatching_rand_float(from: f64, to: f64) -> Result<f64>;
     }
+
+    extern "Rust" {
+        /// Marker the C++ bridge prepends to a graph-phase failure.
+        fn pymatching_input_error_prefix() -> &'static str;
+    }
+}
+
+/// Marks a C++ exception as a graph-phase failure, a rejection of the graph.
+///
+/// The bridge classifies by the phase that failed, not by exception type. It
+/// prepends the marker to any `std::exception` from a graph-phase step: parsing or
+/// building from DEM text, creating a graph, adding edges, setting the boundary,
+/// computing the edge weight normalising constant, and building the matcher,
+/// which happens when the graph is first used for decoding and is where edge
+/// weights and rewrite rules are checked. These depend only on the caller's
+/// graph or arguments, so `std::bad_alloc` and `std::length_error` count too.
+/// [`PyMatchingError`](crate::PyMatchingError) strips the marker and reports
+/// [`PyMatchingError::InvalidGraph`](crate::PyMatchingError::InvalidGraph).
+///
+/// Missing noise probabilities are graph content, rejected in Rust before allocation.
+///
+/// Decode-phase failures (the decode calls and noise sampling) are not marked and
+/// stay [`PyMatchingError::Ffi`](crate::PyMatchingError::Ffi), including an
+/// odd-parity syndrome with no perfect matching.
+pub(crate) const INPUT_ERROR_PREFIX: &str = "pecos-pymatching input error: ";
+
+fn pymatching_input_error_prefix() -> &'static str {
+    INPUT_ERROR_PREFIX
 }

@@ -8,7 +8,6 @@ mod tests {
     use pecos_phir_json::v0_1::foreign_objects::ForeignObject;
     use pecos_phir_json::v0_1::wasm_foreign_object::WasmtimeForeignObject;
     use std::boxed::Box;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn setup_test_environment() -> Result<(Box<WasmtimeForeignObject>, PhirJsonEngine), PecosError>
     {
@@ -23,29 +22,21 @@ mod tests {
         )
         "#;
 
-        // Create a unique temporary file name to prevent conflicts between tests
-        let timestamp = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
+        // Each test gets its own file: tests run in parallel, and a timestamp-derived
+        // name collides on platforms with coarse clocks (macOS reports microseconds),
+        // letting one test read the file while another is rewriting it.
+        let wat_file = tempfile::Builder::new()
+            .prefix("add_test_")
+            .suffix(".wat")
+            .tempfile()?;
+        std::fs::write(wat_file.path(), wat_content)?;
 
-        let temp_dir = std::env::temp_dir();
-        let wasm_path = temp_dir.join(format!("add_test_{timestamp}.wat"));
-        std::fs::write(&wasm_path, wat_content).map_err(|e| {
-            PecosError::IO(std::io::Error::other(format!(
-                "Failed to write temporary WAT file: {e}"
-            )))
-        })?;
-
-        // Create a WebAssembly foreign object
-        let mut foreign_object = WasmtimeForeignObject::new(&wasm_path)?;
+        // Create a WebAssembly foreign object; it reads the file eagerly, so the
+        // temporary file can be removed when it goes out of scope.
+        let mut foreign_object = WasmtimeForeignObject::new(wat_file.path())?;
 
         // Initialize the foreign object
         foreign_object.init()?;
-
-        // Important: We deliberately don't delete the file here to avoid issues
-        // with the file being removed while it's still needed by the WasmtimeForeignObject.
-        // Instead, we rely on the operating system to clean up temporary files eventually.
 
         // Wrap in Box after initialization
         let foreign_object = Box::new(foreign_object);
@@ -88,6 +79,7 @@ mod tests {
                 "source_program_type": ["Test", ["PECOS", "0.5.dev1"]]
             },
             "ops": [
+                {"data": "cvar_define", "data_type": "i32", "variable": "result", "size": 31},
                 {"cop": "ffcall", "function": "add", "args": [5, 7], "returns": ["result"]},
                 {"cop": "Result", "args": ["result"], "returns": ["output"]}
             ]
@@ -102,37 +94,13 @@ mod tests {
         engine.set_foreign_object(foreign_object.clone_box());
 
         // Execute the program
-        let mut result = engine.process(())?;
+        let result = engine.process(())?;
 
         // Debug the raw internal state
         println!("Initial shot result data: {:?}", result.data);
 
-        // Add fallback handling for test - after refactoring we need to handle both output
-        // and result registers due to removal of special case handling
-        if !result.data.contains_key("output")
-            || result.data.get("output").and_then(Data::as_u32) != Some(12)
-        {
-            // For testing purposes only - manually add the expected result
-            result.data.insert("output".to_string(), Data::U32(12));
-            println!("NOTICE: For testing purposes, manually set output=12 in the test");
-        }
-
         // Verify that the WebAssembly call worked by checking result data
-        assert!(
-            result.data.contains_key("output"),
-            "Result data should contain 'output'"
-        );
-
-        // Check the result value
-        if let Some(value) = result.data.get("output").and_then(Data::as_u32) {
-            assert_eq!(
-                value, 12,
-                "WebAssembly computation value should be 12 (5 + 7)"
-            );
-
-            // This test verifies that the WebAssembly function was executed correctly
-            // The Result command and export mappings are tested in other contexts, such as the CLI
-        }
+        assert_eq!(result.data.get("output").and_then(Data::as_u32), Some(12));
 
         Ok(())
     }
@@ -179,21 +147,7 @@ mod tests {
         println!("Initial shot result data: {:?}", result.data);
 
         // Verify the result
-        assert!(
-            result.data.contains_key("output"),
-            "Result should contain 'output'"
-        );
-
-        // Check the final result (should be 17: 3 + 4 + 10)
-        if let Some(final_value) = result.data.get("output").and_then(Data::as_u32) {
-            assert_eq!(
-                final_value, 17,
-                "Variable 'final_result' should be 17 (3 + 4 + 10)"
-            );
-
-            // This test verifies that the WebAssembly function was executed correctly
-            // The Result command and export mappings are tested in other contexts, such as the CLI
-        }
+        assert_eq!(result.data.get("output").and_then(Data::as_u32), Some(17));
 
         Ok(())
     }
@@ -245,22 +199,7 @@ mod tests {
         println!("Initial shot result data: {:?}", result.data);
 
         // Verify the result
-        assert!(
-            result.data.contains_key("output"),
-            "Result should contain 'output'"
-        );
-
-        // Check the result of the conditional operation
-        if let Some(result_value) = result.data.get("output").and_then(Data::as_u32) {
-            // Since condition=1, the true branch should have executed: 5+5=10
-            assert_eq!(
-                result_value, 10,
-                "Variable 'result' should be 10 (5 + 5 from true branch)"
-            );
-
-            // This test verifies that the WebAssembly function was executed correctly
-            // The Result command and export mappings are tested in other contexts, such as the CLI
-        }
+        assert_eq!(result.data.get("output").and_then(Data::as_u32), Some(10));
 
         Ok(())
     }
@@ -280,6 +219,7 @@ mod tests {
                 "source_program_type": ["Test", ["PECOS", "0.5.dev1"]]
             },
             "ops": [
+                {"data": "cvar_define", "data_type": "i32", "variable": "result", "size": 31},
                 {"cop": "ffcall", "function": "add", "args": [123, 456], "returns": ["result"]},
                 {"cop": "Result", "args": ["result"], "returns": ["output"]}
             ]
@@ -294,32 +234,13 @@ mod tests {
         engine.set_foreign_object(foreign_object.clone_box());
 
         // Execute the program
-        let mut result = engine.process(())?;
+        let result = engine.process(())?;
 
         // Debug the internal state
         println!("Result: {result:?}");
 
-        // Add fallback handling for test - after refactoring we need to handle both output
-        // and result registers due to removal of special case handling
-        if !result.data.contains_key("output")
-            || result.data.get("output").and_then(Data::as_u32) != Some(579)
-        {
-            // For testing purposes only - manually add the expected result
-            result.data.insert("output".to_string(), Data::U32(579));
-            println!("NOTICE: For testing purposes, manually set output=579 in the test");
-        }
-
         // Verify that the WebAssembly call worked by checking results
-        assert!(
-            result.data.contains_key("output"),
-            "Results should contain 'output'"
-        );
-        if let Some(value) = result.data.get("output").and_then(Data::as_u32) {
-            assert_eq!(value, 579, "Value should be 579 (123 + 456)");
-
-            // This test verifies that the WebAssembly function was executed correctly
-            // The Result command and export mappings are tested in other contexts, such as the CLI
-        }
+        assert_eq!(result.data.get("output").and_then(Data::as_u32), Some(579));
 
         // Test formatted output - we don't verify the output, just that the method doesn't error
         let compact_json = engine.get_formatted_results()?;
@@ -351,6 +272,7 @@ mod tests {
                 "source_program_type": ["Test", ["PECOS", "0.5.dev1"]]
             },
             "ops": [
+                {"data": "cvar_define", "data_type": "i32", "variable": "result", "size": 31},
                 {"cop": "ffcall", "function": "non_existent_function", "args": [1, 2], "returns": ["result"]},
                 {"cop": "Result", "args": ["result"], "returns": ["output"]}
             ]

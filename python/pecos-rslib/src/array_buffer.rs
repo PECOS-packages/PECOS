@@ -492,14 +492,9 @@ impl_complex_array_view!(Complex32ArrayView, Complex32, "<c8");
 // Uses Python's builtin getattr to work around PyO3's .getattr() not handling
 // data descriptors correctly in abi3 mode
 macro_rules! impl_extract_array {
-    ($fn_name:ident, $dtype:ty, $swap_non_native:expr) => {
+    ($fn_name:ident, $interface_fn:ident, $dtype:ty, $swap_non_native:expr) => {
         /// Extract array from Python array-like object using `__array_interface__`
-        #[allow(clippy::items_after_statements)] // use statement in unsafe block for clarity
-        #[allow(clippy::cast_possible_wrap)] // Intentional casts for NumPy stride calculations
-        #[allow(clippy::cast_sign_loss)] // Intentional casts for NumPy stride calculations
-        #[allow(clippy::cast_precision_loss)] // Intentional u64/i64 to f64 for NumPy compatibility
         pub fn $fn_name(obj: &Bound<'_, PyAny>) -> PyResult<ArrayD<$dtype>> {
-            use ndarray::IxDyn;
             use pyo3::types::{PyDict, PyList};
 
             let py = obj.py();
@@ -523,6 +518,17 @@ macro_rules! impl_extract_array {
             let getattr_fn = py.eval(c"getattr", None, None)?;
             let array_iface = getattr_fn.call1((obj, "__array_interface__"))?;
             let interface: &Bound<'_, PyDict> = &array_iface.cast_into::<PyDict>()?;
+
+            $interface_fn(interface)
+        }
+
+        /// Copy a buffer using an already-read interface while its owner is alive.
+        #[allow(clippy::items_after_statements)] // use statement in unsafe block for clarity
+        #[allow(clippy::cast_possible_wrap)] // Intentional casts for NumPy stride calculations
+        #[allow(clippy::cast_sign_loss)] // Intentional casts for NumPy stride calculations
+        #[allow(clippy::cast_precision_loss)] // Intentional u64/i64 to f64 for NumPy compatibility
+        pub(crate) fn $interface_fn(interface: &Bound<'_, PyDict>) -> PyResult<ArrayD<$dtype>> {
+            use ndarray::IxDyn;
 
             // Check dtype matches
             let typestr = interface.get_item("typestr")?.ok_or_else(|| {
@@ -682,19 +688,84 @@ fn swap_complex32_bytes(value: Complex32) -> Complex32 {
     Complex32::new(swap_f32_bytes(value.re), swap_f32_bytes(value.im))
 }
 
-impl_extract_array!(extract_f64_array, f64, swap_f64_bytes);
-impl_extract_array!(extract_f32_array, f32, swap_f32_bytes);
-impl_extract_array!(extract_i64_array, i64, i64::swap_bytes);
-impl_extract_array!(extract_i32_array, i32, i32::swap_bytes);
-impl_extract_array!(extract_i16_array, i16, i16::swap_bytes);
-impl_extract_array!(extract_i8_array, i8, |value| value);
-impl_extract_array!(extract_u64_array, u64, u64::swap_bytes);
-impl_extract_array!(extract_u32_array, u32, u32::swap_bytes);
-impl_extract_array!(extract_u16_array, u16, u16::swap_bytes);
-impl_extract_array!(extract_u8_array, u8, |value| value);
-impl_extract_array!(extract_bool_array, bool, |value| value);
-impl_extract_array!(extract_complex64_array, Complex64, swap_complex64_bytes);
-impl_extract_array!(extract_complex32_array, Complex32, swap_complex32_bytes);
+impl_extract_array!(
+    extract_f64_array,
+    extract_f64_array_from_interface,
+    f64,
+    swap_f64_bytes
+);
+impl_extract_array!(
+    extract_f32_array,
+    extract_f32_array_from_interface,
+    f32,
+    swap_f32_bytes
+);
+impl_extract_array!(
+    extract_i64_array,
+    extract_i64_array_from_interface,
+    i64,
+    i64::swap_bytes
+);
+impl_extract_array!(
+    extract_i32_array,
+    extract_i32_array_from_interface,
+    i32,
+    i32::swap_bytes
+);
+impl_extract_array!(
+    extract_i16_array,
+    extract_i16_array_from_interface,
+    i16,
+    i16::swap_bytes
+);
+impl_extract_array!(
+    extract_i8_array,
+    extract_i8_array_from_interface,
+    i8,
+    |value| value
+);
+impl_extract_array!(
+    extract_u64_array,
+    extract_u64_array_from_interface,
+    u64,
+    u64::swap_bytes
+);
+impl_extract_array!(
+    extract_u32_array,
+    extract_u32_array_from_interface,
+    u32,
+    u32::swap_bytes
+);
+impl_extract_array!(
+    extract_u16_array,
+    extract_u16_array_from_interface,
+    u16,
+    u16::swap_bytes
+);
+impl_extract_array!(
+    extract_u8_array,
+    extract_u8_array_from_interface,
+    u8,
+    |value| value
+);
+impl_extract_array!(
+    extract_bool_array,
+    extract_bool_array_from_interface,
+    bool,
+    |value| value
+);
+impl_extract_array!(
+    extract_complex64_array,
+    extract_complex64_array_from_interface,
+    Complex64,
+    swap_complex64_bytes
+);
+impl_extract_array!(
+    extract_complex32_array,
+    extract_complex32_array_from_interface,
+    Complex32,
+    swap_complex32_bytes
+);
 
 // ============================================================================
 // Smart conversion helpers for numeric functions

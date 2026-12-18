@@ -18,10 +18,12 @@
 //! formats for external solvers and can also feed the internal clauses directly to batsat.
 //!
 //! Certification has an asymmetric trust boundary. A solver's SAT witness is checked here using
-//! native GF(2) arithmetic, so the SAT half needs no solver trust. UNSAT answers cannot be checked
-//! without a proof checker; exactness therefore rests on trusting every solver UNSAT answer below
-//! the returned distance.
+//! native GF(2) arithmetic, so the SAT half needs no solver trust. The default batsat path trusts
+//! every UNSAT answer below the returned distance. The opt-in
+//! [proof-checked path](crate::proof_checked_sat::proof_checked_distance) uses LRAT proofs to check
+//! UNSAT for the emitted CNF. Both paths rely on the correctness of the encoding.
 
+use crate::fault_tolerance::fault_distance::mechanisms_from_dem;
 use crate::{DetectorErrorModel, ParityCheckMatrix, StabilizerCodeSpec, StabilizerCodeSpecError};
 use batsat::{BasicSolver, Lit, SolverInterface, lbool};
 use pecos_core::PauliOperator;
@@ -527,31 +529,32 @@ impl DistanceProblem {
     ///
     /// Columns follow [`DetectorErrorModel::to_mechanisms`] order. Detector incidence forms `H`
     /// and observable incidence forms `L`; mechanism probabilities are deliberately ignored.
+    /// Repeated detector and observable targets cancel by XOR parity.
     #[must_use]
     pub fn from_dem(dem: &DetectorErrorModel) -> Self {
-        let (mechanisms, _coordinates) = dem.to_mechanisms();
+        let mechanisms = mechanisms_from_dem(dem);
         let num_vars = mechanisms.len();
         let detector_rows = mechanisms
             .iter()
-            .flat_map(|(_, detectors, _)| detectors)
+            .flat_map(|mechanism| &mechanism.detectors)
             .map(|&id| id as usize + 1)
             .max()
             .unwrap_or(0)
             .max(dem.num_detectors());
         let logical_rows = mechanisms
             .iter()
-            .flat_map(|(_, _, observables)| observables)
+            .flat_map(|mechanism| &mechanism.dem_outputs)
             .map(|&id| id as usize + 1)
             .max()
             .unwrap_or(0)
             .max(dem.num_observables());
         let mut h = F2Matrix::zeros(detector_rows, num_vars);
         let mut l = F2Matrix::zeros(logical_rows, num_vars);
-        for (column, (_, detectors, observables)) in mechanisms.iter().enumerate() {
-            for &detector in detectors {
+        for (column, mechanism) in mechanisms.iter().enumerate() {
+            for &detector in &mechanism.detectors {
                 h.set(detector as usize, column, 1);
             }
-            for &observable in observables {
+            for &observable in &mechanism.dem_outputs {
                 l.set(observable as usize, column, 1);
             }
         }
@@ -569,6 +572,14 @@ impl DistanceProblem {
     #[must_use]
     pub fn num_vars(&self) -> usize {
         self.num_vars
+    }
+
+    /// Returns the number of bits or physical qubits that contribute to the weight.
+    pub(crate) fn max_possible_weight(&self) -> usize {
+        match self.weight_mode {
+            WeightMode::Bit => self.num_vars,
+            WeightMode::QubitSupport { num_qubits } => num_qubits,
+        }
     }
 
     /// Emits the DIMACS CNF decision problem with `|e| <= max_weight`.
@@ -1433,8 +1444,12 @@ mod tests {
     #[test]
     fn seeded_matrix_pairs_match_exhaustive_dimacs_minimum() {
         let mut rng = SmallRng::seed_from_u64(0xC0DE_D157_A11C_E5E0);
-        for case in 0..64 {
-            let num_qubits = rng.random_range(1..=8);
+        for case in 0..160 {
+            let num_qubits = if case < 64 {
+                rng.random_range(1..=8)
+            } else {
+                rng.random_range(9..=12)
+            };
             let num_checks = rng.random_range(1..=4);
             let num_logicals = rng.random_range(1..=3);
             let h = ParityCheckMatrix::from_dense(
@@ -1482,6 +1497,14 @@ mod tests {
                     problem.verify_witness(result.witness()),
                     Ok(exhaustive.unwrap())
                 );
+            }
+            if let Some(result) = &connected {
+                let mut witness = vec![false; num_qubits];
+                for &column in &result.mechanism_indices {
+                    witness[column] = true;
+                }
+                // Independently checks H e = 0, L e != 0, and the witness weight.
+                assert_eq!(problem.verify_witness(&witness), Ok(result.distance));
             }
             assert_eq!(connected.is_some(), exhaustive.is_some());
         }
@@ -1967,6 +1990,7 @@ mod tests {
                 QuarterPhase::PlusOne,
                 terms.iter().map(|&(p, q)| (p, QubitId::new(q))).collect(),
             )
+            .unwrap()
         };
         StabilizerCodeSpec::new(
             5,
@@ -2134,7 +2158,8 @@ mod tests {
         let logical_x = PauliString::with_phase_and_paulis(
             QuarterPhase::PlusOne,
             (0..5).map(|q| (Pauli::X, QubitId::new(q))).collect(),
-        );
+        )
+        .unwrap();
         let certified = certified_stabilizer_coset_weight(&spec, &logical_x, 5)
             .unwrap()
             .unwrap();
@@ -2235,6 +2260,7 @@ mod tests {
                 QuarterPhase::PlusOne,
                 terms.iter().map(|&(p, q)| (p, QubitId::new(q))).collect(),
             )
+            .unwrap()
         };
         let spec = StabilizerCodeSpec::new(
             2,

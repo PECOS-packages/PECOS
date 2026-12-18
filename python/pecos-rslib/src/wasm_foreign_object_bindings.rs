@@ -54,7 +54,7 @@ pub struct PyWasmForeignObject {
 }
 
 impl PyWasmForeignObject {
-    /// Get a cloned boxed `ForeignObject` for use with `HugrEngine`
+    /// Get a cloned boxed `ForeignObject` for use with classical engines
     pub fn clone_boxed(&self) -> Box<dyn ForeignObject> {
         self.inner.clone_box()
     }
@@ -358,10 +358,10 @@ impl PyWasmForeignObject {
         PyBytes::new(py, self.inner.wasm_bytes())
     }
 
-    /// Cleanup resources
+    /// Compatibility hook; currently a no-op.
     ///
-    /// Stops the epoch increment thread. This is called automatically
-    /// when the object is dropped, but can be called explicitly.
+    /// Object resources are released on drop. The shared epoch ticker continues
+    /// for the lifetime of the process.
     fn teardown(&mut self) {
         self.inner.teardown();
     }

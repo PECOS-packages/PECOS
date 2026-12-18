@@ -66,8 +66,11 @@
 pub mod channel;
 mod circuit;
 mod circuit_display;
+mod circuit_inspection;
+mod circuit_inspector;
 mod dag_circuit;
 pub mod diamond_norm;
+mod fault_sector;
 pub mod measures;
 pub mod pass;
 pub mod pauli_group;
@@ -78,18 +81,22 @@ pub mod symplectic_matrix;
 mod tick_circuit;
 pub mod unitary_matrix;
 
-#[cfg(feature = "hugr")]
-pub mod hugr_convert;
-
 pub use circuit::{Circuit, CircuitMut, GateHandle, GateView};
+pub use circuit_display::DiagramRangeError;
+pub use circuit_inspection::{CircuitInspection, InspectionOperation, InspectionSource};
 pub use dag_circuit::{
-    AnnotationKind, AnnotationRefError, Attribute, DagCircuit, DagTraversalIndex, MeasRef,
-    MeasResolveError, PauliAnnotation, TraversalWorkBuffers,
+    AnnotationKind, AnnotationRefError, Attribute, DagCircuit, DagGateError, DagTraversalIndex,
+    DagWireError, MeasRef, MeasResolveError, PauliAnnotation, TraversalWorkBuffers,
 };
+pub use fault_sector::{
+    MeasurementClass, parse_fault_sector, parse_measurement_classes, resolve_detector_fault_sector,
+    validate_measurement_classes_length,
+};
+pub use pecos_core::circuit_diagram::{AngleUnit, DiagramRenderer, DiagramStyle};
 pub use tick_circuit::{
     CustomGateError, GateSignatureMismatchError, PHYSICAL_DURATION_META_KEY, QubitConflictError,
-    Tick, TickAnnotationRefError, TickCircuit, TickGateError, TickHandle, TickMeasRef,
-    TickMeasureHandle, TickPrepHandle,
+    Tick, TickAnnotationRefError, TickCircuit, TickDagNodeMap, TickGateError, TickHandle,
+    TickMeasRef, TickMeasResolveError, TickMeasureHandle, TickPrepHandle,
 };
 
 // Re-export commonly used types from dependencies
@@ -129,7 +136,3 @@ pub use pauli_sequence::{F2Matrix, PauliSequence};
 pub use pauli_set::PauliSet;
 pub use stabilizer_group::{PauliStabilizerGroup, PauliStabilizerGroupError};
 pub use symplectic_matrix::{SymplecticMatrix, SymplecticMatrixError};
-
-// Re-export HUGR types when the feature is enabled
-#[cfg(feature = "hugr")]
-pub use tket::hugr::Hugr;

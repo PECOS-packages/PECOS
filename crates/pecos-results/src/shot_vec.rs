@@ -110,9 +110,13 @@ impl ShotVec {
     /// }
     /// ```
     ///
+    /// A tag's shot type is decided per shot. Programs with branch-dependent
+    /// result types must record a consistent type on every branch; conversion
+    /// does not widen types across shots.
+    ///
     /// # Panics
-    /// This function should not panic under normal usage. The `unwrap()` call is protected
-    /// by prior validation that ensures the key exists in the `BTreeMap`.
+    /// The internal `expect` is protected by prior validation that ensures the
+    /// key exists in the `BTreeMap`.
     pub fn try_as_shot_map(&self) -> Result<super::shot_map::ShotMap, PecosError> {
         if self.is_empty() {
             return super::shot_map::ShotMap::new(BTreeMap::new());
@@ -164,7 +168,7 @@ impl ShotVec {
             }
         }
 
-        super::shot_map::ShotMap::new(columnar_map)
+        Ok(super::shot_map::ShotMap::new(columnar_map)?.with_shot_metadata(&self.shots))
     }
 
     /// Format results as binary strings for all registers
@@ -249,13 +253,22 @@ impl ShotVec {
             return "[]".to_string();
         }
 
-        // If we have complex JSON data, serialize the full shots
+        // Preserve the complex-register shape without exporting shot metadata.
         if self
             .shots
             .iter()
             .any(|shot| shot.data.values().any(|v| matches!(v, Data::Json(_))))
         {
-            serde_json::to_string(&self.shots).unwrap_or_else(|_| "[]".to_string())
+            #[derive(Serialize)]
+            struct RegisterData<'a> {
+                data: &'a BTreeMap<String, Data>,
+            }
+            let registers: Vec<_> = self
+                .shots
+                .iter()
+                .map(|shot| RegisterData { data: &shot.data })
+                .collect();
+            serde_json::to_string(&registers).unwrap_or_else(|_| "[]".to_string())
         } else {
             // Otherwise use the aggregated format
             let json_value = self.create_json_value();

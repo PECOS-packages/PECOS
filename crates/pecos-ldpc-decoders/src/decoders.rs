@@ -14,19 +14,37 @@ use cxx::UniquePtr;
 use ndarray::{Array1, ArrayView1};
 use std::collections::BTreeMap;
 
-/// Helper function to prepare channel probabilities
+/// Prepare finite, strictly interior channel probabilities for raw LDPC kernels.
+/// DEM-built decoders handle certain and impossible mechanisms exactly through
+/// support reduction before reaching this boundary.
 fn prepare_channel_probs(
     pcm_cols: usize,
     error_rate: Option<f64>,
     error_channel: Option<&[f64]>,
 ) -> Result<Vec<f64>, LdpcError> {
     match (error_rate, error_channel) {
-        (Some(rate), None) => Ok(vec![rate; pcm_cols]),
+        (Some(rate), None) => {
+            if !(rate > 0.0 && rate < 1.0) {
+                return Err(LdpcError::InvalidInput(format!(
+                    "error_rate must be finite and in (0, 1), got {rate}; DEM-built decoders handle certain and impossible mechanisms exactly"
+                )));
+            }
+            Ok(vec![rate; pcm_cols])
+        }
         (None, Some(probs)) => {
             if probs.len() != pcm_cols {
                 return Err(LdpcError::InvalidInput(
                     "Error channel length must match number of columns".to_string(),
                 ));
+            }
+            if let Some((column, p)) = probs
+                .iter()
+                .enumerate()
+                .find(|(_, p)| !(**p > 0.0 && **p < 1.0))
+            {
+                return Err(LdpcError::InvalidInput(format!(
+                    "error_channel[{column}] must be finite and in (0, 1), got {p}; DEM-built decoders handle certain and impossible mechanisms exactly"
+                )));
             }
             Ok(probs.to_vec())
         }
@@ -335,7 +353,11 @@ impl BpLsdDecoder {
         crate::builders::BpLsdBuilder::new(pcm)
     }
 
-    /// Create a new BP+LSD decoder
+    /// Create a new BP+LSD decoder.
+    ///
+    /// `Off` is rejected because LSD always runs. `Osd0` requires order zero;
+    /// positive orders require a reprocessing method (`OsdCs` or `OsdE`). At order
+    /// zero every accepted method (`Osd0`, `OsdCs`, `OsdE`) runs LSD-0.
     ///
     /// # Errors
     ///
@@ -358,6 +380,18 @@ impl BpLsdDecoder {
         serial_schedule_order: Option<&[i32]>,
         random_schedule_seed: Option<i32>,
     ) -> Result<Self, LdpcError> {
+        if lsd_method == OsdMethod::Off {
+            return Err(LdpcError::InvalidInput(format!(
+                "lsd_method Off with lsd_order {lsd_order}: LSD cannot be disabled; use Osd0 with lsd_order 0 for LSD-0, or OsdCs/OsdE with a positive order for reprocessing"
+            )));
+        }
+
+        if lsd_method == OsdMethod::Osd0 && lsd_order > 0 {
+            return Err(LdpcError::InvalidInput(format!(
+                "lsd_method Osd0 with lsd_order {lsd_order}: use OsdCs or OsdE for reprocessing, or lsd_order 0"
+            )));
+        }
+
         // Validate input type - LSD requires syndrome input
         if input_vector_type != InputVectorType::Syndrome {
             return Err(LdpcError::InvalidInput(
@@ -517,7 +551,7 @@ impl BpLsdDecoder {
         }
     }
 
-    /// Get the LSD order
+    /// Get the LSD order: 0 = LSD-0, no reprocessing; > 0 = combination-sweep (OSD-CS) reprocessing of that order.
     #[must_use]
     pub fn lsd_order(&self) -> usize {
         usize::try_from(ffi::get_lsd_order_lsd(&self.inner)).unwrap_or(0)
@@ -615,7 +649,7 @@ pub struct LsdStatistics {
     pub elapsed_time: u64,
     /// LSD method used
     pub lsd_method: OsdMethod,
-    /// LSD order parameter
+    /// LSD order: 0 = LSD-0, no reprocessing; > 0 = combination-sweep (OSD-CS) reprocessing of that order.
     pub lsd_order: usize,
 }
 
@@ -848,15 +882,14 @@ impl FlipDecoder {
     ///
     /// # Errors
     ///
-    /// Returns `LdpcError::InvalidInput` if the syndrome length doesn't match the check count,
+    /// Returns `LdpcError::InvalidDimensions` if the syndrome length doesn't match the check count,
     /// or `LdpcError::Ldpc` if the C++ decoder encounters an error.
     pub fn decode(&mut self, syndrome: &ArrayView1<u8>) -> Result<DecodingResult, LdpcError> {
         if syndrome.len() != self.check_count() {
-            return Err(LdpcError::InvalidInput(format!(
-                "Syndrome length {} does not match check count {}",
-                syndrome.len(),
-                self.check_count()
-            )));
+            return Err(LdpcError::InvalidDimensions {
+                expected: self.check_count(),
+                actual: syndrome.len(),
+            });
         }
 
         let syndrome_vec: Vec<u8> = syndrome.to_vec();
@@ -954,7 +987,9 @@ impl UnionFindDecoder {
     ///
     /// # Errors
     ///
-    /// Returns `LdpcError::InvalidInput` if the syndrome or LLR lengths don't match expected sizes,
+    /// Returns `LdpcError::InvalidDimensions` if the syndrome length doesn't match the check
+    /// count, `LdpcError::InvalidInput` if the LLR length doesn't match the bit count or an LLR
+    /// is NaN (infinite LLRs are allowed),
     /// or `LdpcError::Ldpc` if the C++ decoder encounters an error.
     pub fn decode(
         &mut self,
@@ -963,11 +998,10 @@ impl UnionFindDecoder {
         bits_per_step: usize,
     ) -> Result<DecodingResult, LdpcError> {
         if syndrome.len() != self.check_count() {
-            return Err(LdpcError::InvalidInput(format!(
-                "Syndrome length {} does not match check count {}",
-                syndrome.len(),
-                self.check_count()
-            )));
+            return Err(LdpcError::InvalidDimensions {
+                expected: self.check_count(),
+                actual: syndrome.len(),
+            });
         }
 
         if !llrs.is_empty() && llrs.len() != self.bit_count() {
@@ -975,6 +1009,13 @@ impl UnionFindDecoder {
                 "LLR length {} does not match bit count {}",
                 llrs.len(),
                 self.bit_count()
+            )));
+        }
+
+        // NaN is not a valid sorting key; infinite weights remain valid.
+        if let Some(index) = llrs.iter().position(|llr| llr.is_nan()) {
+            return Err(LdpcError::InvalidInput(format!(
+                "LLR at index {index} is NaN"
             )));
         }
 
@@ -1029,13 +1070,27 @@ pub struct WeightedUnionFindDecoder {
 
 impl WeightedUnionFindDecoder {
     /// Wrap a Union-Find decoder with DEM priors and observable mappings.
-    #[must_use]
+    ///
+    /// `llrs` is either empty (unweighted growth) or holds one weight per
+    /// decoder bit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LdpcError::InvalidInput`] if `llrs` is non-empty and its
+    /// length differs from `decoder.bit_count()`.
     pub fn new(
         decoder: UnionFindDecoder,
         dem: pecos_decoder_core::DemCheckMatrix,
         llrs: Vec<f64>,
-    ) -> Self {
-        Self { decoder, dem, llrs }
+    ) -> Result<Self, LdpcError> {
+        let bit_count = decoder.bit_count();
+        if !llrs.is_empty() && llrs.len() != bit_count {
+            return Err(LdpcError::InvalidInput(format!(
+                "llrs has length {}, but the union-find decoder has {bit_count} bits; pass one LLR per bit or an empty vector for unweighted decoding",
+                llrs.len()
+            )));
+        }
+        Ok(Self { decoder, dem, llrs })
     }
 }
 
@@ -1045,12 +1100,12 @@ impl pecos_decoder_core::ObservableDecoder for WeightedUnionFindDecoder {
         syndrome: &[u8],
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, pecos_decoder_core::DecoderError> {
         let syndrome = Array1::from_vec(syndrome.to_vec());
-        // Grow one bit at a time in LLR order. Zero means all candidates per
-        // step and is translated at the Rust boundary since the segfault fix.
+        // With LLRs, grow one bit at a time in LLR order; with empty LLRs
+        // (unweighted), the C++ growth adds all candidates per step.
         let result = self
             .decoder
             .decode(&syndrome.view(), &self.llrs, 1)
-            .map_err(|error| pecos_decoder_core::DecoderError::DecodingFailed(error.to_string()))?;
+            .map_err(pecos_decoder_core::DecoderError::from)?;
         Ok(self
             .dem
             .observables_obsmask_from_correction(result.decoding.as_slice().unwrap_or(&[])))
@@ -1138,19 +1193,19 @@ impl BeliefFindDecoder {
     ///
     /// # Errors
     ///
-    /// Returns `LdpcError::InvalidInput` if the syndrome length doesn't match the check count,
-    /// or `LdpcError` if either the BP or Union Find decoding fails.
+    /// Returns `LdpcError::InvalidDimensions` if the syndrome length doesn't match the check count,
+    /// or `LdpcError::Ldpc` if BP produces a NaN log-probability ratio before
+    /// Union Find fallback or either decoding stage fails.
     ///
     /// # Panics
     ///
     /// Panics if the log probability ratios array is not contiguous in memory.
     pub fn decode(&mut self, syndrome: &ArrayView1<u8>) -> Result<DecodingResult, LdpcError> {
         if syndrome.len() != self.check_count() {
-            return Err(LdpcError::InvalidInput(format!(
-                "Syndrome length {} does not match check count {}",
-                syndrome.len(),
-                self.check_count()
-            )));
+            return Err(LdpcError::InvalidDimensions {
+                expected: self.check_count(),
+                actual: syndrome.len(),
+            });
         }
 
         // First try BP decoding
@@ -1163,21 +1218,19 @@ impl BeliefFindDecoder {
 
         // BP didn't converge, use Union Find with soft information from BP
         let llrs = self.bp_decoder.log_prob_ratios()?;
+        if let Some(bit) = llrs.iter().position(|llr| llr.is_nan()) {
+            return Err(LdpcError::Ldpc(format!(
+                "BP produced a NaN log-probability ratio for bit {bit}"
+            )));
+        }
         let llrs_slice = llrs.as_slice().expect("LLR array must be contiguous");
 
-        // Convert LLRs to bit weights for Union Find
-        // Union Find expects weights where lower values = more likely to be in error
-        // LLR: positive = likely 0, negative = likely 1
-        // So we convert: weight = 1 / (1 + exp(llr))
-        let bit_weights: Vec<f64> = llrs_slice
-            .iter()
-            .map(|&llr| 1.0 / (1.0 + llr.exp()))
-            .collect();
-
-        // Run Union Find decoder with the bit weights
+        // Union Find visits bits in ascending weight order, so lower means more
+        // likely to be in error. LLRs already have that order: positive = likely
+        // 0, negative = likely 1.
         let uf_result = self
             .uf_decoder
-            .decode(syndrome, &bit_weights, self.bits_per_step)?;
+            .decode(syndrome, llrs_slice, self.bits_per_step)?;
 
         // Return the Union Find result but keep BP iteration count for diagnostics
         Ok(DecodingResult {

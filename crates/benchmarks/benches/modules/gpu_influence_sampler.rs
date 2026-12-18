@@ -106,7 +106,10 @@ fn build_influence_maps(
     num_data: usize,
 ) -> (DagFaultInfluenceMap, GpuInfluenceMapData) {
     let tracked_pauli_qubits: Vec<usize> = (0..num_data).collect();
-    let builder = InfluenceBuilder::new(circuit).with_z(&tracked_pauli_qubits);
+    let builder = InfluenceBuilder::new(circuit)
+        .expect("benchmark circuit uses supported Clifford gates")
+        .with_z(&tracked_pauli_qubits)
+        .expect("benchmark support is a literal list or enumerated range of distinct qubits");
     let influence_map = builder.build().expect("circuit is replayable");
 
     let (
@@ -125,7 +128,9 @@ fn build_influence_maps(
         dem_output_data_y,
         dem_output_offsets_z,
         dem_output_data_z,
-    ) = influence_map.export_csr();
+    ) = influence_map
+        .export_csr()
+        .expect("benchmark circuit has valid noise metadata");
 
     let gpu_map = GpuInfluenceMapData::from_csr(
         num_loc,
@@ -169,7 +174,8 @@ fn bench_cpu_vs_gpu_surface_codes<M: Measurement>(c: &mut Criterion<M>) {
 
         // CPU benchmark
         let probs = vec![p_error; cpu_map.locations.len()];
-        let cpu_sampler = DemSampler::from_influence_map(&cpu_map, &probs);
+        let cpu_sampler = DemSampler::from_influence_map(&cpu_map, &probs)
+            .expect("benchmark influence map must support Pauli propagation");
 
         group.bench_with_input(BenchmarkId::new("CPU", &label), &(), |b, ()| {
             b.iter(|| black_box(cpu_sampler.sample_statistics(num_shots as usize, seed)));
@@ -210,7 +216,8 @@ fn bench_gpu_sampler_shot_scaling<M: Measurement>(c: &mut Criterion<M>) {
 
         // CPU benchmark
         let probs = vec![p_error; cpu_map.locations.len()];
-        let cpu_sampler = DemSampler::from_influence_map(&cpu_map, &probs);
+        let cpu_sampler = DemSampler::from_influence_map(&cpu_map, &probs)
+            .expect("benchmark influence map must support Pauli propagation");
 
         group.bench_with_input(BenchmarkId::new("CPU", &label), &num_shots, |b, &shots| {
             b.iter(|| black_box(cpu_sampler.sample_statistics(shots as usize, seed)));

@@ -112,9 +112,10 @@ fn neo_zero_count() -> u64 {
     let results = sim_neo(Qasm::from_string(X_MEASURE))
         .auto()
         .sampling(monte_carlo(SHOTS))
-        .noise(noise)
+        .noise(noise.build().unwrap())
         .seed(99) // independent of the engines seed; agreement must be physical
-        .run();
+        .run()
+        .expect("neo simulation should succeed");
     let shots = results.shots.expect("neo produced shots");
     rate_zero(&shots).0
 }
@@ -236,9 +237,10 @@ fn neo_2q_zero_count() -> u64 {
     let results = sim_neo(Qasm::from_string(CX_MEASURE))
         .auto()
         .sampling(monte_carlo(SHOTS))
-        .noise(noise)
+        .noise(noise.build().unwrap())
         .seed(99)
-        .run();
+        .run()
+        .expect("neo simulation should succeed");
     let shots = results.shots.expect("neo produced shots");
     rate_zero(&shots).0
 }

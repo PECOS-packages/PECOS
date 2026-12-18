@@ -10,123 +10,6 @@ from pathlib import Path
 import pytest
 
 
-def test_runtime_library_finding() -> None:
-    """Test the runtime library finder functionality."""
-    import ctypes
-    import os
-    from pathlib import Path
-
-    # Determine the library extension based on platform
-    system = platform.system()
-    if system == "Windows":
-        lib_extensions = ["selene_simple_runtime.dll"]
-    elif system == "Darwin":  # macOS
-        lib_extensions = [
-            "libselene_simple_runtime.dylib",
-            "libselene_simple_runtime.so",
-        ]
-    else:  # Linux and others
-        lib_extensions = ["libselene_simple_runtime.so"]
-
-    # This test should ideally test a library finder function/class
-    # For now, we'll test that if we find a library, it's actually loadable
-
-    # Try to import the actual library finder if it exists
-    try:
-        from pecos.engines.selene_runtime import find_selene_runtime_library
-
-        library_path = find_selene_runtime_library()
-
-        # Test that the found library is actually loadable
-        try:
-            lib = ctypes.CDLL(str(library_path))
-            # Could check for specific symbols here
-            assert lib is not None, "Library should be loadable"
-        except OSError as e:
-            pytest.fail(f"Found library at {library_path} but couldn't load it: {e}")
-
-    except ImportError:
-        # The library finder doesn't exist yet, so test the manual search
-        # This is more of a diagnostic than a test
-        possible_paths = []
-
-        # Add platform-specific paths
-        if system == "Windows":
-            # Windows cache location
-            cache_dir = Path.home() / ".cache/pecos-decoders/selene"
-            possible_paths.extend(cache_dir / ext for ext in lib_extensions)
-        else:
-            # Unix-like systems
-            possible_paths.extend(
-                path
-                for ext in lib_extensions
-                for path in [
-                    Path.home() / ".cache/pecos-decoders/selene" / ext,
-                    Path("/usr/local/lib") / ext,
-                ]
-            )
-
-        # Add venv paths
-        venv = os.environ.get("VIRTUAL_ENV")
-        if venv:
-            venv_path = Path(venv)
-            if system == "Windows":
-                # On Windows, check the specific plugin location
-                plugin_path = (
-                    venv_path
-                    / "Lib"
-                    / "site-packages"
-                    / "selene_simple_runtime_plugin"
-                    / "_dist"
-                    / "lib"
-                    / "selene_simple_runtime.dll"
-                )
-                if plugin_path.exists():
-                    possible_paths.append(plugin_path)
-
-                # Also search more broadly
-                site_packages_dirs = [
-                    venv_path / "Scripts",
-                    venv_path / "Lib" / "site-packages",
-                ]
-            else:
-                # On Unix-like systems, search for the plugin in site-packages
-                # The exact Python version directory can vary, so use rglob
-                lib_dir = venv_path / "lib"
-                if lib_dir.exists():
-                    for ext in lib_extensions:
-                        plugin_pattern = f"**/selene_simple_runtime_plugin/_dist/lib/{ext}"
-                        possible_paths.extend(lib_dir.glob(plugin_pattern))
-
-                site_packages_dirs = [venv_path / "lib"]
-
-            for site_packages in site_packages_dirs:
-                if site_packages.exists():
-                    # Search for the library in site-packages
-                    for ext in lib_extensions:
-                        possible_paths.extend(site_packages.rglob(ext))
-
-        # Check if any library is actually loadable (not just exists)
-        loadable_libraries = []
-        for path in possible_paths:
-            if path.exists():
-                try:
-                    # Actually try to load the library
-                    lib = ctypes.CDLL(str(path))
-                    loadable_libraries.append(path)
-                except OSError:
-                    # File exists but can't be loaded (might be stub or wrong arch)
-                    continue
-
-        if not loadable_libraries:
-            pytest.skip(
-                "No loadable Selene runtime library found - this is expected in test environments",
-            )
-
-        # If we found loadable libraries, that's good enough for this diagnostic
-        assert len(loadable_libraries) > 0, f"Found {len(loadable_libraries)} loadable Selene runtime libraries"
-
-
 def test_selene_engine_python_exports() -> None:
     """Test that the Selene engine convenience exports exist and are usable."""
     import pecos
@@ -163,7 +46,8 @@ def test_selene_engine_accepts_generic_runtime_plugin_shape() -> None:
     assert isinstance(engine_builder, pecos.QisEngineBuilder)
 
 
-def test_default_runtime_falls_back_to_installed_plugin_package() -> None:
+@pytest.mark.parametrize("policy", ["capture", "reject_unhandled"])
+def test_default_runtime_falls_back_to_installed_plugin_package(policy: str) -> None:
     """A failed Cargo lookup configures the real builder from the installed plugin."""
     import pecos_rslib
     from pecos._engine_builders import _configure_selene_runtime
@@ -173,8 +57,10 @@ def test_default_runtime_falls_back_to_installed_plugin_package() -> None:
         def __init__(self) -> None:
             self.builder = pecos_rslib.qis_engine()
             self.plugin_call: tuple[str, list[str], list[str]] | None = None
+            self.native_gates: list[str] | None = None
 
-        def selene_runtime(self) -> object:
+        def selene_runtime(self, *, custom_event_policy: str) -> object:
+            assert custom_event_policy == policy
             msg = "forced Cargo runtime discovery failure"
             raise RuntimeError(msg)
 
@@ -183,28 +69,37 @@ def test_default_runtime_falls_back_to_installed_plugin_package() -> None:
             library_file: str,
             init_args: list[str],
             library_search_dirs: list[str],
+            *,
+            custom_event_policy: str,
+            native_gates: list[str] | None = None,
         ) -> object:
+            assert custom_event_policy == policy
             self.plugin_call = (library_file, init_args, library_search_dirs)
+            self.native_gates = native_gates
             return self.builder.selene_runtime_plugin(
                 library_file,
                 init_args,
                 library_search_dirs,
+                custom_event_policy=custom_event_policy,
+                native_gates=native_gates,
             )
 
     builder = FailingCargoRuntimeBuilder()
-    _configure_selene_runtime(builder, None)
+    _configure_selene_runtime(builder, None, custom_event_policy=policy)
 
     assert builder.plugin_call is not None
     assert Path(builder.plugin_call[0]) == SimpleRuntimePlugin().library_file
+    assert builder.native_gates == ["rxy", "rz", "rzz", "rpp"]
 
 
-def test_sim_guppy_can_use_selene_engine_via_qis_path() -> None:
+@pytest.mark.parametrize("policy", ["capture", "reject_unhandled"])
+def test_sim_guppy_can_use_selene_engine_via_qis_path(policy: str) -> None:
     """Test that sim(Guppy(...)).classical(selene_engine()) routes HUGR through the QIS path."""
     import pecos
     from guppylang import guppy
     from guppylang.std.quantum import h, measure, qubit
 
-    selene = pecos.selene_engine()
+    selene = pecos.selene_engine(custom_event_policy=policy)
 
     @guppy
     def coin() -> bool:
@@ -216,7 +111,7 @@ def test_sim_guppy_can_use_selene_engine_via_qis_path() -> None:
     assert len(results["measurement_0"]) == 10
 
 
-def _run_selene_cwd_probe(tmp_path: Path, cargo_target_dir: Path | None = None) -> None:
+def _run_selene_cwd_probe(tmp_path: Path) -> None:
     probe = tmp_path / "selene_cwd_probe.py"
     probe.write_text(
         textwrap.dedent(
@@ -244,8 +139,6 @@ def _run_selene_cwd_probe(tmp_path: Path, cargo_target_dir: Path | None = None) 
         encoding="utf-8",
     )
     env = {key: value for key, value in os.environ.items() if not key.startswith(("PECOS", "CARGO"))}
-    if cargo_target_dir is not None:
-        env["CARGO_TARGET_DIR"] = str(cargo_target_dir)
 
     subprocess.run(
         [sys.executable, str(probe)],
@@ -262,12 +155,72 @@ def test_selene_engine_is_cwd_independent(tmp_path: Path) -> None:
     _run_selene_cwd_probe(tmp_path)
 
 
-def test_selene_engine_uses_plugin_when_cargo_target_is_empty(tmp_path: Path) -> None:
-    """An empty explicit Cargo target forces the module-relative runtime fallback."""
-    empty_cargo_target = tmp_path / "empty-cargo-target"
-    empty_cargo_target.mkdir()
+@pytest.mark.parametrize("operation", ["run", "run_with_workers", "build", "capture_operation_trace"])
+def test_qis_default_runtime_is_resolved_lazily(tmp_path: Path, operation: str) -> None:
+    """QIS configuration needs no runtime; execution resolves the default."""
+    from pecos_rslib import pecos_rslib as native
 
-    _run_selene_cwd_probe(tmp_path, empty_cargo_target)
+    probe = tmp_path / "qis_lazy_runtime_probe.py"
+    probe.write_text(
+        textwrap.dedent(
+            '''
+            import importlib.util
+            import sys
+
+            import pytest
+
+            # Load the extension without its package wrapper, which normally
+            # registers the wheel's bundled runtimes. This fixture must make
+            # the default runtime unavailable even when testing a full wheel.
+            spec = importlib.util.spec_from_file_location("pecos_rslib", sys.argv[2])
+            pecos_rslib = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(pecos_rslib)
+
+            program = pecos_rslib.Qis("""
+                define i64 @qmain(i64 %0) #0 {
+                    %qubit = call i64 @__quantum__rt__qubit_allocate()
+                    call void @__quantum__qis__h__body(i64 %qubit)
+                    %result = call i64 @__quantum__rt__result_allocate()
+                    %measurement = call i32 @__quantum__qis__m__body(i64 %qubit, i64 %result)
+                    ret i64 0
+                }
+                declare i64 @__quantum__rt__qubit_allocate()
+                declare void @__quantum__qis__h__body(i64)
+                declare i64 @__quantum__rt__result_allocate()
+                declare i32 @__quantum__qis__m__body(i64, i64)
+                attributes #0 = { "EntryPoint" }
+            """)
+            builder = (
+                pecos_rslib.sim(program)
+                .stack("engines")
+                .quantum(pecos_rslib.stabilizer())
+                .noise(pecos_rslib.depolarizing_noise())
+                .qubits(1)
+                .seed(42)
+                .shots(1)
+                .keep_intermediate_files(True)
+                .trace_operations("operation-traces")
+            )
+            operation = sys.argv[1]
+            if operation == "run_with_workers":
+                builder = builder.workers(2)
+                operation = "run"
+            with pytest.raises(RuntimeError, match="Selene simple runtime not available"):
+                getattr(builder, operation)()
+            ''',
+        ),
+        encoding="utf-8",
+    )
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("PECOS", "CARGO"))}
+    completed = subprocess.run(
+        [sys.executable, str(probe), operation, native.__file__],
+        cwd=tmp_path,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
 def test_qis_trace_capture_supports_leakage_measurement_futures(tmp_path: Path) -> None:
@@ -276,7 +229,9 @@ def test_qis_trace_capture_supports_leakage_measurement_futures(tmp_path: Path) 
     probe.write_text(
         textwrap.dedent(
             """
+            import json
             import pecos
+            from pecos.visualization import circuit_diagram, inspect_circuit
             from guppylang import guppy
             from guppylang.std.builtins import result
             from guppylang.std.qsystem import measure_leaked
@@ -291,6 +246,31 @@ def test_qis_trace_capture_supports_leakage_measurement_futures(tmp_path: Path) 
 
             trace = pecos.capture_qis_operation_trace(measure_leakage, 1, seed=17)
             assert trace
+            # Capture -> saved JSON -> diagram must retain the leakage-aware gate.
+            saved_trace = json.loads(json.dumps(trace))
+            leakage_gates = [
+                gate for chunk in saved_trace for gate in chunk.get("lowered_quantum_ops", [])
+                if gate["gate_type"] == "MeasureZLeaked"
+            ]
+            assert leakage_gates
+            mid = leakage_gates[0]["measurement_result_ids"][0]
+            svg = str(circuit_diagram(saved_trace, show_measurement_ids=True))
+            assert f"MZ_L[m{mid}]" in svg
+            assert "Boolean projection" not in svg
+            tikz = str(circuit_diagram(saved_trace, format="tikz", show_measurement_ids=True))
+            assert "MZ" + chr(92) + f"_L[m{mid}]" in tikz
+            inspection = inspect_circuit(saved_trace, show_measurement_ids=True)
+            measurement = next(op for op in inspection.operations if op["gate_type"] == "MeasureZLeaked")
+            assert measurement["measurement_ids"] == [mid]
+            origin = measurement["metadata"]["_pecos_trace_origin"]
+            source_chunk = next(
+                chunk for chunk in saved_trace
+                if chunk["engine_trace_id"] == origin["engine_trace_id"]
+                and chunk["shot_index"] == origin["shot_index"]
+                and chunk["chunk_index"] == origin["chunk_index"]
+            )
+            assert source_chunk["lowered_quantum_ops"][origin["lowered_op_index"]] == leakage_gates[0]
+            assert f"MZ_L[m{mid}]" in inspection.svg
             assert any(
                 item.get("name") == "not leaked"
                 for chunk in trace
@@ -312,6 +292,7 @@ def test_qis_trace_capture_supports_leakage_measurement_futures(tmp_path: Path) 
         check=False,
         capture_output=True,
         text=True,
+        timeout=120,
     )
     assert completed.returncode == 0, completed.stderr
 
@@ -394,3 +375,258 @@ def test_sim_guppy_reuses_physical_slot_after_measurement() -> None:
     assert len(results["measurement_1"]) == 10
     assert all(results["measurement_0"])
     assert not any(results["measurement_1"])
+
+
+@pytest.mark.parametrize("selector", [None, "missing_runtime", Path("missing_runtime.so")])
+def test_invalid_custom_event_policy_fails_before_runtime_lookup(selector: object) -> None:
+    import pecos
+    import pecos_rslib
+
+    with pytest.raises(ValueError, match="custom_event_policy"):
+        pecos.selene_engine(selector, custom_event_policy="reject_unhandeld")
+    with pytest.raises(ValueError, match="custom_event_policy"):
+        pecos_rslib.qis_engine().selene_runtime("missing_runtime", custom_event_policy="invalid")
+    with pytest.raises(ValueError, match="custom_event_policy"):
+        pecos_rslib.qis_engine().selene_runtime_plugin("missing_runtime.so", custom_event_policy="invalid")
+
+
+@pytest.fixture
+def event_runtime_proxy(tmp_path: Path) -> Path:
+    """Compile a public synthetic event producer against the pinned Selene ABI."""
+    import json
+    import shutil
+    import tomllib
+
+    from selene_simple_runtime_plugin import SimpleRuntimePlugin
+
+    if platform.system() == "Windows":
+        pytest.skip("Synthetic dlopen proxy requires a POSIX C compiler")
+    compiler = shutil.which("cc")
+    assert compiler is not None, "Synthetic runtime proxy requires a C compiler"
+    repo = Path(__file__).resolve().parents[4]
+    lock = tomllib.loads((repo / "Cargo.lock").read_text())
+    source = next(p["source"] for p in lock["package"] if p["name"] == "selene-core")
+    revision = source.rsplit("#", 1)[1]
+    cargo_home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+    includes = list((cargo_home / "git/checkouts").glob(f"selene-*/{revision[:7]}/selene-core/c/include"))
+    assert includes, "Pinned Selene C headers unavailable; fetch Rust dependencies first"
+    # SSH and HTTPS Cargo caches can contain the same pinned ABI headers.
+    assert len({(path / "selene/runtime.h").read_bytes() for path in includes}) == 1
+    includes.sort()
+    library = tmp_path / ("event_proxy.dylib" if platform.system() == "Darwin" else "event_proxy.so")
+    args = [
+        compiler,
+        "-std=c11",
+        "-shared",
+        "-fPIC",
+        "-I",
+        str(includes[0]),
+        "-DBASE_LIBRARY=" + json.dumps(str(SimpleRuntimePlugin().library_file)),
+        str(Path(__file__).with_name("fixtures") / "runtime_event_proxy.c"),
+        "-o",
+        str(library),
+    ]
+    if platform.system() != "Darwin":
+        args.append("-ldl")
+    subprocess.run(args, check=True, capture_output=True, text=True)
+    return library
+
+
+@pytest.mark.parametrize("selector_kind", ["path", "plugin"])
+@pytest.mark.parametrize("policy", [None, "capture", "reject_unhandled"])
+def test_custom_event_policy_reaches_sim_execution(
+    event_runtime_proxy: Path,
+    selector_kind: str,
+    policy: str | None,
+) -> None:
+    import pecos
+    from guppylang import guppy
+    from guppylang.std.quantum import measure, qubit
+    from selene_simple_runtime_plugin import SimpleRuntimePlugin
+
+    class EventPlugin:
+        library_file = event_runtime_proxy
+
+        def get_init_args(self) -> list[str]:
+            return SimpleRuntimePlugin().get_init_args()
+
+    @guppy
+    def prepare_zero() -> bool:
+        return measure(qubit()).read()
+
+    policy_kwargs = {} if policy is None else {"custom_event_policy": policy}
+
+    # The direct path route supplies the public runtime's required init args
+    # through the native builder, while the plugin route uses the Python adapter.
+    if selector_kind == "path":
+        import pecos_rslib
+
+        builder = pecos_rslib.qis_engine().selene_runtime_plugin(
+            str(event_runtime_proxy),
+            SimpleRuntimePlugin().get_init_args(),
+            **policy_kwargs,
+        )
+        builder = builder.interface(pecos_rslib.qis_helios_interface())
+    else:
+        builder = pecos.selene_engine(EventPlugin(), **policy_kwargs)
+    simulation = pecos.sim(pecos.Guppy(prepare_zero)).classical(builder).qubits(1).seed(42).workers(1)
+    if policy in (None, "reject_unhandled"):
+        with pytest.raises(RuntimeError, match="unsupported runtime custom event tag 424242"):
+            simulation.run(2)
+    else:
+        data = simulation.run(2).to_dict()
+        assert data["measurement_0"] == [0, 0]
+
+
+@pytest.mark.parametrize("explicit", [None, [], ["rpp"]])
+def test_custom_runtime_native_gate_declaration_is_forwarded(explicit: list[str] | None) -> None:
+    """Plugin declarations reach the Rust binding; explicit sets take precedence."""
+    from types import SimpleNamespace
+
+    from pecos._engine_builders import _configure_selene_runtime
+
+    class RecordingBuilder:
+        native_gates: list[str] | None = None
+
+        def selene_runtime_plugin(self, *_args: object, **kwargs: object) -> object:
+            self.native_gates = kwargs["native_gates"]
+            return self
+
+    builder = RecordingBuilder()
+    plugin = SimpleNamespace(library_file="custom.so", native_gates=["rxy", "rz", "rzz"])
+    _configure_selene_runtime(builder, plugin, native_gates=explicit)
+    assert builder.native_gates == (plugin.native_gates if explicit is None else explicit)
+
+
+@pytest.mark.parametrize("deferred", [False, True])
+def test_legacy_deferred_measurement_hint_is_not_forwarded(deferred: bool) -> None:
+    """Native runtimes use the upstream future protocol without an opt-in."""
+    from types import SimpleNamespace
+
+    from pecos._engine_builders import _configure_selene_runtime
+
+    class RecordingBuilder:
+        options: dict[str, object]
+
+        def selene_runtime_plugin(self, *_args: object, **kwargs: object) -> object:
+            self.options = kwargs
+            return self
+
+    builder = RecordingBuilder()
+    plugin = SimpleNamespace(library_file="custom.so")
+    if deferred:
+        plugin.defer_measurements = True
+    _configure_selene_runtime(builder, plugin)
+    assert "defer_measurements" not in builder.options
+
+
+def test_named_soft_rz_package_retains_native_gate_declaration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Installed-package lookup preserves the named soft-RZ declaration."""
+    from types import SimpleNamespace
+
+    from pecos import _engine_builders
+    from pecos._engine_builders import _configure_selene_runtime
+
+    class RecordingBuilder:
+        native_gates: list[str] | None = None
+
+        def selene_runtime(self, *_args: object, **_kwargs: object) -> object:
+            message = "forced Cargo discovery failure"
+            raise RuntimeError(message)
+
+        def selene_runtime_plugin(self, *_args: object, **kwargs: object) -> object:
+            self.native_gates = kwargs["native_gates"]
+            return self
+
+    monkeypatch.setattr(_engine_builders, "import_module", lambda _name: SimpleNamespace(library_file="soft.so"))
+    builder = RecordingBuilder()
+    _configure_selene_runtime(builder, "selene_soft_rz_runtime")
+    assert builder.native_gates == ["rxy", "rz", "rzz"]
+
+
+def test_custom_runtime_rejects_unknown_native_gate_name() -> None:
+    """Reject misspelled declarations before a plugin is loaded."""
+    import pecos_rslib
+
+    with pytest.raises(ValueError, match=r"unknown Selene native gate.*expected rxy, rz, rzz or rpp"):
+        pecos_rslib.qis_engine().selene_runtime_plugin("custom.so", native_gates=["rxz"])
+
+
+@pytest.mark.parametrize("runtime_name", ["selene_simple_runtime", "selene_soft_rz_runtime"])
+def test_flat_runtime_owns_tail_after_last_result_read(runtime_name: str) -> None:
+    """A result read forces its future; the native end hook owns the later tail."""
+    import pecos
+    import pecos_rslib as pr
+
+    program = """
+        define i64 @qmain(i64 %shot) #0 {
+            call void @__quantum__qis__x__body(i64 0)
+            %m = call i32 @__quantum__qis__m__body(i64 0, i64 0)
+            %read = call i32 @__quantum__rt__result_get_one(i64 0)
+            call void @__quantum__qis__x__body(i64 1)
+            call void @__quantum__qis__rz__body(double 0.3, i64 1)
+            ret i64 0
+        }
+        declare void @__quantum__qis__x__body(i64)
+        declare i32 @__quantum__qis__m__body(i64, i64)
+        declare i32 @__quantum__rt__result_get_one(i64)
+        declare void @__quantum__qis__rz__body(double, i64)
+        attributes #0 = { "EntryPoint" }
+    """
+    shots = 10
+    classical = pr.qis_engine().selene_runtime(runtime_name).interface(pr.qis_helios_interface())
+    results = (
+        pecos.sim(pecos.Qis(program))
+        .classical(classical)
+        .qubits(2)
+        .quantum(pr.state_vector())
+        .seed(42)
+        .workers(1)
+        .run(shots)
+        .to_dict()
+    )
+    assert results["measurement_0"] == [1] * shots
+
+    trace = pecos.capture_qis_operation_trace(pecos.Qis(program), 2, runtime=runtime_name)
+    tail_pulses = [
+        gate
+        for chunk in trace
+        for gate in chunk["lowered_quantum_ops"]
+        if gate["qubits"] == [1] and gate["gate_type"] == "RXY1Q"
+    ]
+    assert len(tail_pulses) == int(runtime_name == "selene_simple_runtime")
+
+
+def test_upstream_soft_rz_plugin_rejects_unsupported_native_rpp() -> None:
+    """Native calls preserve the runtime ABI, including its rejection of RPP."""
+    import pecos
+    import pecos_rslib as pr
+
+    # Ships with selene-sim, a required dependency: a missing package must fail.
+    import selene_soft_rz_runtime_plugin as plugin_package
+
+    program = """
+        define i64 @qmain(i64 %shot) #0 {
+            call void @___rpp(i64 0, i64 1, double 3.141592653589793, double 0.0)
+            %m0 = call i32 @__quantum__qis__m__body(i64 0, i64 0)
+            %m1 = call i32 @__quantum__qis__m__body(i64 1, i64 1)
+            %read0 = call i32 @__quantum__rt__result_get_one(i64 0)
+            %read1 = call i32 @__quantum__rt__result_get_one(i64 1)
+            ret i64 0
+        }
+        declare void @___rpp(i64, i64, double, double)
+        declare i32 @__quantum__qis__m__body(i64, i64)
+        declare i32 @__quantum__rt__result_get_one(i64)
+        attributes #0 = { "EntryPoint" }
+    """
+    classical = pecos.selene_engine(plugin_package.SoftRZRuntimePlugin()).interface(pr.qis_helios_interface())
+    with pytest.raises(RuntimeError, match="rpp failed with errno"):
+        (
+            pecos.sim(pecos.Qis(program))
+            .classical(classical)
+            .qubits(2)
+            .quantum(pr.state_vector())
+            .seed(42)
+            .workers(1)
+            .run(1)
+        )

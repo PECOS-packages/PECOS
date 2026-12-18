@@ -58,11 +58,8 @@ fn test_zero_weight_edges() {
     decoder.add_edge(1, 2, &[1], None, Some(0.1), None).unwrap();
 
     let edge_data = decoder.get_edge_data(0, 1).unwrap();
-    // Weight should be 0 or very close to 0 for p=0.5
-    assert!(
-        (edge_data.weight).abs() < 1e-10
-            || (edge_data.error_probability - 0.5).abs() < f64::EPSILON
-    );
+    assert!(edge_data.weight.abs() < 1e-10);
+    assert_eq!(edge_data.error_probability, Some(0.5));
 }
 
 #[test]
@@ -264,7 +261,10 @@ fn test_single_node_graph() {
     let result = decoder.decode(&detection_events).unwrap();
     // PyMatching may return different numbers of observables
     // Just check the first observable is set
-    assert!(!result.observable.is_empty());
+    assert!(
+        !result.observable.is_empty(),
+        "decoder returned no observables"
+    );
     assert_eq!(result.observable[0], 1);
 }
 
@@ -348,7 +348,9 @@ fn test_weight_normalisation_constant() {
     decoder.add_edge(1, 2, &[0], Some(1.5), None, None).unwrap();
     decoder.add_edge(0, 2, &[0], Some(2.5), None, None).unwrap();
 
-    let norm_const = decoder.get_edge_weight_normalising_constant(1000);
+    let norm_const = decoder
+        .get_edge_weight_normalising_constant(1000)
+        .expect("the graph's weights are in range");
     assert!(norm_const > 0.0);
     assert!(norm_const.is_finite());
 }
@@ -410,7 +412,10 @@ fn test_batch_with_bit_packing() {
     // Verify bit-packed output format
     for prediction in &result.predictions {
         // PyMatching may use different packing, so we just check it's reasonable
-        assert!(!prediction.is_empty());
+        assert!(
+            !prediction.is_empty(),
+            "bit-packed prediction must contain at least one byte"
+        );
     }
 }
 
@@ -497,15 +502,43 @@ fn test_monte_carlo_consistency() {
         .add_boundary_edge(3, &[], None, Some(0.1), None)
         .unwrap();
 
+    let mut explicit = PyMatchingDecoder::builder()
+        .nodes(4)
+        .observables(2)
+        .build()
+        .unwrap();
+    let weight = (0.9_f64 / 0.1).ln();
+    for (a, b, obs) in [(0, 1, 0), (1, 2, 1), (2, 3, 0)] {
+        explicit
+            .add_edge(a, b, &[obs], Some(weight), None, None)
+            .unwrap();
+    }
+    for node in [0, 3] {
+        explicit
+            .add_boundary_edge(node, &[], Some(weight), None, None)
+            .unwrap();
+    }
+
     // Generate many samples and check statistical properties
     let num_samples = 100;
     let noise_result = decoder.add_noise(num_samples, 42).unwrap();
 
+    let nonzero_syndromes = noise_result
+        .syndromes
+        .iter()
+        .filter(|row| row.iter().any(|&v| v != 0))
+        .count();
+    assert!(nonzero_syndromes > 0);
+
     // Count logical errors
     let mut logical_errors = HashMap::new();
+    let mut reference_logical_errors = HashMap::new();
     for (errors, syndrome) in noise_result.errors.iter().zip(&noise_result.syndromes) {
         // Decode the syndrome
         let result = decoder.decode(syndrome).unwrap();
+        let reference = explicit.decode(syndrome).unwrap();
+        assert_eq!(result.observable, reference.observable);
+        assert!((result.weight - reference.weight).abs() < 1e-10);
 
         // Check if logical error occurred
         let logical_error = result
@@ -515,11 +548,17 @@ fn test_monte_carlo_consistency() {
             .any(|(&predicted, &actual)| predicted != actual);
 
         *logical_errors.entry(logical_error).or_insert(0) += 1;
+        let reference_error = reference
+            .observable
+            .iter()
+            .zip(errors)
+            .any(|(&predicted, &actual)| predicted != actual);
+        *reference_logical_errors.entry(reference_error).or_insert(0) += 1;
     }
 
-    // With 10% error rate, we should see some logical errors but not too many
-    let error_count = logical_errors.get(&true).unwrap_or(&0);
-    assert!(*error_count > 0 && *error_count < num_samples);
+    // The logical-error count depends on this platform's random stream; the
+    // explicit-weight graph must agree for the samples actually generated.
+    assert_eq!(logical_errors, reference_logical_errors);
 }
 
 // ============================================================================
@@ -625,7 +664,7 @@ fn test_shortest_path_complex() {
     let path = decoder.get_shortest_path(0, 9).unwrap();
 
     // Path should exist and include start/end
-    assert!(!path.is_empty());
+    assert!(!path.is_empty(), "shortest path must contain its endpoints");
     assert_eq!(path[0], 0);
     assert_eq!(path[path.len() - 1], 9);
 
@@ -651,12 +690,22 @@ fn test_invalid_node_indices() {
     let result = decoder.add_edge(0, 10, &[0], Some(1.0), None, None);
     assert!(result.is_ok(), "PyMatching should auto-expand nodes");
     assert!(decoder.num_nodes() > 5, "Graph should have expanded");
+    assert_eq!(
+        decoder.num_detectors(),
+        11,
+        "add_edge must refresh the detector count"
+    );
 
     // Test adding boundary edge with high node index
     let boundary_result = decoder.add_boundary_edge(20, &[0], Some(1.0), None, None);
     assert!(
         boundary_result.is_ok(),
         "PyMatching should auto-expand for boundary edges"
+    );
+    assert_eq!(
+        decoder.num_detectors(),
+        21,
+        "add_boundary_edge must refresh the detector count"
     );
 
     // Test adding edge with high observable index
@@ -748,7 +797,7 @@ fn test_invalid_batch_decoding() {
         result2
             .unwrap_err()
             .to_string()
-            .contains("doesn't match expected size")
+            .contains("Batch buffer size mismatch")
     );
 
     // Test empty batch (should succeed with empty result)

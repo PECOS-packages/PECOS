@@ -3,13 +3,15 @@
 use super::bridge::ffi;
 use cxx::UniquePtr;
 use ndarray::{Array1, ArrayView1};
-use pecos_decoder_core::{Decoder, DecodingResultTrait};
+use pecos_decoder_core::{Decoder, DecodingResultTrait, check_syndrome_length};
 use std::error::Error;
 use std::fmt;
 
 /// Error types for Tesseract operations
 #[derive(Debug)]
 pub enum TesseractError {
+    /// Shared DEM or syndrome validation failed
+    Dem(pecos_decoder_core::DecoderError),
     /// Invalid configuration parameter
     InvalidConfig(String),
     /// Decoder initialization failed
@@ -23,6 +25,7 @@ pub enum TesseractError {
 impl fmt::Display for TesseractError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            TesseractError::Dem(error) => error.fmt(f),
             TesseractError::InvalidConfig(msg) => write!(f, "Invalid configuration: {msg}"),
             TesseractError::InitializationFailed(msg) => {
                 write!(f, "Initialization failed: {msg}")
@@ -33,7 +36,26 @@ impl fmt::Display for TesseractError {
     }
 }
 
-impl Error for TesseractError {}
+impl Error for TesseractError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Dem(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<TesseractError> for pecos_decoder_core::DecoderError {
+    fn from(error: TesseractError) -> Self {
+        match error {
+            TesseractError::Dem(error) => error,
+            TesseractError::InvalidConfig(message) | TesseractError::InvalidInput(message) => {
+                Self::InvalidConfiguration(message)
+            }
+            error => Self::InternalError(error.to_string()),
+        }
+    }
+}
 
 /// Configuration for Tesseract decoder
 #[derive(Debug, Clone)]
@@ -47,6 +69,9 @@ pub struct TesseractConfig {
     pub no_revisit_dets: bool,
     /// Enable verbose output
     pub verbose: bool,
+    /// Merge error mechanisms with identical detector and observable
+    /// symptoms before decoding (upstream default)
+    pub merge_errors: bool,
     /// Priority queue size limit
     pub pqlimit: usize,
     /// Detector penalty factor
@@ -71,6 +96,7 @@ impl Default for TesseractConfig {
             beam_climbing: false,
             no_revisit_dets: true,
             verbose: false,
+            merge_errors: true,
             pqlimit: 200_000,
             det_penalty: 0.0,
         }
@@ -111,6 +137,7 @@ impl TesseractConfig {
             beam_climbing: true,
             no_revisit_dets: true,
             verbose: false,
+            merge_errors: true,
             pqlimit: 200_000,
             det_penalty: 0.1,
         }
@@ -124,6 +151,7 @@ impl TesseractConfig {
             beam_climbing: false,
             no_revisit_dets: false,
             verbose: false,
+            merge_errors: true,
             pqlimit: 1_000_000,
             det_penalty: 0.0,
         }
@@ -137,6 +165,7 @@ impl TesseractConfig {
             beam_climbing: self.beam_climbing,
             no_revisit_dets: self.no_revisit_dets,
             verbose: self.verbose,
+            merge_errors: self.merge_errors,
             pqlimit: self.pqlimit,
             det_penalty: self.det_penalty,
         }
@@ -146,7 +175,9 @@ impl TesseractConfig {
 /// Result of a Tesseract decoding operation
 #[derive(Debug, Clone)]
 pub struct DecodingResult {
-    /// Indices of predicted errors
+    /// Indices into the flattened detector error model of the predicted
+    /// error mechanisms; valid arguments for
+    /// [`TesseractDecoder::get_error_info`] and friends
     pub predicted_errors: Array1<usize>,
     /// Observables mask (bitwise XOR of all error observables)
     pub observables_mask: u64,
@@ -207,11 +238,14 @@ impl TesseractDecoder {
     ///
     /// # Errors
     ///
+    /// Returns [`TesseractError::Dem`] for tokenizer errors.
     /// Returns [`TesseractError::InitializationFailed`] if:
-    /// - The DEM string is malformed
+    /// - The backend rejects the DEM structure
     /// - The DEM contains unsupported error mechanisms
     /// - Memory allocation fails
     pub fn new(dem_string: &str, config: TesseractConfig) -> Result<Self, TesseractError> {
+        pecos_decoder_core::dem::grammar::validate_dem_text(dem_string)
+            .map_err(TesseractError::Dem)?;
         config.validate()?;
         let config_repr = config.to_ffi_repr();
 
@@ -253,15 +287,16 @@ impl TesseractDecoder {
     ///
     /// # Errors
     ///
-    /// Returns [`TesseractError::InvalidInput`] if the detection array is not contiguous,
-    /// or [`TesseractError::DecodingFailed`] if the C++ decoder fails.
+    /// Returns [`TesseractError::Dem`] carrying
+    /// [`DecoderError::InvalidSyndrome`](pecos_decoder_core::DecoderError::InvalidSyndrome)
+    /// if the detection array is not contiguous, repeats a detector, or names a
+    /// detector at or beyond `num_detectors`, or [`TesseractError::DecodingFailed`]
+    /// if the C++ decoder fails.
     pub fn decode_detections(
         &mut self,
         detections: &ArrayView1<u64>,
     ) -> Result<DecodingResult, TesseractError> {
-        let detections_slice = detections.as_slice().ok_or_else(|| {
-            TesseractError::InvalidInput("Detection array is not contiguous".to_string())
-        })?;
+        let detections_slice = checked_detections(detections, self.num_detectors)?;
 
         let result = ffi::decode_detections(self.inner.pin_mut(), detections_slice)
             .map_err(|e| TesseractError::DecodingFailed(e.what().to_string()))?;
@@ -285,16 +320,13 @@ impl TesseractDecoder {
     ///
     /// # Errors
     ///
-    /// Returns [`TesseractError::InvalidInput`] if the detection array is not contiguous,
-    /// or [`TesseractError::DecodingFailed`] if the C++ decoder fails.
+    /// Same conditions as [`decode_detections`](Self::decode_detections).
     pub fn decode_with_order(
         &mut self,
         detections: &ArrayView1<u64>,
         det_order: usize,
     ) -> Result<DecodingResult, TesseractError> {
-        let detections_slice = detections.as_slice().ok_or_else(|| {
-            TesseractError::InvalidInput("Detection array is not contiguous".to_string())
-        })?;
+        let detections_slice = checked_detections(detections, self.num_detectors)?;
 
         let result =
             ffi::decode_detections_with_order(self.inner.pin_mut(), detections_slice, det_order)
@@ -308,30 +340,40 @@ impl TesseractDecoder {
         })
     }
 
-    /// Get the observables mask for a set of error indices
-    #[must_use]
-    pub fn mask_from_errors(&self, error_indices: &[usize]) -> u64 {
+    /// Get the combined observables mask for a set of flattened-DEM error indices
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TesseractError::InvalidInput`] if an index is out of range
+    /// or names a mechanism the decoder does not retain (merged into an
+    /// identical mechanism, or removed for zero probability).
+    pub fn mask_from_errors(&self, error_indices: &[usize]) -> Result<u64, TesseractError> {
         ffi::mask_from_errors(&self.inner, error_indices)
+            .map_err(|e| TesseractError::InvalidInput(e.what().to_string()))
     }
 
-    /// Get the total cost for a set of error indices
-    #[must_use]
-    pub fn cost_from_errors(&self, error_indices: &[usize]) -> f64 {
+    /// Get the total likelihood cost for a set of flattened-DEM error indices
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`mask_from_errors`](Self::mask_from_errors).
+    pub fn cost_from_errors(&self, error_indices: &[usize]) -> Result<f64, TesseractError> {
         ffi::cost_from_errors(&self.inner, error_indices)
+            .map_err(|e| TesseractError::InvalidInput(e.what().to_string()))
     }
 
-    /// Get information about a specific error
-    #[must_use]
-    pub fn get_error_info(&self, error_idx: usize) -> Option<ErrorInfo> {
-        if error_idx >= self.num_errors {
-            return None;
-        }
-
-        Some(ErrorInfo {
-            probability: ffi::get_error_probability(&self.inner, error_idx),
-            cost: ffi::get_error_cost(&self.inner, error_idx),
-            detectors: ffi::get_error_detectors(&self.inner, error_idx),
-            observables: ffi::get_error_observables(&self.inner, error_idx),
+    /// Get information about a flattened-DEM error mechanism
+    ///
+    /// # Errors
+    ///
+    /// Same conditions as [`mask_from_errors`](Self::mask_from_errors).
+    pub fn get_error_info(&self, dem_error_idx: usize) -> Result<ErrorInfo, TesseractError> {
+        let invalid = |e: cxx::Exception| TesseractError::InvalidInput(e.what().to_string());
+        Ok(ErrorInfo {
+            probability: ffi::get_error_probability(&self.inner, dem_error_idx).map_err(invalid)?,
+            cost: ffi::get_error_cost(&self.inner, dem_error_idx).map_err(invalid)?,
+            detectors: ffi::get_error_detectors(&self.inner, dem_error_idx).map_err(invalid)?,
+            observables: ffi::get_error_observables(&self.inner, dem_error_idx).map_err(invalid)?,
         })
     }
 
@@ -343,7 +385,11 @@ impl TesseractDecoder {
         self.num_detectors
     }
 
-    /// Get the number of errors in the error model
+    /// Get the number of error mechanisms in the flattened error model
+    ///
+    /// Merged and zero-probability mechanisms keep their index, so this is
+    /// the index space of [`DecodingResult::predicted_errors`] and of
+    /// [`get_error_info`](Self::get_error_info).
     #[must_use]
     pub fn num_errors(&self) -> usize {
         self.num_errors
@@ -385,6 +431,12 @@ impl TesseractDecoder {
         ffi::get_verbose(&self.inner)
     }
 
+    /// Check if indistinguishable error mechanisms were merged
+    #[must_use]
+    pub fn merge_errors(&self) -> bool {
+        ffi::get_merge_errors(&self.inner)
+    }
+
     /// Get the priority queue limit
     #[must_use]
     pub fn pqlimit(&self) -> usize {
@@ -398,20 +450,65 @@ impl TesseractDecoder {
     }
 }
 
+/// Borrow a sparse detection array after checking it names fired detectors.
+///
+/// Sparse detections name a set of fired detectors. Upstream's A* sets each
+/// detector bit once but counts every occurrence in its per-error detector
+/// tallies, and the trellis kernel XORs each occurrence, so a repeated index
+/// silently changes the answer in both; reject it at the boundary, along with
+/// any index outside the model.
+///
+/// # Errors
+///
+/// Returns an [`invalid_detections`] error if the array is not contiguous,
+/// names a detector at or beyond `num_detectors`, or repeats a detector.
+pub(crate) fn checked_detections<'a>(
+    detections: &'a ArrayView1<u64>,
+    num_detectors: usize,
+) -> Result<&'a [u64], TesseractError> {
+    let detections = detections
+        .as_slice()
+        .ok_or_else(|| invalid_detections("Detection array is not contiguous".to_string()))?;
+    if let Some(&bad) = detections.iter().find(|&&d| d >= num_detectors as u64) {
+        return Err(invalid_detections(format!(
+            "detector {bad} is out of range for a model with {num_detectors} detectors"
+        )));
+    }
+    let mut sorted = detections.to_vec();
+    sorted.sort_unstable();
+    if let Some([detector, ..]) = sorted.windows(2).find(|pair| pair[0] == pair[1]) {
+        return Err(invalid_detections(format!(
+            "detector {detector} is repeated; detections must name each fired detector once"
+        )));
+    }
+    Ok(detections)
+}
+
+/// A caller-supplied detection array that is not a valid syndrome.
+pub(crate) fn invalid_detections(message: String) -> TesseractError {
+    TesseractError::Dem(pecos_decoder_core::DecoderError::InvalidSyndrome(message))
+}
+
+/// Indices of the nonzero entries of a dense syndrome, as sparse detections.
+pub(crate) fn fired_detectors<'a>(syndrome: impl IntoIterator<Item = &'a u8>) -> Array1<u64> {
+    Array1::from_iter(
+        syndrome
+            .into_iter()
+            .enumerate()
+            .filter(|(_, val)| **val != 0)
+            .map(|(i, _)| i as u64),
+    )
+}
+
 impl pecos_decoder_core::ObservableDecoder for TesseractDecoder {
     fn decode_obs(
         &mut self,
         syndrome: &[u8],
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, pecos_decoder_core::DecoderError> {
-        let detections: Vec<u64> = syndrome
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &val)| if val != 0 { Some(i as u64) } else { None })
-            .collect();
-        let det_arr = Array1::from_vec(detections);
+        check_syndrome_length(self.num_detectors, syndrome.len())?;
         let result = self
-            .decode_detections(&det_arr.view())
-            .map_err(|e| pecos_decoder_core::DecoderError::DecodingFailed(e.to_string()))?;
+            .decode_detections(&fired_detectors(syndrome.iter()).view())
+            .map_err(pecos_decoder_core::DecoderError::from)?;
         Ok(pecos_decoder_core::obs_mask::ObsMask::from_u64(
             result.observables_mask,
         ))
@@ -423,17 +520,8 @@ impl Decoder for TesseractDecoder {
     type Error = TesseractError;
 
     fn decode(&mut self, input: &ArrayView1<u8>) -> Result<Self::Result, Self::Error> {
-        // Convert u8 detections to u64 indices
-        let detections: Vec<u64> = input
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &val)| if val != 0 { Some(i as u64) } else { None })
-            .collect();
-
-        let detections_array = Array1::from_vec(detections);
-        let result = self.decode_detections(&detections_array.view())?;
-
-        Ok(result)
+        check_syndrome_length(self.num_detectors, input.len()).map_err(TesseractError::Dem)?;
+        self.decode_detections(&fired_detectors(input.iter()).view())
     }
 
     fn check_count(&self) -> usize {
@@ -445,10 +533,10 @@ impl Decoder for TesseractDecoder {
     }
 }
 
-/// Information about a specific error in the error model
+/// Information about a retained error mechanism, looked up by flattened-DEM index
 #[derive(Debug, Clone)]
 pub struct ErrorInfo {
-    /// Probability of this error occurring
+    /// Probability of this error occurring (merged when identical mechanisms were combined)
     pub probability: f64,
     /// Likelihood cost (-log(probability))
     pub cost: f64,
@@ -461,6 +549,79 @@ pub struct ErrorInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pecos_decoder_core::{DecoderError, ObservableDecoder};
+
+    const TWO_DETECTOR_DEM: &str = "error(0.1) D0 L0\nerror(0.1) D0 D1\nerror(0.1) D1";
+
+    #[test]
+    fn observable_decode_rejects_wrong_lengths() {
+        let mut decoder = TesseractDecoder::new(TWO_DETECTOR_DEM, TesseractConfig::default())
+            .expect("valid two-detector DEM");
+        for length in [0, 1, 3] {
+            let syndrome = vec![0; length];
+            assert!(matches!(
+                decoder.decode_obs(&syndrome),
+                Err(DecoderError::InvalidDimensions { expected: 2, actual }) if actual == length
+            ));
+        }
+        assert!(decoder.decode_obs(&[1, 0]).is_ok());
+    }
+
+    #[test]
+    fn sparse_decode_rejects_out_of_range_detector_before_backend() {
+        let mut decoder = TesseractDecoder::new(TWO_DETECTOR_DEM, TesseractConfig::default())
+            .expect("valid two-detector DEM");
+        let detections = Array1::from_vec(vec![0_u64, 2]);
+        let expected = "detector 2 is out of range for a model with 2 detectors";
+        assert!(matches!(
+            decoder.decode_detections(&detections.view()),
+            Err(TesseractError::Dem(DecoderError::InvalidSyndrome(message))) if message == expected
+        ));
+        assert!(matches!(
+            decoder.decode_with_order(&detections.view(), 0),
+            Err(TesseractError::Dem(DecoderError::InvalidSyndrome(message))) if message == expected
+        ));
+        assert!(
+            decoder
+                .decode_detections(&Array1::from_vec(vec![1_u64]).view())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn dense_decode_rejects_wrong_lengths() {
+        let mut decoder = TesseractDecoder::new(TWO_DETECTOR_DEM, TesseractConfig::default())
+            .expect("valid two-detector DEM");
+        for length in [0, 1, 3] {
+            let syndrome = Array1::<u8>::zeros(length);
+            assert!(matches!(
+                Decoder::decode(&mut decoder, &syndrome.view()),
+                Err(TesseractError::Dem(DecoderError::InvalidDimensions { expected: 2, actual }))
+                    if actual == length
+            ));
+        }
+        assert!(Decoder::decode(&mut decoder, &Array1::from_vec(vec![1, 0]).view()).is_ok());
+    }
+
+    #[test]
+    fn dem_validation_precedes_backend_parsing() {
+        for text in [
+            "error(0.1) D0 D0",
+            "error(0.1) D0 D1 ^ D1 D0",
+            "repeat 2 {\nerror(0.1) D0 D0\n}",
+            "@bad",
+        ] {
+            let expected = pecos_decoder_core::dem::grammar::validate_dem_text(text).unwrap_err();
+            let error = TesseractDecoder::new(text, TesseractConfig::default())
+                .err()
+                .unwrap();
+            assert!(matches!(
+                error,
+                TesseractError::Dem(pecos_decoder_core::DecoderError::InvalidDemSyntax(_))
+            ));
+            assert_eq!(error.to_string(), expected.to_string());
+        }
+    }
 
     #[test]
     fn test_tesseract_config_default() {
@@ -472,6 +633,7 @@ mod tests {
         assert_ne!(config.det_beam, INFINITE_DET_BEAM);
         assert!(!config.beam_climbing);
         assert!(!config.verbose);
+        assert!(config.merge_errors);
     }
 
     #[test]

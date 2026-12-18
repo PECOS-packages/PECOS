@@ -56,7 +56,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ObservableDecoder;
 use crate::dem::{DemMatchingGraph, MatchingEdge, SparseDem};
-use crate::errors::DecoderError;
+use crate::errors::{DecoderError, check_syndrome_length};
 use crate::obs_mask::ObsMask;
 
 // ============================================================================
@@ -140,6 +140,12 @@ pub struct LogicalSubgraph {
     pub graph: DemMatchingGraph,
 }
 
+/// Extra time padding around each boundary edge.
+/// `None` = exact boundary edge times only (default, matches lomatching).
+/// `Some(r)` = include detectors at times `t ± r` around each boundary
+/// edge time `t`, for additional matching context.
+pub type MaxTimeRadius = Option<i64>;
+
 /// Partition a DEM into per-logical-operator subgraphs using stabilizer coordinates.
 ///
 /// This is the correct algorithm: uses the physical structure (which detectors
@@ -155,16 +161,10 @@ pub struct LogicalSubgraph {
 ///
 /// # Errors
 ///
-/// Returns an error if the DEM is malformed or if a detector used in an error
-/// mechanism has coordinates that match no stabilizer position in
+/// Returns an error if the DEM is malformed, if a mechanism with a positive
+/// prior and at least one detector has a prior above 0.5, or if a detector used
+/// in an error mechanism has coordinates that match no stabilizer position in
 /// `stab_coords`.
-///
-/// Extra time padding around each boundary edge.
-/// `None` = exact boundary edge times only (default, matches lomatching).
-/// `Some(r)` = include detectors at times `t ± r` around each boundary
-/// edge time `t`, for additional matching context.
-pub type MaxTimeRadius = Option<i64>;
-
 pub fn partition_dem_by_logical(
     dem_str: &str,
     stab_coords: &StabCoords,
@@ -172,6 +172,15 @@ pub fn partition_dem_by_logical(
     partition_dem_by_logical_windowed(dem_str, stab_coords, None)
 }
 
+/// [`partition_dem_by_logical`] with `max_time_radius` padding around each
+/// boundary edge time (see [`MaxTimeRadius`]).
+///
+/// # Errors
+///
+/// Returns an error if the DEM is malformed, if a mechanism with a positive
+/// prior and at least one detector has a prior above 0.5, or if a detector used
+/// in an error mechanism has coordinates that match no stabilizer position in
+/// `stab_coords`.
 pub fn partition_dem_by_logical_windowed(
     dem_str: &str,
     stab_coords: &StabCoords,
@@ -181,6 +190,25 @@ pub fn partition_dem_by_logical_windowed(
     let sdem = SparseDem::from_dem_str(dem_str)?;
     let membership = coordinate_membership_from_dem(&sdem, stab_coords, max_time_radius)?;
     subgraphs_from_membership(&sdem, &membership)
+}
+
+/// Partition a structured DEM, whose text was already validated when it was
+/// built, without rendering it.
+///
+/// # Errors
+///
+/// Returns an error if a mechanism with a positive prior and at least one
+/// detector has a prior above 0.5 (structured DEM validation does not check
+/// priors), or if a used detector's coordinates do not match the supplied
+/// stabilizer positions.
+pub fn partition_structured_dem_by_logical_windowed(
+    dem: &crate::window::StructuredDem,
+    stab_coords: &StabCoords,
+    max_time_radius: MaxTimeRadius,
+) -> Result<Vec<LogicalSubgraph>, DecoderError> {
+    let sparse = SparseDem::from_structured_dem(dem);
+    let membership = coordinate_membership_from_dem(&sparse, stab_coords, max_time_radius)?;
+    subgraphs_from_membership(&sparse, &membership)
 }
 
 /// Per-observable detector membership: entry `k` is the sorted full-DEM detector
@@ -329,16 +357,31 @@ pub fn coordinate_membership_from_dem(
 /// coordinate one ([`coordinate_membership_from_dem`]) or a back-propagation
 /// builder in a higher crate.
 ///
-/// # Errors
-///
 /// Supports arbitrarily many observables: flips are packed into a wide
 /// [`ObsMask`] by [`ObservableDecoder::decode_obs`]. (The `u64`
 /// [`ObservableDecoder::decode_to_observables`] convenience errors above 64; the
 /// windowed paths still cap at 64 — see their constructors.)
+///
+/// # Errors
+///
+/// Returns [`DecoderError::InvalidConfiguration`] if a membership id is out of
+/// range, or if any mechanism with a positive prior and at least one detector
+/// has a prior above 0.5. Every such mechanism of `sdem` is checked once, before
+/// projection and before parallel mechanisms are merged, so the result does not
+/// depend on `membership`.
 pub fn subgraphs_from_membership(
     sdem: &SparseDem,
     membership: &[Vec<usize>],
 ) -> Result<Vec<LogicalSubgraph>, DecoderError> {
+    // Check the caller's priors before projecting: a sub-DEM rendered from a
+    // subgraph holds merged priors, which are at most 0.5 whenever every merged
+    // prior is.
+    for (p, dets, _) in &sdem.mechanisms {
+        if *p > 0.0 && !dets.is_empty() {
+            crate::dem::check_matching_prior(*p)?;
+        }
+    }
+
     let mut subgraphs = Vec::with_capacity(membership.len());
 
     for (obs_idx, detectors) in membership.iter().enumerate() {
@@ -399,22 +442,16 @@ pub fn subgraphs_from_membership(
             let observables = if flips_obs { vec![0u32] } else { vec![] };
 
             match sub_dets.len() {
-                1 => edges.push(MatchingEdge {
-                    node1: sub_dets[0],
-                    node2: None,
-                    weight,
-                    observables,
-                    probability: *p,
-                    fault_id: m,
-                }),
-                2 => edges.push(MatchingEdge {
-                    node1: sub_dets[0],
-                    node2: Some(sub_dets[1]),
-                    weight,
-                    observables,
-                    probability: *p,
-                    fault_id: m,
-                }),
+                1 | 2 => {
+                    edges.push(MatchingEdge {
+                        node1: sub_dets[0],
+                        node2: sub_dets.get(1).copied(),
+                        weight,
+                        observables,
+                        probability: *p,
+                        fault_id: m,
+                    });
+                }
                 _ => skipped += 1,
             }
         }
@@ -452,6 +489,8 @@ pub struct LogicalSubgraphDecoder {
     subgraphs: Vec<LogicalSubgraph>,
     decoders: Vec<Box<dyn ObservableDecoder + Send + Sync>>,
     num_observables: usize,
+    /// Full-DEM detector count; every syndrome must have exactly this length.
+    num_detectors: usize,
     sub_syndromes: Vec<Vec<u8>>,
 }
 
@@ -460,7 +499,9 @@ impl LogicalSubgraphDecoder {
     ///
     /// # Errors
     ///
-    /// Returns error if the DEM is malformed or the factory fails.
+    /// Returns error if the DEM is malformed, a mechanism with a positive prior
+    /// and at least one detector has a prior above 0.5, a used detector matches
+    /// no stabilizer position, or the factory fails.
     pub fn from_dem<F>(
         dem: &str,
         stab_coords: &StabCoords,
@@ -474,6 +515,14 @@ impl LogicalSubgraphDecoder {
         Self::from_dem_windowed(dem, stab_coords, None, factory)
     }
 
+    /// [`Self::from_dem`] with `max_time_radius` padding around each boundary edge
+    /// time (see [`MaxTimeRadius`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns error if the DEM is malformed, a mechanism with a positive prior
+    /// and at least one detector has a prior above 0.5, a used detector matches
+    /// no stabilizer position, or the factory fails.
     pub fn from_dem_windowed<F>(
         dem: &str,
         stab_coords: &StabCoords,
@@ -485,7 +534,9 @@ impl LogicalSubgraphDecoder {
             &DemMatchingGraph,
         ) -> Result<Box<dyn ObservableDecoder + Send + Sync>, DecoderError>,
     {
-        let subgraphs = partition_dem_by_logical_windowed(dem, stab_coords, max_time_radius)?;
+        let sdem = SparseDem::from_dem_str(dem)?;
+        let membership = coordinate_membership_from_dem(&sdem, stab_coords, max_time_radius)?;
+        let subgraphs = subgraphs_from_membership(&sdem, &membership)?;
         let num_observables = subgraphs.len();
 
         let mut decoders = Vec::with_capacity(subgraphs.len());
@@ -499,6 +550,7 @@ impl LogicalSubgraphDecoder {
             subgraphs,
             decoders,
             num_observables,
+            num_detectors: sdem.num_detectors,
             sub_syndromes,
         })
     }
@@ -514,7 +566,9 @@ impl LogicalSubgraphDecoder {
     ///
     /// # Errors
     ///
-    /// Returns an error if the DEM is malformed or the factory fails.
+    /// Returns an error if the DEM is malformed, a membership id is out of range,
+    /// a mechanism with a positive prior and at least one detector has a prior
+    /// above 0.5 (whatever the membership), or the factory fails.
     pub fn from_membership<F>(
         dem: &str,
         membership: &[Vec<usize>],
@@ -540,6 +594,7 @@ impl LogicalSubgraphDecoder {
             subgraphs,
             decoders,
             num_observables,
+            num_detectors: sdem.num_detectors,
             sub_syndromes,
         })
     }
@@ -548,6 +603,12 @@ impl LogicalSubgraphDecoder {
     #[must_use]
     pub fn num_observables(&self) -> usize {
         self.num_observables
+    }
+
+    /// Full-DEM detector count each syndrome must match.
+    #[must_use]
+    pub fn num_detectors(&self) -> usize {
+        self.num_detectors
     }
 
     /// Access a subgraph.
@@ -589,11 +650,20 @@ impl LogicalSubgraphDecoder {
     /// For each subgraph, extracts all sub-syndromes into a flat buffer
     /// and calls `decode_batch_to_observables` once — avoiding per-shot
     /// reset overhead in decoders like `PyMatching`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecoderError::InvalidDimensions`] if any syndrome's length
+    /// differs from the full-DEM detector count, before decoding any shot, and
+    /// propagates inner decoder failures.
     pub fn decode_count_batched(
         &mut self,
         syndromes: &[Vec<u8>],
         expected_masks: &[ObsMask],
     ) -> Result<usize, DecoderError> {
+        for syn in syndromes {
+            check_syndrome_length(self.num_detectors, syn.len())?;
+        }
         let num_shots = syndromes.len();
         if num_shots == 0 {
             return Ok(0);
@@ -614,11 +684,7 @@ impl LogicalSubgraphDecoder {
             for (shot_idx, syn) in syndromes.iter().enumerate() {
                 let row = &mut flat[shot_idx * n..(shot_idx + 1) * n];
                 for (sub_idx, &full_idx) in sg.detector_map.iter().enumerate() {
-                    row[sub_idx] = if full_idx < syn.len() {
-                        syn[full_idx]
-                    } else {
-                        0
-                    };
+                    row[sub_idx] = syn[full_idx];
                 }
             }
 
@@ -644,6 +710,10 @@ impl LogicalSubgraphDecoder {
 }
 
 impl ObservableDecoder for LogicalSubgraphDecoder {
+    fn num_detectors(&self) -> Option<usize> {
+        Some(self.num_detectors)
+    }
+
     /// Narrowing wrapper over [`Self::decode_obs`]. Errors (rather than
     /// truncating) if the decoder has more than 64 observables; callers that may
     /// exceed 64 should use [`ObservableDecoder::decode_obs`].
@@ -659,6 +729,7 @@ impl ObservableDecoder for LogicalSubgraphDecoder {
     /// [`ObsMask`], mapping each subgraph's local result to its GLOBAL observable
     /// index. Supports more than 64 observables with no truncation.
     fn decode_obs(&mut self, syndrome: &[u8]) -> Result<ObsMask, DecoderError> {
+        check_syndrome_length(self.num_detectors, syndrome.len())?;
         let mut obs_mask = ObsMask::new();
 
         for (i, (sg, dec)) in self
@@ -674,11 +745,7 @@ impl ObservableDecoder for LogicalSubgraphDecoder {
 
             let buf = &mut self.sub_syndromes[i];
             for (sub_idx, &full_idx) in sg.detector_map.iter().enumerate() {
-                buf[sub_idx] = if full_idx < syndrome.len() {
-                    syndrome[full_idx]
-                } else {
-                    0
-                };
+                buf[sub_idx] = syndrome[full_idx];
             }
 
             let sub_obs = dec.decode_to_observables(&buf[..n])?;
@@ -696,6 +763,8 @@ impl ObservableDecoder for LogicalSubgraphDecoder {
 pub struct ParallelLogicalSubgraphDecoder {
     subgraphs: Vec<LogicalSubgraph>,
     decoders: Vec<std::sync::Mutex<Box<dyn ObservableDecoder + Send>>>,
+    /// Full-DEM detector count; every syndrome must have exactly this length.
+    num_detectors: usize,
 }
 
 impl ParallelLogicalSubgraphDecoder {
@@ -703,7 +772,9 @@ impl ParallelLogicalSubgraphDecoder {
     ///
     /// # Errors
     ///
-    /// Returns error if the DEM is malformed or the factory fails.
+    /// Returns error if the DEM is malformed, a mechanism with a positive prior
+    /// and at least one detector has a prior above 0.5, a used detector matches
+    /// no stabilizer position, or the factory fails.
     pub fn from_dem<F>(
         dem: &str,
         stab_coords: &StabCoords,
@@ -712,7 +783,9 @@ impl ParallelLogicalSubgraphDecoder {
     where
         F: FnMut(&DemMatchingGraph) -> Result<Box<dyn ObservableDecoder + Send>, DecoderError>,
     {
-        let subgraphs = partition_dem_by_logical(dem, stab_coords)?;
+        let sdem = SparseDem::from_dem_str(dem)?;
+        let membership = coordinate_membership_from_dem(&sdem, stab_coords, None)?;
+        let subgraphs = subgraphs_from_membership(&sdem, &membership)?;
 
         let mut decoders = Vec::with_capacity(subgraphs.len());
         for sg in &subgraphs {
@@ -722,6 +795,7 @@ impl ParallelLogicalSubgraphDecoder {
         Ok(Self {
             subgraphs,
             decoders,
+            num_detectors: sdem.num_detectors,
         })
     }
 
@@ -729,9 +803,12 @@ impl ParallelLogicalSubgraphDecoder {
     ///
     /// # Errors
     ///
-    /// Returns error if any subgraph decoder fails.
+    /// Returns [`DecoderError::InvalidDimensions`] if the syndrome length differs
+    /// from the full-DEM detector count, or an error if any subgraph decoder fails.
     pub fn decode_parallel(&self, syndrome: &[u8]) -> Result<u64, DecoderError> {
         use rayon::prelude::*;
+
+        check_syndrome_length(self.num_detectors, syndrome.len())?;
 
         let results: Vec<Result<bool, DecoderError>> = self
             .subgraphs
@@ -745,11 +822,7 @@ impl ParallelLogicalSubgraphDecoder {
 
                 let mut sub_syn = vec![0u8; n];
                 for (sub_idx, &full_idx) in sg.detector_map.iter().enumerate() {
-                    sub_syn[sub_idx] = if full_idx < syndrome.len() {
-                        syndrome[full_idx]
-                    } else {
-                        0
-                    };
+                    sub_syn[sub_idx] = syndrome[full_idx];
                 }
 
                 let mut dec = dec_mutex.lock().unwrap();
@@ -920,6 +993,35 @@ mod tests {
             subgraphs_from_membership(&sdem, &[vec![5usize]]),
             Err(DecoderError::InvalidConfiguration(_))
         ));
+    }
+
+    #[test]
+    fn membership_does_not_decide_the_prior_check() {
+        let is_prior_error = |result: Result<Vec<LogicalSubgraph>, DecoderError>| {
+            matches!(result, Err(DecoderError::InvalidConfiguration(message))
+                if message.starts_with("DEM error probability 0.9 is above 0.5"))
+        };
+        // D1's mechanism is projected away by [[0]] and dropped by an empty
+        // membership or by no observables at all.
+        let sdem = SparseDem::from_dem_str("error(0.1) D0 L0\nerror(0.9) D1").unwrap();
+        for membership in [vec![vec![0usize]], vec![vec![]], vec![]] {
+            assert!(
+                is_prior_error(subgraphs_from_membership(&sdem, &membership)),
+                "{membership:?}"
+            );
+        }
+        // A mechanism projected to three detectors is checked too.
+        let sdem = SparseDem::from_dem_str("error(0.1) D0 L0\nerror(0.9) D1 D2 D3").unwrap();
+        assert!(is_prior_error(subgraphs_from_membership(
+            &sdem,
+            &[vec![0, 1, 2, 3]]
+        )));
+
+        // Mechanisms without a positive prior or without detectors stay unchecked.
+        let sdem =
+            SparseDem::from_dem_str("error(0.1) D0 L0\nerror(0) D1\nerror(0.9) L0\ndetector D1")
+                .unwrap();
+        assert!(subgraphs_from_membership(&sdem, &[vec![0]]).is_ok());
     }
 
     #[test]
@@ -1122,5 +1224,30 @@ mod tests {
 
         let obs = dec.decode_parallel(&[0, 0]).unwrap();
         assert_eq!(obs, 0);
+    }
+
+    #[test]
+    fn test_parallel_decoder_rejects_wrong_lengths() {
+        let dem = concat!(
+            "detector(1, 0, 0) D0\n",
+            "detector(3, 0, 0) D1\n",
+            "error(0.01) D0 L0\n",
+            "error(0.01) D1 L1\n",
+        );
+        let sc = simple_stab_coords();
+        let dec = ParallelLogicalSubgraphDecoder::from_dem(dem, &sc, |_| {
+            Ok(Box::new(NullDecoder) as Box<dyn ObservableDecoder + Send>)
+        })
+        .unwrap();
+
+        for length in [0, 1, 3] {
+            assert!(
+                matches!(
+                    dec.decode_parallel(&vec![0; length]),
+                    Err(DecoderError::InvalidDimensions { expected: 2, actual }) if actual == length
+                ),
+                "length {length}"
+            );
+        }
     }
 }

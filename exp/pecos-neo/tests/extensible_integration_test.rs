@@ -421,13 +421,13 @@ fn test_noisy_execution_statistics() {
     let mut ones_count = 0;
     for seed in 0..num_shots {
         let noise = ComposableNoiseModel::new()
-            .add_channel(SingleQubitChannel::depolarizing(high_noise_rate));
+            .add_channel(SingleQubitChannel::depolarizing(high_noise_rate).unwrap());
         let mut program = StaticProgram::new(commands.clone(), 1);
         let mut runner = ProgramRunner::new(SparseStab::with_seed(1, seed as u64))
             .with_noise(noise)
             .with_seed(seed as u64);
 
-        let result = runner.run_shot(&mut program);
+        let result = runner.run_shot(&mut program).expect("shot should succeed");
         if result.outcomes.get_bit(QubitId(0)) == Some(true) {
             ones_count += 1;
         }
@@ -476,9 +476,9 @@ impl CommandSource for UserGateProgram {
     fn next_commands(
         &mut self,
         _outcomes: Option<&MeasurementOutcomes>,
-    ) -> Option<pecos_neo::command::CommandQueue> {
+    ) -> Result<Option<pecos_neo::command::CommandQueue>, pecos_core::errors::PecosError> {
         if self.executed {
-            return None;
+            return Ok(None);
         }
         self.executed = true;
 
@@ -486,7 +486,7 @@ impl CommandSource for UserGateProgram {
         // Note: The CommandBuilder doesn't directly support custom GateIds,
         // so for now we use standard gates to verify the CommandSource pattern works.
         // The actual user gate integration would require CommandBuilder extension.
-        Some(
+        Ok(Some(
             CommandBuilder::new()
                 .pz(&[0])
                 .pz(&[1])
@@ -495,15 +495,16 @@ impl CommandSource for UserGateProgram {
                 .mz(&[0])
                 .mz(&[1])
                 .build(),
-        )
+        ))
     }
 
     fn is_complete(&self) -> bool {
         self.executed
     }
 
-    fn reset(&mut self) {
+    fn reset(&mut self) -> Result<(), pecos_core::errors::PecosError> {
         self.executed = false;
+        Ok(())
     }
 
     fn num_qubits(&self) -> usize {
@@ -530,7 +531,7 @@ fn test_command_source_with_user_gates() {
     let mut program = UserGateProgram::new(user_gate_id);
     let mut runner = ProgramRunner::new(SparseStab::with_seed(2, 42)).with_seed(42);
 
-    let result = runner.run_shot(&mut program);
+    let result = runner.run_shot(&mut program).expect("shot should succeed");
 
     // Verify execution completed
     assert_eq!(result.num_batches, 1);
@@ -567,7 +568,7 @@ fn test_conditional_program_with_feedback() {
         let mut runner =
             ProgramRunner::new(SparseStab::with_seed(1, seed as u64)).with_seed(seed as u64);
 
-        let result = runner.run_shot(&mut program);
+        let result = runner.run_shot(&mut program).expect("shot should succeed");
 
         // If there were 2 batches, we did the correction
         if result.num_batches == 2 {
@@ -716,8 +717,8 @@ fn test_mixed_native_and_decomposed() {
     }
 
     // Middle 3 should be CX
-    for i in 1..4 {
-        match &resolved.ops[i] {
+    for (i, operation) in resolved.ops.iter().enumerate().take(4).skip(1) {
+        match operation {
             pecos_neo::extensible::ResolvedOp::Gate { gate_id, .. } => {
                 assert_eq!(*gate_id, gates::CX);
             }
@@ -1121,7 +1122,9 @@ fn test_e2e_custom_gate_noise_limitation() {
     //
     // What we CAN do is apply noise to the decomposed gates (H):
     let noise = ComposableNoiseModel::new().add_channel(
-        GateDependentChannel::new().with_gate_error(pecos_neo::command::GateType::H, 0.0), // No noise for clarity
+        GateDependentChannel::new()
+            .with_gate_error(pecos_neo::command::GateType::H, 0.0)
+            .unwrap(), // No noise for clarity
     );
 
     // Execute with noise
@@ -1181,13 +1184,15 @@ fn test_e2e_gate_id_noise_config_infrastructure() {
     // GateIdNoiseConfig supports per-GateId noise configuration
     let mut noise_config = GateIdNoiseConfig::new()
         .with_category_default(GateCategory::SingleQubitUnitary, 0.001)
-        .with_category_default(GateCategory::TwoQubitUnitary, 0.01);
+        .unwrap()
+        .with_category_default(GateCategory::TwoQubitUnitary, 0.01)
+        .unwrap();
 
     // Set specific error rate for our custom gate
-    noise_config.set_gate(my_gate_id, GateNoiseParams::with_error(0.05));
+    noise_config.set_gate(my_gate_id, GateNoiseParams::with_error(0.05).unwrap());
 
     // Also set for some core gates
-    noise_config.set_gate_error(gates::T, 0.02); // T gates have higher error
+    noise_config.set_gate_error(gates::T, 0.02).unwrap(); // T gates have higher error
 
     // Query error rates
     let spec = GateSpec::new("NOISY_GATE")

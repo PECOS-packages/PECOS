@@ -4,7 +4,7 @@ use pest::iterators::Pair;
 
 use crate::ast::Operation;
 use crate::parser::errors::{index_out_of_bounds, register_size_mismatch, unknown_register};
-use crate::parser::expressions::{parse_expr, parse_expr_with_width, parse_gate_param_expr};
+use crate::parser::expressions::{parse_expr, parse_gate_param_expr};
 use crate::parser::registers::parse_indexed_id;
 use crate::parser::{Program, QASMParser, Rule};
 use pecos_core::prelude::{Gate, GateType, QubitId};
@@ -396,7 +396,7 @@ pub fn parse_if_statement(
             }
         }
         Rule::classical_op => {
-            if let Some(op) = parse_classical_operation(operation_pair.clone(), program)? {
+            if let Some(op) = parse_classical_operation(operation_pair.clone())? {
                 op
             } else {
                 return Err(PecosError::CompileInvalidOperation {
@@ -427,28 +427,22 @@ pub fn parse_if_statement(
 /// # Errors
 ///
 /// Returns an error if the classical operation syntax is invalid
-pub fn parse_classical_operation(
-    pair: Pair<Rule>,
-    program: &Program,
-) -> Result<Option<Operation>, PecosError> {
+pub fn parse_classical_operation(pair: Pair<Rule>) -> Result<Option<Operation>, PecosError> {
     let inner_parts: Vec<_> = pair.into_inner().collect();
 
     if inner_parts.len() >= 2 {
         let target_pair = &inner_parts[0];
         let target: String;
-        let is_indexed: bool;
         let index: Option<usize>;
 
         match target_pair.as_rule() {
             Rule::bit_id => {
                 let (reg_name, bit_idx) = parse_indexed_id(target_pair)?;
                 target = reg_name;
-                is_indexed = true;
                 index = Some(bit_idx);
             }
             Rule::identifier => {
                 target = target_pair.as_str().to_string();
-                is_indexed = false;
                 index = None;
             }
             _ => {
@@ -464,26 +458,12 @@ pub fn parse_classical_operation(
 
         let expr_pair = &inner_parts[1];
 
-        // Get the target register size for width-aware constant folding
-        let target_width = program
-            .classical_registers
-            .get(&target)
-            .copied()
-            .unwrap_or(0);
-
-        // For width-aware constant folding, we need to determine the maximum width
-        // This includes the target register width and any operand widths in the expression
-        let default_width = target_width;
-
-        let expression = if default_width > 0 {
-            parse_expr_with_width(expr_pair.clone(), default_width)?
-        } else {
-            parse_expr(expr_pair.clone())?
-        };
+        // The destination width no longer influences arithmetic: the shared
+        // evaluator decides the evaluation width from the operands alone.
+        let expression = parse_expr(expr_pair.clone())?;
 
         return Ok(Some(Operation::ClassicalAssignment {
             target,
-            is_indexed,
             index,
             expression,
         }));

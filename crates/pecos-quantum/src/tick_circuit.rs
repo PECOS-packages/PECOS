@@ -202,14 +202,14 @@ impl fmt::Display for QubitConflictError {
         if let Some(idx) = self.tick_idx {
             write!(
                 f,
-                "Qubit(s) {} already in use in tick {}",
+                "Qubit(s) {} already in use in tick {}; move the conflicting gate to another tick",
                 qubits.join(", "),
                 idx
             )
         } else {
             write!(
                 f,
-                "Qubit(s) {} already in use in this tick",
+                "Qubit(s) {} already in use in this tick; move the conflicting gate to another tick",
                 qubits.join(", ")
             )
         }
@@ -335,6 +335,7 @@ impl From<TickGateError> for CustomGateError {
 #[derive(Debug, Clone, Default)]
 struct TickGateStorage {
     commands: Vec<Gate>,
+    qubit_batches: BTreeMap<QubitId, usize>,
 }
 
 impl TickGateStorage {
@@ -359,15 +360,51 @@ impl TickGateStorage {
     }
 
     fn push(&mut self, gate: Gate) {
+        let idx = self.commands.len();
+        self.qubit_batches
+            .extend(gate.qubits.iter().map(|&q| (q, idx)));
         self.commands.push(gate);
     }
 
     fn set(&mut self, idx: usize, gate: Gate) {
+        for q in &self.commands[idx].qubits {
+            self.qubit_batches.remove(q);
+        }
+        self.qubit_batches
+            .extend(gate.qubits.iter().map(|&q| (q, idx)));
         self.commands[idx] = gate;
     }
 
     fn remove(&mut self, idx: usize) -> Gate {
-        self.commands.remove(idx)
+        let gate = self.commands.remove(idx);
+        for q in &gate.qubits {
+            // A merge may already have moved this qubit to its surviving batch.
+            if self.qubit_batches.get(q) == Some(&idx) {
+                self.qubit_batches.remove(q);
+            }
+        }
+        if idx < self.commands.len() {
+            for batch in self.qubit_batches.values_mut() {
+                if *batch > idx {
+                    *batch -= 1;
+                }
+            }
+        }
+        gate
+    }
+
+    fn retain_batches(&mut self, new_indices: &[Option<usize>]) {
+        let mut indices = new_indices.iter();
+        self.commands
+            .retain(|_| indices.next().is_some_and(Option::is_some));
+        self.qubit_batches.retain(|_, index| {
+            if let Some(new_index) = new_indices[*index] {
+                *index = new_index;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     fn append_batch(&mut self, idx: usize, gate: Gate) {
@@ -375,10 +412,15 @@ impl TickGateStorage {
             self.commands[idx].can_batch_with(&gate),
             "cannot merge incompatible gate batches"
         );
+        self.qubit_batches
+            .extend(gate.qubits.iter().map(|&q| (q, idx)));
         self.commands[idx].append_batch(gate);
     }
 
     fn truncate_payload(&mut self, idx: usize, qubit_len: usize, meas_id_len: usize) {
+        for q in &self.commands[idx].qubits[qubit_len..] {
+            self.qubit_batches.remove(q);
+        }
         self.commands[idx].qubits.truncate(qubit_len);
         self.commands[idx].meas_ids.truncate(meas_id_len);
     }
@@ -607,14 +649,15 @@ impl<'a> GateInstanceRef<'a> {
     /// materialized operation.
     #[must_use]
     pub fn to_gate(self) -> Gate {
-        Gate {
-            gate_type: self.gate_type(),
-            qubits: self.qubits.iter().copied().collect::<GateQubits>(),
-            angles: self.batch.gate.angles.clone(),
-            params: self.batch.gate.params.clone(),
-            meas_ids: self.meas_ids.iter().copied().collect::<GateMeasIds>(),
-            channel: self.batch.gate.channel.clone(),
-        }
+        let mut gate = Gate::new(
+            self.gate_type(),
+            self.batch.gate.angles.clone(),
+            self.batch.gate.params.clone(),
+            self.qubits.iter().copied().collect::<GateQubits>(),
+        );
+        gate.meas_ids = self.meas_ids.iter().copied().collect::<GateMeasIds>();
+        gate.channel.clone_from(&self.batch.gate.channel);
+        gate
     }
 }
 
@@ -624,6 +667,14 @@ fn gate_batch_has_zero_physical_duration(gate: GateBatchRef<'_>) -> bool {
         Some(Attribute::Int(duration)) => *duration == 0,
         _ => false,
     }
+}
+
+// Runtime herald measurements emit outcomes too, even though they are not
+// automatically allocated Boolean analysis records. Preserve their ordering.
+pub(crate) fn is_measurement_for_scheduling(gate_type: GateType) -> bool {
+    gate_type.consumes_measurement_record()
+        || gate_type.is_recordless_z_measurement()
+        || gate_type.is_detection()
 }
 
 impl Tick {
@@ -778,11 +829,19 @@ impl Tick {
     }
 
     fn merge_compatible_piece_at(&mut self, piece: GateBatchPiece) -> GateBatchPiece {
+        self.merge_compatible_piece_from(piece, 0)
+    }
+
+    fn merge_compatible_piece_from(
+        &mut self,
+        piece: GateBatchPiece,
+        first_target: usize,
+    ) -> GateBatchPiece {
         if piece.gate_idx >= self.gate_batches.len() {
             return piece;
         }
 
-        let Some(target_idx) = (0..piece.gate_idx).find(|&idx| {
+        let Some(target_idx) = (first_target..piece.gate_idx).find(|&idx| {
             self.gate_attrs_equivalent(idx, piece.gate_idx)
                 && self.gate_batches[idx].can_batch_with(&self.gate_batches[piece.gate_idx])
         }) else {
@@ -807,8 +866,32 @@ impl Tick {
         if gate_idx >= self.gate_batches.len() {
             return gate_idx;
         }
-        self.merge_compatible_piece_at(self.whole_gate_piece(gate_idx))
+        // Appending records to any earlier batch would cross the records in
+        // the last measurement batch. Non-measurement gates have no barrier.
+        let first_target = if is_measurement_for_scheduling(self.gate_batches[gate_idx].gate_type) {
+            self.gate_batches.as_slice()[..gate_idx]
+                .iter()
+                .rposition(|gate| is_measurement_for_scheduling(gate.gate_type))
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        self.merge_compatible_piece_from(self.whole_gate_piece(gate_idx), first_target)
             .gate_idx
+    }
+
+    /// Insert a moved command with its metadata, batching only when doing so
+    /// preserves measurement emission order in this tick.
+    pub(crate) fn try_add_gate_preserving_emission(
+        &mut self,
+        gate: Gate,
+        attrs: Option<&BTreeMap<String, Attribute>>,
+    ) -> Result<usize, TickGateError> {
+        let gate_idx = self.try_add_gate_preserving_command(gate)?;
+        if let Some(attrs) = attrs {
+            self.set_gate_attrs(gate_idx, attrs.clone());
+        }
+        Ok(self.merge_compatible_gate_at(gate_idx))
     }
 
     fn isolate_batch_piece(&mut self, piece: GateBatchPiece) -> usize {
@@ -925,6 +1008,11 @@ impl Tick {
         self.attrs.insert(key.to_string(), value);
     }
 
+    /// Remove tick-level metadata, returning its previous value if present.
+    pub fn remove_attr(&mut self, key: &str) -> Option<Attribute> {
+        self.attrs.remove(key)
+    }
+
     /// Set multiple tick-level metadata attributes at once.
     pub fn set_attrs(&mut self, attrs: BTreeMap<String, Attribute>) {
         self.attrs.extend(attrs);
@@ -952,21 +1040,22 @@ impl Tick {
 
     /// Get the set of qubits used in this tick.
     ///
-    /// This is computed lazily by iterating through all gates.
+    /// Uses the maintained per-qubit batch index.
     #[must_use]
     pub fn active_qubits(&self) -> BTreeSet<QubitId> {
-        self.gate_batches
-            .iter()
-            .flat_map(|gate| gate.qubits.iter().copied())
-            .collect()
+        self.gate_batches.qubit_batches.keys().copied().collect()
+    }
+
+    /// Look up the stored batch occupying a qubit in O(log n) time.
+    #[must_use]
+    pub fn gate_on_qubit(&self, qubit: QubitId) -> Option<usize> {
+        self.gate_batches.qubit_batches.get(&qubit).copied()
     }
 
     /// Check if a specific qubit is already in use in this tick.
     #[must_use]
     pub fn uses_qubit(&self, qubit: QubitId) -> bool {
-        self.gate_batches
-            .iter()
-            .any(|gate| gate.qubits.contains(&qubit))
+        self.gate_on_qubit(qubit).is_some()
     }
 
     /// Check if any of the given qubits are already in use in this tick.
@@ -974,10 +1063,9 @@ impl Tick {
     /// Returns the conflicting qubits if any.
     #[must_use]
     pub fn find_conflicts(&self, qubits: &[QubitId]) -> Vec<QubitId> {
-        let active = self.active_qubits();
         qubits
             .iter()
-            .filter(|q| active.contains(q))
+            .filter(|q| self.uses_qubit(**q))
             .copied()
             .collect()
     }
@@ -1017,6 +1105,42 @@ impl Tick {
     /// by another gate in this tick.
     pub fn try_add_gate(&mut self, gate: Gate) -> Result<usize, TickGateError> {
         self.try_add_gate_piece(gate).map(|piece| piece.gate_idx)
+    }
+
+    /// Insert complete gate batches atomically, preserving command boundaries.
+    ///
+    /// Checks every payload and qubit, including overlaps between input batches,
+    /// before inserting anything. Unlike `try_add_gate`, this does not coalesce
+    /// batches, so returned indices remain suitable for per-command metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns `InvalidGate` for invalid payloads or `QubitConflict` for overlaps.
+    pub fn try_add_gates(&mut self, gates: Vec<Gate>) -> Result<Vec<usize>, TickGateError> {
+        let mut requested = BTreeSet::new();
+        for gate in &gates {
+            gate.validate()
+                .map_err(|message| TickGateError::InvalidGate {
+                    message,
+                    tick_idx: None,
+                })?;
+            let conflicts: Vec<_> = gate
+                .qubits
+                .iter()
+                .copied()
+                .filter(|q| self.uses_qubit(*q) || !requested.insert(*q))
+                .collect();
+            if !conflicts.is_empty() {
+                return Err(TickGateError::QubitConflict(QubitConflictError {
+                    conflicting_qubits: conflicts,
+                    tick_idx: None,
+                }));
+            }
+        }
+        Ok(gates
+            .into_iter()
+            .map(|gate| self.push_gate_unchecked(gate))
+            .collect())
     }
 
     fn try_add_gate_piece(&mut self, gate: Gate) -> Result<GateBatchPiece, TickGateError> {
@@ -1067,17 +1191,10 @@ impl Tick {
                 tick_idx: None,
             })?;
 
-        let mut active = BTreeSet::new();
-        for (idx, existing) in self.gate_batches.iter().enumerate() {
-            if idx == gate_idx {
-                continue;
-            }
-            active.extend(existing.qubits.iter().copied());
-        }
         let conflicts: Vec<QubitId> = gate
             .qubits
             .iter()
-            .filter(|q| active.contains(q))
+            .filter(|q| self.gate_on_qubit(**q).is_some_and(|idx| idx != gate_idx))
             .copied()
             .collect();
         if !conflicts.is_empty() {
@@ -1134,29 +1251,41 @@ impl Tick {
     /// assert_eq!(tick.len(), 1);  // Only X on q1 remains
     /// ```
     pub fn discard(&mut self, qubits: &[QubitId]) -> usize {
-        let qubits_set: BTreeSet<_> = qubits.iter().copied().collect();
-
-        // Find indices of gates to remove (those using any of the specified qubits)
-        let indices_to_remove: Vec<usize> = self
-            .gate_batches
+        let indices: Vec<_> = qubits
             .iter()
-            .enumerate()
-            .filter(|(_, gate)| gate.qubits.iter().any(|q| qubits_set.contains(q)))
-            .map(|(idx, _)| idx)
+            .filter_map(|q| self.gate_on_qubit(*q))
             .collect();
+        self.remove_gates(&indices)
+    }
 
-        let removed_count = indices_to_remove.len();
-
-        if removed_count == 0 {
+    /// Remove batches at the given indices, preserving the order of survivors.
+    ///
+    /// Duplicate and out-of-bounds indices are ignored. Returns the number of
+    /// batches removed. Commands, attributes and the qubit index are compacted
+    /// once, in linear time in the tick size plus the number of supplied indices.
+    pub fn remove_gates(&mut self, indices: &[usize]) -> usize {
+        if indices.is_empty() {
             return 0;
         }
-
-        // Remove gates in reverse order to preserve indices
-        for &idx in indices_to_remove.iter().rev() {
-            let _ = self.remove_gate(idx);
+        let mut new_indices: Vec<_> = (0..self.len()).map(Some).collect();
+        for &index in indices {
+            if let Some(entry) = new_indices.get_mut(index) {
+                *entry = None;
+            }
         }
-
-        removed_count
+        let mut retained = 0;
+        for index in new_indices.iter_mut().flatten() {
+            *index = retained;
+            retained += 1;
+        }
+        let removed = self.gate_batches.len() - retained;
+        if removed != 0 {
+            self.gate_batches.retain_batches(&new_indices);
+            let mut indices = new_indices.iter();
+            self.batch_attrs
+                .retain(|_| indices.next().is_some_and(Option::is_some));
+        }
+        removed
     }
 
     /// Remove a specific gate by index.
@@ -1271,6 +1400,45 @@ impl std::fmt::Display for TickAnnotationRefError {
 
 impl std::error::Error for TickAnnotationRefError {}
 
+/// Why a measurement identity cannot be resolved in a tick circuit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TickMeasResolveError {
+    /// No gate holds this identity. Tick circuits do not retain removal tombstones.
+    Unknown(MeasId),
+    /// More than one entry holds this identity, or it has no corresponding qubit.
+    Inconsistent(MeasId),
+    /// The holder produces no measurement record.
+    RecordLess {
+        id: MeasId,
+        tick: usize,
+        gate_idx: usize,
+    },
+}
+
+impl fmt::Display for TickMeasResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown(id) => write!(
+                f,
+                "MeasId({}) does not name a measurement in this circuit; use a MeasId returned by this circuit",
+                id.index()
+            ),
+            Self::Inconsistent(id) => write!(
+                f,
+                "MeasId({}) has inconsistent measurement holders; assign each MeasId to exactly one record-consuming measurement",
+                id.index()
+            ),
+            Self::RecordLess { id, tick, gate_idx } => write!(
+                f,
+                "MeasId({}) at tick {tick}, batch {gate_idx} consumes no measurement record; refer to a measurement that produces a record",
+                id.index()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TickMeasResolveError {}
+
 #[derive(Debug, Clone, Default)]
 pub struct TickCircuit {
     /// The sequence of ticks.
@@ -1293,7 +1461,8 @@ pub struct TickCircuit {
 /// an annotated circuit with explicit channel operations interleaved after the
 /// ideal gates that triggered them.
 pub trait GateNoiseModel {
-    /// Returns channel operations that should be placed after `gate`.
+    /// Returns channel operations that should be placed after `gate`, in
+    /// application order: channels sharing a qubit are applied first to last.
     fn channels_after(&self, gate: &Gate) -> Vec<ChannelExpr>;
 }
 
@@ -1306,19 +1475,21 @@ where
     }
 }
 
+/// Places `gate` in the first noise tick after every tick already holding a
+/// channel on one of its qubits, so channels sharing a qubit keep the order in
+/// which the noise model returned them.
 fn schedule_channel_gate(noise_ticks: &mut Vec<Tick>, gate: Gate) {
-    let mut pending = Some(gate);
-    for tick in noise_ticks.iter_mut() {
-        let gate_ref = pending.as_ref().expect("pending gate is present");
-        if tick.find_conflicts(&gate_ref.qubits).is_empty() {
-            tick.add_gate(pending.take().expect("pending gate is present"));
-            return;
-        }
+    let earliest = noise_ticks
+        .iter()
+        .rposition(|tick| !tick.find_conflicts(&gate.qubits).is_empty())
+        .map_or(0, |last_conflict| last_conflict + 1);
+    if let Some(tick) = noise_ticks.get_mut(earliest) {
+        tick.add_gate(gate);
+    } else {
+        let mut tick = Tick::new();
+        tick.add_gate(gate);
+        noise_ticks.push(tick);
     }
-
-    let mut tick = Tick::new();
-    tick.add_gate(pending.expect("pending gate is present"));
-    noise_ticks.push(tick);
 }
 
 /// Handle to a specific tick for adding gates.
@@ -1528,10 +1699,7 @@ impl TickCircuit {
     pub fn meas_ref(&self, tick: usize, gate_idx: usize, qubit: QubitId) -> Option<TickMeasRef> {
         let batch = self.get_tick(tick)?.iter_gate_batches().nth(gate_idx)?;
         let gate = batch.as_gate();
-        if !matches!(
-            gate.gate_type,
-            GateType::MX | GateType::MZ | GateType::MeasureFree | GateType::MPZ
-        ) {
+        if !gate.gate_type.consumes_measurement_record() {
             return None;
         }
         let position = gate.qubits.iter().position(|&q| q == qubit)?;
@@ -1542,6 +1710,81 @@ impl TickCircuit {
             qubit,
             meas_id,
         })
+    }
+
+    /// Resolves a measurement identity to its gate's Pauli basis and qubit.
+    ///
+    /// # Errors
+    /// Rejects unknown identities, duplicate or malformed holders, and record-less gates.
+    pub fn measured_pauli(
+        &self,
+        id: MeasId,
+    ) -> Result<(pecos_core::Pauli, QubitId), TickMeasResolveError> {
+        self.scan_measured_paulis(&[id])
+            .remove(&id)
+            .unwrap_or(Err(TickMeasResolveError::Unknown(id)))
+    }
+
+    /// Resolves measurement identities in input order with one circuit scan.
+    /// Repeated input identities produce repeated results.
+    ///
+    /// # Errors
+    /// Returns the first error in input order, with the same resolution rules as
+    /// [`Self::measured_pauli`]. Unrequested identities do not affect resolution.
+    pub fn measured_paulis(
+        &self,
+        ids: &[MeasId],
+    ) -> Result<Vec<(pecos_core::Pauli, QubitId)>, TickMeasResolveError> {
+        let found = self.scan_measured_paulis(ids);
+        ids.iter()
+            .map(|&id| {
+                found
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or(Err(TickMeasResolveError::Unknown(id)))
+            })
+            .collect()
+    }
+
+    fn scan_measured_paulis(
+        &self,
+        ids: &[MeasId],
+    ) -> BTreeMap<MeasId, Result<(pecos_core::Pauli, QubitId), TickMeasResolveError>> {
+        let requested: BTreeSet<_> = ids.iter().copied().collect();
+        let mut found = BTreeMap::new();
+        if requested.is_empty() {
+            return found;
+        }
+        for (tick, value) in self.ticks.iter().enumerate() {
+            for (gate_idx, batch) in value.iter_gate_batches().enumerate() {
+                let gate = batch.as_gate();
+                for (position, &id) in gate.meas_ids.iter().enumerate() {
+                    if !requested.contains(&id) {
+                        continue;
+                    }
+                    match found.entry(id) {
+                        std::collections::btree_map::Entry::Occupied(mut entry) => {
+                            *entry.get_mut() = Err(TickMeasResolveError::Inconsistent(id));
+                        }
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let resolved = gate
+                                .gate_type
+                                .measured_pauli()
+                                .ok_or(TickMeasResolveError::RecordLess { id, tick, gate_idx })
+                                .and_then(|pauli| {
+                                    gate.qubits
+                                        .get(position)
+                                        .copied()
+                                        .map(|qubit| (pauli, qubit))
+                                        .ok_or(TickMeasResolveError::Inconsistent(id))
+                                });
+                            entry.insert(resolved);
+                        }
+                    }
+                }
+            }
+        }
+        found
     }
 
     /// Get a tick by index.
@@ -1676,15 +1919,81 @@ impl TickCircuit {
         style: &'a pecos_core::circuit_diagram::DiagramStyle,
     ) -> pecos_core::circuit_diagram::DiagramRenderer<'a> {
         let (header, layers) = self.diagram_parts();
-        let diagram = crate::circuit_display::build_diagram_or_empty(&layers, style.angle_unit);
+        let diagram = crate::circuit_display::build_diagram_or_empty(&layers, style, "t");
         pecos_core::circuit_diagram::DiagramRenderer::new(diagram, header, style)
     }
 
-    fn diagram_parts(&self) -> (String, Vec<Vec<&pecos_core::Gate>>) {
-        let layers: Vec<Vec<&pecos_core::Gate>> = self
+    /// Render a checked half-open range of explicit ticks.
+    ///
+    /// Every selected tick is labeled with its original index, and qubit rows
+    /// retain the full circuit's context. An empty interval renders only the
+    /// header. This does not change the circuit or its measurement metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::DiagramRangeError`] if `start > end` or `end` exceeds
+    /// the number of ticks. Bounds are never clamped.
+    pub fn render_range<'a>(
+        &self,
+        range: std::ops::Range<usize>,
+        style: &'a pecos_core::circuit_diagram::DiagramStyle,
+    ) -> Result<pecos_core::circuit_diagram::DiagramRenderer<'a>, crate::DiagramRangeError> {
+        crate::circuit_display::validate_diagram_range(&range, self.ticks.len())?;
+        let qubits: Vec<_> = self.all_qubits().into_iter().collect();
+        let layers: Vec<_> = self.ticks[range.clone()]
+            .iter()
+            .map(|tick| {
+                tick.iter_gate_batches()
+                    .map(|batch| {
+                        crate::circuit_display::DiagramGate::new(
+                            batch.as_gate(),
+                            batch.get_attr("_symbol"),
+                        )
+                        .with_operation_id(
+                            batch.get_attr(crate::circuit_inspection::OPERATION_ID_KEY),
+                        )
+                    })
+                    .collect()
+            })
+            .collect();
+        let header = format!(
+            "TickCircuit: {} qubit{}, ticks {}..{} of {}",
+            qubits.len(),
+            if qubits.len() == 1 { "" } else { "s" },
+            range.start,
+            range.end,
+            self.ticks.len(),
+        );
+        let diagram = crate::circuit_display::build_diagram_with_context(
+            &layers,
+            &qubits,
+            style,
+            "t",
+            range.start,
+            true,
+        );
+        Ok(pecos_core::circuit_diagram::DiagramRenderer::new(
+            diagram, header, style,
+        ))
+    }
+
+    fn diagram_parts(&self) -> (String, Vec<Vec<crate::circuit_display::DiagramGate<'_>>>) {
+        let layers: Vec<_> = self
             .ticks
             .iter()
-            .map(|t| t.gate_batches().iter().collect())
+            .map(|t| {
+                t.iter_gate_batches()
+                    .map(|batch| {
+                        crate::circuit_display::DiagramGate::new(
+                            batch.as_gate(),
+                            batch.get_attr("_symbol"),
+                        )
+                        .with_operation_id(
+                            batch.get_attr(crate::circuit_inspection::OPERATION_ID_KEY),
+                        )
+                    })
+                    .collect()
+            })
             .collect();
         let num_qubits = self.all_qubits().len();
         let header = format!(
@@ -1739,6 +2048,15 @@ impl TickCircuit {
         self.circuit_attrs.get(key)
     }
 
+    /// Return the next automatically assigned detector metadata id.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if detector metadata is malformed or the id overflows.
+    pub fn next_detector_metadata_id(&self) -> Result<usize, String> {
+        next_metadata_id(&meta_json_array(self, "detectors")?, "detectors")
+    }
+
     /// Add detector metadata defined by measurement-record offsets.
     ///
     /// This appends one entry to the circuit-level `"detectors"` JSON metadata
@@ -1750,19 +2068,22 @@ impl TickCircuit {
     ///
     /// Returns an error if existing detector metadata is not a JSON array, if
     /// JSON serialization fails, or if `detector_id` duplicates an existing
-    /// explicit detector id.
+    /// explicit detector id, or the fault sector is empty.
     pub fn add_detector_metadata(
         &mut self,
         records: &[i64],
         coords: Option<&[f64]>,
         label: Option<&str>,
         detector_id: Option<usize>,
+        fault_sector: Option<&str>,
     ) -> Result<usize, String> {
         let mut detectors = meta_json_array(self, "detectors")?;
         let id = match detector_id {
             Some(id) => id,
             None => next_metadata_id(&detectors, "detectors")?,
         };
+        let fault_sector = fault_sector.map(|value| serde_json::Value::String(value.to_owned()));
+        let fault_sector = crate::parse_fault_sector(fault_sector.as_ref(), id)?;
         ensure_unique_metadata_id(&detectors, "detectors", "detector_id", id)?;
 
         let mut detector = serde_json::Map::new();
@@ -1773,6 +2094,9 @@ impl TickCircuit {
         }
         if let Some(label) = label {
             detector.insert("label".to_string(), serde_json::json!(label));
+        }
+        if let Some(fault_sector) = fault_sector {
+            detector.insert("fault_sector".to_string(), serde_json::json!(fault_sector));
         }
         detectors.push(serde_json::Value::Object(detector));
         set_meta_json_array(self, "detectors", &detectors)?;
@@ -1793,13 +2117,18 @@ impl TickCircuit {
     ///
     /// Returns an error if existing observable metadata is not a JSON array, if
     /// JSON serialization fails, if the label/id conflict, or if the selected
-    /// id duplicates an existing explicit observable id.
+    /// id duplicates an existing explicit observable id, or `reference` is not 0 or 1.
+    /// The optional reference is the noiseless parity; it is stored, never applied.
     pub fn add_observable_metadata(
         &mut self,
         records: &[i64],
         observable_id: Option<usize>,
         label: Option<&str>,
+        reference: Option<u8>,
     ) -> Result<usize, String> {
+        if reference.is_some_and(|value| value > 1) {
+            return Err("observable reference must be integer 0 or 1 or absent".into());
+        }
         let mut observables = meta_json_array(self, "observables")?;
         let label_id = observable_id_from_label(label)?;
         if let (Some(observable_id), Some(label_id)) = (observable_id, label_id)
@@ -1819,6 +2148,9 @@ impl TickCircuit {
         observable.insert("records".to_string(), serde_json::json!(records));
         if let Some(label) = label {
             observable.insert("label".to_string(), serde_json::json!(label));
+        }
+        if let Some(reference) = reference {
+            observable.insert("reference".to_string(), serde_json::json!(reference));
         }
         observables.push(serde_json::Value::Object(observable));
         set_meta_json_array(self, "observables", &observables)?;
@@ -1902,7 +2234,8 @@ impl TickCircuit {
     /// The original gates are preserved. For each source tick, channel
     /// operations returned by `noise.channels_after(gate)` are scheduled into
     /// one or more immediately following ticks while respecting qubit
-    /// conflicts. This produces a concrete inline representation useful for
+    /// conflicts. Channels that share a qubit keep the order in which the noise
+    /// model returned them, across all gates of the source tick. This produces a concrete inline representation useful for
     /// inspection, visualization, and simulators that consume interleaved
     /// channel operations directly.
     ///
@@ -2115,38 +2448,52 @@ impl TickCircuit {
         &self.gate_signatures
     }
 
-    /// Validate a custom gate against its previously established signature,
-    /// or register it if this is the first use.
+    /// Check a custom gate signature without registering a new name.
     ///
     /// # Errors
     ///
-    /// Returns `GateSignatureMismatchError` if the gate has been seen before
-    /// with a different quantum or angle arity.
+    /// Returns `GateSignatureMismatchError` when a registered signature differs.
+    pub fn validate_gate_signature(
+        &self,
+        name: &str,
+        quantum_arity: usize,
+        angle_arity: usize,
+    ) -> Result<(), GateSignatureMismatchError> {
+        if let Some(existing) = self.gate_signatures.get(name)
+            && (existing.quantum_arity != quantum_arity || existing.angle_arity != angle_arity)
+        {
+            return Err(GateSignatureMismatchError {
+                name: name.to_string(),
+                expected_quantum_arity: existing.quantum_arity,
+                actual_quantum_arity: quantum_arity,
+                expected_angle_arity: existing.angle_arity,
+                actual_angle_arity: angle_arity,
+            });
+        }
+        Ok(())
+    }
+
+    /// Validate a custom gate signature and register it on first accepted use.
+    ///
+    /// Insertion callers should preflight with `validate_gate_signature` and call
+    /// this only after the gate has been accepted, so failures do not reserve names.
+    ///
+    /// # Errors
+    ///
+    /// Returns `GateSignatureMismatchError` when a registered signature differs.
     pub fn validate_or_register_gate(
         &mut self,
         name: &str,
         quantum_arity: usize,
         angle_arity: usize,
     ) -> Result<(), GateSignatureMismatchError> {
-        if let Some(existing) = self.gate_signatures.get(name) {
-            if existing.quantum_arity != quantum_arity || existing.angle_arity != angle_arity {
-                return Err(GateSignatureMismatchError {
-                    name: name.to_string(),
-                    expected_quantum_arity: existing.quantum_arity,
-                    actual_quantum_arity: quantum_arity,
-                    expected_angle_arity: existing.angle_arity,
-                    actual_angle_arity: angle_arity,
-                });
-            }
-        } else {
-            self.gate_signatures.insert(
-                name.to_string(),
-                GateSignature {
-                    quantum_arity,
-                    angle_arity,
-                },
-            );
-        }
+        self.validate_gate_signature(name, quantum_arity, angle_arity)?;
+        self.gate_signatures
+            .entry(name.to_string())
+            .or_insert(GateSignature {
+                quantum_arity,
+                angle_arity,
+            });
         Ok(())
     }
 
@@ -2296,10 +2643,9 @@ impl TickCircuit {
         &mut self,
         measurements: &[TickMeasRef],
     ) -> Result<usize, TickAnnotationRefError> {
-        let (measurement_ids, pauli) = self.validated_ids_and_pauli(measurements)?;
+        let measurement_ids = self.validated_measurement_ids(measurements)?;
         let idx = self.annotations.len();
         self.annotations.push(PauliAnnotation {
-            pauli,
             kind: AnnotationKind::Detector {
                 measurement_ids,
                 coords: Vec::new(),
@@ -2336,10 +2682,9 @@ impl TickCircuit {
         &mut self,
         measurements: &[TickMeasRef],
     ) -> Result<usize, TickAnnotationRefError> {
-        let (measurement_ids, pauli) = self.validated_ids_and_pauli(measurements)?;
+        let measurement_ids = self.validated_measurement_ids(measurements)?;
         let idx = self.annotations.len();
         self.annotations.push(PauliAnnotation {
-            pauli,
             kind: AnnotationKind::Observable { measurement_ids },
             label: None,
         });
@@ -2361,14 +2706,13 @@ impl TickCircuit {
         Ok(idx)
     }
 
-    /// Validate each reference against the batch it names and derive the ids
-    /// and basis-matched Pauli. Validation re-runs the [`Self::meas_ref`] lookup: the
-    /// reference must round-trip to the same id.
-    fn validated_ids_and_pauli(
+    /// Validate each reference against the batch it names and derive the ids.
+    /// Validation re-runs the [`Self::meas_ref`] lookup: the reference must
+    /// round-trip to the same id.
+    fn validated_measurement_ids(
         &self,
         measurements: &[TickMeasRef],
-    ) -> Result<(Vec<MeasId>, pecos_core::PauliString), TickAnnotationRefError> {
-        let mut paulis = Vec::with_capacity(measurements.len());
+    ) -> Result<Vec<MeasId>, TickAnnotationRefError> {
         for m in measurements {
             let held = self
                 .meas_ref(m.tick, m.gate_idx, m.qubit)
@@ -2381,24 +2725,8 @@ impl TickCircuit {
                     meas_id: m.meas_id,
                 });
             }
-            let gate_type = self.ticks[m.tick].gate_batches()[m.gate_idx].gate_type;
-            paulis.push((
-                if gate_type == GateType::MX {
-                    pecos_core::Pauli::X
-                } else {
-                    pecos_core::Pauli::Z
-                },
-                m.qubit,
-            ));
         }
-        let ids = measurements.iter().map(|m| m.meas_id).collect();
-        Ok((
-            ids,
-            pecos_core::PauliString::with_phase_and_paulis(
-                pecos_core::QuarterPhase::PlusOne,
-                paulis,
-            ),
-        ))
+        Ok(measurements.iter().map(|m| m.meas_id).collect())
     }
 
     /// Place a tracked-Pauli annotation.
@@ -2407,8 +2735,7 @@ impl TickCircuit {
         let idx = self.annotations.len();
         self.insert_pauli_meta_tick(&pauli);
         self.annotations.push(PauliAnnotation {
-            pauli,
-            kind: AnnotationKind::TrackedPauli,
+            kind: AnnotationKind::TrackedPauli { pauli },
             label: None,
         });
         idx
@@ -2455,7 +2782,10 @@ impl TickCircuit {
     /// wait operations with duration-dependent `p_idle` noise.
     ///
     /// Metadata-only ticks (all batches `GateType::is_meta`) are zero
-    /// physical duration and receive no idle gates.
+    /// physical duration and receive no idle gates. Ticks containing only detection,
+    /// metadata, or explicitly zero-duration batches also receive no idle gates.
+    /// Detection takes no physical time and must remain in separate ticks when
+    /// filling idles; scheduling passes do not isolate detection automatically.
     ///
     /// # Panics
     ///
@@ -2464,6 +2794,9 @@ impl TickCircuit {
     /// on meta-occupied qubits impossible, so the accounting would be
     /// silently wrong. Emit meta batches in their own tick (as
     /// `tracked_pauli` does).
+    /// Also panics if a tick mixes detection with physical gate batches, or
+    /// explicitly zero-duration batches with physical batches. Emit detect gates
+    /// in their own ticks, optionally with metadata or zero-duration batches.
     ///
     /// # Example
     ///
@@ -2484,6 +2817,20 @@ impl TickCircuit {
         }
 
         for tick in &mut self.ticks {
+            if tick
+                .iter_gate_batches()
+                .any(|gate| gate.gate_type.is_detection())
+            {
+                assert!(
+                    tick.iter_gate_batches().all(|gate| {
+                        gate.gate_type.is_detection()
+                            || gate.gate_type.is_meta()
+                            || gate_batch_has_zero_physical_duration(gate)
+                    }),
+                    "fill_idle_gates: tick mixes detect and physical gates; emit detect gates in their own tick"
+                );
+                continue;
+            }
             // Metadata-only and explicitly zero-duration ticks preserve
             // ordering but must not create physical idle periods.
             let batch_count = tick.gate_batches().len();
@@ -2527,9 +2874,9 @@ impl TickCircuit {
 
     /// Compact ticks by merging gates into earlier ticks when possible.
     ///
-    /// ASAP scheduling: walk ticks in order, try to merge each tick's gates
-    /// into the latest tick where all qubits are free. Produces the minimum
-    /// number of ticks for the same gate dependency structure.
+    /// Walk ticks in order, trying to merge each tick's gates into the latest
+    /// tick where all qubits are free, preserving per-qubit gate order and
+    /// measurement emission order (tick, batch storage order, qubit-list order).
     ///
     /// This is useful after replaying a serialized trace (e.g., from QIR)
     /// where each gate gets its own tick even if they could run in parallel.
@@ -2594,15 +2941,12 @@ impl TickCircuit {
                     if all_clear {
                         // Move gates and their per-gate metadata into the target tick.
                         for (gi, gate) in tick.gate_batches.iter().enumerate() {
-                            if let Some(attrs) = tick.normalized_gate_attrs(gi) {
-                                let new_idx = compacted[target_idx]
-                                    .try_add_gate_preserving_command(gate.clone())
-                                    .unwrap_or_else(|err| panic!("{err}"));
-                                compacted[target_idx].set_gate_attrs(new_idx, attrs.clone());
-                                compacted[target_idx].merge_compatible_gate_at(new_idx);
-                            } else {
-                                compacted[target_idx].add_gate(gate.clone());
-                            }
+                            compacted[target_idx]
+                                .try_add_gate_preserving_emission(
+                                    gate.clone(),
+                                    tick.normalized_gate_attrs(gi),
+                                )
+                                .unwrap_or_else(|err| panic!("{err}"));
                         }
                         placed = true;
                         break;
@@ -2627,6 +2971,12 @@ impl<'a> TickHandle<'a> {
     #[must_use]
     pub fn index(&self) -> usize {
         self.tick_idx
+    }
+
+    /// Return the gate-batch index most recently written through this handle.
+    #[must_use]
+    pub fn last_gate_index(&self) -> Option<usize> {
+        self.last_gate_idx
     }
 
     /// Add a gate to this tick.
@@ -2835,9 +3185,9 @@ impl<'a> TickHandle<'a> {
     ///
     /// let mut circuit = TickCircuit::new();
     /// // Single qubit
-    /// circuit.tick().rx(PI / 2.0, &[0]);
+    /// circuit.tick().rx(pecos_core::Angle64::QUARTER_TURN, &[0]);
     /// // Multiple qubits with same angle
-    /// circuit.tick().rx(PI / 4.0, &[1, 2, 3]);
+    /// circuit.tick().rx(pecos_core::Angle64::from_turn_ratio(1, 8), &[1, 2, 3]);
     /// ```
     pub fn rx(
         &mut self,
@@ -2865,7 +3215,7 @@ impl<'a> TickHandle<'a> {
         self.add_gate(Gate::rz(theta.into(), qubits))
     }
 
-    /// Apply R1XY rotation(s) to one or more qubits.
+    /// Apply RXY1Q rotation(s) to one or more qubits.
     ///
     /// This is a single-qubit rotation parameterized by two angles (theta, phi).
     ///
@@ -2876,15 +3226,15 @@ impl<'a> TickHandle<'a> {
     /// use std::f64::consts::PI;
     ///
     /// let mut circuit = TickCircuit::new();
-    /// circuit.tick().r1xy(PI / 2.0, PI / 4.0, &[0]);
+    /// circuit.tick().rxy1q(pecos_core::Angle64::QUARTER_TURN, pecos_core::Angle64::from_turn_ratio(1, 8), &[0]);
     /// ```
-    pub fn r1xy(
+    pub fn rxy1q(
         &mut self,
         theta: impl Into<Angle64>,
         phi: impl Into<Angle64>,
         qubits: &[impl Into<QubitId> + Copy],
     ) -> &mut Self {
-        self.add_gate(Gate::r1xy(theta.into(), phi.into(), qubits))
+        self.add_gate(Gate::rxy1q(theta.into(), phi.into(), qubits))
     }
 
     /// Apply U gate(s) (general single-qubit unitary) to one or more qubits.
@@ -2898,7 +3248,7 @@ impl<'a> TickHandle<'a> {
     /// use std::f64::consts::PI;
     ///
     /// let mut circuit = TickCircuit::new();
-    /// circuit.tick().u(PI / 2.0, 0.0, PI, &[0]);
+    /// circuit.tick().u(pecos_core::Angle64::QUARTER_TURN, pecos_core::Angle64::ZERO, pecos_core::Angle64::HALF_TURN, &[0]);
     /// ```
     pub fn u(
         &mut self,
@@ -3040,6 +3390,22 @@ impl<'a> TickHandle<'a> {
         self.add_gate(Gate::ch(pairs))
     }
 
+    /// Apply CS (controlled-S) gate(s) to one or more qubit pairs.
+    pub fn cs(
+        &mut self,
+        pairs: &[(impl Into<QubitId> + Copy, impl Into<QubitId> + Copy)],
+    ) -> &mut Self {
+        self.add_gate(Gate::cs(pairs))
+    }
+
+    /// Apply `CSdg` (controlled-S adjoint) gate(s) to one or more qubit pairs.
+    pub fn csdg(
+        &mut self,
+        pairs: &[(impl Into<QubitId> + Copy, impl Into<QubitId> + Copy)],
+    ) -> &mut Self {
+        self.add_gate(Gate::csdg(pairs))
+    }
+
     /// Apply RXX rotation(s) to one or more qubit pairs.
     ///
     /// # Examples
@@ -3049,7 +3415,7 @@ impl<'a> TickHandle<'a> {
     /// use std::f64::consts::PI;
     ///
     /// let mut circuit = TickCircuit::new();
-    /// circuit.tick().rxx(PI / 4.0, &[(0, 1)]);
+    /// circuit.tick().rxx(pecos_core::Angle64::from_turn_ratio(1, 8), &[(0, 1)]);
     /// ```
     pub fn rxx(
         &mut self,
@@ -3068,7 +3434,7 @@ impl<'a> TickHandle<'a> {
     /// use std::f64::consts::PI;
     ///
     /// let mut circuit = TickCircuit::new();
-    /// circuit.tick().ryy(PI / 4.0, &[(0, 1)]);
+    /// circuit.tick().ryy(pecos_core::Angle64::from_turn_ratio(1, 8), &[(0, 1)]);
     /// ```
     pub fn ryy(
         &mut self,
@@ -3088,9 +3454,9 @@ impl<'a> TickHandle<'a> {
     ///
     /// let mut circuit = TickCircuit::new();
     /// // Single pair
-    /// circuit.tick().rzz(PI / 4.0, &[(0, 1)]);
+    /// circuit.tick().rzz(pecos_core::Angle64::from_turn_ratio(1, 8), &[(0, 1)]);
     /// // Multiple pairs with same angle
-    /// circuit.tick().rzz(PI / 2.0, &[(2, 3), (4, 5)]);
+    /// circuit.tick().rzz(pecos_core::Angle64::QUARTER_TURN, &[(2, 3), (4, 5)]);
     /// ```
     pub fn rzz(
         &mut self,
@@ -3100,23 +3466,91 @@ impl<'a> TickHandle<'a> {
         self.add_gate(Gate::rzz(theta.into(), pairs))
     }
 
-    /// Apply CRZ (controlled-RZ) gate(s) to one or more qubit pairs.
+    /// Lower CRZ boundary spelling into native rotations in consecutive ticks.
     ///
-    /// The first qubit in each pair is the control, the second is the target.
+    /// # Errors
+    /// Rejects non-finite angles and conflicting or invalid lowered gates,
+    /// without inserting any gates on failure.
     pub fn crz(
         &mut self,
-        theta: impl Into<Angle64>,
+        theta_radians: f64,
         pairs: &[(impl Into<QubitId> + Copy, impl Into<QubitId> + Copy)],
-    ) -> &mut Self {
-        let angle = theta.into();
-        for &(c, t) in pairs {
-            self.add_gate(Gate::with_angles(
-                GateType::CRZ,
-                vec![angle],
-                vec![c.into(), t.into()],
-            ));
+    ) -> Result<&mut Self, TickGateError> {
+        self.try_crz(theta_radians, pairs)
+    }
+
+    /// Try to lower CRZ boundary spelling into consecutive native ticks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TickGateError`] if any lowered gate is invalid or conflicts
+    /// with an operation already present in its destination tick. No gate
+    /// is inserted when preflight validation fails.
+    pub fn try_crz(
+        &mut self,
+        theta_radians: f64,
+        pairs: &[(impl Into<QubitId> + Copy, impl Into<QubitId> + Copy)],
+    ) -> Result<&mut Self, TickGateError> {
+        Angle64::try_from_radians(theta_radians).map_err(|error| TickGateError::InvalidGate {
+            message: error.to_string(),
+            tick_idx: Some(self.tick_idx),
+        })?;
+        if pairs.is_empty() {
+            return Ok(self);
         }
-        self
+
+        let mut batches: smallvec::SmallVec<[Gate; 3]> = smallvec::SmallVec::new();
+        for &(control, target) in pairs {
+            for (stage, gate) in pecos_core::controlled_rotations::lower_crz(
+                theta_radians,
+                control.into(),
+                target.into(),
+            )
+            .map_err(|error| TickGateError::InvalidGate {
+                message: error.to_string(),
+                tick_idx: Some(self.tick_idx),
+            })?
+            .into_iter()
+            .enumerate()
+            {
+                if let Some(batch) = batches.get_mut(stage) {
+                    batch.append_batch(gate);
+                } else {
+                    batches.push(gate);
+                }
+            }
+        }
+
+        // Preflight every destination before inserting any part of the lowering.
+        for (stage, gate) in batches.iter().enumerate() {
+            let tick_idx = self.tick_idx + stage;
+            let mut preview = self
+                .circuit
+                .ticks
+                .get(tick_idx)
+                .cloned()
+                .unwrap_or_default();
+            if let Err(mut err) = preview.try_add_gate(gate.clone()) {
+                err.set_tick_idx(tick_idx);
+                return Err(err);
+            }
+        }
+        for (stage, gate) in batches.into_iter().enumerate() {
+            if stage == 0 {
+                self.try_add_gate(gate)?;
+                continue;
+            }
+            let tick_idx = self.tick_idx + stage;
+            while tick_idx >= self.circuit.ticks.len() {
+                self.circuit.ticks.push(Tick::new());
+            }
+            self.circuit.next_tick = self.circuit.next_tick.max(tick_idx + 1);
+            if let Err(mut err) = self.circuit.ticks[tick_idx].try_add_gate(gate) {
+                err.set_tick_idx(tick_idx);
+                return Err(err);
+            }
+        }
+        Ok(self)
     }
 
     // --- Three-qubit gates ---
@@ -3135,6 +3569,26 @@ impl<'a> TickHandle<'a> {
         for &(c1, c2, t) in triples {
             self.add_gate(Gate::simple(
                 GateType::CCX,
+                vec![c1.into(), c2.into(), t.into()],
+            ));
+        }
+        self
+    }
+
+    /// Apply CCZ gate(s).
+    ///
+    /// Each triple is (control1, control2, target).
+    pub fn ccz(
+        &mut self,
+        triples: &[(
+            impl Into<QubitId> + Copy,
+            impl Into<QubitId> + Copy,
+            impl Into<QubitId> + Copy,
+        )],
+    ) -> &mut Self {
+        for &(c1, c2, t) in triples {
+            self.add_gate(Gate::simple(
+                GateType::CCZ,
                 vec![c1.into(), c2.into(), t.into()],
             ));
         }
@@ -3424,13 +3878,15 @@ impl<'a> TickHandle<'a> {
         angles: &[Angle64],
     ) -> Result<&mut Self, CustomGateError> {
         self.circuit
-            .validate_or_register_gate(name, qubits.len(), angles.len())?;
+            .validate_gate_signature(name, qubits.len(), angles.len())?;
 
         let qubit_ids: GateQubits = qubits.iter().map(|&q| QubitId::from(q)).collect();
         let gate = Gate::new(GateType::Custom, angles.to_vec(), vec![], qubit_ids);
 
         match self.circuit.ticks[self.tick_idx].try_add_gate_piece(gate) {
             Ok(piece) => {
+                self.circuit
+                    .validate_or_register_gate(name, qubits.len(), angles.len())?;
                 // Auto-store _symbol metadata
                 let piece = self.circuit.ticks[self.tick_idx].set_gate_attr_for_piece(
                     piece,
@@ -3454,7 +3910,8 @@ impl<'a> TickHandle<'a> {
 impl From<&DagCircuit> for TickCircuit {
     /// Convert a `DagCircuit` to a `TickCircuit`.
     ///
-    /// Each layer of parallel gates in the DAG becomes a tick.
+    /// Gates are scheduled after their predecessors, preserving measurement
+    /// emission order from the topological walk keyed by node index.
     ///
     /// # Example
     ///
@@ -3473,52 +3930,53 @@ impl From<&DagCircuit> for TickCircuit {
         let mut tc = TickCircuit::new();
         let mut next_meas_record = 0usize;
 
-        for layer in dag.layers() {
-            let mut layer_ticks = vec![Tick::new()];
-
-            for node_id in layer {
-                if let Some(gate) = dag.gate(node_id) {
-                    let mut gate = gate.clone();
-                    // Which gates get a record is `consumes_measurement_record`
-                    // and nowhere else. Spelling the types out here let this site
-                    // mint for `MeasureLeaked` while `DagCircuit` did not, so an
-                    // id-less `MeasureLeaked` took the id a real measurement
-                    // already held.
-                    if gate.gate_type.consumes_measurement_record() {
-                        if gate.meas_ids.is_empty() {
-                            for _ in &gate.qubits {
-                                gate.meas_ids.push(MeasId::from_raw(next_meas_record));
-                                next_meas_record += 1;
-                            }
-                        } else if let Some(next) =
-                            gate.meas_ids.iter().map(|id| id.index() + 1).max()
-                        {
-                            next_meas_record = next_meas_record.max(next);
+        let mut node_ticks = BTreeMap::new();
+        let mut qubit_ready = BTreeMap::new();
+        let mut last_measurement_tick = 0;
+        for node_id in dag.as_dag().lexicographical_topological_sort(|node| node) {
+            if let Some(gate) = dag.gate(node_id) {
+                let mut gate = gate.clone();
+                // Which gates get a record is `consumes_measurement_record`
+                // and nowhere else. Spelling the types out here let this site
+                // mint for `MeasureZLeaked` while `DagCircuit` did not, so an
+                // id-less `MeasureZLeaked` took the id a real measurement
+                // already held.
+                if gate.gate_type.consumes_measurement_record() {
+                    if gate.meas_ids.is_empty() {
+                        for _ in &gate.qubits {
+                            gate.meas_ids.push(MeasId::from_raw(next_meas_record));
+                            next_meas_record += 1;
                         }
-                    }
-
-                    let target_idx = layer_ticks
-                        .iter()
-                        .position(|tick| tick.find_conflicts(&gate.qubits).is_empty())
-                        .unwrap_or_else(|| {
-                            layer_ticks.push(Tick::new());
-                            layer_ticks.len() - 1
-                        });
-                    let tick = &mut layer_ticks[target_idx];
-                    // Copy gate attributes
-                    if let Some(attrs) = dag.gate_attrs(node_id) {
-                        let gate_idx = tick
-                            .try_add_gate_preserving_command(gate)
-                            .unwrap_or_else(|err| panic!("{err}"));
-                        tick.set_gate_attrs(gate_idx, attrs.clone());
-                        tick.merge_compatible_gate_at(gate_idx);
-                    } else {
-                        tick.add_gate(gate);
+                    } else if let Some(next) = gate.meas_ids.iter().map(|id| id.index() + 1).max() {
+                        next_meas_record = next_meas_record.max(next);
                     }
                 }
-            }
 
-            tc.ticks.extend(layer_ticks);
+                let mut target_idx = dag
+                    .predecessors(node_id)
+                    .iter()
+                    .map(|node| node_ticks[node] + 1)
+                    .chain(
+                        gate.qubits
+                            .iter()
+                            .map(|q| qubit_ready.get(q).copied().unwrap_or(0)),
+                    )
+                    .max()
+                    .unwrap_or(0);
+                if is_measurement_for_scheduling(gate.gate_type) {
+                    target_idx = target_idx.max(last_measurement_tick);
+                    last_measurement_tick = target_idx;
+                }
+                node_ticks.insert(node_id, target_idx);
+                for &qubit in &gate.qubits {
+                    qubit_ready.insert(qubit, target_idx + 1);
+                }
+                tc.ticks
+                    .resize_with(tc.ticks.len().max(target_idx + 1), Tick::new);
+                tc.ticks[target_idx]
+                    .try_add_gate_preserving_emission(gate, dag.gate_attrs(node_id))
+                    .unwrap_or_else(|err| panic!("{err}"));
+            }
         }
         tc.next_tick = tc.ticks.len();
         tc.next_meas_record = next_meas_record;
@@ -3587,7 +4045,8 @@ impl TryFrom<&TickCircuit> for DagCircuit {
     /// Convert a `TickCircuit` to a `DagCircuit`.
     ///
     /// Gates are added in tick order, with qubit wires connecting
-    /// consecutive gates on the same qubit.
+    /// consecutive gates on the same qubit. The same insertion primitive as
+    /// the DAG builders maintains append heads and the last metadata target.
     ///
     /// # Example
     ///
@@ -3611,13 +4070,33 @@ impl TryFrom<&TickCircuit> for DagCircuit {
     type Error = TickToDagError;
 
     fn try_from(tc: &TickCircuit) -> Result<Self, Self::Error> {
+        tc.to_dag_recording_nodes(None)
+    }
+}
+
+/// DAG node IDs in instance order, keyed by (tick, stored batch).
+pub type TickDagNodeMap = BTreeMap<(usize, usize), Vec<usize>>;
+
+impl TickCircuit {
+    /// Convert to a DAG and retain the actual inserted node IDs for every batch.
+    /// Empty metadata batches retain their single metadata node.
+    ///
+    /// # Errors
+    /// Returns the same gate insertion errors as `DagCircuit::try_from`.
+    pub fn to_dag_with_node_map(&self) -> Result<(DagCircuit, TickDagNodeMap), TickToDagError> {
+        let mut node_map = BTreeMap::new();
+        let dag = self.to_dag_recording_nodes(Some(&mut node_map))?;
+        Ok((dag, node_map))
+    }
+
+    fn to_dag_recording_nodes(
+        &self,
+        mut node_map: Option<&mut TickDagNodeMap>,
+    ) -> Result<DagCircuit, TickToDagError> {
         let mut dag = DagCircuit::new();
 
-        // Track the last node for each qubit to connect wires
-        let mut last_node: BTreeMap<QubitId, usize> = BTreeMap::new();
-
-        for (tick_idx, tick) in tc.iter_ticks() {
-            for batch in tick.iter_gate_batches() {
+        for (tick_idx, tick) in self.iter_ticks() {
+            for (batch_index, batch) in tick.iter_gate_batches().enumerate() {
                 // DagCircuit stores individual gate applications. Use the
                 // TickCircuit instance view so qubit/meas-id slicing has one
                 // implementation. Zero-gate metadata batches do not have gate
@@ -3634,20 +4113,12 @@ impl TryFrom<&TickCircuit> for DagCircuit {
                 let mut split_nodes = Vec::with_capacity(split_gates.len());
                 for split_gate in &split_gates {
                     let node =
-                        dag.try_add_gate(split_gate.clone())
+                        dag.try_add_gate_auto_wire(split_gate.clone())
                             .map_err(|reason| TickToDagError {
                                 tick: tick_idx,
-                                reason,
+                                reason: reason.to_string(),
                             })?;
                     split_nodes.push(node);
-
-                    // Connect wires from previous gates on the same qubits
-                    for qubit in &split_gate.qubits {
-                        if let Some(&prev_node) = last_node.get(qubit) {
-                            let _ = dag.connect(prev_node, node, *qubit);
-                        }
-                        last_node.insert(*qubit, node);
-                    }
                 }
 
                 // Copy batch-level gate attributes to every split gate.
@@ -3655,6 +4126,9 @@ impl TryFrom<&TickCircuit> for DagCircuit {
                     for &node in &split_nodes {
                         dag.set_gate_attr(node, key, value.clone());
                     }
+                }
+                if let Some(map) = &mut node_map {
+                    map.insert((tick_idx, batch_index), split_nodes);
                 }
             }
 
@@ -3666,7 +4140,7 @@ impl TryFrom<&TickCircuit> for DagCircuit {
         }
 
         // Copy circuit-level attributes
-        for (key, value) in tc.circuit_attrs() {
+        for (key, value) in self.circuit_attrs() {
             dag.set_attr(key.clone(), value.clone());
         }
 
@@ -3674,7 +4148,7 @@ impl TryFrom<&TickCircuit> for DagCircuit {
         // and identities travel on the gates themselves. Tracked-Pauli meta
         // gates already crossed with the gate stream, so no meta gate is
         // re-inserted here.
-        for ann in &tc.annotations {
+        for ann in &self.annotations {
             dag.add_annotation_without_meta_gate(ann.clone());
         }
 
@@ -3697,6 +4171,22 @@ mod tests {
     /// Conversion reports a circuit it cannot represent instead of panicking
     /// partway through building the DAG. `TickCircuit` does not enforce
     /// measurement-id uniqueness, so it can hold ids `DagCircuit` refuses.
+    #[test]
+    #[should_panic(expected = "Gate H expected 0 angle parameters, got 1")]
+    fn materializing_gate_instance_checks_constructor_arity() {
+        let gate = Gate {
+            angles: vec![Angle64::ZERO].into(),
+            ..Gate::h(&[0])
+        };
+        let instance = GateInstanceRef {
+            batch: GateBatchRef::new(0, &gate, None),
+            instance_index: 0,
+            qubits: &gate.qubits,
+            meas_ids: &gate.meas_ids,
+        };
+        let _ = instance.to_gate();
+    }
+
     #[test]
     fn converting_a_circuit_with_duplicate_ids_reports_the_tick() {
         let mut tc = TickCircuit::new();
@@ -3741,34 +4231,40 @@ mod tests {
         );
     }
 
-    /// `MeasureLeaked` must not be minted a `MeasId` on the way to a
-    /// `TickCircuit` when `DagCircuit` does not mint one on the way in. It was,
-    /// so an id-less `MeasureLeaked` took the id a real measurement already
+    /// No Z herald may be minted a `MeasId` on the way to a `TickCircuit`
+    /// when `DagCircuit` does not mint one on the way in. Previously, an
+    /// id-less `MeasureZLeaked` took the id a real measurement already
     /// held, and converting back reported two measurements sharing an id.
     #[test]
     fn measure_leaked_survives_a_dag_tick_dag_round_trip() {
-        let mut dag = DagCircuit::new();
-        dag.pz(&[0, 1]);
-        dag.add_gate_auto_wire(Gate::measure_leaked(&[0usize]));
-        let measured = dag.add_gate_auto_wire(Gate::mz(&[1usize]));
-        assert_eq!(dag.gate(measured).unwrap().meas_ids[0], MeasId::from_raw(0));
+        for flavor in [
+            GateType::MeasureZLeaked,
+            GateType::MeasureZLost,
+            GateType::MeasureZLeakedLost,
+        ] {
+            let mut dag = DagCircuit::new();
+            dag.pz(&[0, 1]);
+            dag.add_gate_auto_wire(Gate::simple(flavor, vec![0.into()]));
+            let measured = dag.add_gate_auto_wire(Gate::mz(&[1usize]));
+            assert_eq!(dag.gate(measured).unwrap().meas_ids[0], MeasId::from_raw(0));
 
-        let tc = TickCircuit::from(&dag);
-        let ids: Vec<usize> = tc
-            .iter_gate_batches()
-            .flat_map(|batch| {
-                batch
-                    .as_gate()
-                    .meas_ids
-                    .iter()
-                    .map(|id| id.index())
-                    .collect::<Vec<_>>()
-            })
-            .collect();
-        assert_eq!(ids, vec![0], "only the MZ carries an id");
+            let tc = TickCircuit::from(&dag);
+            let ids: Vec<usize> = tc
+                .iter_gate_batches()
+                .flat_map(|batch| {
+                    batch
+                        .as_gate()
+                        .meas_ids
+                        .iter()
+                        .map(|id| id.index())
+                        .collect::<Vec<_>>()
+                })
+                .collect();
+            assert_eq!(ids, vec![0], "only the MZ carries an id");
 
-        let round_tripped = DagCircuit::try_from(&tc).expect("valid circuit");
-        assert_eq!(round_tripped.num_measurement_ids(), 1);
+            let round_tripped = DagCircuit::try_from(&tc).expect("valid circuit");
+            assert_eq!(round_tripped.num_measurement_ids(), 1);
+        }
     }
 
     #[test]
@@ -3811,6 +4307,98 @@ mod tests {
         assert_eq!(tc.get_tick(1).unwrap().len(), 1); // One H
         assert_eq!(tc.get_tick(2).unwrap().len(), 1); // One CX
         assert_eq!(tc.get_tick(3).unwrap().len(), 1); // One bulk measurement
+    }
+
+    #[test]
+    fn crz_boundary_lowers_into_consecutive_native_ticks() {
+        let mut circuit = TickCircuit::new();
+        circuit
+            .tick()
+            .crz(std::f64::consts::TAU, &[(0, 1)])
+            .unwrap();
+
+        assert_eq!(circuit.num_ticks(), 3);
+        assert_eq!(circuit.gate_count(), 3);
+        for (stage, kind, qubits) in [
+            (0, GateType::Z, vec![QubitId(0)]),
+            (1, GateType::RZZ, vec![QubitId(0), QubitId(1)]),
+            (2, GateType::RZ, vec![QubitId(1)]),
+        ] {
+            let gate = &circuit.get_tick(stage).unwrap().gate_batches()[0];
+            assert_eq!(gate.gate_type, kind);
+            assert_eq!(gate.qubits.as_slice(), qubits);
+        }
+    }
+
+    #[test]
+    fn crz_just_above_negative_pi_fits_before_occupied_third_tick() {
+        let mut circuit = TickCircuit::new();
+        circuit.reserve_ticks(3);
+        circuit.tick_at(2).h(&[1]);
+        circuit
+            .tick_at(0)
+            .try_crz((-std::f64::consts::PI).next_up(), &[(0, 1)])
+            .unwrap();
+
+        assert_eq!(circuit.num_ticks(), 3);
+        assert_eq!(circuit.gate_count(), 3);
+        for (stage, kind, qubits) in [
+            (0, GateType::RZZ, vec![QubitId(0), QubitId(1)]),
+            (1, GateType::RZ, vec![QubitId(1)]),
+            (2, GateType::H, vec![QubitId(1)]),
+        ] {
+            let gates = circuit.get_tick(stage).unwrap().gate_batches();
+            assert_eq!(gates.len(), 1);
+            assert_eq!(gates[0].gate_type, kind);
+            assert_eq!(gates[0].qubits.as_slice(), qubits);
+        }
+    }
+
+    #[test]
+    fn corrected_crz_preflights_all_three_ticks() {
+        for conflict_tick in 0..3 {
+            let mut circuit = TickCircuit::new();
+            circuit.reserve_ticks(3);
+            let qubit = usize::from(conflict_tick == 2);
+            circuit.tick_at(conflict_tick).h(&[qubit]);
+            let before = circuit.clone();
+            assert!(
+                circuit
+                    .tick_at(0)
+                    .try_crz(std::f64::consts::TAU, &[(0, 1)])
+                    .is_err()
+            );
+            assert_eq!(circuit.num_ticks(), before.num_ticks());
+            for tick in 0..3 {
+                assert_eq!(
+                    circuit.get_tick(tick).unwrap().gate_batches(),
+                    before.get_tick(tick).unwrap().gate_batches()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn try_crz_reports_conflict_in_the_destination_tick_without_partial_insertion() {
+        let mut circuit = TickCircuit::new();
+        circuit.reserve_ticks(2);
+        circuit.tick_at(1).h(&[1]);
+
+        let Err(error) = circuit
+            .tick_at(0)
+            .try_crz(std::f64::consts::PI / 3.0, &[(0, 1)])
+        else {
+            panic!("the lowered target RZ must conflict with H");
+        };
+        assert_eq!(
+            error,
+            TickGateError::QubitConflict(QubitConflictError {
+                conflicting_qubits: vec![QubitId(1)],
+                tick_idx: Some(1),
+            })
+        );
+        assert!(circuit.get_tick(0).unwrap().is_empty());
+        assert_eq!(circuit.get_tick(1).unwrap().gate_count(), 1);
     }
 
     #[test]
@@ -4112,8 +4700,8 @@ mod tests {
     fn test_tick_construction_keeps_different_parameters_in_separate_batches() {
         let mut tc = TickCircuit::new();
         tc.tick()
-            .rz(Angle64::from_turns(0.25), &[0])
-            .rz(Angle64::from_turns(0.5), &[1]);
+            .rz(Angle64::QUARTER_TURN, &[0])
+            .rz(Angle64::HALF_TURN, &[1]);
 
         let tick = tc.get_tick(0).unwrap();
         assert_eq!(tick.len(), 2);
@@ -4125,9 +4713,9 @@ mod tests {
     fn test_parameterized_gate_batching_counts_and_round_trip() {
         let mut tc1 = TickCircuit::new();
         tc1.tick()
-            .rz(Angle64::from_turns(0.25), &[0])
-            .rz(Angle64::from_turns(0.25), &[1])
-            .rz(Angle64::from_turns(0.5), &[2]);
+            .rz(Angle64::QUARTER_TURN, &[0])
+            .rz(Angle64::QUARTER_TURN, &[1])
+            .rz(Angle64::HALF_TURN, &[2]);
 
         let tick = tc1.get_tick(0).unwrap();
         assert_eq!(tick.len(), 2);
@@ -4154,7 +4742,7 @@ mod tests {
         );
         assert_eq!(
             tick.gate_batches()[0].angles,
-            Gate::rz(Angle64::from_turns(0.25), &[0]).angles
+            Gate::rz(Angle64::QUARTER_TURN, &[0]).angles
         );
         assert_eq!(
             tick.gate_batches()[1].qubits.as_slice(),
@@ -4162,7 +4750,7 @@ mod tests {
         );
         assert_eq!(
             tick.gate_batches()[1].angles,
-            Gate::rz(Angle64::from_turns(0.5), &[2]).angles
+            Gate::rz(Angle64::HALF_TURN, &[2]).angles
         );
     }
 
@@ -4755,7 +5343,9 @@ mod tests {
         };
         let err = dag
             .detector_labeled("not-a-measurement", &[forged])
-            .expect_err("H consumes no measurement record");
+            .expect_err(
+                "H consumes no measurement record; refer to a measurement that produces a record",
+            );
         assert!(matches!(err, AnnotationRefError::NotAMeasurement { .. }));
     }
 
@@ -4794,9 +5384,12 @@ mod tests {
         assert_eq!(tc2.annotations()[2].label.as_deref(), Some("tracked"));
         assert!(matches!(
             tc2.annotations()[2].kind,
-            AnnotationKind::TrackedPauli
+            AnnotationKind::TrackedPauli { .. }
         ));
-        assert_eq!(tc2.annotations()[2].pauli, X(0) & Z(2));
+        let AnnotationKind::TrackedPauli { pauli } = &tc2.annotations()[2].kind else {
+            panic!("expected tracked Pauli")
+        };
+        assert_eq!(pauli, &(X(0) & Z(2)));
     }
 
     #[test]
@@ -4843,9 +5436,9 @@ mod tests {
                     .meta("role", Attribute::String("entangle".into()));
             } else {
                 tc1.tick()
-                    .rz(Angle64::from_turns(0.25), &[base])
-                    .rz(Angle64::from_turns(0.25), &[base + 1])
-                    .rz(Angle64::from_turns(0.5), &[base + 2]);
+                    .rz(Angle64::QUARTER_TURN, &[base])
+                    .rz(Angle64::QUARTER_TURN, &[base + 1])
+                    .rz(Angle64::HALF_TURN, &[base + 2]);
             }
 
             let ms = tc1.tick().mz(&[base, base + 1]);
@@ -4892,8 +5485,8 @@ mod tests {
                 tc1.tick().cx(&[(base, base + 2), (base + 1, base + 3)]);
             } else {
                 tc1.tick()
-                    .rz(Angle64::from_turns(0.25), &[base])
-                    .rz(Angle64::from_turns(0.25), &[base + 1]);
+                    .rz(Angle64::QUARTER_TURN, &[base])
+                    .rz(Angle64::QUARTER_TURN, &[base + 1]);
             }
 
             let measurements = tc1.tick().mz(&[base, base + 1, base + 2]);
@@ -4957,8 +5550,11 @@ mod tests {
             }
 
             let track = annotation_by_label(&tc2, &format!("track-{case_idx}"));
-            assert!(matches!(track.kind, AnnotationKind::TrackedPauli));
-            assert_eq!(track.pauli, tracked, "case {case_idx}");
+            assert!(matches!(track.kind, AnnotationKind::TrackedPauli { .. }));
+            let AnnotationKind::TrackedPauli { pauli } = &track.kind else {
+                panic!("expected tracked Pauli")
+            };
+            assert_eq!(pauli, &tracked);
         }
     }
 
@@ -5010,14 +5606,14 @@ mod tests {
             .szzdg(&[(36, 37)])
             .swap(&[(38, 39)]);
         tc1.tick()
-            .rx(Angle64::from_turns(0.125), &[40])
-            .ry(Angle64::from_turns(0.25), &[41])
-            .rz(Angle64::from_turns(0.375), &[42])
-            .r1xy(Angle64::from_turns(0.125), Angle64::from_turns(0.25), &[43])
+            .rx(Angle64::from_turn_ratio(1, 8), &[40])
+            .ry(Angle64::QUARTER_TURN, &[41])
+            .rz(Angle64::from_turn_ratio(3, 8), &[42])
+            .rxy1q(Angle64::from_turn_ratio(1, 8), Angle64::QUARTER_TURN, &[43])
             .u(
-                Angle64::from_turns(0.125),
-                Angle64::from_turns(0.25),
-                Angle64::from_turns(0.375),
+                Angle64::from_turn_ratio(1, 8),
+                Angle64::QUARTER_TURN,
+                Angle64::from_turn_ratio(3, 8),
                 &[44],
             );
         tc1.tick()
@@ -5060,7 +5656,7 @@ mod tests {
         ));
         assert!(matches!(
             tc2.annotations()[2].kind,
-            AnnotationKind::TrackedPauli
+            AnnotationKind::TrackedPauli { .. }
         ));
         assert!(tc2.has_channel_operations());
     }
@@ -5216,8 +5812,8 @@ mod tests {
                 tick.meta("round", Attribute::Int(1))
                     .meta("kind", Attribute::String("mixed".into()));
                 apply_pair(&mut tick, two, base + 2, base + 3);
-                tick.rz(Angle64::from_turns(rz_turns), &[base + 4])
-                    .rx(Angle64::from_turns(0.25), &[base + 5]);
+                tick.rz(Angle64::try_from_turns(rz_turns).unwrap(), &[base + 4])
+                    .rx(Angle64::QUARTER_TURN, &[base + 5]);
             }
             tc1.tick()
                 .meta("round", Attribute::Int(2))
@@ -5278,18 +5874,21 @@ mod tests {
             ));
             assert!(matches!(
                 tc2.annotations()[2].kind,
-                AnnotationKind::TrackedPauli
+                AnnotationKind::TrackedPauli { .. }
             ));
-            assert_eq!(tc2.annotations()[2].pauli, tracked, "case {case_idx}");
+            let AnnotationKind::TrackedPauli { pauli } = &tc2.annotations()[2].kind else {
+                panic!("expected tracked Pauli")
+            };
+            assert_eq!(pauli, &tracked);
             assert!(tc2.has_channel_operations(), "case {case_idx}");
         }
     }
 
     #[test]
     fn test_batching_invariants_cover_parameters_channels_and_measurements() {
-        let same_rz = Gate::rz(Angle64::from_turns(0.25), &[0]);
-        let same_rz_disjoint = Gate::rz(Angle64::from_turns(0.25), &[1]);
-        let different_rz = Gate::rz(Angle64::from_turns(0.5), &[2]);
+        let same_rz = Gate::rz(Angle64::QUARTER_TURN, &[0]);
+        let same_rz_disjoint = Gate::rz(Angle64::QUARTER_TURN, &[1]);
+        let different_rz = Gate::rz(Angle64::HALF_TURN, &[2]);
         assert!(same_rz.can_batch_with(&same_rz_disjoint));
         assert!(!same_rz.can_batch_with(&different_rz));
 
@@ -5433,9 +6032,9 @@ mod tests {
         let tick = tc.get_tick(0).unwrap();
 
         // No conflict
-        assert!(
-            tick.find_conflicts(&[QubitId::from(3), QubitId::from(4)])
-                .is_empty()
+        assert_eq!(
+            tick.find_conflicts(&[QubitId::from(3), QubitId::from(4)]),
+            []
         );
 
         // Conflict with qubit 0
@@ -5891,7 +6490,7 @@ mod tests {
 
         assert_eq!(tc.num_ticks(), 0);
         assert_eq!(tc.num_measurements(), 0);
-        assert!(tc.annotations().is_empty());
+        assert_eq!(tc.annotations(), []);
 
         let reused_measurement = tc.tick().mz(&[1]);
         assert_eq!(reused_measurement[0].meas_id.index(), 0);
@@ -5902,10 +6501,10 @@ mod tests {
         let mut tc = TickCircuit::new();
 
         let detector_id = tc
-            .add_detector_metadata(&[-1], Some(&[0.0, 1.0, 2.0]), Some("d0"), None)
+            .add_detector_metadata(&[-1], Some(&[0.0, 1.0, 2.0]), Some("d0"), None, Some("X"))
             .unwrap();
         let observable_id = tc
-            .add_observable_metadata(&[-1, -2], None, Some("L2"))
+            .add_observable_metadata(&[-1, -2], None, Some("L2"), None)
             .unwrap();
 
         assert_eq!(detector_id, 0);
@@ -5919,7 +6518,7 @@ mod tests {
         };
         assert_eq!(
             detectors,
-            r#"[{"coords":[0.0,1.0,2.0],"id":0,"label":"d0","records":[-1]}]"#
+            r#"[{"coords":[0.0,1.0,2.0],"fault_sector":"X","id":0,"label":"d0","records":[-1]}]"#
         );
 
         let observables = match tc.get_meta("observables").unwrap() {
@@ -5930,24 +6529,56 @@ mod tests {
     }
 
     #[test]
+    fn test_metadata_helper_fault_sectors() {
+        for sector in [
+            None,
+            Some("X"),
+            Some("Z"),
+            Some("XX"),
+            Some("sector-3"),
+            Some("x"),
+            Some(" "),
+        ] {
+            let mut circuit = TickCircuit::new();
+            circuit
+                .add_detector_metadata(&[-1], None, None, Some(37), sector)
+                .unwrap();
+            let entries = meta_json_array(&circuit, "detectors").unwrap();
+            assert_eq!(
+                entries[0]
+                    .get("fault_sector")
+                    .and_then(serde_json::Value::as_str),
+                sector
+            );
+        }
+        let mut circuit = TickCircuit::new();
+        let error = circuit
+            .add_detector_metadata(&[-1], None, None, Some(37), Some(""))
+            .unwrap_err();
+        assert!(error.contains("detector 37 fault_sector"), "{error}");
+        assert!(circuit.get_meta("detectors").is_none());
+    }
+
+    #[test]
     fn test_metadata_helpers_reject_conflicts_and_duplicates() {
         let mut tc = TickCircuit::new();
 
         let err = tc
-            .add_observable_metadata(&[-1], Some(1), Some("L2"))
+            .add_observable_metadata(&[-1], Some(1), Some("L2"), None)
             .unwrap_err();
         assert!(err.contains("conflicts"));
 
-        tc.add_detector_metadata(&[-1], None, None, Some(7))
+        tc.add_detector_metadata(&[-1], None, None, Some(7), None)
             .unwrap();
         let err = tc
-            .add_detector_metadata(&[-2], None, None, Some(7))
+            .add_detector_metadata(&[-2], None, None, Some(7), None)
             .unwrap_err();
         assert!(err.contains("already contains detector_id 7"));
 
-        tc.add_observable_metadata(&[-1], Some(3), None).unwrap();
+        tc.add_observable_metadata(&[-1], Some(3), None, None)
+            .unwrap();
         let err = tc
-            .add_observable_metadata(&[-2], Some(3), None)
+            .add_observable_metadata(&[-2], Some(3), None, None)
             .unwrap_err();
         assert!(err.contains("already contains observable_id 3"));
     }
@@ -6183,6 +6814,261 @@ mod tests {
         assert_eq!(tick.len(), 1);
     }
 
+    // Equivalent to pecos-qec's measurement emission walk; pecos-qec already
+    // depends on this crate, so the shared reader cannot be imported here.
+    fn measurement_emission(circuit: &TickCircuit) -> Vec<(QubitId, Option<MeasId>)> {
+        circuit
+            .iter_gate_batches()
+            .filter(|batch| batch.gate_type.consumes_measurement_record())
+            .flat_map(|batch| {
+                let gate = batch.as_gate();
+                gate.qubits
+                    .iter()
+                    .enumerate()
+                    .map(move |(index, &qubit)| (qubit, gate.meas_ids.get(index).copied()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn compact_ticks_preserves_interleaved_measurement_emission() {
+        for middle in [GateType::MX, GateType::MeasureFree] {
+            for with_attrs in [false, true] {
+                let mut circuit = TickCircuit::new();
+                circuit.tick().pz(&[0, 1, 2]);
+                circuit.tick().mz(&[0]);
+                if middle == GateType::MX {
+                    circuit.tick().mx(&[1]);
+                } else {
+                    circuit.tick().mz_free(&[1]);
+                }
+                circuit.tick().mz(&[2]);
+                if with_attrs {
+                    for tick in &mut circuit.ticks[1..] {
+                        tick.set_gate_attr(0, "label", Attribute::Int(1178));
+                    }
+                }
+                let expected = vec![
+                    (QubitId(0), Some(MeasId::from_raw(0))),
+                    (QubitId(1), Some(MeasId::from_raw(1))),
+                    (QubitId(2), Some(MeasId::from_raw(2))),
+                ];
+                assert_eq!(measurement_emission(&circuit), expected);
+                for compact in [TickCircuit::compact_ticks, crate::pass::compact_ticks] {
+                    let mut compacted = circuit.clone();
+                    compact(&mut compacted);
+                    assert_eq!(measurement_emission(&compacted), expected);
+                    assert_eq!(compacted.num_ticks(), 2);
+                    assert_eq!(compacted.ticks[1].len(), 3);
+                    if with_attrs {
+                        for batch in compacted.ticks[1].iter_gate_batches() {
+                            assert_eq!(batch.attrs().count(), 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compaction_preserves_herald_measurement_order_and_ids() {
+        for kinds in [
+            [GateType::MZ, GateType::DetectLeaked, GateType::MZ],
+            [GateType::MZ, GateType::DetectLost, GateType::MZ],
+            [GateType::MZ, GateType::DetectLeakedLost, GateType::MZ],
+            [GateType::MZ, GateType::MeasureZLeaked, GateType::MZ],
+            [GateType::MZ, GateType::MeasureZLost, GateType::MZ],
+            [GateType::MZ, GateType::MeasureZLeakedLost, GateType::MZ],
+            [
+                GateType::MeasureZLost,
+                GateType::MZ,
+                GateType::MeasureZLeakedLost,
+            ],
+            [
+                GateType::MeasureZLeaked,
+                GateType::MZ,
+                GateType::MeasureZLeaked,
+            ],
+        ] {
+            for unequal_chains in [false, true] {
+                let mut circuit = TickCircuit::new();
+                if unequal_chains {
+                    circuit.tick().h(&[4]);
+                    circuit.tick().x(&[4]);
+                }
+                for ((kind, q), mid) in kinds.into_iter().zip([4, 1, 3]).zip([42, 7, 20]) {
+                    let mut gate = Gate::simple(kind, vec![QubitId(q)]);
+                    gate.meas_ids.push(MeasId::from_raw(mid));
+                    let idx = circuit.tick().index();
+                    let tick = circuit.get_tick_mut(idx).unwrap();
+                    tick.try_add_gate(gate).unwrap();
+                    tick.set_gate_attr(0, "round", Attribute::Int(2));
+                }
+                let outcomes = |c: &TickCircuit| -> Vec<_> {
+                    c.iter_gate_batches()
+                        .filter(|batch| {
+                            matches!(
+                                batch.gate_type,
+                                GateType::MZ
+                                    | GateType::MeasureZLeaked
+                                    | GateType::MeasureZLost
+                                    | GateType::MeasureZLeakedLost
+                                    | GateType::DetectLeaked
+                                    | GateType::DetectLost
+                                    | GateType::DetectLeakedLost
+                            )
+                        })
+                        .map(|batch| {
+                            let g = batch.as_gate();
+                            (g.gate_type, g.qubits.to_vec(), g.meas_ids.to_vec())
+                        })
+                        .collect()
+                };
+                let expected = outcomes(&circuit);
+                for compact in [TickCircuit::compact_ticks, crate::pass::compact_ticks] {
+                    let mut compacted = circuit.clone();
+                    for _ in 0..2 {
+                        compact(&mut compacted);
+                        assert_eq!(outcomes(&compacted), expected);
+                        for tick in compacted.ticks() {
+                            for batch in tick.iter_gate_batches().filter(|b| {
+                                matches!(
+                                    b.gate_type,
+                                    GateType::MZ
+                                        | GateType::MeasureZLeaked
+                                        | GateType::MeasureZLost
+                                        | GateType::MeasureZLeakedLost
+                                        | GateType::DetectLeaked
+                                        | GateType::DetectLost
+                                        | GateType::DetectLeakedLost
+                                )
+                            }) {
+                                assert_eq!(batch.attrs().count(), 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_ticks_batches_measurements_across_non_measurement_gates() {
+        for compact in [TickCircuit::compact_ticks, crate::pass::compact_ticks] {
+            let mut circuit = TickCircuit::new();
+            circuit.tick().mz(&[0]);
+            circuit.tick().x(&[1]);
+            circuit.tick().mz(&[2]);
+            compact(&mut circuit);
+            assert_eq!(circuit.num_ticks(), 1);
+            assert_eq!(circuit.ticks[0].len(), 2);
+            assert_eq!(
+                measurement_emission(&circuit),
+                vec![
+                    (QubitId(0), Some(MeasId::from_raw(0))),
+                    (QubitId(2), Some(MeasId::from_raw(1))),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn scheduling_preserves_measurement_emission_across_unequal_chains() {
+        let mut circuit = TickCircuit::new();
+        circuit.tick().h(&[0]);
+        circuit.tick().x(&[0]);
+        circuit.tick().mz(&[0]);
+        circuit.tick().mz(&[1]);
+        circuit.tick().mx(&[2]);
+        circuit.tick().mz(&[3]);
+        let expected = measurement_emission(&circuit);
+        for compact in [TickCircuit::compact_ticks, crate::pass::compact_ticks] {
+            let mut compacted = circuit.clone();
+            compact(&mut compacted);
+            assert_eq!(measurement_emission(&compacted), expected);
+            assert_eq!(compacted.num_ticks(), 3);
+        }
+        let dag = DagCircuit::try_from(&circuit).unwrap();
+        let converted = TickCircuit::from(&dag);
+        assert_eq!(measurement_emission(&converted), expected);
+        assert_eq!(converted.num_ticks(), 3);
+    }
+
+    #[test]
+    fn compaction_preserves_generated_measurement_emission() {
+        use pecos_random::{PecosRng, RngExt};
+
+        let mut rng = PecosRng::seed_from_u64(1178);
+        let types = [
+            GateType::PZ,
+            GateType::H,
+            GateType::X,
+            GateType::CX,
+            GateType::MZ,
+            GateType::MX,
+            GateType::MPZ,
+            GateType::MeasureFree,
+        ];
+        for case in 0..1024 {
+            let num_qubits = rng.random_range(3..=4);
+            let mut circuit = TickCircuit::new();
+            for index in 0..rng.random_range(0..64) {
+                let gate_type = types[rng.random_range(0..types.len())];
+                let qubit = rng.random_range(0..num_qubits);
+                let mut qubits = vec![QubitId(qubit)];
+                // Include multi-record batches with non-sorted qubit lists.
+                if gate_type == GateType::CX || rng.random_range(0..4) == 0 {
+                    qubits.push(QubitId((qubit + 1) % num_qubits));
+                }
+                let mut gate = Gate::simple(gate_type, qubits);
+                if gate_type.consumes_measurement_record() && case % 3 != 0 {
+                    gate.meas_ids = (0..gate.qubits.len())
+                        .map(|offset| MeasId::from_raw(256 - 2 * index - offset))
+                        .collect();
+                }
+                let mut tick = circuit.tick();
+                tick.try_add_gate(gate).unwrap();
+                if case % 2 == 0 {
+                    tick.meta("label", Attribute::Int(rng.random_range(0..2)));
+                }
+            }
+            let expected = measurement_emission(&circuit);
+            for compact in [TickCircuit::compact_ticks, crate::pass::compact_ticks] {
+                let mut compacted = circuit.clone();
+                compact(&mut compacted);
+                assert_eq!(measurement_emission(&compacted), expected, "case {case}");
+                // Per-qubit operation order and all per-gate payload/metadata
+                // survive batching, including non-measurement operations.
+                for qubit in 0..num_qubits {
+                    let operations = |tc: &TickCircuit| {
+                        tc.iter_gate_instances()
+                            .filter(|gate| gate.qubits().contains(&QubitId(qubit)))
+                            .map(|gate| {
+                                (
+                                    gate.to_gate(),
+                                    gate.attrs()
+                                        .map(|(key, value)| (key.clone(), value.clone()))
+                                        .collect::<BTreeMap<_, _>>(),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(operations(&compacted), operations(&circuit), "case {case}");
+                }
+                compact(&mut compacted);
+                assert_eq!(measurement_emission(&compacted), expected, "case {case}");
+            }
+            if case % 3 != 0 {
+                let dag = DagCircuit::try_from(&circuit).unwrap();
+                assert_eq!(
+                    measurement_emission(&TickCircuit::from(&dag)),
+                    expected,
+                    "DAG case {case}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_compact_ticks_preserves_and_merges_aligned_batch_attrs() {
         let mut tc = TickCircuit::new();
@@ -6301,7 +7187,7 @@ mod tests {
     #[test]
     fn test_custom_gate_mismatch_angle_arity() {
         let mut tc = TickCircuit::new();
-        let angle = Angle64::from_radians(1.0);
+        let angle = pecos_core::radians!(1.0);
         tc.tick()
             .custom_gate("PARAM_GATE", &[0], &[angle])
             .expect("first use");
@@ -6330,8 +7216,8 @@ mod tests {
     #[test]
     fn test_custom_gate_with_angles() {
         let mut tc = TickCircuit::new();
-        let a1 = Angle64::from_radians(0.5);
-        let a2 = Angle64::from_radians(1.0);
+        let a1 = pecos_core::radians!(0.5);
+        let a2 = pecos_core::radians!(1.0);
         tc.tick()
             .custom_gate("PARAM2", &[0], &[a1, a2])
             .expect("should succeed");
@@ -6367,7 +7253,7 @@ mod tests {
         tc.import_signatures(&sigs);
 
         // Now using AOT_GATE with correct arity succeeds
-        let angle = Angle64::from_radians(0.5);
+        let angle = pecos_core::radians!(0.5);
         tc.tick()
             .custom_gate("AOT_GATE", &[0, 1], &[angle])
             .expect("correct arity");
@@ -6449,7 +7335,7 @@ mod tests {
         ));
         assert!(matches!(
             dag.annotations()[2].kind,
-            crate::dag_circuit::AnnotationKind::TrackedPauli
+            crate::dag_circuit::AnnotationKind::TrackedPauli { .. }
         ));
     }
 
@@ -6500,7 +7386,7 @@ mod tests {
         assert_eq!(tc2.annotations().len(), tc1.annotations().len());
         for (a1, a2) in tc1.annotations().iter().zip(tc2.annotations()) {
             assert_eq!(a1.label, a2.label);
-            assert_eq!(a1.pauli, a2.pauli);
+            assert_eq!(a1, a2);
         }
     }
 
@@ -6827,6 +7713,46 @@ mod tests {
         let channel = &noisy.get_tick(1).unwrap().gate_batches()[0];
         assert!(channel.is_channel());
         assert_eq!(channel.qubits.as_slice(), &[QubitId::from(0)]);
+    }
+
+    #[test]
+    fn test_with_noise_keeps_list_order_for_channels_sharing_a_qubit() {
+        // Issue #1014: the third channel (on q1) fits the first noise tick,
+        // but the second channel already acts on q1 and must run before it.
+        let mut tc = TickCircuit::new();
+        tc.tick().cx(&[(0, 1)]);
+
+        let noisy = tc.with_noise(&|gate: &Gate| {
+            if gate.gate_type == GateType::CX {
+                vec![
+                    pecos_core::channel::AmplitudeDamping(0.1, 0),
+                    pecos_core::channel::Depolarizing2(0.1, 0, 1),
+                    pecos_core::channel::AmplitudeDamping(0.2, 1),
+                ]
+            } else {
+                Vec::new()
+            }
+        });
+
+        let tick_qubits: Vec<Vec<Vec<QubitId>>> = (1..noisy.num_ticks())
+            .map(|i| {
+                noisy
+                    .get_tick(i)
+                    .unwrap()
+                    .gate_batches()
+                    .iter()
+                    .map(|gate| gate.qubits.to_vec())
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            tick_qubits,
+            vec![
+                vec![vec![QubitId::from(0)]],
+                vec![vec![QubitId::from(0), QubitId::from(1)]],
+                vec![vec![QubitId::from(1)]],
+            ]
+        );
     }
 
     #[test]

@@ -55,8 +55,10 @@
 //! components whose XOR equals the original mechanism. Components may still be
 //! hyperedges if the physical source component flips 3+ detectors.
 
+use pecos_core::CliffordLowering;
 use pecos_core::PauliString;
 use pecos_core::gate_type::GateType;
+use pecos_decoder_core::dem_views::DetectorBasis;
 use rand::RngExt;
 use smallvec::SmallVec;
 use std::cmp::Ordering;
@@ -65,6 +67,11 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 
 use crate::fault_tolerance::propagator::{DemOutputKind, DemOutputMetadata, Pauli};
+
+pub(crate) fn is_two_qubit_noise_gate(gate_type: GateType) -> bool {
+    use crate::fault_tolerance::propagator::{GateNoiseKind, gate_noise_kind};
+    gate_noise_kind(gate_type) == GateNoiseKind::Two
+}
 
 // ============================================================================
 // Error Source Tracking
@@ -117,6 +124,9 @@ pub enum DirectSourceFamily {
     /// No Pauli label is attached because signature aliases are merged first.
     ExclusiveSignature,
 
+    /// A reported measurement-bit flip with no physical Pauli.
+    MeasurementRecordFlip,
+
     /// Single-location direct source without a Y Pauli label.
     SingleLocation,
 
@@ -152,6 +162,28 @@ pub enum DirectSourceFamily {
 /// with the same effect are grouped at output time, with their source types
 /// determining how they are output (direct vs decomposed forms).
 #[derive(Debug, Clone)]
+pub(crate) enum FaultContributionKind<Mechanism> {
+    Direct(Mechanism),
+    YDecomposed {
+        x_effect: Mechanism,
+        z_effect: Mechanism,
+    },
+    SourceDecomposed(Vec<Mechanism>),
+}
+
+impl<Mechanism> FaultContributionKind<Mechanism> {
+    pub(crate) fn components(&self) -> SmallVec<[&Mechanism; 4]> {
+        match self {
+            Self::Direct(effect) => smallvec::smallvec![effect],
+            Self::YDecomposed {
+                x_effect, z_effect, ..
+            } => smallvec::smallvec![x_effect, z_effect],
+            Self::SourceDecomposed(components) => components.iter().collect(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct FaultContribution {
     /// The detector/DEM-output effect of this error.
     pub effect: FaultMechanism,
@@ -168,7 +200,8 @@ pub struct FaultContribution {
     /// Original Pauli channel at each tracked location.
     ///
     /// This is empty for exclusive-signature mechanisms, which are defined only
-    /// after equal Pauli effects have been merged.
+    /// after equal Pauli effects have been merged, and for measurement record flips,
+    /// which have no physical Pauli.
     pub paulis: SmallVec<[Pauli; 2]>,
 
     /// Gate type at each tracked source location.
@@ -249,12 +282,6 @@ impl<'a> DirectSourceComponents<'a> {
         }
     }
 
-    pub(crate) fn from_slice(components: &'a [FaultMechanism]) -> Self {
-        Self {
-            components: components.iter().collect(),
-        }
-    }
-
     fn as_slice(&self) -> &[&'a FaultMechanism] {
         &self.components
     }
@@ -317,6 +344,45 @@ impl FaultContribution {
         }
     }
 
+    /// Creates a contribution with an arbitrary source-frame decomposition.
+    ///
+    /// The complete effect is derived by XOR-ing `components`. Keeping the
+    /// components attached to one contribution preserves their correlated
+    /// source identity for decomposed rendering without changing the raw DEM
+    /// mechanism.
+    #[must_use]
+    pub fn source_decomposed(
+        components: impl IntoIterator<Item = FaultMechanism>,
+        probability: f64,
+    ) -> Self {
+        let source_component_effects: SmallVec<[FaultMechanism; 4]> =
+            components.into_iter().collect();
+        let effect = source_component_effects
+            .iter()
+            .fold(FaultMechanism::new(), |effect, component| {
+                effect.xor(component)
+            });
+        let direct_component_effects = if let [first, second] = source_component_effects.as_slice()
+        {
+            Some((first.clone(), second.clone()))
+        } else {
+            None
+        };
+        Self {
+            effect,
+            probability,
+            source_type: FaultSourceType::Direct,
+            location_indices: SmallVec::new(),
+            paulis: SmallVec::new(),
+            source_gate_types: SmallVec::new(),
+            source_before_flags: SmallVec::new(),
+            direct_source_family: None,
+            direct_component_effects,
+            source_component_effects: Some(source_component_effects),
+            replacement_branch: false,
+        }
+    }
+
     /// Creates a new direct error contribution with source metadata.
     #[must_use]
     fn direct_with_source(
@@ -327,8 +393,13 @@ impl FaultContribution {
         debug_assert!(
             source.location_indices.len() == source.paulis.len()
                 || (source.paulis.is_empty()
-                    && source.direct_source_family_override
-                        == Some(DirectSourceFamily::ExclusiveSignature))
+                    && matches!(
+                        source.direct_source_family_override,
+                        Some(
+                            DirectSourceFamily::ExclusiveSignature
+                                | DirectSourceFamily::MeasurementRecordFlip
+                        )
+                    ))
         );
         debug_assert_eq!(source.location_indices.len(), source.gate_types.len());
         debug_assert_eq!(source.location_indices.len(), source.before_flags.len());
@@ -503,6 +574,18 @@ impl FaultContribution {
     pub fn source_component_effects(&self) -> Option<SmallVec<[FaultMechanism; 4]>> {
         self.source_component_effects.clone()
     }
+
+    pub(crate) fn component_kind(&self) -> FaultContributionKind<FaultMechanism> {
+        if let Some((x_effect, z_effect)) = self.decomposition_components() {
+            FaultContributionKind::YDecomposed { x_effect, z_effect }
+        } else if let Some(components) = self.source_component_effects() {
+            FaultContributionKind::SourceDecomposed(components.into_iter().collect())
+        } else if let Some((first, second)) = self.direct_component_effects() {
+            FaultContributionKind::SourceDecomposed(vec![first, second])
+        } else {
+            FaultContributionKind::Direct(self.effect.clone())
+        }
+    }
 }
 
 /// Aggregated source-tracked information for one unique effect.
@@ -632,10 +715,10 @@ struct RenderPolicies {
 /// `L<n>` targets. Mechanisms with the same effect are aggregated together.
 ///
 /// Detector and `L<n>` target indices are stored in sorted order for canonical representation.
-#[derive(Clone, Default)]
-pub struct FaultMechanism {
+#[derive(Clone)]
+pub struct FaultMechanism<Detector = u32> {
     /// Detector indices that flip together (sorted).
-    pub detectors: SmallVec<[u32; 4]>,
+    pub detectors: SmallVec<[Detector; 4]>,
     /// DEM `L<n>` target indices that flip together (sorted).
     ///
     /// New code should treat these as standard observable `L<n>` output channels.
@@ -647,14 +730,21 @@ pub struct FaultMechanism {
     pub tracked_paulis: SmallVec<[u32; 2]>,
 }
 
-impl FaultMechanism {
-    /// Creates a new empty fault mechanism.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+impl<Detector> Default for FaultMechanism<Detector> {
+    fn default() -> Self {
+        Self {
+            detectors: SmallVec::new(),
+            dem_outputs: SmallVec::new(),
+            tracked_paulis: SmallVec::new(),
+        }
     }
+}
 
+impl FaultMechanism<u32> {
     /// Creates a mechanism from unsorted detector and DEM-output indices.
+    ///
+    /// Repeated entries are preserved because full-model construction uses
+    /// concrete target lists rather than XOR-toggle streams.
     #[must_use]
     pub fn from_unsorted(
         detectors: impl IntoIterator<Item = u32>,
@@ -663,33 +753,33 @@ impl FaultMechanism {
         Self::from_unsorted_with_tracked_paulis(detectors, dem_outputs, std::iter::empty())
     }
 
-    /// Creates a mechanism from unsorted detector, DEM-output, and tracked-Pauli indices.
+    /// Creates a full-model mechanism from unsorted targets.
     #[must_use]
     pub fn from_unsorted_with_tracked_paulis(
         detectors: impl IntoIterator<Item = u32>,
         dem_outputs: impl IntoIterator<Item = u32>,
         tracked_paulis: impl IntoIterator<Item = u32>,
     ) -> Self {
-        let mut dets: SmallVec<[u32; 4]> = detectors.into_iter().collect();
+        let mut detectors: SmallVec<[u32; 4]> = detectors.into_iter().collect();
         let mut dem_outputs: SmallVec<[u32; 2]> = dem_outputs.into_iter().collect();
         let mut tracked_paulis: SmallVec<[u32; 2]> = tracked_paulis.into_iter().collect();
-        dets.sort_unstable();
+        detectors.sort_unstable();
         dem_outputs.sort_unstable();
         tracked_paulis.sort_unstable();
         Self {
-            detectors: dets,
+            detectors,
             dem_outputs,
             tracked_paulis,
         }
     }
 
-    /// Creates a mechanism from pre-sorted detector and DEM-output indices.
+    /// Creates a full-model mechanism from pre-sorted targets.
     #[must_use]
     pub fn from_sorted(detectors: SmallVec<[u32; 4]>, dem_outputs: SmallVec<[u32; 2]>) -> Self {
         Self::from_sorted_with_tracked_paulis(detectors, dem_outputs, SmallVec::new())
     }
 
-    /// Creates a mechanism from pre-sorted detector, DEM-output, and tracked-Pauli indices.
+    /// Creates a full-model mechanism from pre-sorted targets, including tracked Paulis.
     #[must_use]
     pub fn from_sorted_with_tracked_paulis(
         detectors: SmallVec<[u32; 4]>,
@@ -712,6 +802,40 @@ impl FaultMechanism {
             detectors,
             dem_outputs,
             tracked_paulis,
+        }
+    }
+}
+
+impl<Detector> FaultMechanism<Detector>
+where
+    Detector: Copy + Ord,
+{
+    /// Creates a new empty fault mechanism.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a canonical XOR mechanism where repeated targets cancel by parity.
+    #[must_use]
+    pub fn from_unsorted_parity(
+        detectors: impl IntoIterator<Item = Detector>,
+        dem_outputs: impl IntoIterator<Item = u32>,
+    ) -> Self {
+        Self::from_unsorted_with_tracked_paulis_parity(detectors, dem_outputs, std::iter::empty())
+    }
+
+    /// Creates a canonical XOR mechanism including tracked-Pauli targets.
+    #[must_use]
+    pub fn from_unsorted_with_tracked_paulis_parity(
+        detectors: impl IntoIterator<Item = Detector>,
+        dem_outputs: impl IntoIterator<Item = u32>,
+        tracked_paulis: impl IntoIterator<Item = u32>,
+    ) -> Self {
+        Self {
+            detectors: parity_sorted(detectors),
+            dem_outputs: parity_sorted(dem_outputs),
+            tracked_paulis: parity_sorted(tracked_paulis),
         }
     }
 
@@ -769,9 +893,9 @@ impl FaultMechanism {
     #[must_use]
     pub fn xor(&self, other: &Self) -> Self {
         Self {
-            detectors: symmetric_difference_4(&self.detectors, &other.detectors),
-            dem_outputs: symmetric_difference_2(&self.dem_outputs, &other.dem_outputs),
-            tracked_paulis: symmetric_difference_2(&self.tracked_paulis, &other.tracked_paulis),
+            detectors: symmetric_difference(&self.detectors, &other.detectors),
+            dem_outputs: symmetric_difference(&self.dem_outputs, &other.dem_outputs),
+            tracked_paulis: symmetric_difference(&self.tracked_paulis, &other.tracked_paulis),
         }
     }
 
@@ -797,8 +921,26 @@ impl FaultMechanism {
     }
 }
 
-/// Computes symmetric difference of two sorted slices (4-element variant).
-fn symmetric_difference_4(a: &SmallVec<[u32; 4]>, b: &SmallVec<[u32; 4]>) -> SmallVec<[u32; 4]> {
+pub(super) fn parity_sorted<T, A>(values: impl IntoIterator<Item = T>) -> SmallVec<A>
+where
+    T: Copy + Ord,
+    A: smallvec::Array<Item = T>,
+{
+    let mut toggled = BTreeSet::new();
+    for value in values {
+        if !toggled.remove(&value) {
+            toggled.insert(value);
+        }
+    }
+    toggled.into_iter().collect()
+}
+
+/// Computes the symmetric difference of two sorted small vectors.
+fn symmetric_difference<A>(a: &SmallVec<A>, b: &SmallVec<A>) -> SmallVec<A>
+where
+    A: smallvec::Array,
+    A::Item: Copy + Ord,
+{
     let mut result = SmallVec::new();
     let mut i = 0;
     let mut j = 0;
@@ -826,36 +968,7 @@ fn symmetric_difference_4(a: &SmallVec<[u32; 4]>, b: &SmallVec<[u32; 4]>) -> Sma
     result
 }
 
-/// Computes symmetric difference of two sorted slices (2-element variant).
-fn symmetric_difference_2(a: &SmallVec<[u32; 2]>, b: &SmallVec<[u32; 2]>) -> SmallVec<[u32; 2]> {
-    let mut result = SmallVec::new();
-    let mut i = 0;
-    let mut j = 0;
-
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            Ordering::Less => {
-                result.push(a[i]);
-                i += 1;
-            }
-            Ordering::Greater => {
-                result.push(b[j]);
-                j += 1;
-            }
-            Ordering::Equal => {
-                // Same element in both - XOR cancels
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-
-    result.extend_from_slice(&a[i..]);
-    result.extend_from_slice(&b[j..]);
-    result
-}
-
-impl PartialEq for FaultMechanism {
+impl<Detector: PartialEq> PartialEq for FaultMechanism<Detector> {
     fn eq(&self, other: &Self) -> bool {
         self.detectors == other.detectors
             && self.dem_outputs == other.dem_outputs
@@ -863,9 +976,9 @@ impl PartialEq for FaultMechanism {
     }
 }
 
-impl Eq for FaultMechanism {}
+impl<Detector: Eq> Eq for FaultMechanism<Detector> {}
 
-impl Hash for FaultMechanism {
+impl<Detector: Hash> Hash for FaultMechanism<Detector> {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.detectors.hash(state);
         self.dem_outputs.hash(state);
@@ -873,13 +986,13 @@ impl Hash for FaultMechanism {
     }
 }
 
-impl PartialOrd for FaultMechanism {
+impl<Detector: Ord> PartialOrd for FaultMechanism<Detector> {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl Ord for FaultMechanism {
+impl<Detector: Ord> Ord for FaultMechanism<Detector> {
     fn cmp(&self, other: &Self) -> Ordering {
         self.detectors
             .cmp(&other.detectors)
@@ -888,7 +1001,7 @@ impl Ord for FaultMechanism {
     }
 }
 
-impl fmt::Debug for FaultMechanism {
+impl<Detector: fmt::Debug> fmt::Debug for FaultMechanism<Detector> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
@@ -1381,7 +1494,7 @@ impl GraphlikeDecompositionIndex {
         let mut best: Option<Vec<FaultMechanism>> = None;
 
         for (outputs, mut parts) in states {
-            let missing_outputs = symmetric_difference_2(&outputs, &hyperedge.dem_outputs);
+            let missing_outputs = symmetric_difference(&outputs, &hyperedge.dem_outputs);
             if !missing_outputs.is_empty() {
                 // Do not repair logical-frame parity by appending a pure `L<n>`
                 // component. Although this preserves the full XOR effect, it
@@ -1464,7 +1577,7 @@ impl GraphlikeDecompositionIndex {
 
             for candidate in candidates.iter() {
                 for (tail_outputs, tail_parts) in &tail_states {
-                    let outputs = symmetric_difference_2(&candidate.dem_outputs, tail_outputs);
+                    let outputs = symmetric_difference(&candidate.dem_outputs, tail_outputs);
                     let mut parts = Vec::with_capacity(candidate.parts.len() + tail_parts.len());
                     parts.extend(candidate.parts.iter().cloned());
                     parts.extend(tail_parts.iter().cloned());
@@ -1519,7 +1632,7 @@ impl GraphlikeDecompositionIndex {
                 if !self.candidate_allowed(&edge.mechanism, excluded_origin) {
                     continue;
                 }
-                let next_outputs = symmetric_difference_2(&outputs, &edge.mechanism.dem_outputs);
+                let next_outputs = symmetric_difference(&outputs, &edge.mechanism.dem_outputs);
                 let state = (edge.next, next_outputs.clone());
                 if !seen.insert(state) {
                     continue;
@@ -1894,14 +2007,13 @@ fn converted_source_metadata<'a>(
 /// Converts a DEM measurement-record offset to an absolute measurement index.
 ///
 /// Negative offsets count backward from the end of the measurement record
-/// (`-1` is the last measurement). Positive offsets are treated as absolute
+/// (`-1` is the last measurement). Non-negative offsets are treated as absolute
 /// indices.
 ///
-/// Returns `None` whenever the resulting index would land outside
-/// `0..num_measurements`. Callers should treat a `None` as a malformed input
-/// (parser/user-supplied offset was too large or too negative); it is never
-/// produced by internally-generated offsets, so silently dropping such a
-/// contribution rather than panicking is the intended behavior.
+/// Returns `None` if a negative offset precedes the start of the record or
+/// the conversion cannot be represented. Non-negative offsets are converted
+/// directly, without checking `num_measurements`. Callers that validate references
+/// must also check that the returned index is below `num_measurements`.
 #[must_use]
 pub fn record_offset_to_absolute_index(num_measurements: usize, offset: i32) -> Option<usize> {
     if offset < 0 {
@@ -1923,10 +2035,12 @@ pub fn record_offset_to_absolute_index(num_measurements: usize, offset: i32) -> 
 pub struct DetectorDef {
     /// Unique detector ID.
     pub id: u32,
-    /// Optional 3D coordinates (x, y, t) for visualization.
-    pub coords: Option<[f64; 3]>,
+    /// Optional detector annotation coordinates. Extra axes may encode categories.
+    pub coords: Option<Vec<f64>>,
     /// Measurement record offsets (negative indices from end of record).
     pub records: SmallVec<[i32; 2]>,
+    /// Optional fault sector; omitted from all DEM text and PECOS metadata output.
+    pub fault_sector: Option<String>,
 }
 
 impl DetectorDef {
@@ -1935,6 +2049,7 @@ impl DetectorDef {
     pub fn new(id: u32) -> Self {
         Self {
             id,
+            fault_sector: None,
             coords: None,
             records: SmallVec::new(),
         }
@@ -1942,8 +2057,8 @@ impl DetectorDef {
 
     /// Sets the detector coordinates.
     #[must_use]
-    pub fn with_coords(mut self, coords: [f64; 3]) -> Self {
-        self.coords = Some(coords);
+    pub fn with_coords(mut self, coords: impl Into<Vec<f64>>) -> Self {
+        self.coords = Some(coords.into());
         self
     }
 
@@ -1979,8 +2094,8 @@ pub struct DemOutput {
     pub records: SmallVec<[i32; 4]>,
     /// PECOS DEM output kind, when known.
     pub kind: Option<DemOutputKind>,
-    /// Pauli string whose flip is tracked, when this came from a Pauli
-    /// annotation or logical operator builder.
+    /// Single-time Pauli supplied by a tracked-Pauli or logical operator builder.
+    /// Measurement-defined observable annotations leave this `None`.
     pub pauli: Option<PauliString>,
     /// Optional user label.
     pub label: Option<String>,
@@ -2006,7 +2121,7 @@ impl DemOutput {
             id,
             records: SmallVec::new(),
             kind: Some(metadata.kind),
-            pauli: Some(metadata.pauli.clone()),
+            pauli: metadata.pauli.clone(),
             label: metadata.label.clone(),
         }
     }
@@ -2166,7 +2281,7 @@ pub enum ReplacementBranchApproximation {
     /// Pauli entries. Useful as a baseline comparison.
     IgnoreGateRemoval,
     /// Convolve replacement entries with the Pauli twirl of the omitted ideal
-    /// gate's dagger. This is the default approximation for starred entries.
+    /// gate's dagger. This is the default approximation for replacement entries.
     #[default]
     PauliTwirlOmittedGate,
     /// Evaluate Pauli-projected replacement branches as their own contribution
@@ -2184,6 +2299,195 @@ pub enum ReplacementBranchApproximation {
     /// effect in the ideal-circuit frame, which standard DEM rows cannot always
     /// represent as one deterministic Pauli-like event.
     ExactBranchReplay,
+}
+
+impl ReplacementBranchApproximation {
+    /// Whether this mode consults the omitted gate's Pauli twirl.
+    #[must_use]
+    pub const fn consults_omitted_gate_twirl(self) -> bool {
+        !matches!(self, Self::IgnoreGateRemoval)
+    }
+}
+
+pub(crate) const EXACT_BRANCH_REPLAY_REQUIRES_PROVIDER: &str = "exact_branch_replay for p2 replacement branches requires a circuit-aware exact branch provider; use branch_impact or pauli_twirl_omitted_gate for the current Pauli-projected approximations";
+
+/// A replacement location whose resolved action has no omitted-gate twirl.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error(
+    "replacement entries at node {node} with scheduled gate {gate_type:?} and Clifford {clifford:?} have no omitted-gate Pauli twirl"
+)]
+pub(crate) struct MissingOmittedGateTwirl {
+    pub node: usize,
+    pub gate_type: GateType,
+    pub clifford: CliffordLowering,
+}
+
+/// A rate key that names the action of a differently scheduled gate, whether
+/// or not it also matches scheduled gates in its qubit scope.
+#[derive(Debug, Clone)]
+pub(crate) struct GateRateKeyMismatch {
+    pub table: &'static str,
+    pub key: GateType,
+    pub node: usize,
+    pub scheduled: GateType,
+    pub remedy_table: &'static str,
+    pub matches_scheduled: bool,
+}
+
+impl fmt::Display for GateRateKeyMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.matches_scheduled {
+            write!(
+                f,
+                "{} key {:?} matches scheduled {:?} gates but also names the Clifford action of {:?} at node {}. ",
+                self.table, self.key, self.key, self.scheduled, self.node,
+            )?;
+        } else {
+            write!(
+                f,
+                "{} key {:?} matches no scheduled gate; node {} schedules {:?} whose Clifford action is {:?}. ",
+                self.table, self.key, self.node, self.scheduled, self.key,
+            )?;
+        }
+        let remedy = if self.matches_scheduled {
+            "add a key for"
+        } else {
+            "key the rate by"
+        };
+        write!(
+            f,
+            "Per-gate rates apply to the gate as scheduled: {remedy} {:?} in {}, or lower the circuit with lower_clifford_rotations() before building.",
+            self.scheduled, self.remedy_table,
+        )
+    }
+}
+
+impl std::error::Error for GateRateKeyMismatch {}
+
+/// A gate-keyed rate that no builder would apply as written.
+#[derive(Debug, Clone, thiserror::Error)]
+pub(crate) enum GateRateKeyError {
+    #[error(transparent)]
+    Mismatch(#[from] GateRateKeyMismatch),
+    #[error(
+        "{table} key Idle has no effect: Idle gates take noise only from the idle model. Set p_idle (set_idle) or per-gate Idle rates instead."
+    )]
+    IdleKey { table: &'static str },
+    #[error("{gate} has no noise; remove the per-gate rate ({table})")]
+    DetectionKey { table: &'static str, gate: GateType },
+}
+
+/// The rate representation shared by the one- and two-qubit tables.
+#[derive(Clone, Copy)]
+enum GateRateTableFamily {
+    Scalar,
+    Pauli,
+    PerQubit,
+}
+
+/// The corresponding rate table for the scheduled gate's arity.
+fn scheduled_gate_rate_table(family: GateRateTableFamily, scheduled: GateType) -> &'static str {
+    match (family, scheduled.is_two_qubit()) {
+        (GateRateTableFamily::Scalar, false) => "p1_gate_rates",
+        (GateRateTableFamily::Scalar, true) => "p2_gate_rates",
+        (GateRateTableFamily::Pauli, false) => "rates_1q",
+        (GateRateTableFamily::Pauli, true) => "rates_2q",
+        (GateRateTableFamily::PerQubit, false) => "rates_1q_per_qubit",
+        (GateRateTableFamily::PerQubit, true) => "rates_2q_per_qubits",
+    }
+}
+
+/// The qubit scope of a gate-rate key.
+enum GateRateQubits {
+    Any,
+    One(QubitId),
+    Pair(QubitId, QubitId),
+}
+
+impl GateRateQubits {
+    fn matches(
+        &self,
+        location: &crate::fault_tolerance::propagator::DagSpacetimeLocation,
+        locations: &[crate::fault_tolerance::propagator::DagSpacetimeLocation],
+    ) -> bool {
+        match self {
+            Self::Any => true,
+            Self::One(qubit) => location.qubits.contains(qubit),
+            Self::Pair(control, target) => {
+                if !location.qubits.contains(control) {
+                    return false;
+                }
+                // Builders pair successive fault locations at a node in gate order.
+                let mut qubits = locations
+                    .iter()
+                    .filter(|other| other.node == location.node && other.before == location.before)
+                    .flat_map(|other| &other.qubits);
+                while let (Some(qc), Some(qt)) = (qubits.next(), qubits.next()) {
+                    if (qc, qt) == (control, target) {
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
+/// Validate the scalar per-gate rate tables shared by every builder that owns
+/// them directly instead of through a [`NoiseConfig`].
+pub(crate) fn validate_scalar_gate_rate_tables(
+    p1_gate_rates: &BTreeMap<GateType, f64>,
+    p2_gate_rates: &BTreeMap<GateType, f64>,
+    locations: &[crate::fault_tolerance::propagator::DagSpacetimeLocation],
+) -> Result<(), GateRateKeyError> {
+    for (table, rates) in [
+        ("p1_gate_rates", p1_gate_rates),
+        ("p2_gate_rates", p2_gate_rates),
+    ] {
+        if rates.get(&GateType::Idle).is_some_and(|&rate| rate != 0.0) {
+            return Err(GateRateKeyError::IdleKey { table });
+        }
+        validate_active_gate_rate_keys(
+            table,
+            rates.iter().filter_map(|(&key, &rate)| {
+                (rate != 0.0).then_some((key, GateRateQubits::Any, GateRateTableFamily::Scalar))
+            }),
+            locations,
+        )?;
+    }
+    Ok(())
+}
+
+/// Reject active keys that name the Clifford action of a different scheduled gate.
+fn validate_active_gate_rate_keys(
+    table: &'static str,
+    keys: impl IntoIterator<Item = (GateType, GateRateQubits, GateRateTableFamily)>,
+    locations: &[crate::fault_tolerance::propagator::DagSpacetimeLocation],
+) -> Result<(), GateRateKeyError> {
+    for (key, qubits, family) in keys {
+        if key.is_detection() {
+            return Err(GateRateKeyError::DetectionKey { table, gate: key });
+        }
+        if let Some(location) = locations.iter().find(|location| {
+            location.gate_type != key
+                && matches!(location.clifford,
+                    CliffordLowering::Named(gate) | CliffordLowering::PerQubit(gate) if gate == key)
+                && qubits.matches(location, locations)
+        }) {
+            return Err(GateRateKeyMismatch {
+                table,
+                key,
+                node: location.node,
+                scheduled: location.gate_type,
+                remedy_table: scheduled_gate_rate_table(family, location.gate_type),
+                matches_scheduled: locations
+                    .iter()
+                    .any(|other| other.gate_type == key && qubits.matches(other, locations)),
+            }
+            .into());
+        }
+    }
+    Ok(())
 }
 
 /// A single Pauli-projected impact term produced by a replacement branch.
@@ -2291,9 +2595,11 @@ impl PauliWeights {
 
     /// Look up the weight for a specific `PauliString`.
     ///
-    /// Matches by Pauli type pattern only, ignoring qubit IDs.
-    /// E.g., `X(3) & Z(7)` matches a weight entry `X(0) & Z(1)` because
-    /// both have the pattern [X, Z] (sorted by qubit position).
+    /// Matches by non-identity Pauli type pattern only, ignoring qubit IDs.
+    /// This is used for single-qubit noise, not operand-relative two-qubit labels.
+    /// For two-qubit noise use [`Self::two_qubit_weight_for_on`]: a label `AB`
+    /// means A on the first gate operand and B on the second, regardless of indices.
+    /// For example, a single-qubit query `Z(7)` matches a weight entry `Z(0)`.
     #[must_use]
     pub fn weight_for(&self, pauli: &pecos_core::PauliString) -> f64 {
         let query_pattern = pauli_pattern(pauli);
@@ -2305,37 +2611,61 @@ impl PauliWeights {
 
     /// Look up the effective two-qubit Pauli weight for a specific gate.
     ///
+    /// The query uses operand positions 0 and 1, not absolute circuit qubits.
+    /// For physical qubits use [`Self::two_qubit_weight_for_on`].
     /// Plain entries contribute directly. Replacement entries first convolve with
-    /// the Pauli twirl of the omitted gate, so `*II` on `SZZ` contributes half
-    /// `II` and half `ZZ`, while `*XX` on `SZZ` contributes half `XX` and half
+    /// the Pauli twirl of the omitted gate, so `~II` on `SZZ` contributes half
+    /// `II` and half `ZZ`, while `~XX` on `SZZ` contributes half `XX` and half
     /// `YY`. The identity component is intentionally not returned by callers that
-    /// query only non-identity Pauli labels.
+    /// query only non-identity Pauli labels. Per-qubit Pauli actions and
+    /// `Named(I)` give exact channels: a half-turn `RZZ` contributes `ZZ`,
+    /// while a zero rotation contributes only `II` before convolution.
     #[must_use]
     pub fn two_qubit_weight_for(
         &self,
-        gate_type: GateType,
+        clifford: CliffordLowering,
         pauli: &pecos_core::PauliString,
         approximation: ReplacementBranchApproximation,
     ) -> f64 {
-        let Ok(query_label) = two_qubit_pauli_label(pauli) else {
+        self.two_qubit_weight_for_on(clifford, pauli, [QubitId(0), QubitId(1)], approximation)
+    }
+
+    /// Looks up a physical Pauli using the gate's ordered operands.
+    ///
+    /// A label `AB` means A on `operands[0]` and B on `operands[1]`.
+    /// Weight entries use local positions 0 and 1. Returns zero if the Pauli
+    /// acts outside the operands or the operands are repeated.
+    #[must_use]
+    pub fn two_qubit_weight_for_on(
+        &self,
+        clifford: CliffordLowering,
+        pauli: &pecos_core::PauliString,
+        operands: [QubitId; 2],
+        approximation: ReplacementBranchApproximation,
+    ) -> f64 {
+        let Ok(query_label) = two_qubit_pauli_label(pauli, operands) else {
             return 0.0;
         };
-        let direct = self.post_gate_two_qubit_weight_for(pauli);
+        let direct = self.post_gate_weight_for_label(&query_label);
 
-        if approximation == ReplacementBranchApproximation::IgnoreGateRemoval {
+        if !approximation.consults_omitted_gate_twirl() {
             return direct
                 + self
                     .replacement_entries
                     .iter()
                     .filter_map(|(ps, weight)| {
-                        (two_qubit_pauli_label(ps).ok()?.as_str() == query_label).then_some(*weight)
+                        (two_qubit_pauli_label(ps, [QubitId(0), QubitId(1)])
+                            .ok()?
+                            .as_str()
+                            == query_label)
+                            .then_some(*weight)
                     })
                     .sum::<f64>();
         }
 
         direct
             + self
-                .replacement_branch_impacts(gate_type)
+                .replacement_branch_impacts(clifford)
                 .into_iter()
                 .filter(|impact| impact.pauli_label == query_label)
                 .map(|impact| impact.relative_probability)
@@ -2345,33 +2675,44 @@ impl PauliWeights {
     /// Look up only the plain post-gate two-qubit Pauli weight.
     #[must_use]
     pub fn post_gate_two_qubit_weight_for(&self, pauli: &pecos_core::PauliString) -> f64 {
-        let Ok(query_label) = two_qubit_pauli_label(pauli) else {
+        let Ok(query_label) = two_qubit_pauli_label(pauli, [QubitId(0), QubitId(1)]) else {
             return 0.0;
         };
+        self.post_gate_weight_for_label(&query_label)
+    }
+
+    fn post_gate_weight_for_label(&self, query_label: &str) -> f64 {
         self.entries
             .iter()
             .filter_map(|(ps, weight)| {
-                (two_qubit_pauli_label(ps).ok()?.as_str() == query_label).then_some(*weight)
+                (two_qubit_pauli_label(ps, [QubitId(0), QubitId(1)])
+                    .ok()?
+                    .as_str()
+                    == query_label)
+                    .then_some(*weight)
             })
             .sum::<f64>()
     }
 
     /// Non-identity branch-impact terms from replacement entries.
     ///
-    /// Each starred replacement entry is convolved with the Pauli twirl of the
+    /// Each replacement entry is convolved with the Pauli twirl of the
     /// omitted ideal gate. The returned terms are deliberately not aggregated:
     /// the builder should evaluate each branch term as a separate contribution
     /// before the DEM's normal contribution grouping combines equivalent
     /// detector/logical effects. Identity effects are omitted because DEM
     /// builders only emit branches that flip detectors or logical observables.
     #[must_use]
-    pub fn replacement_branch_impacts(&self, gate_type: GateType) -> Vec<ReplacementBranchImpact> {
-        let Some(twirl) = omitted_two_qubit_gate_pauli_twirl(gate_type) else {
+    pub fn replacement_branch_impacts(
+        &self,
+        clifford: CliffordLowering,
+    ) -> Vec<ReplacementBranchImpact> {
+        let Some(twirl) = omitted_two_qubit_gate_pauli_twirl(clifford) else {
             return Vec::new();
         };
         let mut impacts = Vec::new();
         for (ps, replacement_weight) in &self.replacement_entries {
-            let Ok(replacement_label) = two_qubit_pauli_label(ps) else {
+            let Ok(replacement_label) = two_qubit_pauli_label(ps, [QubitId(0), QubitId(1)]) else {
                 continue;
             };
             for (twirl_label, twirl_weight) in &twirl {
@@ -2396,12 +2737,40 @@ impl PauliWeights {
     /// This is a convenience aggregation for callers that do not need source
     /// branch identity.
     #[must_use]
-    pub fn replacement_branch_impact_weights(&self, gate_type: GateType) -> BTreeMap<String, f64> {
+    pub fn replacement_branch_impact_weights(
+        &self,
+        clifford: CliffordLowering,
+    ) -> BTreeMap<String, f64> {
         let mut weights = BTreeMap::new();
-        for impact in self.replacement_branch_impacts(gate_type) {
+        for impact in self.replacement_branch_impacts(clifford) {
             *weights.entry(impact.pauli_label).or_insert(0.0) += impact.relative_probability;
         }
         weights
+    }
+
+    /// Validate replacement locations when the selected mode consults a twirl.
+    ///
+    /// Every two-qubit gate accepted by Pauli propagation has a twirl, including
+    /// per-qubit Paulis and the identity action of zero-angle rotations.
+    pub(crate) fn validate_replacement_locations(
+        &self,
+        locations: &[crate::fault_tolerance::propagator::DagSpacetimeLocation],
+        approximation: ReplacementBranchApproximation,
+    ) -> Result<(), MissingOmittedGateTwirl> {
+        if approximation.consults_omitted_gate_twirl() && self.has_replacement_entries() {
+            for loc in locations {
+                if is_two_qubit_noise_gate(loc.gate_type)
+                    && omitted_two_qubit_gate_pauli_twirl(loc.clifford).is_none()
+                {
+                    return Err(MissingOmittedGateTwirl {
+                        node: loc.node,
+                        gate_type: loc.gate_type,
+                        clifford: loc.clifford,
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Get all entries as `(PauliString, weight)` pairs.
@@ -2416,7 +2785,7 @@ impl PauliWeights {
         &self.replacement_entries
     }
 
-    /// Whether this weight table contains starred replacement branches.
+    /// Whether this weight table contains replacement branches.
     #[must_use]
     pub fn has_replacement_entries(&self) -> bool {
         !self.replacement_entries.is_empty()
@@ -2439,22 +2808,40 @@ impl<const N: usize> From<[(pecos_core::PauliString, f64); N]> for PauliWeights 
 /// Pauli-twirl probabilities, so this helper returns the distribution in terms
 /// of two-qubit Pauli labels, including `"II"` when present.
 ///
+/// For `PerQubit(X/Y/Z)`, the omitted operation is exactly `XX/YY/ZZ`,
+/// respectively. For `Named(I)`, it is exactly `II`. Their twirls place unit
+/// weight on that single Pauli, with no approximation to the omitted channel.
+///
 /// This helper is intentionally parameter-free and device-agnostic. Callers
 /// remain responsible for deciding which fault branches are replacement
 /// branches, how leakage symbols are projected, and how branch probabilities are
 /// scaled.
 #[must_use]
 pub fn omitted_two_qubit_gate_pauli_twirl(
-    gate_type: GateType,
+    clifford: CliffordLowering,
 ) -> Option<BTreeMap<&'static str, f64>> {
-    let entries: &[(&str, f64)] = match gate_type {
-        GateType::CX => &[("II", 0.25), ("IX", 0.25), ("ZI", 0.25), ("ZX", 0.25)],
-        GateType::CY => &[("II", 0.25), ("IY", 0.25), ("ZI", 0.25), ("ZY", 0.25)],
-        GateType::CZ => &[("II", 0.25), ("IZ", 0.25), ("ZI", 0.25), ("ZZ", 0.25)],
-        GateType::SWAP => &[("II", 0.25), ("XX", 0.25), ("YY", 0.25), ("ZZ", 0.25)],
-        GateType::SXX | GateType::SXXdg => &[("II", 0.5), ("XX", 0.5)],
-        GateType::SYY | GateType::SYYdg => &[("II", 0.5), ("YY", 0.5)],
-        GateType::SZZ | GateType::SZZdg => &[("II", 0.5), ("ZZ", 0.5)],
+    let entries: &[(&str, f64)] = match clifford {
+        CliffordLowering::Named(GateType::I) => &[("II", 1.0)],
+        CliffordLowering::Named(GateType::CX) => {
+            &[("II", 0.25), ("IX", 0.25), ("ZI", 0.25), ("ZX", 0.25)]
+        }
+        CliffordLowering::Named(GateType::CY) => {
+            &[("II", 0.25), ("IY", 0.25), ("ZI", 0.25), ("ZY", 0.25)]
+        }
+        CliffordLowering::Named(GateType::CZ) => {
+            &[("II", 0.25), ("IZ", 0.25), ("ZI", 0.25), ("ZZ", 0.25)]
+        }
+        CliffordLowering::Named(GateType::SWAP) => {
+            &[("II", 0.25), ("XX", 0.25), ("YY", 0.25), ("ZZ", 0.25)]
+        }
+        CliffordLowering::Named(GateType::SXX | GateType::SXXdg) => &[("II", 0.5), ("XX", 0.5)],
+        CliffordLowering::Named(GateType::SYY | GateType::SYYdg) => &[("II", 0.5), ("YY", 0.5)],
+        CliffordLowering::Named(GateType::SZZ | GateType::SZZdg) => &[("II", 0.5), ("ZZ", 0.5)],
+        // Pauli orthogonality gives tr(P (p tensor p)) = 4 only for P = pp,
+        // so |tr(P U)|^2 / 16 places all weight on that Pauli.
+        CliffordLowering::PerQubit(GateType::X) => &[("XX", 1.0)],
+        CliffordLowering::PerQubit(GateType::Y) => &[("YY", 1.0)],
+        CliffordLowering::PerQubit(GateType::Z) => &[("ZZ", 1.0)],
         _ => return None,
     };
     Some(entries.iter().copied().collect())
@@ -2481,6 +2868,62 @@ impl IdleNoiseFamily {
     }
 }
 
+/// How measurement noise (`p_meas`) acts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MeasurementNoiseKind {
+    /// A physical Pauli before the measurement (X before Z-basis, Z before X-basis
+    /// measurements). It persists in the state and can reach later operations and
+    /// measurements until a preparation (including MPZ's preparation half) clears
+    /// it. This is `DepolarizingNoiseModel`'s convention.
+    #[default]
+    StateFlip,
+    /// Flips only the reported measurement bit. The post-measurement state is the true
+    /// outcome, and nothing reaches later operations. `GeneralNoiseModel`'s readout
+    /// error for MZ and MPZ is a record flip, as is Stim's `M(p)`.
+    RecordFlip,
+}
+
+impl MeasurementNoiseKind {
+    pub(crate) fn validate_per_gate_kind(
+        self,
+        per_gate: Option<&PerGateTypeNoise>,
+    ) -> Result<(), super::DemBuilderError> {
+        if let Some(config) = per_gate
+            && self != config.base.measurement_noise_kind
+        {
+            return Err(super::DemBuilderError::ConfigurationError(format!(
+                "conflicting measurement_noise_kind: NoiseConfig is {self:?}, \
+                 per_gate.base is {:?}; set the same measurement_noise_kind with \
+                 NoiseConfig::set_measurement_noise_kind on both configurations",
+                config.base.measurement_noise_kind
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn has_record_noise(self, p_meas: f64, per_gate: Option<&PerGateTypeNoise>) -> bool {
+        self == Self::RecordFlip
+            && (p_meas > 0.0
+                || per_gate.is_some_and(|config| {
+                    config.p_meas > 0.0 || config.measurement_rates.values().any(|&rate| rate > 0.0)
+                }))
+    }
+
+    pub(crate) fn reject_record_noise(
+        self,
+        p_meas: f64,
+        per_gate: Option<&PerGateTypeNoise>,
+        consumer: &str,
+    ) -> Result<(), super::DemBuilderError> {
+        if self.has_record_noise(p_meas, per_gate) {
+            return Err(super::DemBuilderError::ConfigurationError(format!(
+                "measurement_noise_kind = RecordFlip is not supported by {consumer}; use DemBuilder or StateFlip"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Noise model configuration for circuit-level fault analysis.
 #[derive(Debug, Clone)]
 pub struct NoiseConfig {
@@ -2491,6 +2934,10 @@ pub struct NoiseConfig {
     /// When a single-qubit gate type appears here, this total rate replaces
     /// `p1` while still using `p1_weights` to distribute probability across
     /// Pauli channels.
+    /// Keys name the scheduled gate; traced rotations such as `RZZ` and `RXY1Q`
+    /// require rotation keys or lowering the circuit first. Nonzero keys naming
+    /// the action of a different scheduled gate are rejected, even if another
+    /// scheduled gate matches the key.
     pub p1_gate_rates: BTreeMap<GateType, f64>,
     /// Two-qubit gate error rate.
     pub p2: f64,
@@ -2499,9 +2946,15 @@ pub struct NoiseConfig {
     /// When a two-qubit gate type appears here, this total rate replaces
     /// `p2` while still using `p2_weights` to distribute probability across
     /// Pauli-pair channels.
+    /// Keys name the scheduled gate; traced rotations such as `RZZ` and `RXY1Q`
+    /// require rotation keys or lowering the circuit first. Nonzero keys naming
+    /// the action of a different scheduled gate are rejected, even if another
+    /// scheduled gate matches the key.
     pub p2_gate_rates: BTreeMap<GateType, f64>,
-    /// Measurement error rate.
+    /// Measurement error rate; its meaning depends on [`Self::measurement_noise_kind`].
     pub p_meas: f64,
+    /// Convention for scalar and per-qubit measurement noise.
+    pub measurement_noise_kind: MeasurementNoiseKind,
     /// Initialization (prep) error rate.
     pub p_prep: f64,
     /// Idle gate error rate per time unit.
@@ -3171,6 +3624,7 @@ impl Default for NoiseConfig {
             p2: 0.01,
             p2_gate_rates: BTreeMap::new(),
             p_meas: 0.01,
+            measurement_noise_kind: MeasurementNoiseKind::default(),
             p_prep: 0.01,
             p_idle: 0.0,
             t1: None,
@@ -3191,6 +3645,14 @@ impl Default for NoiseConfig {
 }
 
 impl NoiseConfig {
+    /// Reject active rate keys that name an action of a different scheduled gate.
+    pub(crate) fn validate_gate_rate_keys(
+        &self,
+        locations: &[crate::fault_tolerance::propagator::DagSpacetimeLocation],
+    ) -> Result<(), GateRateKeyError> {
+        validate_scalar_gate_rate_tables(&self.p1_gate_rates, &self.p2_gate_rates, locations)
+    }
+
     /// Creates a new noise configuration (idle defaults to `None`).
     #[must_use]
     pub fn new(p1: f64, p2: f64, p_meas: f64, p_prep: f64) -> Self {
@@ -3200,6 +3662,7 @@ impl NoiseConfig {
             p2,
             p2_gate_rates: BTreeMap::new(),
             p_meas,
+            measurement_noise_kind: MeasurementNoiseKind::default(),
             p_prep,
             p_idle: 0.0,
             t1: None,
@@ -3227,6 +3690,7 @@ impl NoiseConfig {
             p2,
             p2_gate_rates: BTreeMap::new(),
             p_meas,
+            measurement_noise_kind: MeasurementNoiseKind::default(),
             p_prep,
             p_idle,
             t1: None,
@@ -3245,7 +3709,10 @@ impl NoiseConfig {
         }
     }
 
-    /// Creates a uniform noise configuration (including depolarizing idle).
+    /// Creates a uniform gate, preparation, and measurement noise configuration.
+    ///
+    /// Idle noise stays off: it attaches only to explicit `Idle` gates, so
+    /// enable it with [`Self::set_idle`] for circuits that carry them.
     #[must_use]
     pub fn uniform(p: f64) -> Self {
         Self {
@@ -3254,8 +3721,9 @@ impl NoiseConfig {
             p2: p,
             p2_gate_rates: BTreeMap::new(),
             p_meas: p,
+            measurement_noise_kind: MeasurementNoiseKind::default(),
             p_prep: p,
-            p_idle: p,
+            p_idle: 0.0,
             t1: None,
             t2: None,
             p1_weights: None,
@@ -3270,6 +3738,13 @@ impl NoiseConfig {
             p_meas_crosstalk_model: MeasurementCrosstalkTransitionModel::default(),
             measurement_crosstalk_dem_mode: MeasurementCrosstalkDemMode::default(),
         }
+    }
+
+    /// Sets the convention for scalar and per-qubit measurement noise.
+    #[must_use]
+    pub fn set_measurement_noise_kind(mut self, kind: MeasurementNoiseKind) -> Self {
+        self.measurement_noise_kind = kind;
+        self
     }
 
     /// Sets the idle noise rate on an existing config (uniform depolarizing).
@@ -3343,6 +3818,8 @@ impl NoiseConfig {
     }
 
     /// Sets a total single-qubit error-rate override for one gate type.
+    /// Phase-shaped U operations inherit the RZ rate unless an explicit U
+    /// override is configured. Their scheduled type remains U in provenance.
     ///
     /// The override changes only the total rate. If `p1_weights` is configured,
     /// those weights still determine the relative Pauli distribution for this
@@ -3360,6 +3837,61 @@ impl NoiseConfig {
             .get(&gate_type)
             .copied()
             .unwrap_or(self.p1)
+    }
+
+    /// Resolve a scheduled one-qubit operation's total rate. An explicit
+    /// scheduled-gate override takes precedence over its inherited noise type.
+    #[must_use]
+    pub fn p1_rate_for_operation(&self, scheduled: GateType, inherited: GateType) -> f64 {
+        self.p1_gate_rates
+            .get(&scheduled)
+            .copied()
+            .unwrap_or_else(|| self.p1_rate_for_gate(inherited))
+    }
+
+    pub(crate) fn rates_1q_for_operation(
+        &self,
+        scheduled: GateType,
+        inherited: GateType,
+    ) -> [f64; 3] {
+        resolve_1q_rates(
+            scheduled,
+            inherited,
+            self.p1,
+            &self.p1_gate_rates,
+            self.p1_weights.as_ref(),
+        )
+    }
+
+    pub(crate) fn rates_2q_for_operation(
+        &self,
+        gate_type: GateType,
+        clifford: CliffordLowering,
+    ) -> [f64; 15] {
+        if let Some(weights) = &self.p2_weights {
+            return std::array::from_fn(|idx| {
+                let flat = idx + 1;
+                let p1 = flat / 4;
+                let p2 = flat % 4;
+                let pauli = pauli_pair_for_weight(p1, p2);
+                let p2_total = self.p2_rate_for_gate(gate_type);
+                let weight = if self.p2_replacement_approximation
+                    == ReplacementBranchApproximation::BranchImpact
+                    || self.p2_replacement_approximation
+                        == ReplacementBranchApproximation::ExactBranchReplay
+                {
+                    weights.post_gate_two_qubit_weight_for(&pauli)
+                } else {
+                    weights.two_qubit_weight_for(
+                        clifford,
+                        &pauli,
+                        self.p2_replacement_approximation,
+                    )
+                };
+                p2_total * weight
+            });
+        }
+        [self.p2_rate_for_gate(gate_type) / 15.0; 15]
     }
 
     /// Sets custom per-Pauli weights for two-qubit gates.
@@ -3749,6 +4281,34 @@ impl NoiseConfig {
             || self.p_idle_quadratic.rate != 0.0
             || self.p_idle_quadratic_sine.rate != 0.0
     }
+
+    /// Names the idle-noise settings this configuration requests, or `None`
+    /// when it requests none.
+    ///
+    /// Covers the fields of [`Self::uses_dedicated_idle_noise`] plus a nonzero
+    /// `idle_rz` angle that [`Self::set_idle_rz`] could not convert to a
+    /// stochastic channel.
+    #[must_use]
+    pub fn idle_noise_request(&self) -> Option<String> {
+        let rates = [
+            ("p_idle", self.p_idle),
+            ("p_idle_linear", self.p_idle_linear.rate),
+            ("p_idle_quadratic", self.p_idle_quadratic.rate),
+            ("p_idle_quadratic_sine", self.p_idle_quadratic_sine.rate),
+            ("idle_rz", self.idle_rz),
+        ];
+        let parts: Vec<String> = rates
+            .into_iter()
+            .filter(|&(_, value)| value != 0.0)
+            .map(|(name, value)| format!("{name} = {value}"))
+            .chain(
+                [("t1", self.t1), ("t2", self.t2)]
+                    .into_iter()
+                    .filter_map(|(name, time)| time.map(|time| format!("{name} = {time}"))),
+            )
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
 }
 
 /// Extract the Pauli type pattern from a `PauliString`, ignoring qubit IDs.
@@ -3759,23 +4319,31 @@ fn pauli_pattern(ps: &pecos_core::PauliString) -> Vec<pecos_core::Pauli> {
     ps.paulis().iter().map(|&(p, _)| p).collect()
 }
 
-fn two_qubit_pauli_label(ps: &pecos_core::PauliString) -> Result<String, String> {
-    let mut chars = ['I', 'I'];
-    for &(pauli, qubit) in ps.paulis() {
-        let idx = qubit.index();
-        if idx >= 2 {
-            return Err(format!(
-                "two-qubit Pauli weights only support qubit indices 0 and 1, got {idx}"
-            ));
-        }
-        chars[idx] = match pauli {
+/// Labels a Pauli in gate operand order, including identity on absent operands.
+/// Local weight entries use operands `[0, 1]`; circuit events use physical operands.
+pub(crate) fn two_qubit_pauli_label(
+    ps: &pecos_core::PauliString,
+    operands: [QubitId; 2],
+) -> Result<String, String> {
+    if operands[0] == operands[1] {
+        return Err(format!(
+            "two-qubit Pauli operands must be distinct: {operands:?}"
+        ));
+    }
+    if let Some((_, qubit)) = ps.iter_pairs().find(|(_, q)| !operands.contains(q)) {
+        return Err(format!(
+            "Pauli qubit {qubit} is outside operands {operands:?}; restrict the Pauli to these operands"
+        ));
+    }
+    Ok(operands
+        .iter()
+        .map(|q| match ps.get(q.index()) {
             pecos_core::Pauli::I => 'I',
             pecos_core::Pauli::X => 'X',
             pecos_core::Pauli::Y => 'Y',
             pecos_core::Pauli::Z => 'Z',
-        };
-    }
-    Ok(chars.iter().collect())
+        })
+        .collect())
 }
 
 fn multiply_two_qubit_pauli_labels(left: &str, right: &str) -> String {
@@ -3813,27 +4381,19 @@ struct ParsedPecosDemMetadata {
 }
 
 pub(crate) fn parse_pecos_dem_metadata_line(
-    line: &str,
+    instruction: &pecos_decoder_core::dem::grammar::Instruction,
 ) -> Result<DemOutput, PecosDemMetadataError> {
-    let line = line.trim();
-    let (prefix, payload, forced_kind) =
-        if let Some(payload) = line.strip_prefix("pecos_tracked_pauli") {
-            (
-                "pecos_tracked_pauli",
-                payload.trim(),
-                Some(DemOutputKind::TrackedPauli),
-            )
-        } else if let Some(payload) = line.strip_prefix("pecos_observable") {
-            (
-                "pecos_observable",
-                payload.trim(),
-                Some(DemOutputKind::Observable),
-            )
-        } else {
+    use pecos_decoder_core::dem::grammar::Kind;
+    let (prefix, forced_kind) = match instruction.kind {
+        Kind::PecosTrackedPauli => ("pecos_tracked_pauli", DemOutputKind::TrackedPauli),
+        Kind::PecosObservable => ("pecos_observable", DemOutputKind::Observable),
+        _ => {
             return Err(PecosDemMetadataError::new(
                 "missing PECOS DEM metadata prefix",
             ));
-        };
+        }
+    };
+    let payload = instruction.payload.as_deref().unwrap_or_default();
     if payload.is_empty() {
         return Err(PecosDemMetadataError::new(format!(
             "{prefix} is missing its JSON payload"
@@ -3844,9 +4404,7 @@ pub(crate) fn parse_pecos_dem_metadata_line(
         PecosDemMetadataError::new(format!("invalid {prefix} JSON payload: {err}"))
     })?;
     let mut output = parse_pecos_metadata_dem_output(0, &value)?;
-    if let Some(kind) = forced_kind {
-        output.kind = Some(kind);
-    }
+    output.kind = Some(forced_kind);
     if output.is_tracked_pauli() && !output.records.is_empty() {
         return Err(PecosDemMetadataError::new(
             "tracked Pauli metadata cannot have measurement records",
@@ -4070,14 +4628,20 @@ pub const PAULI_2Q_ORDER: [&str; 15] = [
 ///      [`Self::with_2q_rates_for_qubits`] for heterogeneous devices, or
 ///      [`Self::with_1q_rates`] / [`Self::with_2q_rates`] for homogeneous
 ///      models.
+///
+/// Keys in all gate-rate tables name the gate as scheduled; runtime-traced
+/// circuits schedule rotations such as `RZZ` and `RXY1Q`, so key by those
+/// or lower the circuit first. Nonzero keys naming the action of a different
+/// scheduled gate in the key's qubit scope are rejected, even if another
+/// scheduled gate matches the key.
 #[derive(Debug, Clone, Default)]
 pub struct PerGateTypeNoise {
     pub rates_1q: HashMap<GateType, [f64; 3]>,
     pub rates_2q: HashMap<GateType, [f64; 15]>,
     pub rates_1q_per_qubit: HashMap<(GateType, QubitId), [f64; 3]>,
     pub rates_2q_per_qubits: HashMap<(GateType, QubitId, QubitId), [f64; 15]>,
-    /// Per-qubit readout (MZ) X-flip probabilities. Qubits not in this map use
-    /// [`Self::p_meas`].
+    /// Per-qubit measurement probabilities, using `base.measurement_noise_kind`.
+    /// Qubits not in this map use [`Self::p_meas`].
     pub measurement_rates: HashMap<QubitId, f64>,
     /// Per-qubit preparation (PZ) X-error probabilities. Qubits not in this map
     /// use [`Self::p_init`].
@@ -4088,6 +4652,63 @@ pub struct PerGateTypeNoise {
 }
 
 impl PerGateTypeNoise {
+    /// Validate every gate-keyed rate table, including the base configuration.
+    pub(crate) fn validate_gate_rate_keys(
+        &self,
+        locations: &[crate::fault_tolerance::propagator::DagSpacetimeLocation],
+    ) -> Result<(), GateRateKeyError> {
+        self.base.validate_gate_rate_keys(locations)?;
+        validate_active_gate_rate_keys(
+            "rates_1q",
+            self.rates_1q.iter().filter_map(|(&key, rates)| {
+                rates.iter().any(|&rate| rate != 0.0).then_some((
+                    key,
+                    GateRateQubits::Any,
+                    GateRateTableFamily::Pauli,
+                ))
+            }),
+            locations,
+        )?;
+        validate_active_gate_rate_keys(
+            "rates_2q",
+            self.rates_2q.iter().filter_map(|(&key, rates)| {
+                rates.iter().any(|&rate| rate != 0.0).then_some((
+                    key,
+                    GateRateQubits::Any,
+                    GateRateTableFamily::Pauli,
+                ))
+            }),
+            locations,
+        )?;
+        validate_active_gate_rate_keys(
+            "rates_1q_per_qubit",
+            self.rates_1q_per_qubit
+                .iter()
+                .filter_map(|(&(key, qubit), rates)| {
+                    rates.iter().any(|&rate| rate != 0.0).then_some((
+                        key,
+                        GateRateQubits::One(qubit),
+                        GateRateTableFamily::PerQubit,
+                    ))
+                }),
+            locations,
+        )?;
+        validate_active_gate_rate_keys(
+            "rates_2q_per_qubits",
+            self.rates_2q_per_qubits
+                .iter()
+                .filter_map(|(&(key, control, target), rates)| {
+                    rates.iter().any(|&rate| rate != 0.0).then_some((
+                        key,
+                        GateRateQubits::Pair(control, target),
+                        GateRateTableFamily::PerQubit,
+                    ))
+                }),
+            locations,
+        )?;
+        Ok(())
+    }
+
     /// Construct with empty gate maps; unspecified gates use `base`.
     #[must_use]
     pub fn from_base_noise(base: NoiseConfig) -> Self {
@@ -4104,7 +4725,7 @@ impl PerGateTypeNoise {
         }
     }
 
-    /// Attach measurement X-flip probability for a specific qubit.
+    /// Attach measurement-noise probability for a specific qubit.
     /// Overrides [`Self::p_meas`] when set. Use for devices with
     /// heterogeneous readout fidelity.
     #[must_use]
@@ -4121,7 +4742,7 @@ impl PerGateTypeNoise {
         self
     }
 
-    /// Lookup measurement X-flip rate for a qubit. Unspecified qubits use
+    /// Lookup measurement-noise rate for a qubit. Unspecified qubits use
     /// [`Self::p_meas`], which is seeded from the base `NoiseConfig::p_meas`.
     #[must_use]
     pub fn measurement_rate_on(&self, q: QubitId) -> f64 {
@@ -4175,6 +4796,35 @@ impl PerGateTypeNoise {
             .or_else(|| self.explicit_1q_rates(gate))
     }
 
+    /// Names the settings that would give any qubit nonzero idle noise, or
+    /// `None` when none would.
+    ///
+    /// Mirrors idle resolution: a per-qubit `Idle` entry wins, then a
+    /// gate-type `Idle` entry, which shadows the base idle model for every
+    /// other qubit.
+    #[must_use]
+    pub fn idle_noise_request(&self) -> Option<String> {
+        let nonzero = |rates: &[f64; 3]| rates.iter().any(|&p| p != 0.0);
+        let mut per_qubit: Vec<(usize, [f64; 3])> = self
+            .rates_1q_per_qubit
+            .iter()
+            .filter(|&(&(gate, _), rates)| gate == GateType::Idle && nonzero(rates))
+            .map(|(&(_, qubit), &rates)| (qubit.index(), rates))
+            .collect();
+        // The map is unordered; sort so the message is deterministic.
+        per_qubit.sort_by_key(|&(qubit, _)| qubit);
+        let mut parts: Vec<String> = per_qubit
+            .into_iter()
+            .map(|(qubit, rates)| format!("rates_1q_per_qubit[(Idle, {qubit})] = {rates:?}"))
+            .collect();
+        match self.rates_1q.get(&GateType::Idle) {
+            Some(rates) if nonzero(rates) => parts.push(format!("rates_1q[Idle] = {rates:?}")),
+            Some(_) => {}
+            None => parts.extend(self.base.idle_noise_request()),
+        }
+        (!parts.is_empty()).then(|| parts.join(", "))
+    }
+
     /// Attach rates for a 2Q gate on a specific ordered qubit pair.
     /// Takes precedence over [`Self::with_2q_rates`] for that
     /// `(gate, q_control, q_target)` combination.
@@ -4189,6 +4839,32 @@ impl PerGateTypeNoise {
         self.rates_2q_per_qubits
             .insert((g, q_control, q_target), rates);
         self
+    }
+
+    /// Resolve scheduled-gate calibration before an inherited noise type.
+    /// Per-qubit scheduled rates, scheduled gate rates, and scheduled total-rate
+    /// overrides all take precedence over inherited calibration.
+    pub(crate) fn rates_1q_for_operation(
+        &self,
+        scheduled: GateType,
+        inherited: GateType,
+        qubit: Option<QubitId>,
+    ) -> [f64; 3] {
+        let explicit = |gate| {
+            qubit
+                .and_then(|q| self.explicit_1q_rates_on(gate, q))
+                .or_else(|| self.explicit_1q_rates(gate))
+        };
+        if let Some(rates) = explicit(scheduled) {
+            return rates;
+        }
+        if self.base.p1_gate_rates.contains_key(&scheduled) {
+            return [self.base.p1_rate_for_gate(scheduled) / 3.0; 3];
+        }
+        if let Some(rates) = explicit(inherited) {
+            return rates;
+        }
+        std::array::from_fn(|i| self.rate_1q(inherited, i))
     }
 
     /// Lookup 1Q Pauli rate for a gate. Returns the base single-qubit gate
@@ -4264,39 +4940,60 @@ impl PerGateTypeNoise {
     /// gate/prep/measurement faults and cannot carry duration-dependent idle
     /// models without changing the simulated physics.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if this model carries dedicated idle noise or any
-    /// `GateType::Idle` rates -- idle noise cannot be represented in the
-    /// returned Pauli channel.
+    /// Returns an error for unmapped per-gate rates, invalid probabilities, requested idle noise, or any
+    /// `GateType::Idle` rates, including base gate-rate keys -- idle noise cannot be
+    /// represented in the returned Pauli channel.
     #[cfg(feature = "neo")]
-    #[must_use]
-    pub fn to_neo_channel(&self) -> pecos_neo::noise::PerGatePauliChannel {
-        assert!(
-            !self.base.uses_dedicated_idle_noise()
-                && !self.rates_1q.contains_key(&GateType::Idle)
-                && !self
-                    .rates_1q_per_qubit
-                    .keys()
-                    .any(|(gate, _)| *gate == GateType::Idle),
-            "PerGateTypeNoise::to_neo_channel cannot carry idle noise; compose an idle channel separately"
-        );
+    pub fn to_neo_channel(
+        &self,
+    ) -> pecos_neo::noise::validation::ValidationResult<pecos_neo::noise::PerGatePauliChannel> {
+        self.base
+            .measurement_noise_kind
+            .reject_record_noise(
+                self.base.p_meas,
+                Some(self),
+                "PerGateTypeNoise::to_neo_channel",
+            )
+            .map_err(|error| {
+                pecos_neo::noise::validation::ValidationError::new(
+                    "measurement_noise_kind",
+                    error.to_string(),
+                )
+            })?;
+        if self.base.idle_noise_request().is_some()
+            || self.base.p1_gate_rates.contains_key(&GateType::Idle)
+            || self.base.p2_gate_rates.contains_key(&GateType::Idle)
+            || self.rates_1q.contains_key(&GateType::Idle)
+            || self
+                .rates_1q_per_qubit
+                .keys()
+                .any(|(gate, _)| *gate == GateType::Idle)
+        {
+            return Err(pecos_neo::noise::validation::ValidationError::new(
+                "idle noise",
+                "PerGateTypeNoise::to_neo_channel cannot carry idle noise",
+            )
+            .with_value(&"configured idle rates")
+            .with_suggestion("Compose an idle channel separately"));
+        }
 
         let mut channel = pecos_neo::noise::PerGatePauliChannel::new()
-            .with_base(self.base.p1, self.base.p2)
-            .with_meas_init(self.p_meas, self.p_init);
+            .with_base(self.base.p1, self.base.p2)?
+            .with_meas_init(self.p_meas, self.p_init)?;
 
         for (&gate, &total) in &self.base.p1_gate_rates {
             if self.rates_1q.contains_key(&gate) {
                 continue;
             }
-            channel = channel.with_1q_rates(core_gate_to_neo(gate), [total / 3.0; 3]);
+            channel = channel.with_1q_rates(core_gate_to_neo(gate)?, [total / 3.0; 3])?;
         }
         for (&gate, &rates) in &self.rates_1q {
-            channel = channel.with_1q_rates(core_gate_to_neo(gate), rates);
+            channel = channel.with_1q_rates(core_gate_to_neo(gate)?, rates)?;
         }
         for (&(gate, qubit), &rates) in &self.rates_1q_per_qubit {
-            channel = channel.with_1q_rates_for_qubit(core_gate_to_neo(gate), qubit, rates);
+            channel = channel.with_1q_rates_for_qubit(core_gate_to_neo(gate)?, qubit, rates)?;
         }
 
         for (&gate, &total) in &self.base.p2_gate_rates {
@@ -4304,36 +5001,38 @@ impl PerGateTypeNoise {
                 continue;
             }
             channel = channel.with_2q_rates(
-                core_gate_to_neo(gate),
+                core_gate_to_neo(gate)?,
                 qec_2q_rates_to_neo([total / 15.0; 15]),
-            );
+            )?;
         }
         for (&gate, &rates) in &self.rates_2q {
-            channel = channel.with_2q_rates(core_gate_to_neo(gate), qec_2q_rates_to_neo(rates));
+            channel = channel.with_2q_rates(core_gate_to_neo(gate)?, qec_2q_rates_to_neo(rates))?;
         }
         for (&(gate, first, second), &rates) in &self.rates_2q_per_qubits {
             channel = channel.with_2q_rates_for_qubits(
-                core_gate_to_neo(gate),
+                core_gate_to_neo(gate)?,
                 first,
                 second,
                 qec_2q_rates_to_neo(rates),
-            );
+            )?;
         }
 
         for (&qubit, &p) in &self.measurement_rates {
-            channel = channel.with_meas_rate_for_qubit(qubit, p);
+            channel = channel.with_meas_rate_for_qubit(qubit, p)?;
         }
         for (&qubit, &p) in &self.init_rates {
-            channel = channel.with_init_rate_for_qubit(qubit, p);
+            channel = channel.with_init_rate_for_qubit(qubit, p)?;
         }
 
-        channel
+        Ok(channel)
     }
 }
 
 #[cfg(feature = "neo")]
-fn core_gate_to_neo(gate: GateType) -> pecos_neo::GateType {
-    match gate {
+fn core_gate_to_neo(
+    gate: GateType,
+) -> pecos_neo::noise::validation::ValidationResult<pecos_neo::GateType> {
+    Ok(match gate {
         GateType::I => pecos_neo::GateType::I,
         GateType::X => pecos_neo::GateType::X,
         GateType::Y => pecos_neo::GateType::Y,
@@ -4353,7 +5052,7 @@ fn core_gate_to_neo(gate: GateType) -> pecos_neo::GateType {
         GateType::T => pecos_neo::GateType::T,
         GateType::Tdg => pecos_neo::GateType::Tdg,
         GateType::U => pecos_neo::GateType::U,
-        GateType::R1XY => pecos_neo::GateType::R1XY,
+        GateType::RXY1Q => pecos_neo::GateType::RXY1Q,
         GateType::CX => pecos_neo::GateType::CX,
         GateType::CY => pecos_neo::GateType::CY,
         GateType::CZ => pecos_neo::GateType::CZ,
@@ -4364,22 +5063,40 @@ fn core_gate_to_neo(gate: GateType) -> pecos_neo::GateType {
         GateType::SZZ => pecos_neo::GateType::SZZ,
         GateType::SZZdg => pecos_neo::GateType::SZZdg,
         GateType::SWAP => pecos_neo::GateType::SWAP,
-        GateType::CRZ => pecos_neo::GateType::CRZ,
         GateType::RXX => pecos_neo::GateType::RXX,
         GateType::RYY => pecos_neo::GateType::RYY,
         GateType::RZZ => pecos_neo::GateType::RZZ,
+        GateType::RXYXY2Q => pecos_neo::GateType::RXYXY2Q,
         GateType::CCX => pecos_neo::GateType::CCX,
         GateType::MZ => pecos_neo::GateType::MZ,
-        GateType::MeasureLeaked => pecos_neo::GateType::MeasureLeaked,
+        GateType::MeasureZLeaked => pecos_neo::GateType::MeasureLeaked,
         GateType::MeasureFree => pecos_neo::GateType::MeasureFree,
         GateType::PZ => pecos_neo::GateType::PZ,
         GateType::QAlloc => pecos_neo::GateType::QAlloc,
         GateType::QFree => pecos_neo::GateType::QFree,
         GateType::Idle => pecos_neo::GateType::Idle,
-        unsupported => {
-            panic!("unsupported gate type for NEO per-gate noise conversion: {unsupported:?}")
+        gate if gate.is_detection() => {
+            return Err(pecos_neo::noise::validation::ValidationError::new(
+                format!("per-gate rate for {gate}"),
+                format!("neo has no detect gate; remove the per-gate rate for {gate}"),
+            )
+            .with_value(&gate.to_string())
+            .with_suggestion("remove the per-gate rate"));
         }
-    }
+        unsupported => {
+            let reason = if unsupported.is_recordless_z_measurement() {
+                "neo has no matching herald gate"
+            } else {
+                "neo has no matching gate for per-gate noise conversion"
+            };
+            return Err(pecos_neo::noise::validation::ValidationError::new(
+                format!("per-gate rate for {unsupported}"),
+                reason,
+            )
+            .with_value(&unsupported.to_string())
+            .with_suggestion("remove the per-gate rate"));
+        }
+    })
 }
 
 #[cfg(feature = "neo")]
@@ -4514,8 +5231,6 @@ pub struct MeasurementNoiseModel {
     pub mechanisms: BTreeMap<MeasurementMechanism, f64>,
     /// Total number of measurements in the circuit.
     pub num_measurements: usize,
-    /// Optional mapping from influence-map index to original circuit order.
-    pub im_to_tc_order: Option<Vec<usize>>,
     /// Quantified approximations introduced by categorical signature conversion.
     pub idle_noise_residuals: Vec<MeasurementNoiseChannelResidual>,
 }
@@ -4527,21 +5242,8 @@ impl MeasurementNoiseModel {
         Self {
             mechanisms: BTreeMap::new(),
             num_measurements,
-            im_to_tc_order: None,
             idle_noise_residuals: Vec::new(),
         }
-    }
-
-    /// Sets the measurement order mapping from influence-map order to circuit order.
-    #[must_use]
-    pub fn with_measurement_order(mut self, im_to_tc: Vec<usize>) -> Self {
-        self.im_to_tc_order = Some(im_to_tc);
-        self
-    }
-
-    /// Sets the measurement order mapping in place.
-    pub fn set_measurement_order(&mut self, im_to_tc: Vec<usize>) {
-        self.im_to_tc_order = Some(im_to_tc);
     }
 
     /// Returns the number of distinct mechanisms.
@@ -4552,6 +5254,12 @@ impl MeasurementNoiseModel {
     }
 
     /// Adds a mechanism with probability, combining with any existing identical mechanism.
+    ///
+    /// Each call XOR-combines `probability` into the held value, so repeated calls fold
+    /// in call order and the last bits can depend on that order. [`MemBuilder`] instead
+    /// combines all contributions to a mechanism in ascending probability order.
+    ///
+    /// [`MemBuilder`]: super::MemBuilder
     pub fn add_mechanism(&mut self, mechanism: MeasurementMechanism, probability: f64) {
         if mechanism.is_empty() || probability <= 0.0 {
             return;
@@ -4561,10 +5269,6 @@ impl MeasurementNoiseModel {
             .entry(mechanism)
             .and_modify(|p| *p = combine_probabilities(*p, probability))
             .or_insert(probability);
-    }
-
-    pub(crate) fn add_idle_noise_residual(&mut self, residual: MeasurementNoiseChannelResidual) {
-        self.idle_noise_residuals.push(residual);
     }
 
     /// Samples measurement outcomes into a pre-sized buffer.
@@ -4602,19 +5306,7 @@ impl MeasurementNoiseModel {
         outcomes: &[bool],
         detector_records: &[Vec<i32>],
     ) -> Vec<bool> {
-        let tc_outcomes: Vec<bool> = if let Some(ref im_to_tc) = self.im_to_tc_order {
-            let mut reordered = vec![false; outcomes.len()];
-            for (im_idx, &tc_idx) in im_to_tc.iter().enumerate() {
-                if im_idx < outcomes.len() && tc_idx < reordered.len() {
-                    reordered[tc_idx] = outcomes[im_idx];
-                }
-            }
-            reordered
-        } else {
-            outcomes.to_vec()
-        };
-
-        Self::to_detection_events_internal(&tc_outcomes, detector_records)
+        Self::to_detection_events_internal(outcomes, detector_records)
     }
 
     fn to_detection_events_internal(outcomes: &[bool], detector_records: &[Vec<i32>]) -> Vec<bool> {
@@ -4749,6 +5441,12 @@ pub struct DetectorErrorModel {
     graphlike_decomposable_counts: BTreeMap<(u32, u32), u32>,
     /// Quantified approximations introduced by infeasible categorical signature channels.
     idle_noise_residuals: Vec<NoiseChannelResidual>,
+    /// Whether contribution location IDs index the physical influence map.
+    ///
+    /// A composed model retains source-instance provenance in the same compact
+    /// field, but those synthetic IDs must never be interpreted as indices into
+    /// a physical circuit's influence map.
+    source_locations_index_influence_map: bool,
 }
 
 /// Structured DEM mechanism tuple: `(probability, detector_ids, observable_ids)`.
@@ -4757,7 +5455,61 @@ pub type MechanismTuple = (f64, Vec<u32>, Vec<u32>);
 /// Detector-coordinate tuple: `(detector_id, coordinates)`.
 pub type DetectorCoordinateTuple = (u32, Vec<f64>);
 
+type TerminalObservableTable = BTreeMap<Vec<u32>, SmallVec<[u32; 2]>>;
+
+/// A terminal projection cannot assign consistent observable labels.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalDecompositionError {
+    /// No pairing of the effect's terminals respects the labels already emitted.
+    InconsistentEffect(FaultMechanism),
+    /// The bounded search could not establish a consistent pairing or optimum.
+    SearchLimitExceeded(FaultMechanism),
+    /// The final rendered output failed the independent observable-label check.
+    InvalidOutput(String),
+    /// Two standalone graphlike mechanisms already disagree on observables.
+    ConflictingStandalone {
+        /// The conflicting detector and observable effect.
+        effect: FaultMechanism,
+        /// The observable indices previously seen on this detector set.
+        previous_observables: Vec<u32>,
+    },
+}
+
+impl fmt::Display for TerminalDecompositionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InconsistentEffect(effect) => write!(
+                f,
+                "no observable-consistent terminal pairing for effect {}",
+                format_mechanism_targets(effect)
+            ),
+            Self::SearchLimitExceeded(effect) => write!(
+                f,
+                "terminal pairing search limit exceeded for effect {}",
+                format_mechanism_targets(effect)
+            ),
+            Self::InvalidOutput(error) => write!(f, "inconsistent terminal output: {error}"),
+            Self::ConflictingStandalone {
+                effect,
+                previous_observables,
+            } => write!(
+                f,
+                "conflicting standalone observable labels for effect {}; previous observables {previous_observables:?}",
+                format_mechanism_targets(effect)
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TerminalDecompositionError {}
+
 impl DetectorErrorModel {
+    /// Build a detector-event sampler, preserving observable and tracked-Pauli metadata.
+    #[must_use]
+    pub fn to_sampler(&self) -> super::sampler::DemSampler {
+        super::sampler::DemSampler::from_detector_error_model(self)
+    }
+
     /// Creates a new empty DEM.
     #[must_use]
     pub fn new() -> Self {
@@ -4768,6 +5520,7 @@ impl DetectorErrorModel {
             contributions: Vec::new(),
             graphlike_decomposable_counts: BTreeMap::new(),
             idle_noise_residuals: Vec::new(),
+            source_locations_index_influence_map: true,
         }
     }
 
@@ -4781,6 +5534,7 @@ impl DetectorErrorModel {
             contributions: Vec::new(),
             graphlike_decomposable_counts: BTreeMap::new(),
             idle_noise_residuals: Vec::new(),
+            source_locations_index_influence_map: true,
         }
     }
 
@@ -4789,6 +5543,42 @@ impl DetectorErrorModel {
     #[must_use]
     pub fn num_detectors(&self) -> usize {
         self.detectors.len()
+    }
+
+    /// Returns each detector's X/Z family, indexed by detector id, for the XZ
+    /// views in [`pecos_decoder_core::dem_views`].
+    ///
+    /// The mask covers the detectors of [`Self::to_structured_decoder_dem`],
+    /// which includes ids that mechanisms target without a definition, so its
+    /// length always matches the structured model the views consume. The family
+    /// is read from the detector's fault sector, which CSS generators label `"X"`
+    /// or `"Z"`. For a Clifford-deformed CSS code the label is the undeformed
+    /// family, so the views' initialization basis must be given in that frame too.
+    ///
+    /// # Errors
+    /// Returns the structured conversion's error, or an invalid-configuration
+    /// error for the first detector that is undefined, has no fault sector, or
+    /// has a fault sector other than `"X"` or `"Z"`.
+    pub fn detector_bases(
+        &self,
+    ) -> Result<Vec<DetectorBasis>, pecos_decoder_core::errors::DecoderError> {
+        use pecos_decoder_core::errors::DecoderError;
+
+        self.to_structured_decoder_dem()?
+            .detector_fault_sectors
+            .iter()
+            .enumerate()
+            .map(|(id, sector)| match sector.as_deref() {
+                Some("X") => Ok(DetectorBasis::X),
+                Some("Z") => Ok(DetectorBasis::Z),
+                Some(other) => Err(DecoderError::InvalidConfiguration(format!(
+                    "detector D{id} has fault sector {other:?}, not \"X\" or \"Z\""
+                ))),
+                None => Err(DecoderError::InvalidConfiguration(format!(
+                    "detector D{id} is undefined or has no fault sector"
+                ))),
+            })
+            .collect()
     }
 
     /// Returns the number of observables.
@@ -4864,6 +5654,59 @@ impl DetectorErrorModel {
     #[must_use]
     pub fn num_contributions(&self) -> usize {
         self.contributions.len()
+    }
+
+    /// Returns source-tracked contributions in insertion order.
+    ///
+    /// This read-only view is the structured handoff for transformations such
+    /// as DEM slicing. Callers should preserve each contribution as one
+    /// independent source rather than aggregating equal effects prematurely.
+    #[inline]
+    #[must_use]
+    pub fn contributions(&self) -> &[FaultContribution] {
+        &self.contributions
+    }
+
+    /// Parse this model's standard DEM text and overlay opaque fault-sector labels by ID.
+    ///
+    /// Dimensions, coordinates, mechanism order, and probabilities are exactly those
+    /// of [`Self::to_string`], whose priors round-trip exactly (issue #1260).
+    /// Tracked-Pauli outputs are omitted by the standard text representation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DecoderError`](pecos_decoder_core::errors::DecoderError) if the
+    /// standard DEM text cannot be parsed or a detector's fault-sector label is empty.
+    pub fn to_structured_decoder_dem(
+        &self,
+    ) -> Result<pecos_decoder_core::window::StructuredDem, pecos_decoder_core::errors::DecoderError>
+    {
+        let mut parsed =
+            pecos_decoder_core::window::StructuredDem::from_dem_str(&self.to_string())?;
+        let mut detector_fault_sectors = vec![None; parsed.num_detectors];
+        for detector in &self.detectors {
+            let index = detector.id as usize;
+            let Some(slot) = parsed.detector_coords.get_mut(index) else {
+                return Err(
+                    pecos_decoder_core::errors::DecoderError::InvalidConfiguration(format!(
+                        "detector D{} is outside the model's detector dimension {}",
+                        detector.id, parsed.num_detectors
+                    )),
+                );
+            };
+            slot.clone_from(&detector.coords);
+            // The index is in bounds because to_string declares every detector definition.
+            detector_fault_sectors[detector.id as usize].clone_from(&detector.fault_sector);
+        }
+        parsed.with_detector_fault_sectors(detector_fault_sectors)
+    }
+
+    pub(crate) const fn source_locations_index_influence_map(&self) -> bool {
+        self.source_locations_index_influence_map
+    }
+
+    pub(crate) fn mark_source_locations_as_composed_provenance(&mut self) {
+        self.source_locations_index_influence_map = false;
     }
 
     /// Returns every quantified categorical-channel approximation made during build.
@@ -4961,8 +5804,13 @@ impl DetectorErrorModel {
         let mut lines = Vec::new();
 
         for det in &self.detectors {
-            if let Some([x, y, z]) = det.coords {
-                lines.push(format!("detector({x}, {y}, {z}) D{}", det.id));
+            if let Some(coords) = det.coords.as_ref().filter(|coords| !coords.is_empty()) {
+                let coords = coords
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!("detector({coords}) D{}", det.id));
             } else {
                 lines.push(format!("detector D{}", det.id));
             }
@@ -4972,13 +5820,11 @@ impl DetectorErrorModel {
             lines.push(format!("logical_observable L{}", obs.id));
         }
 
-        let mut by_effect: BTreeMap<FaultMechanism, f64> = BTreeMap::new();
-        for contrib in &self.contributions {
-            by_effect
-                .entry(contrib.effect.clone())
-                .and_modify(|p| *p = combine_independent_probs(*p, contrib.probability))
-                .or_insert(contrib.probability);
-        }
+        let by_effect = combine_independent_probs_by_key(
+            self.contributions
+                .iter()
+                .map(|contrib| (contrib.effect.clone(), contrib.probability)),
+        );
 
         for (effect, total_prob) in by_effect {
             if effect.is_empty() || total_prob <= 0.0 {
@@ -5022,27 +5868,37 @@ impl DetectorErrorModel {
 
     /// Applies PECOS metadata embedded in extended DEM text.
     ///
-    /// Standard DEM lines are ignored by this method. PECOS extension lines
-    /// are parsed and merged into the observable/tracked-Pauli definitions.
+    /// Standard DEM instructions are validated but do not change metadata. PECOS
+    /// extension lines are parsed and merged into the observable/tracked-Pauli definitions.
     ///
     /// # Errors
     ///
-    /// Returns an error if a PECOS metadata line is malformed.
+    /// Returns an error for malformed instructions or metadata, or a DEM requiring flattening.
     pub fn apply_pecos_dem_metadata(
         &mut self,
         dem_text: &str,
     ) -> Result<(), PecosDemMetadataError> {
+        use pecos_decoder_core::dem::grammar::{Kind, Options, parse_line_with_options};
         for line in dem_text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            // Metadata import explicitly accepts PECOS TP targets and JSON statements.
+            let Some(instruction) = parse_line_with_options(
+                line,
+                Options {
+                    pecos_extensions: true,
+                },
+            )
+            .map_err(|err| PecosDemMetadataError::new(err.to_string()))?
+            else {
                 continue;
-            }
-            if line.starts_with("pecos_observable") || line.starts_with("pecos_tracked_pauli") {
-                self.apply_dem_output_metadata(parse_pecos_dem_metadata_line(line)?);
-            } else if line.starts_with("pecos_") {
-                return Err(PecosDemMetadataError::new(format!(
-                    "unsupported PECOS DEM extension line: {line}"
-                )));
+            };
+            instruction
+                .require_flat("DetectorErrorModel::with_pecos_dem_metadata")
+                .map_err(|err| PecosDemMetadataError::new(err.to_string()))?;
+            if matches!(
+                instruction.kind,
+                Kind::PecosObservable | Kind::PecosTrackedPauli
+            ) {
+                self.apply_dem_output_metadata(parse_pecos_dem_metadata_line(&instruction)?);
             }
         }
         Ok(())
@@ -5297,7 +6153,7 @@ impl DetectorErrorModel {
         struct Accumulator {
             num_contributions: usize,
             total_probability: f64,
-            combined_probability: f64,
+            probabilities: ContributionProbabilities,
             source_type_counts: BTreeMap<String, usize>,
             source_type_probabilities: BTreeMap<String, f64>,
             direct_source_family_counts: BTreeMap<String, usize>,
@@ -5314,6 +6170,7 @@ impl DetectorErrorModel {
 
         fn direct_source_family_label(family: DirectSourceFamily) -> &'static str {
             match family {
+                DirectSourceFamily::MeasurementRecordFlip => "MeasurementRecordFlip",
                 DirectSourceFamily::ExclusiveSignature => "ExclusiveSignature",
                 DirectSourceFamily::SingleLocation => "SingleLocation",
                 DirectSourceFamily::SingleLocationY => "SingleLocationY",
@@ -5362,8 +6219,7 @@ impl DetectorErrorModel {
                 .or_default();
             acc.num_contributions += 1;
             acc.total_probability += contrib.probability;
-            acc.combined_probability =
-                combine_independent_probs(acc.combined_probability, contrib.probability);
+            acc.probabilities.push(contrib.probability);
 
             let source_label = source_type_label(&contrib.source_type).to_string();
             *acc.source_type_counts
@@ -5387,12 +6243,12 @@ impl DetectorErrorModel {
         by_render
             .into_iter()
             .map(
-                |((effect, rendered_targets), acc)| ContributionRenderSummary {
+                |((effect, rendered_targets), mut acc)| ContributionRenderSummary {
                     effect,
                     rendered_targets,
                     num_contributions: acc.num_contributions,
                     total_probability: acc.total_probability,
-                    combined_probability: acc.combined_probability,
+                    combined_probability: combine_independent_prob_set(&mut acc.probabilities),
                     source_type_counts: acc.source_type_counts,
                     source_type_probabilities: acc.source_type_probabilities,
                     direct_source_family_counts: acc.direct_source_family_counts,
@@ -5505,6 +6361,29 @@ impl DetectorErrorModel {
         records
     }
 
+    /// Clone definitions and model-wide metadata without the independent sources.
+    /// The caller must preserve the sources responsible for graphlike counts and
+    /// residuals. In particular, omitting direct exact false-alarm channels leaves
+    /// both unchanged; this is not a general-purpose source-removal operation.
+    pub(crate) fn clone_without_contributions(&self) -> Self {
+        Self {
+            detectors: self.detectors.clone(),
+            observables: self.observables.clone(),
+            tracked_paulis: self.tracked_paulis.clone(),
+            contributions: Vec::new(),
+            graphlike_decomposable_counts: self.graphlike_decomposable_counts.clone(),
+            idle_noise_residuals: self.idle_noise_residuals.clone(),
+            source_locations_index_influence_map: self.source_locations_index_influence_map,
+        }
+    }
+
+    /// Append a retained independent source without changing its source type,
+    /// provenance or decomposition components. Model-wide counts and residuals
+    /// are carried separately by `clone_without_contributions`.
+    pub(crate) fn push_contribution(&mut self, contribution: FaultContribution) {
+        self.contributions.push(contribution);
+    }
+
     /// Adds a direct error contribution (X or Z channel).
     ///
     /// Direct contributions are output as direct forms (e.g., "D0 D1") rather than
@@ -5517,6 +6396,59 @@ impl DetectorErrorModel {
         }
         self.contributions
             .push(FaultContribution::direct(effect, probability));
+    }
+
+    /// Adds a direct contribution carrying composed-model source identities.
+    pub(crate) fn add_direct_contribution_with_composed_locations(
+        &mut self,
+        effect: FaultMechanism,
+        probability: f64,
+        location_indices: SmallVec<[u32; 2]>,
+    ) {
+        if effect.is_empty() || probability <= 0.0 {
+            return;
+        }
+        let mut contribution = FaultContribution::direct(effect, probability);
+        contribution.location_indices = location_indices;
+        self.contributions.push(contribution);
+    }
+
+    /// Adds one correlated contribution with arbitrary source-frame components.
+    ///
+    /// The raw mechanism is the XOR of all components. Decomposed renderers may
+    /// retain the component boundaries when they are useful to a graphlike
+    /// consumer.
+    pub fn add_source_decomposed_contribution(
+        &mut self,
+        components: impl IntoIterator<Item = FaultMechanism>,
+        probability: f64,
+    ) {
+        if probability <= 0.0 {
+            return;
+        }
+        let contribution = FaultContribution::source_decomposed(components, probability);
+        if contribution.effect.is_empty() {
+            return;
+        }
+        self.contributions.push(contribution);
+    }
+
+    /// Adds a source-decomposed contribution carrying composed source identities.
+    pub(crate) fn add_source_decomposed_contribution_with_composed_locations(
+        &mut self,
+        components: impl IntoIterator<Item = FaultMechanism>,
+        probability: f64,
+        location_indices: SmallVec<[u32; 2]>,
+    ) {
+        if probability <= 0.0 {
+            return;
+        }
+        let mut contribution = FaultContribution::source_decomposed(components, probability);
+        if contribution.effect.is_empty() {
+            return;
+        }
+        contribution.location_indices = location_indices;
+        self.contributions.push(contribution);
     }
 
     /// Adds a direct error contribution with source metadata.
@@ -5606,6 +6538,35 @@ impl DetectorErrorModel {
         ));
     }
 
+    /// Adds a Y-decomposed contribution carrying composed source identities.
+    pub(crate) fn add_y_decomposed_contribution_with_composed_locations(
+        &mut self,
+        x_effect: &FaultMechanism,
+        z_effect: &FaultMechanism,
+        probability: f64,
+        location_indices: SmallVec<[u32; 2]>,
+    ) {
+        if probability <= 0.0 {
+            return;
+        }
+        let combined = x_effect.xor(z_effect);
+        if combined.is_empty() {
+            return;
+        }
+        if x_effect.is_empty() || z_effect.is_empty() {
+            self.add_direct_contribution_with_composed_locations(
+                combined,
+                probability,
+                location_indices,
+            );
+            return;
+        }
+        let mut contribution =
+            FaultContribution::y_decomposed(combined, x_effect, z_effect, probability);
+        contribution.location_indices = location_indices;
+        self.contributions.push(contribution);
+    }
+
     /// Adds a Y-decomposed error contribution with source metadata.
     pub(crate) fn add_y_decomposed_contribution_with_source(
         &mut self,
@@ -5639,6 +6600,39 @@ impl DetectorErrorModel {
             ));
     }
 
+    /// Returns grouped mechanisms as (probability, `detector_ids`, `observable_ids`) tuples.
+    ///
+    /// Combines contributions with the same effect using the XOR probability formula.
+    /// Also returns detector coordinate map. This is the structured equivalent of
+    /// `to_string()` — same data, no string intermediary.
+    #[must_use]
+    pub fn to_mechanisms(&self) -> (Vec<MechanismTuple>, Vec<DetectorCoordinateTuple>) {
+        let by_effect = self.combined_standard_effect_probabilities();
+
+        let mechanisms: Vec<(f64, Vec<u32>, Vec<u32>)> = by_effect
+            .into_iter()
+            .filter(|(effect, prob)| !effect.is_standard_empty() && *prob > 0.0)
+            .map(|(effect, prob)| (prob, effect.detectors.to_vec(), effect.dem_outputs.to_vec()))
+            .collect();
+
+        let coords: Vec<(u32, Vec<f64>)> = self
+            .detectors
+            .iter()
+            .filter_map(|det| det.coords.clone().map(|coords| (det.id, coords)))
+            .collect();
+
+        (mechanisms, coords)
+    }
+
+    /// Groups contributions by standard effect and XOR-combines each group's probabilities.
+    fn combined_standard_effect_probabilities(&self) -> BTreeMap<FaultMechanism, f64> {
+        combine_independent_probs_by_key(
+            self.contributions
+                .iter()
+                .map(|contrib| (contrib.effect.standard_effect(), contrib.probability)),
+        )
+    }
+
     /// Marks a 2-detector mechanism as having a graphlike decomposable source.
     ///
     /// A source is "graphlike decomposable" if both component effects (P1I and IP2)
@@ -5650,37 +6644,6 @@ impl DetectorErrorModel {
     ///
     /// This should be called from the builder when processing 2-qubit gate channels
     /// where both component effects are graphlike.
-    /// Returns grouped mechanisms as (probability, `detector_ids`, `observable_ids`) tuples.
-    ///
-    /// Combines contributions with the same effect using the XOR probability formula.
-    /// Also returns detector coordinate map. This is the structured equivalent of
-    /// `to_string()` — same data, no string intermediary.
-    #[must_use]
-    pub fn to_mechanisms(&self) -> (Vec<MechanismTuple>, Vec<DetectorCoordinateTuple>) {
-        // Group contributions by effect
-        let mut by_effect: BTreeMap<FaultMechanism, f64> = BTreeMap::new();
-        for contrib in &self.contributions {
-            by_effect
-                .entry(contrib.effect.standard_effect())
-                .and_modify(|p| *p = combine_independent_probs(*p, contrib.probability))
-                .or_insert(contrib.probability);
-        }
-
-        let mechanisms: Vec<(f64, Vec<u32>, Vec<u32>)> = by_effect
-            .into_iter()
-            .filter(|(effect, prob)| !effect.is_standard_empty() && *prob > 0.0)
-            .map(|(effect, prob)| (prob, effect.detectors.to_vec(), effect.dem_outputs.to_vec()))
-            .collect();
-
-        let coords: Vec<(u32, Vec<f64>)> = self
-            .detectors
-            .iter()
-            .filter_map(|det| det.coords.map(|[x, y, z]| (det.id, vec![x, y, z])))
-            .collect();
-
-        (mechanisms, coords)
-    }
-
     pub fn mark_graphlike_decomposable(&mut self, d0: u32, d1: u32) {
         let key = if d0 < d1 { (d0, d1) } else { (d1, d0) };
         *self.graphlike_decomposable_counts.entry(key).or_insert(0) += 1;
@@ -5689,6 +6652,7 @@ impl DetectorErrorModel {
     /// Merge contributions and graphlike counts from another DEM.
     /// Used for parallelized DEM construction.
     pub fn merge_contributions_from(&mut self, other: Self) {
+        self.source_locations_index_influence_map &= other.source_locations_index_influence_map;
         self.contributions.extend(other.contributions);
         for (key, count) in other.graphlike_decomposable_counts {
             *self.graphlike_decomposable_counts.entry(key).or_insert(0) += count;
@@ -5809,8 +6773,13 @@ impl DetectorErrorModel {
 
         // Add detector coordinate annotations
         for det in &self.detectors {
-            if let Some([x, y, z]) = det.coords {
-                lines.push(format!("detector({x}, {y}, {z}) D{}", det.id));
+            if let Some(coords) = det.coords.as_ref().filter(|coords| !coords.is_empty()) {
+                let coords = coords
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!("detector({coords}) D{}", det.id));
             } else {
                 lines.push(format!("detector D{}", det.id));
             }
@@ -5821,15 +6790,7 @@ impl DetectorErrorModel {
             lines.push(format!("logical_observable L{}", obs.id));
         }
 
-        // Group contributions by effect, combining probabilities using XOR formula
-        // (errors toggle detector bits, so two errors on same detector cancel)
-        let mut by_effect: BTreeMap<FaultMechanism, f64> = BTreeMap::new();
-        for contrib in &self.contributions {
-            by_effect
-                .entry(contrib.effect.standard_effect())
-                .and_modify(|p| *p = combine_independent_probs(*p, contrib.probability))
-                .or_insert(contrib.probability);
-        }
+        let by_effect = self.combined_standard_effect_probabilities();
 
         // Output each mechanism with its total probability
         for (effect, total_prob) in by_effect {
@@ -5853,7 +6814,20 @@ impl DetectorErrorModel {
     fn detector_coordinate_map(&self) -> BTreeMap<u32, [f64; 3]> {
         self.detectors
             .iter()
-            .filter_map(|detector| detector.coords.map(|coords| (detector.id, coords)))
+            // The existing pairing heuristic uses x/y/time only. Additional axes
+            // (e.g. color/basis labels) are metadata, not metric dimensions.
+            .filter_map(|detector| {
+                detector
+                    .coords
+                    .as_ref()
+                    .filter(|coords| !coords.is_empty())
+                    .map(|coords| {
+                        (
+                            detector.id,
+                            std::array::from_fn(|i| coords.get(i).copied().unwrap_or(0.0)),
+                        )
+                    })
+            })
             .collect()
     }
 
@@ -5881,179 +6855,263 @@ impl DetectorErrorModel {
     }
 
     fn min_coordinate_terminal_pairs(
-        detectors: &[u32],
+        effect: &FaultMechanism,
         detector_coords: &BTreeMap<u32, [f64; 3]>,
-    ) -> (Vec<(u32, u32)>, Vec<u32>) {
-        /// (total cost, chosen terminal pairs, unpaired detectors).
-        type PairingSolution = (f64, Vec<(u32, u32)>, Vec<u32>);
-        type PairingMemo = BTreeMap<u64, PairingSolution>;
+        standalone: &TerminalObservableTable,
+        max_visits: usize,
+    ) -> Result<Option<Vec<Vec<u32>>>, TerminalDecompositionError> {
+        type Required = Option<SmallVec<[u32; 2]>>;
+        type Solution = (f64, Vec<Vec<u32>>);
+        type Memo = BTreeMap<(Vec<u32>, Required), Option<Solution>>;
 
-        fn solve(
-            mask: u64,
-            detectors: &[u32],
-            detector_coords: &BTreeMap<u32, [f64; 3]>,
-            memo: &mut PairingMemo,
-        ) -> PairingSolution {
-            if let Some(cached) = memo.get(&mask) {
-                return cached.clone();
+        // Bound both work and retained states. Exceeding a limit is an explicit
+        // refusal, never an approximate answer presented as a minimum.
+        const MAX_MEMO: usize = 4_096;
+        const MAX_TERMINALS: usize = 256;
+        struct Search<'a> {
+            coords: &'a BTreeMap<u32, [f64; 3]>,
+            labels: &'a TerminalObservableTable,
+            greedy: bool,
+            memo: Memo,
+            visits: usize,
+            max_visits: usize,
+        }
+        impl Search<'_> {
+            // This necessary condition is cheap compared with enumerating pairings.
+            // If every available support is known, their union must contain every
+            // required bit. An unknown support can carry an arbitrary remainder.
+            fn feasible(&self, remaining: &[u32], required: &Required) -> bool {
+                let Some(required) = required.as_ref().filter(|mask| !mask.is_empty()) else {
+                    return true;
+                };
+                let mut available = BTreeSet::new();
+                for (i, &a) in remaining.iter().enumerate() {
+                    if remaining.len() % 2 == 1 {
+                        let Some(mask) = self.labels.get([a].as_slice()) else {
+                            return true;
+                        };
+                        available.extend(mask.iter().copied());
+                    }
+                    for &b in &remaining[i + 1..] {
+                        let Some(mask) = self.labels.get([a, b].as_slice()) else {
+                            return true;
+                        };
+                        available.extend(mask.iter().copied());
+                    }
+                }
+                required.iter().all(|bit| available.contains(bit))
             }
 
-            let count = mask.count_ones();
-            let result = if count == 0 {
-                (0.0, Vec::new(), Vec::new())
-            } else if count == 1 {
-                let index = mask.trailing_zeros() as usize;
-                (0.0, Vec::new(), vec![detectors[index]])
-            } else if count % 2 == 1 {
-                let mut best: Option<PairingSolution> = None;
-                for index in 0..detectors.len() {
-                    if mask & (1_u64 << index) == 0 {
-                        continue;
-                    }
-                    let rest = mask & !(1_u64 << index);
-                    let (cost, pairs, mut singles) = solve(rest, detectors, detector_coords, memo);
-                    singles.push(detectors[index]);
-                    if best
+            fn solve(
+                &mut self,
+                remaining: &[u32],
+                required: &Required,
+            ) -> Result<Option<Solution>, ()> {
+                if self.visits == self.max_visits {
+                    return Err(());
+                }
+                self.visits += 1;
+                let key = (remaining.to_vec(), required.clone());
+                if let Some(cached) = self.memo.get(&key) {
+                    return Ok(cached.clone());
+                }
+                if remaining.is_empty() {
+                    return Ok(required
                         .as_ref()
-                        .is_none_or(|(best_cost, _, _)| cost < *best_cost)
-                    {
-                        best = Some((cost, pairs, singles));
+                        .is_none_or(SmallVec::is_empty)
+                        .then_some((0.0, Vec::new())));
+                }
+
+                if !self.feasible(remaining, required) {
+                    return Ok(None);
+                }
+                let odd = remaining.len() % 2 == 1;
+                let mut candidates: Vec<usize> = if odd {
+                    (0..remaining.len()).collect()
+                } else {
+                    (1..remaining.len()).collect()
+                };
+                if self.greedy {
+                    if odd {
+                        // Preserve the old fallback's most isolated singleton,
+                        // choosing the largest detector id on a distance tie.
+                        let nearest = |index: usize| {
+                            remaining
+                                .iter()
+                                .enumerate()
+                                .filter(|(other, _)| *other != index)
+                                .map(|(_, &other)| {
+                                    DetectorErrorModel::detector_coordinate_distance(
+                                        remaining[index],
+                                        other,
+                                        self.coords,
+                                    )
+                                })
+                                .fold(f64::INFINITY, f64::min)
+                        };
+                        candidates
+                            .sort_by(|&a, &b| nearest(b).total_cmp(&nearest(a)).then(b.cmp(&a)));
+                    } else {
+                        candidates.sort_by(|&a, &b| {
+                            DetectorErrorModel::detector_coordinate_distance(
+                                remaining[0],
+                                remaining[a],
+                                self.coords,
+                            )
+                            .total_cmp(&DetectorErrorModel::detector_coordinate_distance(
+                                remaining[0],
+                                remaining[b],
+                                self.coords,
+                            ))
+                            .then(a.cmp(&b))
+                        });
                     }
                 }
-                best.expect("odd non-empty mask must have a singleton candidate")
-            } else {
-                let first = mask.trailing_zeros() as usize;
-                let rest_without_first = mask & !(1_u64 << first);
-                let mut best: Option<PairingSolution> = None;
-                for second in first + 1..detectors.len() {
-                    if rest_without_first & (1_u64 << second) == 0 {
+
+                let mut best: Option<Solution> = None;
+                for index in candidates {
+                    let piece = if odd {
+                        vec![remaining[index]]
+                    } else {
+                        vec![remaining[0], remaining[index]]
+                    };
+                    let rest: Vec<_> = remaining
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| i != index && (odd || i != 0))
+                        .map(|(_, &d)| d)
+                        .collect();
+                    // None means a non-table piece can absorb any remaining mask.
+                    let next_required = required.as_ref().and_then(|mask| {
+                        self.labels
+                            .get(&piece)
+                            .map(|known| symmetric_difference(mask, known))
+                    });
+                    let Some((sub_cost, mut parts)) = self.solve(&rest, &next_required)? else {
                         continue;
-                    }
-                    let rest = rest_without_first & !(1_u64 << second);
-                    let (sub_cost, mut pairs, singles) =
-                        solve(rest, detectors, detector_coords, memo);
-                    let pair = (detectors[first], detectors[second]);
+                    };
                     let cost = sub_cost
-                        + DetectorErrorModel::detector_coordinate_distance(
-                            pair.0,
-                            pair.1,
-                            detector_coords,
-                        );
-                    pairs.insert(0, pair);
-                    if best
-                        .as_ref()
-                        .is_none_or(|(best_cost, _, _)| cost < *best_cost)
-                    {
-                        best = Some((cost, pairs, singles));
+                        + if odd {
+                            0.0
+                        } else {
+                            DetectorErrorModel::detector_coordinate_distance(
+                                piece[0],
+                                piece[1],
+                                self.coords,
+                            )
+                        };
+                    if odd {
+                        parts.push(piece);
+                    } else {
+                        parts.insert(0, piece);
+                    }
+                    if best.as_ref().is_none_or(|(best_cost, _)| cost < *best_cost) {
+                        best = Some((cost, parts));
+                    }
+                    if self.greedy {
+                        break;
                     }
                 }
-                best.expect("even mask with at least two bits must have a pair candidate")
-            };
-
-            memo.insert(mask, result.clone());
-            result
+                if self.memo.len() < MAX_MEMO {
+                    self.memo.insert(key, best.clone());
+                }
+                Ok(best)
+            }
         }
-
-        if detectors.len() > 20 {
-            return Self::greedy_coordinate_terminal_pairs(detectors, detector_coords);
+        if effect.detectors.len() > MAX_TERMINALS {
+            return Err(TerminalDecompositionError::SearchLimitExceeded(
+                effect.clone(),
+            ));
         }
-
-        let mut memo = BTreeMap::new();
-        let mask = (1_u64 << detectors.len()) - 1;
-        let (_, pairs, singles) = solve(mask, detectors, detector_coords, &mut memo);
-        (pairs, singles)
-    }
-
-    fn greedy_coordinate_terminal_pairs(
-        detectors: &[u32],
-        detector_coords: &BTreeMap<u32, [f64; 3]>,
-    ) -> (Vec<(u32, u32)>, Vec<u32>) {
-        let mut remaining: BTreeSet<u32> = detectors.iter().copied().collect();
-        let mut pairs = Vec::new();
-        let mut singles = Vec::new();
-
-        if remaining.len() % 2 == 1 {
-            let singleton = remaining
-                .iter()
-                .copied()
-                .max_by(|left, right| {
-                    let left_nearest = remaining
-                        .iter()
-                        .copied()
-                        .filter(|candidate| candidate != left)
-                        .map(|candidate| {
-                            Self::detector_coordinate_distance(*left, candidate, detector_coords)
-                        })
-                        .fold(f64::INFINITY, f64::min);
-                    let right_nearest = remaining
-                        .iter()
-                        .copied()
-                        .filter(|candidate| candidate != right)
-                        .map(|candidate| {
-                            Self::detector_coordinate_distance(*right, candidate, detector_coords)
-                        })
-                        .fold(f64::INFINITY, f64::min);
-                    left_nearest
-                        .partial_cmp(&right_nearest)
-                        .unwrap_or(Ordering::Equal)
-                })
-                .expect("odd non-empty detector set should have a singleton");
-            remaining.remove(&singleton);
-            singles.push(singleton);
+        Search {
+            coords: detector_coords,
+            labels: standalone,
+            greedy: effect.detectors.len() > 20,
+            memo: BTreeMap::new(),
+            visits: 0,
+            max_visits,
         }
-
-        while let Some(left) = remaining.pop_first() {
-            let Some(right) = remaining.iter().copied().min_by(|a, b| {
-                let da = Self::detector_coordinate_distance(left, *a, detector_coords);
-                let db = Self::detector_coordinate_distance(left, *b, detector_coords);
-                da.partial_cmp(&db)
-                    .unwrap_or(Ordering::Equal)
-                    .then_with(|| a.cmp(b))
-            }) else {
-                singles.push(left);
-                break;
-            };
-            remaining.remove(&right);
-            pairs.push((left, right));
-        }
-
-        (pairs, singles)
+        .solve(&effect.detectors, &Some(effect.dem_outputs.clone()))
+        .map(|solution| solution.map(|(_, parts)| parts))
+        .map_err(|()| TerminalDecompositionError::SearchLimitExceeded(effect.clone()))
     }
 
     fn terminal_graphlike_parts(
         effect: &FaultMechanism,
         detector_coords: &BTreeMap<u32, [f64; 3]>,
-    ) -> Vec<FaultMechanism> {
-        let (pairs, singles) =
-            Self::min_coordinate_terminal_pairs(&effect.detectors, detector_coords);
-        let mut parts: Vec<FaultMechanism> = pairs
-            .into_iter()
-            .map(|(left, right)| FaultMechanism::from_unsorted([left, right], []))
-            .collect();
-        parts.extend(
-            singles
-                .into_iter()
-                .map(|detector| FaultMechanism::from_unsorted([detector], [])),
-        );
-
-        if parts.is_empty() {
-            if !effect.dem_outputs.is_empty() {
-                parts.push(FaultMechanism::from_unsorted(
-                    std::iter::empty(),
-                    effect.dem_outputs.iter().copied(),
-                ));
-            }
-        } else if !effect.dem_outputs.is_empty() {
-            let last = parts
-                .last_mut()
-                .expect("non-empty parts checked before attaching observables");
-            last.dem_outputs.clone_from(&effect.dem_outputs);
+        standalone: &TerminalObservableTable,
+    ) -> Result<Vec<FaultMechanism>, TerminalDecompositionError> {
+        if effect.detectors.is_empty() {
+            return Ok(vec![effect.clone()]);
         }
-
-        parts
+        let supports =
+            Self::min_coordinate_terminal_pairs(effect, detector_coords, standalone, 100_000)?
+                .ok_or_else(|| TerminalDecompositionError::InconsistentEffect(effect.clone()))?;
+        let mut remainder = effect.dem_outputs.clone();
+        let mut last_unknown = None;
+        let mut parts = Vec::with_capacity(supports.len());
+        for detectors in supports {
+            let observables = if let Some(known) = standalone.get(&detectors) {
+                remainder = symmetric_difference(&remainder, known);
+                known.clone()
+            } else {
+                last_unknown = Some(parts.len());
+                SmallVec::new()
+            };
+            parts.push(FaultMechanism::from_unsorted(detectors, observables));
+        }
+        if let Some(index) = last_unknown {
+            parts[index].dem_outputs = remainder;
+        } else if !remainder.is_empty() {
+            return Err(TerminalDecompositionError::InconsistentEffect(
+                effect.clone(),
+            ));
+        }
+        Ok(parts)
     }
 
-    /// Converts the DEM to a terminal-only graphlike projection.
+    // This invariant belongs to our coordinate projection, not to arbitrary
+    // decoder inputs, whose labels may instead identify physical corrections.
+    fn validate_terminal_output(text: &str) -> Result<(), TerminalDecompositionError> {
+        use pecos_decoder_core::dem::grammar::{Kind, parse_line, target_indices};
+
+        let mut labels = BTreeMap::new();
+        for line in text.lines() {
+            let Some(instruction) = parse_line(line)
+                .map_err(|error| TerminalDecompositionError::InvalidOutput(error.to_string()))?
+            else {
+                continue;
+            };
+            if instruction.kind != Kind::Error {
+                continue;
+            }
+            for component in instruction.components() {
+                let (detectors, observables) = target_indices(component).map_err(|error| {
+                    TerminalDecompositionError::InvalidOutput(error.to_string())
+                })?;
+                if detectors.is_empty() {
+                    continue;
+                }
+                if let Some(previous) = labels.insert(detectors.clone(), observables.clone())
+                    && previous != observables
+                {
+                    let effect = FaultMechanism::from_unsorted(detectors, observables);
+                    return Err(TerminalDecompositionError::InvalidOutput(format!(
+                        "conflicting observable labels for component {}; previous observables {previous:?}",
+                        format_mechanism_targets(&effect)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Converts the DEM to a coordinate-based graphlike approximation.
+    ///
+    /// Prefer [`Self::to_string_source_graphlike_decomposed`] for graph matchers:
+    /// its components use source provenance. This terminal projection invents
+    /// components from coordinates, so consistent labels do not imply physical
+    /// mechanisms or decoding accuracy comparable to the source decomposition.
     ///
     /// Contributions are first grouped into the same raw mechanisms as
     /// [`Self::to_string`]. Each grouped effect is then rendered as graphlike
@@ -6061,15 +7119,36 @@ impl DetectorErrorModel {
     /// Pair components use only detectors present in the raw effect. Ordinary
     /// low-weight effects use the exact minimum-total-distance pairing from
     /// detector coordinates; unusually large effects use a deterministic
-    /// nearest-neighbor fallback to avoid exponential render time. This is a
-    /// decoder-facing projection for graph matchers; it is not source proof.
-    #[must_use]
-    pub fn to_string_terminal_graphlike_decomposed(&self) -> String {
+    /// nearest-neighbor search with consistency backtracking.
+    ///
+    /// Seed the label table with standalone graphlike mechanisms, then process
+    /// effects by descending grouped probability (ties retain effect order).
+    /// Every emitted support is added to the table, so later effects preserve
+    /// its mask. The last non-table component receives the remaining XOR mask. Distance ties
+    /// retain the first pairing in detector order (singleton first, then pairs).
+    /// Above 20 detectors, try nearest neighbors in deterministic order and
+    /// backtrack only when required for consistency; this need not minimize distance.
+    /// Per effect, search visits at most 100,000 states, caches at most 4,096,
+    /// and accepts at most 256 terminals. Exhaustion returns a distinct error.
+    /// The rendered output is independently checked for conflicting labels.
+    ///
+    /// # Errors
+    /// Returns [`TerminalDecompositionError`] for conflicting standalone labels
+    /// or an effect with no consistent terminal pairing, search exhaustion, or
+    /// a conflicting label in the independently validated output.
+    pub fn to_string_terminal_graphlike_decomposed(
+        &self,
+    ) -> Result<String, TerminalDecompositionError> {
         let mut lines = Vec::new();
 
         for det in &self.detectors {
-            if let Some([x, y, z]) = det.coords {
-                lines.push(format!("detector({x}, {y}, {z}) D{}", det.id));
+            if let Some(coords) = det.coords.as_ref().filter(|coords| !coords.is_empty()) {
+                let coords = coords
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!("detector({coords}) D{}", det.id));
             } else {
                 lines.push(format!("detector D{}", det.id));
             }
@@ -6079,31 +7158,57 @@ impl DetectorErrorModel {
             lines.push(format!("logical_observable L{}", obs.id));
         }
 
-        let mut by_effect: BTreeMap<FaultMechanism, f64> = BTreeMap::new();
-        for contrib in &self.contributions {
-            by_effect
-                .entry(contrib.effect.standard_effect())
-                .and_modify(|p| *p = combine_independent_probs(*p, contrib.probability))
-                .or_insert(contrib.probability);
-        }
+        let by_effect = self.combined_standard_effect_probabilities();
 
+        let mut standalone = TerminalObservableTable::new();
+        for (effect, &probability) in &by_effect {
+            if probability <= 0.0 || !(1..=2).contains(&effect.detectors.len()) {
+                continue;
+            }
+            if let Some(previous) =
+                standalone.insert(effect.detectors.to_vec(), effect.dem_outputs.clone())
+                && previous != effect.dem_outputs
+            {
+                return Err(TerminalDecompositionError::ConflictingStandalone {
+                    effect: effect.clone(),
+                    previous_observables: previous.to_vec(),
+                });
+            }
+        }
         let detector_coords = self.detector_coordinate_map();
-        let mut by_targets: BTreeMap<String, f64> = BTreeMap::new();
-        for (effect, total_prob) in by_effect {
+        let mut rendered_effects = BTreeMap::new();
+        // Give the most probable grouped effects first choice of new labels.
+        // Stable sorting retains the BTreeMap effect order for probability ties.
+        let mut effects: Vec<_> = by_effect.into_iter().collect();
+        effects.sort_by(|(_, a), (_, b)| b.total_cmp(a));
+        for (effect, total_prob) in effects {
             if effect.is_standard_empty() || total_prob <= 0.0 {
                 continue;
             }
 
-            let targets = Self::format_decomposed_parts(Self::terminal_graphlike_parts(
-                &effect,
-                &detector_coords,
-            ));
-            if !targets.is_empty() {
-                by_targets
-                    .entry(targets)
-                    .and_modify(|p| *p = combine_independent_probs(*p, total_prob))
-                    .or_insert(total_prob);
+            let parts = Self::terminal_graphlike_parts(&effect, &detector_coords, &standalone)?;
+            for part in &parts {
+                if !part.detectors.is_empty() {
+                    standalone.insert(part.detectors.to_vec(), part.dem_outputs.clone());
+                }
             }
+            let targets = Self::format_decomposed_parts(parts);
+            if !targets.is_empty() {
+                rendered_effects.insert(effect, (targets, total_prob));
+            }
+        }
+
+        // Merge the effects that render to the same targets in effect-key order
+        // (the order of `rendered_effects`), not in the probability order used for
+        // label assignment above. Each per-effect total is already combined in
+        // canonical order, so the merged prior depends only on the contributions,
+        // not on the order they were added.
+        let mut by_targets: BTreeMap<String, f64> = BTreeMap::new();
+        for (targets, total_prob) in rendered_effects.into_values() {
+            by_targets
+                .entry(targets)
+                .and_modify(|p| *p = combine_independent_probs(*p, total_prob))
+                .or_insert(total_prob);
         }
 
         for (targets, total_prob) in by_targets {
@@ -6116,7 +7221,9 @@ impl DetectorErrorModel {
             }
         }
 
-        lines.join("\n")
+        let text = lines.join("\n");
+        Self::validate_terminal_output(&text)?;
+        Ok(text)
     }
 
     fn collect_singleton_index(&self) -> SingletonDecompositionIndex {
@@ -6709,8 +7816,13 @@ impl DetectorErrorModel {
 
         // Add detector coordinate annotations
         for det in &self.detectors {
-            if let Some([x, y, z]) = det.coords {
-                lines.push(format!("detector({x}, {y}, {z}) D{}", det.id));
+            if let Some(coords) = det.coords.as_ref().filter(|coords| !coords.is_empty()) {
+                let coords = coords
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                lines.push(format!("detector({coords}) D{}", det.id));
             } else {
                 lines.push(format!("detector D{}", det.id));
             }
@@ -6760,7 +7872,7 @@ impl DetectorErrorModel {
         profile_step("source_graphlike_index", &mut profile_last);
         let singleton_set = maximal_decomposition.then(|| self.collect_singleton_index());
         profile_step("singleton_index", &mut profile_last);
-        let mut by_targets: BTreeMap<String, f64> = BTreeMap::new();
+        let mut by_targets: BTreeMap<String, ContributionProbabilities> = BTreeMap::new();
         let mut rendered_targets_cache: BTreeMap<
             (FaultMechanism, FaultSourceType, Option<String>),
             (String, ContributionRenderStrategy),
@@ -6791,8 +7903,8 @@ impl DetectorErrorModel {
             if !targets.is_empty() && contrib.probability > 0.0 {
                 by_targets
                     .entry(targets)
-                    .and_modify(|p| *p = combine_independent_probs(*p, contrib.probability))
-                    .or_insert(contrib.probability);
+                    .or_default()
+                    .push(contrib.probability);
             }
             if profile_enabled && rendered_contribs.is_multiple_of(5000) {
                 let now = std::time::Instant::now();
@@ -6808,7 +7920,8 @@ impl DetectorErrorModel {
         }
         profile_step("render_contributions", &mut profile_last);
 
-        for (targets, total_prob) in by_targets {
+        for (targets, mut probabilities) in by_targets {
+            let total_prob = combine_independent_prob_set(&mut probabilities);
             if !targets.is_empty() && total_prob > 0.0 {
                 lines.push(format!(
                     "error({}) {}",
@@ -7004,45 +8117,203 @@ fn combine_independent_probs(p1: f64, p2: f64) -> f64 {
     p1 * (1.0 - p2) + p2 * (1.0 - p1)
 }
 
-/// Formats a probability value similar to Python's %g format.
-/// Uses scientific notation for very small/large values, otherwise decimal.
+/// Probabilities of the independent contributions to one effect, held until
+/// [`combine_independent_prob_set`] combines them. Up to two contributions are stored
+/// inline, without a heap allocation.
+pub(crate) type ContributionProbabilities = SmallVec<[f64; 2]>;
+
+/// XOR-combines a set of independent error probabilities, sorting the slice.
+///
+/// Floating-point combination is not associative, so folding in contribution order would
+/// make a written prior depend on the order the contributions were added: a model
+/// composed from cached slices and a full compile of the same circuit would differ in the
+/// last digits. Folding in ascending order makes the result depend only on the
+/// probabilities.
+pub(crate) fn combine_independent_prob_set(probabilities: &mut [f64]) -> f64 {
+    probabilities.sort_unstable_by(f64::total_cmp);
+    probabilities
+        .iter()
+        .copied()
+        .fold(0.0, combine_independent_probs)
+}
+
+/// Groups probabilities by key and XOR-combines each group with
+/// [`combine_independent_prob_set`].
+fn combine_independent_probs_by_key<K: Ord>(
+    items: impl IntoIterator<Item = (K, f64)>,
+) -> BTreeMap<K, f64> {
+    let mut grouped: BTreeMap<K, ContributionProbabilities> = BTreeMap::new();
+    for (key, probability) in items {
+        grouped.entry(key).or_default().push(probability);
+    }
+    grouped
+        .into_iter()
+        .map(|(key, mut probabilities)| (key, combine_independent_prob_set(&mut probabilities)))
+        .collect()
+}
+
+/// Formats a probability with the shortest text that parses back to the same `f64`.
+///
+/// Values in `[1e-4, 1e6)` use decimal notation and others use scientific notation, as
+/// `%g` does, but no digits are dropped: a DEM written and read back keeps every prior
+/// exactly.
 fn format_probability(p: f64) -> String {
     if p == 0.0 {
         return "0".to_string();
     }
-
-    let abs_p = p.abs();
-
-    // Use scientific notation for very small or very large values
-    if (1e-4..1e6).contains(&abs_p) {
-        // Regular decimal notation
-        let formatted = format!("{p:.6}");
-        trim_trailing_zeros(&formatted)
+    if (1e-4..1e6).contains(&p.abs()) {
+        format!("{p}")
     } else {
-        // Format with up to 6 significant figures in scientific notation
-        let formatted = format!("{p:.6e}");
-        // Trim trailing zeros after decimal point
-        trim_trailing_zeros(&formatted)
+        format!("{p:e}")
     }
 }
 
-/// Trims trailing zeros from a number string.
-fn trim_trailing_zeros(s: &str) -> String {
-    if let Some(e_pos) = s.find('e') {
-        // Scientific notation: trim zeros before 'e'
-        let (mantissa, exponent) = s.split_at(e_pos);
-        let trimmed = mantissa.trim_end_matches('0').trim_end_matches('.');
-        format!("{trimmed}{exponent}")
-    } else if s.contains('.') {
-        // Decimal notation: trim trailing zeros
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
-    } else {
-        s.to_string()
+/// Resolve one-qubit calibration without losing scheduled-gate precedence.
+pub(crate) fn resolve_1q_rates(
+    scheduled: GateType,
+    inherited: GateType,
+    base: f64,
+    gate_rates: &BTreeMap<GateType, f64>,
+    weights: Option<&PauliWeights>,
+) -> [f64; 3] {
+    let total = gate_rates
+        .get(&scheduled)
+        .or_else(|| gate_rates.get(&inherited))
+        .copied()
+        .unwrap_or(base);
+    if let Some(weights) = weights {
+        use pecos_core::pauli::{X, Y, Z};
+        return [X(0), Y(0), Z(0)].map(|pauli| total * weights.weight_for(&pauli));
     }
+    [total / 3.0; 3]
+}
+
+fn pauli_pair_for_weight(p1: usize, p2: usize) -> pecos_core::PauliString {
+    let mut paulis = Vec::new();
+    let pauli_from_index = |idx| match idx {
+        0 => pecos_core::Pauli::I,
+        1 => pecos_core::Pauli::X,
+        2 => pecos_core::Pauli::Y,
+        3 => pecos_core::Pauli::Z,
+        _ => unreachable!("Pauli index must be 0-3"),
+    };
+    let pa1 = pauli_from_index(p1);
+    let pa2 = pauli_from_index(p2);
+    if pa1 != pecos_core::Pauli::I {
+        paulis.push((pa1, pecos_core::QubitId::from(0usize)));
+    }
+    if pa2 != pecos_core::Pauli::I {
+        paulis.push((pa2, pecos_core::QubitId::from(1usize)));
+    }
+    pecos_core::PauliString::with_phase_and_paulis(pecos_core::QuarterPhase::PlusOne, paulis)
+        .expect("pair weights use distinct fixed qubits 0 and 1")
 }
 
 #[cfg(test)]
 mod tests {
+    use super::is_two_qubit_noise_gate;
+    use pecos_core::CliffordLowering;
+    use pecos_core::gate_type::GateType;
+
+    #[cfg(feature = "neo")]
+    #[test]
+    fn neo_detect_gate_rates_are_rejected_by_name() {
+        use super::*;
+        for gate in [
+            GateType::DetectLeaked,
+            GateType::DetectLost,
+            GateType::DetectLeakedLost,
+        ] {
+            let noise = PerGateTypeNoise::from_base_noise(NoiseConfig::default())
+                .with_1q_rates(gate, [0.01; 3]);
+            let error = noise.to_neo_channel().unwrap_err().to_string();
+            assert!(
+                error.contains(&format!(
+                    "neo has no detect gate; remove the per-gate rate for {gate}"
+                )),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_probability_round_trips_exactly() {
+        for p in [
+            0.0,
+            0.001,
+            0.000_123_456,
+            0.300_000_000_000_000_04,
+            0.5,
+            1.0,
+            1e-7,
+            2.5e-10,
+            5e-324,
+            f64::MIN_POSITIVE,
+            0.999_999_999_999_9,
+        ] {
+            let text = super::format_probability(p);
+            assert_eq!(
+                text.parse::<f64>().unwrap().to_bits(),
+                p.to_bits(),
+                "{p} -> {text}"
+            );
+        }
+        assert_eq!(super::format_probability(0.000_123_456), "0.000123456");
+        assert_eq!(super::format_probability(1e-7), "1e-7");
+    }
+
+    #[cfg(feature = "neo")]
+    #[test]
+    fn neo_unmapped_gate_rates_return_actionable_errors() {
+        use super::*;
+        for gate in [
+            GateType::MeasureZLost,
+            GateType::MeasureZLeakedLost,
+            GateType::Custom,
+        ] {
+            let noise = PerGateTypeNoise::from_base_noise(NoiseConfig::default())
+                .with_1q_rates(gate, [0.01; 3]);
+            let error = noise
+                .to_neo_channel()
+                .expect_err("unmapped rate must fail")
+                .to_string();
+            assert!(error.contains(&gate.to_string()), "{error}");
+            assert!(error.contains("remove the per-gate rate"), "{error}");
+        }
+    }
+
+    #[test]
+    fn two_qubit_noise_gate_membership_is_pinned() {
+        let actual: Vec<_> = (0..=u8::MAX)
+            .filter_map(|value| GateType::try_from(value).ok())
+            .filter(|gate_type| is_two_qubit_noise_gate(*gate_type))
+            .collect();
+
+        assert_eq!(
+            actual,
+            [
+                GateType::CX,
+                GateType::CY,
+                GateType::CZ,
+                GateType::SXX,
+                GateType::SXXdg,
+                GateType::SYY,
+                GateType::SYYdg,
+                GateType::SZZ,
+                GateType::SZZdg,
+                GateType::SWAP,
+                GateType::CH,
+                GateType::CS,
+                GateType::CSdg,
+                GateType::RXX,
+                GateType::RYY,
+                GateType::RZZ,
+                GateType::RXXRYYRZZ,
+                GateType::U2q,
+                GateType::RXYXY2Q,
+            ]
+        );
+    }
 
     /// The boundary fit trades total-variation distance for exact preservation of
     /// the requested per-Pauli probabilities. Pin both halves of that trade so it
@@ -7173,6 +8444,12 @@ mod tests {
     }
     use super::*;
 
+    fn source_components_from_slice(components: &[FaultMechanism]) -> DirectSourceComponents<'_> {
+        DirectSourceComponents {
+            components: components.iter().collect(),
+        }
+    }
+
     #[test]
     fn test_error_mechanism_xor() {
         let m1 = FaultMechanism::from_unsorted([0, 1, 2], [0]);
@@ -7194,6 +8471,27 @@ mod tests {
         assert_eq!(m1, m2);
         assert_eq!(m1.detectors.as_slice(), &[0, 1, 2]);
         assert_eq!(m1.dem_outputs.as_slice(), &[0, 1]);
+    }
+
+    #[test]
+    fn fault_mechanism_constructor_preserves_repeated_targets() {
+        let mechanism = FaultMechanism::from_unsorted([2, 1, 2], [3, 3]);
+
+        assert_eq!(mechanism.detectors.as_slice(), &[1, 2, 2]);
+        assert_eq!(mechanism.dem_outputs.as_slice(), &[3, 3]);
+    }
+
+    #[test]
+    fn generic_fault_mechanism_parity_constructor_cancels_repeated_targets() {
+        let mechanism = FaultMechanism::from_unsorted_with_tracked_paulis_parity(
+            [(4, 1), (2, -1), (4, 1)],
+            [7, 3, 7],
+            [5, 5, 6],
+        );
+
+        assert_eq!(mechanism.detectors.as_slice(), &[(2, -1)]);
+        assert_eq!(mechanism.dem_outputs.as_slice(), &[3]);
+        assert_eq!(mechanism.tracked_paulis.as_slice(), &[6]);
     }
 
     #[test]
@@ -7721,6 +9019,44 @@ mod tests {
     }
 
     #[test]
+    fn detector_coordinate_vectors_survive_all_export_forms() {
+        let mut dem = DetectorErrorModel::new();
+        dem.add_detector(DetectorDef::new(0).with_coords([1.0, 2.0, 3.0, 5.0]));
+        dem.add_detector(DetectorDef::new(1).with_coords(Vec::<f64>::new()));
+        dem.add_detector(DetectorDef::new(2));
+        for text in [
+            dem.to_string(),
+            dem.to_pecos_string(),
+            dem.to_string_decomposed(),
+            dem.to_string_source_decomposed(),
+            dem.to_string_source_graphlike_decomposed(),
+            dem.to_string_graphlike_search_decomposed(),
+            dem.to_string_decomposed_maximally(),
+            dem.to_string_terminal_graphlike_decomposed().unwrap(),
+        ] {
+            assert!(text.contains("detector(1, 2, 3, 5) D0"));
+            assert!(text.contains("detector D1"));
+            assert!(text.contains("detector D2"));
+        }
+        assert_eq!(
+            dem.to_mechanisms().1,
+            vec![(0, vec![1.0, 2.0, 3.0, 5.0]), (1, vec![])]
+        );
+        let structured = dem.to_structured_decoder_dem().unwrap();
+        assert_eq!(
+            structured.detector_coords,
+            vec![Some(vec![1.0, 2.0, 3.0, 5.0]), Some(vec![]), None]
+        );
+        // Extra categorical axes are retained in export but excluded from the existing metric.
+        assert_eq!(dem.detector_coordinate_map()[&0], [1.0, 2.0, 3.0]);
+        dem.add_detector(DetectorDef::new(3).with_coords([1.0, 2.0, 3.0, -99.0]));
+        assert_eq!(
+            DetectorErrorModel::detector_coordinate_distance(0, 3, &dem.detector_coordinate_map()),
+            0.0
+        );
+    }
+
+    #[test]
     fn test_pecos_dem_text_parses_error_targets_and_metadata() {
         use crate::fault_tolerance::dem_builder::ParsedDem;
         use pecos_core::pauli::{X, Z};
@@ -7786,8 +9122,8 @@ mod tests {
         assert!(pecos_text.contains("pecos_tracked_pauli"));
 
         let (mechanisms, coords) = dem.to_mechanisms();
-        assert!(mechanisms.is_empty());
-        assert!(coords.is_empty());
+        assert_eq!(mechanisms, []);
+        assert_eq!(coords, []);
     }
 
     #[test]
@@ -7820,7 +9156,11 @@ mod tests {
         assert_eq!(mechanisms.len(), 1);
         assert!((mechanisms[0].0 - 0.26).abs() < 1e-12);
         assert_eq!(mechanisms[0].1, vec![0]);
-        assert!(mechanisms[0].2.is_empty());
+        let observables = &mechanisms[0].2;
+        assert!(
+            observables.is_empty(),
+            "expected no observables, got {observables:?}"
+        );
     }
 
     #[test]
@@ -8096,10 +9436,7 @@ mod tests {
             .with_pecos_dem_metadata(r#"pecos_old_extension {"id":1}"#)
             .unwrap_err();
 
-        assert!(
-            err.message()
-                .contains("unsupported PECOS DEM extension line")
-        );
+        assert!(err.message().contains("unrecognized DEM instruction"));
     }
 
     #[test]
@@ -8110,7 +9447,7 @@ mod tests {
 
         assert!(
             err.message()
-                .contains("unsupported PECOS DEM extension line: pecos_tracked_op")
+                .contains("unrecognized DEM instruction: pecos_tracked_op")
         );
     }
 
@@ -8184,6 +9521,235 @@ mod tests {
     }
 
     #[test]
+    fn terminal_output_check_rejects_conflicting_components() {
+        let error = DetectorErrorModel::validate_terminal_output(
+            "error(0.1) D0 D1 ^ D2 L0\nerror(0.2) D0 D1 L0",
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            TerminalDecompositionError::InvalidOutput(_)
+        ));
+        assert!(error.to_string().contains("D0 D1 L0"));
+        DetectorErrorModel::validate_terminal_output(
+            "error(0.1) D0 D1 L0 ^ D2 L0\nerror(0.2) D0 D1 L0",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn terminal_consistency_across_effects() {
+        let mut dem = DetectorErrorModel::new();
+        for (id, x) in [0.0, 1.0, 10.0, 11.0, 12.0].into_iter().enumerate() {
+            dem.add_detector(
+                DetectorDef::new(u32::try_from(id).unwrap()).with_coords([x, 0.0, 0.0]),
+            );
+        }
+        dem.add_direct_contribution(FaultMechanism::from_unsorted([2, 4], [0]), 0.02);
+        dem.add_direct_contribution(FaultMechanism::from_unsorted([0, 1, 2, 4], []), 0.01);
+        dem.add_direct_contribution(FaultMechanism::from_unsorted([0, 1, 2, 3], []), 0.03);
+        let text = dem.to_string_terminal_graphlike_decomposed().unwrap();
+        DetectorErrorModel::validate_terminal_output(&text).unwrap();
+        assert!(text.contains("error(0.01) D0 D2 ^ D1 D4"), "{text}");
+        assert!(text.contains("error(0.03) D0 D1 ^ D2 D3"), "{text}");
+    }
+
+    #[test]
+    fn terminal_consistency_prunes_unavailable_observable() {
+        let mut dem = DetectorErrorModel::new();
+        let mut observable = 0;
+        for a in 0..16 {
+            for b in a + 1..16 {
+                dem.add_direct_contribution(
+                    FaultMechanism::from_unsorted([a, b], [observable]),
+                    0.01,
+                );
+                observable += 1;
+            }
+        }
+        dem.add_direct_contribution(FaultMechanism::from_unsorted(0..16, [120]), 0.02);
+        let start = std::time::Instant::now();
+        let error = dem.to_string_terminal_graphlike_decomposed().unwrap_err();
+        assert!(matches!(
+            error,
+            TerminalDecompositionError::InconsistentEffect(_)
+        ));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn terminal_consistency_search_limit_is_distinct_from_infeasibility() {
+        // Even an unconstrained feasible problem must refuse if the visit
+        // budget is exhausted before establishing the minimum distance.
+        let effect = FaultMechanism::from_unsorted(0..16, [0]);
+        assert!(matches!(
+            DetectorErrorModel::min_coordinate_terminal_pairs(
+                &effect,
+                &BTreeMap::new(),
+                &TerminalObservableTable::new(),
+                40
+            ),
+            Err(TerminalDecompositionError::SearchLimitExceeded(_))
+        ));
+
+        let mut large = DetectorErrorModel::new();
+        large.add_direct_contribution(FaultMechanism::from_unsorted(0..257, [0]), 0.01);
+        assert!(matches!(
+            large.to_string_terminal_graphlike_decomposed(),
+            Err(TerminalDecompositionError::SearchLimitExceeded(_))
+        ));
+    }
+
+    #[test]
+    fn terminal_consistency_chooses_alternative_pairing() {
+        let mut dem = DetectorErrorModel::new();
+        for (id, x) in [0.0, 1.0, 10.0, 11.0].into_iter().enumerate() {
+            dem.add_detector(
+                DetectorDef::new(u32::try_from(id).unwrap()).with_coords([x, 0.0, 0.0]),
+            );
+        }
+        for pair in [[0, 1], [2, 3]] {
+            dem.add_direct_contribution(FaultMechanism::from_unsorted(pair, []), 0.02);
+        }
+        dem.add_direct_contribution(FaultMechanism::from_unsorted([0, 1, 2, 3], [0]), 0.01);
+        let text = dem.to_string_terminal_graphlike_decomposed().unwrap();
+        assert!(text.contains("error(0.01) D0 D2 ^ D1 D3 L0"), "{text}");
+    }
+
+    #[test]
+    fn terminal_consistency_refuses_impossible_effect() {
+        let mut dem = DetectorErrorModel::new();
+        for a in 0..4 {
+            for b in a + 1..4 {
+                dem.add_direct_contribution(FaultMechanism::from_unsorted([a, b], []), 0.02);
+            }
+        }
+        dem.add_direct_contribution(FaultMechanism::from_unsorted([0, 1, 2, 3], [0]), 0.01);
+        let result = dem.to_string_terminal_graphlike_decomposed();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("D0 D1 D2 D3 L0"), "{error}");
+    }
+
+    #[test]
+    fn terminal_consistency_refuses_standalone_disagreement() {
+        let mut dem = DetectorErrorModel::new();
+        dem.add_direct_contribution(FaultMechanism::from_unsorted([0, 1], []), 0.02);
+        dem.add_direct_contribution(FaultMechanism::from_unsorted([0, 1], [0]), 0.01);
+        let result = dem.to_string_terminal_graphlike_decomposed();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("D0 D1"), "{error}");
+    }
+
+    #[test]
+    fn terminal_consistency_property_over_graphlike_fixture_effects() {
+        // Reuse the direct, Y-component and terminal fixture shapes with every
+        // one-observable assignment to their standalone graphlike pieces.
+        for supports in [vec![vec![0, 1], vec![2]], vec![vec![0, 2], vec![1, 3]]] {
+            for assignment in 0..4 {
+                let mut dem = DetectorErrorModel::new();
+                for (index, &detector) in supports.iter().flatten().enumerate() {
+                    let x = [0.0, 1.0, 10.0, 11.0][index];
+                    dem.add_detector(DetectorDef::new(detector).with_coords([x, 0.0, 0.0]));
+                }
+                let mut whole = FaultMechanism::new();
+                let mut standalone = BTreeMap::new();
+                for (index, detectors) in supports.iter().enumerate() {
+                    let effect = FaultMechanism::from_unsorted(
+                        detectors.iter().copied(),
+                        (assignment & (1 << index) != 0).then_some(0),
+                    );
+                    whole = whole.xor(&effect);
+                    standalone.insert(detectors.clone(), effect.dem_outputs.to_vec());
+                    dem.add_direct_contribution(effect, 0.02);
+                }
+                dem.add_direct_contribution(whole, 0.01);
+                let text = dem.to_string_terminal_graphlike_decomposed().unwrap();
+                let parsed = super::super::ParsedDem::parse(&text).unwrap();
+                for part in parsed.mechanisms.iter().flat_map(|m| &m.components) {
+                    if let Some(expected) = standalone.get(&part.detectors) {
+                        assert_eq!(&part.observables, expected, "{text}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_consistency_in_tree_surface_dems() {
+        use pecos_decoder_core::dem::grammar::{Kind, parse_line};
+
+        for text in [
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../examples/surface_code_circuits/surface_code_d3_x_pecos.dem"
+            )),
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../examples/surface_code_circuits/surface_code_d3_z_pecos.dem"
+            )),
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../examples/surface_code_circuits/surface_code_d5_z_pecos.dem"
+            )),
+        ] {
+            let mut dem = DetectorErrorModel::new();
+            let mut standalone = BTreeMap::new();
+            for line in text.lines() {
+                let Some(instruction) = parse_line(line).unwrap() else {
+                    continue;
+                };
+                if instruction.kind == Kind::Error {
+                    let (detectors, observables) = instruction.effect().unwrap();
+                    if (1..=2).contains(&detectors.len())
+                        && let Some(previous) =
+                            standalone.insert(detectors.clone(), observables.clone())
+                    {
+                        assert_eq!(previous, observables, "standalone conflict in fixture");
+                    }
+                    dem.add_direct_contribution(
+                        FaultMechanism::from_unsorted(detectors, observables),
+                        instruction.args[0],
+                    );
+                } else if instruction.kind == Kind::Detector {
+                    let (detectors, _) = instruction.effect().unwrap();
+                    let mut coords = [0.0; 3];
+                    for (target, &value) in coords.iter_mut().zip(&instruction.args) {
+                        *target = value;
+                    }
+                    dem.add_detector(DetectorDef::new(detectors[0]).with_coords(coords));
+                }
+            }
+            let rendered = dem.to_string_terminal_graphlike_decomposed().unwrap();
+            DetectorErrorModel::validate_terminal_output(&rendered).unwrap();
+            let parsed = super::super::ParsedDem::parse(&rendered).unwrap();
+            for part in parsed.mechanisms.iter().flat_map(|m| &m.components) {
+                if let Some(expected) = standalone.get(&part.detectors) {
+                    assert_eq!(&part.observables, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_consistency_large_effect_backtracks_deterministically() {
+        let mut dem = DetectorErrorModel::new();
+        for detector in 0..22 {
+            dem.add_detector(DetectorDef::new(detector).with_coords([
+                f64::from(detector),
+                0.0,
+                0.0,
+            ]));
+        }
+        for left in (0..22).step_by(2) {
+            dem.add_direct_contribution(FaultMechanism::from_unsorted([left, left + 1], []), 0.02);
+        }
+        dem.add_direct_contribution(FaultMechanism::from_unsorted(0..22, [70]), 0.01);
+        let text = dem.to_string_terminal_graphlike_decomposed().unwrap();
+        assert!(text.contains("D18 D20 ^ D19 D21 L70"), "{text}");
+        assert_eq!(text, dem.to_string_terminal_graphlike_decomposed().unwrap());
+    }
+
+    #[test]
     fn test_terminal_graphlike_decomposed_uses_min_coordinate_terminal_pairs() {
         let mut dem = DetectorErrorModel::new();
 
@@ -8193,7 +9759,7 @@ mod tests {
         dem.add_detector(DetectorDef::new(3).with_coords([11.0, 0.0, 0.0]));
         dem.add_direct_contribution(FaultMechanism::from_unsorted([0, 1, 2, 3], []), 0.01);
 
-        let projected = dem.to_string_terminal_graphlike_decomposed();
+        let projected = dem.to_string_terminal_graphlike_decomposed().unwrap();
 
         assert!(projected.contains("error(0.01) D0 D2 ^ D1 D3"));
         assert!(!projected.contains("D0 D1 ^ D2 D3"));
@@ -8209,7 +9775,7 @@ mod tests {
         dem.add_dem_output(DemOutput::new(0));
         dem.add_direct_contribution(FaultMechanism::from_unsorted([0, 1, 2], [0]), 0.01);
 
-        let projected = dem.to_string_terminal_graphlike_decomposed();
+        let projected = dem.to_string_terminal_graphlike_decomposed().unwrap();
 
         assert!(projected.contains("logical_observable L0"));
         assert!(projected.contains("error(0.01) D0 D1 ^ D2 L0"));
@@ -8404,6 +9970,186 @@ mod tests {
         assert!((summary.direct_probability - 0.01).abs() < 1e-12);
         assert_eq!(summary.y_decomposed_count, 1);
         assert!((summary.y_decomposed_probability - 0.02).abs() < 1e-12);
+    }
+
+    // contract: definitions supply opaque labels by ID; unset labels stay unknown.
+    #[test]
+    fn structured_decoder_handoff_preserves_fault_sectors_by_id() {
+        let mut dem = DetectorErrorModel::new();
+        for (id, sector) in [(3, Some("ZZ")), (0, Some("XX")), (2, None), (1, Some("YY"))] {
+            let mut detector = DetectorDef::new(id).with_coords([1.0, 2.0, f64::from(id)]);
+            detector.fault_sector = sector.map(str::to_owned);
+            dem.add_detector(detector);
+        }
+        let structured = dem.to_structured_decoder_dem().unwrap();
+        assert_eq!(
+            structured.detector_fault_sectors,
+            vec![
+                Some("XX".into()),
+                Some("YY".into()),
+                None,
+                Some("ZZ".into())
+            ]
+        );
+        assert_eq!(structured.detector_coords[3], Some(vec![1.0, 2.0, 3.0]));
+
+        dem.detectors[0].fault_sector = Some(String::new());
+        assert_eq!(
+            dem.to_structured_decoder_dem().unwrap_err().to_string(),
+            "Invalid configuration: detector D3 fault_sector is empty"
+        );
+    }
+
+    #[test]
+    fn structured_decoder_handoff_matches_standard_text_with_sparse_ids() {
+        let mut dem = DetectorErrorModel::new();
+        let mut detector = DetectorDef::new(7);
+        detector.fault_sector = Some("X".into());
+        dem.add_detector(detector);
+        dem.add_direct_contribution(
+            FaultMechanism::from_unsorted_with_tracked_paulis([7], [2], [4]),
+            0.012_345_678_9,
+        );
+        dem.tracked_paulis.push(DemOutput::new(4));
+        let mut expected =
+            pecos_decoder_core::window::StructuredDem::from_dem_str(&dem.to_string()).unwrap();
+        assert_eq!(
+            expected.errors[0].probability.to_bits(),
+            0.012_345_678_9_f64.to_bits()
+        );
+        expected.detector_fault_sectors[7] = Some("X".into());
+        assert_eq!(expected.num_detectors, 8);
+        assert_eq!(dem.to_structured_decoder_dem().unwrap(), expected);
+    }
+
+    // Folding these in the first insertion order gives 0.017405096399610798; the
+    // ascending fold, like the second order, gives 0.0174050963996108.
+    #[test]
+    fn written_priors_do_not_depend_on_contribution_order() {
+        type Render = fn(&DetectorErrorModel) -> String;
+
+        let build = |probabilities: [f64; 3]| {
+            let mut dem = DetectorErrorModel::new();
+            dem.add_detector(DetectorDef::new(0));
+            dem.add_detector(DetectorDef::new(1));
+            for detectors in [&[0][..], &[0, 1][..]] {
+                for probability in probabilities {
+                    dem.add_direct_contribution(
+                        FaultMechanism::from_unsorted(
+                            detectors.iter().copied(),
+                            std::iter::empty(),
+                        ),
+                        probability,
+                    );
+                }
+            }
+            dem
+        };
+        let first = build([0.001_43, 0.008_49, 0.007_661]);
+        let second = build([0.007_661, 0.001_43, 0.008_49]);
+
+        let renderers: [(&str, Render); 12] = [
+            ("to_string", |dem| dem.to_string()),
+            ("to_pecos_string", DetectorErrorModel::to_pecos_string),
+            (
+                "to_string_decomposed",
+                DetectorErrorModel::to_string_decomposed,
+            ),
+            (
+                "to_string_source_decomposed",
+                DetectorErrorModel::to_string_source_decomposed,
+            ),
+            (
+                "to_string_source_graphlike_decomposed",
+                DetectorErrorModel::to_string_source_graphlike_decomposed,
+            ),
+            (
+                "to_string_graphlike_search_decomposed",
+                DetectorErrorModel::to_string_graphlike_search_decomposed,
+            ),
+            (
+                "to_string_decomposed_with_two_detector_direct_policy",
+                |dem| {
+                    dem.to_string_decomposed_with_two_detector_direct_policy(
+                        TwoDetectorDirectRenderPolicy::PreferRecordedComponents,
+                    )
+                },
+            ),
+            (
+                "to_string_decomposed_maximally",
+                DetectorErrorModel::to_string_decomposed_maximally,
+            ),
+            (
+                "to_string_decomposed_maximally_with_two_detector_direct_policy",
+                |dem| {
+                    dem.to_string_decomposed_maximally_with_two_detector_direct_policy(
+                        TwoDetectorDirectRenderPolicy::PreferRecordedComponents,
+                    )
+                },
+            ),
+            ("to_string_terminal_graphlike_decomposed", |dem| {
+                dem.to_string_terminal_graphlike_decomposed().unwrap()
+            }),
+            ("to_mechanisms", |dem| {
+                let (mechanisms, _) = dem.to_mechanisms();
+                let bits: Vec<_> = mechanisms
+                    .into_iter()
+                    .map(|(probability, detectors, observables)| {
+                        (probability.to_bits(), detectors, observables)
+                    })
+                    .collect();
+                format!("{bits:?}")
+            }),
+            (
+                "contribution_render_summaries combined_probability",
+                |dem| {
+                    let bits: Vec<_> = dem
+                        .contribution_render_summaries()
+                        .into_iter()
+                        .map(|summary| summary.combined_probability.to_bits())
+                        .collect();
+                    format!("{bits:?}")
+                },
+            ),
+        ];
+        // Collect every renderer that differs, so a failure names all of them.
+        let differing: Vec<&str> = renderers
+            .iter()
+            .filter(|(_, render)| render(&first) != render(&second))
+            .map(|(name, _)| *name)
+            .collect();
+        assert!(differing.is_empty(), "order-dependent: {differing:?}");
+        assert_eq!(
+            first.to_string(),
+            "detector D0\ndetector D1\nerror(0.0174050963996108) D0\n\
+             error(0.0174050963996108) D0 D1"
+        );
+    }
+
+    #[test]
+    fn structured_decoder_handoff_matches_grouped_render_semantics() {
+        let mut dem = DetectorErrorModel::new();
+        dem.add_detector(DetectorDef::new(0).with_coords([1.0, 2.0, 3.0]));
+        dem.add_detector(DetectorDef::new(1).with_coords([4.0, 5.0, 6.0]));
+        dem.add_observable(DemOutput::new(0));
+        let x = FaultMechanism::from_unsorted([0], std::iter::empty());
+        let z = FaultMechanism::from_unsorted([1], [0]);
+        dem.add_y_decomposed_contribution(&x, &z, 0.125);
+
+        let structured = dem.to_structured_decoder_dem().unwrap();
+
+        assert_eq!(structured.num_detectors, 2);
+        assert_eq!(structured.detector_fault_sectors, vec![None; 2]);
+        assert_eq!(structured.num_observables, 1);
+        assert_eq!(structured.detector_coords[0], Some(vec![1.0, 2.0, 3.0]));
+        assert_eq!(structured.errors[0].components.len(), 1);
+        assert_eq!(structured.errors[0].components[0].detectors, [0, 1]);
+        assert_eq!(structured.errors[0].components[0].observables, [0]);
+
+        dem.add_y_decomposed_contribution(&x, &z, 0.125);
+        let grouped = dem.to_structured_decoder_dem().unwrap();
+        assert_eq!(grouped.errors.len(), 1);
+        assert!((grouped.errors[0].probability - 0.21875).abs() < 1e-12);
     }
 
     #[test]
@@ -8945,7 +10691,7 @@ mod tests {
                 &[GateType::SZZ, GateType::SZZ],
                 &[false, false],
             ),
-            &DirectSourceComponents::from_slice(&components),
+            &source_components_from_slice(&components),
         );
 
         let source_graphlike = dem.to_string_source_graphlike_decomposed();
@@ -9221,7 +10967,7 @@ mod tests {
                 &[GateType::SZZ, GateType::SZZ, GateType::SZZ],
                 &[false, false, false],
             ),
-            &DirectSourceComponents::from_slice(&[repeated.clone(), repeated, survivor]),
+            &source_components_from_slice(&[repeated.clone(), repeated, survivor]),
         );
 
         let source_decomposed = dem.to_string_source_decomposed();
@@ -9414,10 +11160,62 @@ mod tests {
     }
 
     #[test]
+    fn omitted_gate_twirl_matches_unitary_trace_oracle() {
+        use CliffordLowering::{Named, PerQubit};
+        use pecos_core::unitary_rep::{Unitary, UnitaryRep};
+        use pecos_quantum::unitary_matrix::ToMatrix;
+        let cases = [
+            Named(GateType::I),
+            Named(GateType::CX),
+            Named(GateType::CY),
+            Named(GateType::CZ),
+            Named(GateType::SWAP),
+            Named(GateType::SXX),
+            Named(GateType::SXXdg),
+            Named(GateType::SYY),
+            Named(GateType::SYYdg),
+            Named(GateType::SZZ),
+            Named(GateType::SZZdg),
+            PerQubit(GateType::X),
+            PerQubit(GateType::Y),
+            PerQubit(GateType::Z),
+        ];
+        let paulis = [GateType::I, GateType::X, GateType::Y, GateType::Z];
+        for clifford in cases {
+            let unitary = match clifford {
+                Named(GateType::I) => {
+                    Unitary::named(GateType::I).to_matrix()
+                        & Unitary::named(GateType::I).to_matrix()
+                }
+                Named(gate) => Unitary::named(gate).to_matrix(),
+                PerQubit(pauli) => {
+                    Unitary::named(pauli).to_matrix() & Unitary::named(pauli).to_matrix()
+                }
+            };
+            let twirl = omitted_two_qubit_gate_pauli_twirl(clifford).unwrap();
+            for p1 in paulis {
+                for p2 in paulis {
+                    let pauli =
+                        (UnitaryRep::gate(p1, vec![0]) & UnitaryRep::gate(p2, vec![1])).to_matrix();
+                    let expected = (&pauli * &unitary).trace().norm_sqr() / 16.0;
+                    let label = format!("{p1:?}{p2:?}");
+                    let actual = twirl.get(label.as_str()).copied().unwrap_or(0.0);
+                    assert!(
+                        (expected - actual).abs() < 1e-12,
+                        "{clifford:?} {label}: {expected} != {actual}"
+                    );
+                }
+            }
+            assert!((twirl.values().sum::<f64>() - 1.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
     fn test_omitted_two_qubit_gate_pauli_twirl_for_spp_gates() {
-        let szz = omitted_two_qubit_gate_pauli_twirl(GateType::SZZ).expect("SZZ is supported");
-        let szzdg =
-            omitted_two_qubit_gate_pauli_twirl(GateType::SZZdg).expect("SZZdg is supported");
+        let szz = omitted_two_qubit_gate_pauli_twirl(CliffordLowering::Named(GateType::SZZ))
+            .expect("SZZ is supported");
+        let szzdg = omitted_two_qubit_gate_pauli_twirl(CliffordLowering::Named(GateType::SZZdg))
+            .expect("SZZdg is supported");
 
         assert_eq!(szz, BTreeMap::from([("II", 0.5), ("ZZ", 0.5)]));
         assert_eq!(szzdg, szz);
@@ -9426,18 +11224,24 @@ mod tests {
     #[test]
     fn test_omitted_two_qubit_gate_pauli_twirl_for_entanglers() {
         assert_eq!(
-            omitted_two_qubit_gate_pauli_twirl(GateType::CX).expect("CX is supported"),
+            omitted_two_qubit_gate_pauli_twirl(CliffordLowering::Named(GateType::CX))
+                .expect("CX is supported"),
             BTreeMap::from([("II", 0.25), ("IX", 0.25), ("ZI", 0.25), ("ZX", 0.25)]),
         );
         assert_eq!(
-            omitted_two_qubit_gate_pauli_twirl(GateType::CZ).expect("CZ is supported"),
+            omitted_two_qubit_gate_pauli_twirl(CliffordLowering::Named(GateType::CZ))
+                .expect("CZ is supported"),
             BTreeMap::from([("II", 0.25), ("IZ", 0.25), ("ZI", 0.25), ("ZZ", 0.25)]),
         );
         assert_eq!(
-            omitted_two_qubit_gate_pauli_twirl(GateType::SWAP).expect("SWAP is supported"),
+            omitted_two_qubit_gate_pauli_twirl(CliffordLowering::Named(GateType::SWAP))
+                .expect("SWAP is supported"),
             BTreeMap::from([("II", 0.25), ("XX", 0.25), ("YY", 0.25), ("ZZ", 0.25)]),
         );
-        assert!(omitted_two_qubit_gate_pauli_twirl(GateType::RZZ).is_none());
+        assert_eq!(
+            omitted_two_qubit_gate_pauli_twirl(CliffordLowering::Named(GateType::I)),
+            Some(BTreeMap::from([("II", 1.0)]))
+        );
     }
 
     #[test]
@@ -9448,7 +11252,7 @@ mod tests {
 
         assert!(
             (weights.two_qubit_weight_for(
-                GateType::SZZ,
+                CliffordLowering::Named(GateType::SZZ),
                 &(X(0) & X(1)),
                 ReplacementBranchApproximation::PauliTwirlOmittedGate,
             ) - (0.25 + 0.75 * 0.5))
@@ -9457,7 +11261,7 @@ mod tests {
         );
         assert!(
             (weights.two_qubit_weight_for(
-                GateType::SZZ,
+                CliffordLowering::Named(GateType::SZZ),
                 &(Y(0) & Y(1)),
                 ReplacementBranchApproximation::PauliTwirlOmittedGate,
             ) - 0.75 * 0.5)
@@ -9466,7 +11270,7 @@ mod tests {
         );
         assert!(
             (weights.two_qubit_weight_for(
-                GateType::SZZ,
+                CliffordLowering::Named(GateType::SZZ),
                 &(Y(0) & Y(1)),
                 ReplacementBranchApproximation::BranchImpact,
             ) - 0.75 * 0.5)
@@ -9475,7 +11279,7 @@ mod tests {
         );
         assert!(
             (weights.two_qubit_weight_for(
-                GateType::SZZ,
+                CliffordLowering::Named(GateType::SZZ),
                 &(X(0) & X(1)),
                 ReplacementBranchApproximation::IgnoreGateRemoval,
             ) - 1.0)
@@ -9489,13 +11293,14 @@ mod tests {
                 pecos_core::PauliString::with_phase_and_paulis(
                     pecos_core::QuarterPhase::PlusOne,
                     Vec::new(),
-                ),
+                )
+                .unwrap(),
                 1.0,
             )],
         );
         assert!(
             (replacement_omits_only.two_qubit_weight_for(
-                GateType::SZZ,
+                CliffordLowering::Named(GateType::SZZ),
                 &(Z(0) & Z(1)),
                 ReplacementBranchApproximation::PauliTwirlOmittedGate,
             ) - 0.5)
@@ -9503,11 +11308,13 @@ mod tests {
                 < 1e-12
         );
         assert_eq!(
-            replacement_omits_only.replacement_branch_impact_weights(GateType::SZZ),
+            replacement_omits_only
+                .replacement_branch_impact_weights(CliffordLowering::Named(GateType::SZZ)),
             BTreeMap::from([("ZZ".to_string(), 0.5)])
         );
         assert_eq!(
-            replacement_omits_only.replacement_branch_impacts(GateType::SZZ),
+            replacement_omits_only
+                .replacement_branch_impacts(CliffordLowering::Named(GateType::SZZ)),
             vec![ReplacementBranchImpact {
                 replacement_pauli_label: "II".to_string(),
                 omitted_gate_twirl_label: "ZZ".to_string(),
@@ -9519,7 +11326,7 @@ mod tests {
         let cx_replacement_identity = PauliWeights::with_replacement([], [(Z(0) & X(1), 1.0)]);
         assert!(
             (cx_replacement_identity.two_qubit_weight_for(
-                GateType::CX,
+                CliffordLowering::Named(GateType::CX),
                 &(Z(0) & X(1)),
                 ReplacementBranchApproximation::PauliTwirlOmittedGate,
             ) - 0.25)
@@ -9528,7 +11335,7 @@ mod tests {
         );
         assert!(
             (cx_replacement_identity.two_qubit_weight_for(
-                GateType::CX,
+                CliffordLowering::Named(GateType::CX),
                 &Z(0),
                 ReplacementBranchApproximation::PauliTwirlOmittedGate,
             ) - 0.25)

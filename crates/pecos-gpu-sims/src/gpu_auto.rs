@@ -80,15 +80,93 @@ impl QuantumSimulator for GpuStateVecAuto {
     }
 }
 
+/// # Panics
+/// Panics if a qubit is outside the selected backend's register.
 impl CliffordGateable for GpuStateVecAuto {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        match self {
+            Self::F64(sim) => sim.validate_qubits(qubits),
+            Self::F32(sim) => sim.validate_qubits(qubits),
+        }
+    }
+    fn apply_global_phase(&mut self, phase: Angle64, qubits: &[QubitId]) -> &mut Self {
+        dispatch_mut!(self, apply_global_phase(phase, qubits))
+    }
+
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
         dispatch_mut!(self, h(qubits))
+    }
+    fn h2(&mut self, qubits: &[QubitId]) -> &mut Self {
+        dispatch_mut!(self, h2(qubits))
+    }
+    fn h3(&mut self, qubits: &[QubitId]) -> &mut Self {
+        dispatch_mut!(self, h3(qubits))
+    }
+    fn h4(&mut self, qubits: &[QubitId]) -> &mut Self {
+        dispatch_mut!(self, h4(qubits))
+    }
+    fn h5(&mut self, qubits: &[QubitId]) -> &mut Self {
+        dispatch_mut!(self, h5(qubits))
+    }
+    fn h6(&mut self, qubits: &[QubitId]) -> &mut Self {
+        dispatch_mut!(self, h6(qubits))
+    }
+    fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
+        dispatch_mut!(self, y(qubits))
     }
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
         dispatch_mut!(self, sz(qubits))
     }
+    fn sy(&mut self, qubits: &[QubitId]) -> &mut Self {
+        dispatch_mut!(self, sy(qubits))
+    }
+    fn sydg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        dispatch_mut!(self, sydg(qubits))
+    }
+    fn f(&mut self, qubits: &[QubitId]) -> &mut Self {
+        dispatch_mut!(self, f(qubits))
+    }
+    fn fdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        dispatch_mut!(self, fdg(qubits))
+    }
+    fn f2(&mut self, qubits: &[QubitId]) -> &mut Self {
+        dispatch_mut!(self, f2(qubits))
+    }
+    fn f2dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        dispatch_mut!(self, f2dg(qubits))
+    }
+    fn f3(&mut self, qubits: &[QubitId]) -> &mut Self {
+        dispatch_mut!(self, f3(qubits))
+    }
+    fn f3dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        dispatch_mut!(self, f3dg(qubits))
+    }
+    fn f4(&mut self, qubits: &[QubitId]) -> &mut Self {
+        dispatch_mut!(self, f4(qubits))
+    }
+    fn f4dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        dispatch_mut!(self, f4dg(qubits))
+    }
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         dispatch_mut!(self, cx(pairs))
+    }
+    fn sxx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        dispatch_mut!(self, sxx(pairs))
+    }
+    fn sxxdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        dispatch_mut!(self, sxxdg(pairs))
+    }
+    fn syy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        dispatch_mut!(self, syy(pairs))
+    }
+    fn syydg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        dispatch_mut!(self, syydg(pairs))
+    }
+    fn szz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        dispatch_mut!(self, szz(pairs))
+    }
+    fn szzdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        dispatch_mut!(self, szzdg(pairs))
     }
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
         match self {
@@ -104,6 +182,12 @@ impl ArbitraryRotationGateable for GpuStateVecAuto {
     }
     fn rz(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
         dispatch_mut!(self, rz(theta, qubits))
+    }
+    fn t(&mut self, qubits: &[QubitId]) -> &mut Self {
+        dispatch_mut!(self, t(qubits))
+    }
+    fn tdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        dispatch_mut!(self, tdg(qubits))
     }
     fn rzz(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         dispatch_mut!(self, rzz(theta, pairs))

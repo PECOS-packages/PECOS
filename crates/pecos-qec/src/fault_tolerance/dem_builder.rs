@@ -36,7 +36,7 @@
 //!     .with_noise(0.01, 0.01, 0.01, 0.01)
 //!     .with_detectors_json("[]")?
 //!     .with_observables_json("[]")?
-//!     .build();
+//!     .build()?;
 //!
 //! // Output in standard DEM format (non-decomposed).
 //! let _ = dem.to_string();
@@ -79,32 +79,55 @@
 //! unified interface that validates detector definitions at build time.
 
 mod builder;
+pub(crate) use builder::circuit_influence_map;
 mod dem_sampler;
 mod equivalence;
+mod inline;
+pub(crate) use inline::{ExactPauliConversion, exact_pauli_terms};
 mod mem_builder;
 pub(crate) mod sampler;
+mod slice;
 mod types;
 
-pub use builder::{DemBuilder, DemBuilderError, resolve_result_tags};
+pub(crate) use builder::validate_idle_noise_targets;
+pub use builder::{
+    DemBuilder, DemBuilderError, ParsedDetector, ParsedObservable, parse_detectors_json,
+    parse_observables_json, resolve_result_tags,
+};
 pub use dem_sampler::{SamplingEngine, SamplingStatistics};
 pub use equivalence::{
     ComparisonDetails, ComparisonMethod, DemParseError, EffectKey, EquivalenceResult,
     MechanismComponent, ParsedDem, ParsedMechanism, ProbabilityMismatch, compare_dems_exact,
     compare_dems_statistical, verify_dem_equivalence,
 };
+pub use inline::{INLINE_NOISE_ATTRIBUTE, tick_uses_inline_noise, uses_inline_noise};
 pub use mem_builder::MemBuilder;
+/// The batch type [`DemSampler::sample_shots`] returns, so it can be named from
+/// this crate without a separate `pecos-decoders` dependency.
+pub use pecos_decoders::batch::SampleBatch;
 pub use sampler::{
     DemSampler, DemSamplerBuilder, DetectorValidationError, DualSampleResult, OutputMode,
-    SamplerLabels,
+    SampleShotsError, SamplerLabels,
+};
+pub use slice::{
+    ComposedDem, ComposedDetectorAddress, DEM_SLICE_ROUND_ATTRIBUTE, DemBoundaryKind,
+    DemComposeDiagnostics, DemDetectorPlacement, DemSlice, DemSliceComposeError,
+    DemSliceContribution, DemSliceDetector, DemSliceInstance, DemSliceRoundSchedule,
+    DemTemporalHorizon, DemWindowSpec, RelativeDetectorTarget, SliceFaultMechanism,
 };
 pub use types::{
     ContributionEffectSummary, ContributionRenderRecord, ContributionRenderStrategy,
     ContributionRenderSummary, DecomposedFault, DemOutput, DetectorDef, DetectorErrorModel,
     DirectSourceFamily, FaultContribution, FaultMechanism, FaultSourceType, IdleNoiseFamily,
     MeasurementCrosstalkDemMode, MeasurementCrosstalkTransitionModel, MeasurementMechanism,
-    MeasurementNoiseChannelResidual, MeasurementNoiseModel, NoiseChannelError, NoiseChannelKind,
-    NoiseChannelResidual, NoiseConfig, PAULI_1Q_ORDER, PAULI_2Q_ORDER, PauliProbs, PauliWeights,
-    PecosDemMetadataError, PerGateTypeNoise, ReplacementBranchApproximation,
-    ReplacementBranchImpact, TwoDetectorDirectRenderPolicy, combine_probabilities,
-    omitted_two_qubit_gate_pauli_twirl, record_offset_to_absolute_index,
+    MeasurementNoiseChannelResidual, MeasurementNoiseKind, MeasurementNoiseModel,
+    NoiseChannelError, NoiseChannelKind, NoiseChannelResidual, NoiseConfig, PAULI_1Q_ORDER,
+    PAULI_2Q_ORDER, PauliProbs, PauliWeights, PecosDemMetadataError, PerGateTypeNoise,
+    ReplacementBranchApproximation, ReplacementBranchImpact, TerminalDecompositionError,
+    TwoDetectorDirectRenderPolicy, combine_probabilities, omitted_two_qubit_gate_pauli_twirl,
+    record_offset_to_absolute_index,
 };
+pub(crate) use types::{SourceMetadata, fit_exclusive_signatures};
+
+#[cfg(test)]
+mod map_only_tests;

@@ -1,11 +1,13 @@
 //! Python value-object bindings for typed decoder specifications.
 
+use pecos_decoder_core::graphlike_projection::IrreduciblePolicy;
 use pecos_decoders::spec::{
-    BeamSearchConfig, BeliefMatchingConfig, BeliefMatchingMode, BpLsdConfig, BpOsdConfig,
-    BpSchedule, EnsembleConfig, FusionBlossomConfig, FusionBlossomSolverType, GuidedFrontierConfig,
-    GuidedFrontierSectors, KMwpmConfig, MinSumBpConfig, MwpfConfig, MwpfSolverType, PecosUfPreset,
+    AStarConfig, BeamSearchConfig, BeliefMatchingConfig, BeliefMatchingMode, BpLsdConfig,
+    BpOsdConfig, BpSchedule, EnsembleConfig, FusionBlossomConfig, FusionBlossomSolverType, GuidedFrontierConfig, GuidedFrontierSectors,
+    KMwpmConfig, MinSumBpConfig, MwpfConfig, MwpfSolverType, PecosUfConfig, PecosUfPreset,
     PerturbedConfig, PerturbedFusionBlossomConfig, PyMatchingConfig, RelayBpConfig,
-    RelayStoppingCriterion, TesseractConfig, TesseractPreset, WindowedConfig, WindowedMode,
+    RelayStoppingCriterion, TesseractConfig, TesseractPreset, TesseractTrellisConfig,
+    TesseractTrellisRankingMode, WindowedConfig,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -106,6 +108,16 @@ fn non_negative(parameter: &str, value: f64) -> PyResult<f64> {
     } else {
         Err(PyValueError::new_err(format!(
             "{parameter} must be non-negative; accepted values are finite numbers >= 0"
+        )))
+    }
+}
+
+fn positive(parameter: &str, value: f64) -> PyResult<f64> {
+    if value.is_finite() && value > 0.0 {
+        Ok(value)
+    } else {
+        Err(PyValueError::new_err(format!(
+            "{parameter} must be finite and > 0, got {value}"
         )))
     }
 }
@@ -230,20 +242,6 @@ fn belief_matching_mode(value: &str) -> PyResult<BeliefMatchingMode> {
     }
 }
 
-fn windowed_mode(value: &str) -> PyResult<WindowedMode> {
-    match value {
-        "auto" => Ok(WindowedMode::Auto),
-        "sandwich" => Ok(WindowedMode::Sandwich),
-        "overlap" => Ok(WindowedMode::Overlap),
-        "non_overlapping" => Ok(WindowedMode::NonOverlapping),
-        value => Err(invalid_choice(
-            "mode",
-            value,
-            "'auto', 'sandwich', 'overlap', 'non_overlapping'",
-        )),
-    }
-}
-
 fn mwpf_solver(value: &str) -> PyResult<MwpfSolverType> {
     match value {
         "union_find" => Ok(MwpfSolverType::UnionFind),
@@ -304,10 +302,15 @@ fn cloned_or_default(
 }
 
 #[pyfunction]
-#[pyo3(signature = (*, correlated, error_probability=None))]
-fn pymatching(correlated: bool, error_probability: Option<f64>) -> PyResult<PyDecoderSpec> {
+#[pyo3(signature = (*, correlated, error_probability=None, irreducible="refuse"))]
+fn pymatching(
+    correlated: bool,
+    error_probability: Option<f64>,
+    irreducible: &str,
+) -> PyResult<PyDecoderSpec> {
     Ok(PyDecoderSpec::new(pecos_decoders::DecoderSpec::PyMatching(
         PyMatchingConfig {
+            irreducible: irreducible_policy(irreducible)?,
             correlated,
             error_probability: optional_probability("error_probability", error_probability)?,
         },
@@ -315,7 +318,7 @@ fn pymatching(correlated: bool, error_probability: Option<f64>) -> PyResult<PyDe
 }
 
 #[pyfunction]
-#[pyo3(signature = (*, preset="default", det_beam=None, beam_climbing=None, verbose=None, no_revisit_dets=None, pqlimit=None, det_penalty=None))]
+#[pyo3(signature = (*, preset="default", det_beam=None, beam_climbing=None, verbose=None, no_revisit_dets=None, pqlimit=None, det_penalty=None, merge_errors=None))]
 fn tesseract(
     preset: &str,
     det_beam: Option<i64>,
@@ -324,6 +327,7 @@ fn tesseract(
     no_revisit_dets: Option<bool>,
     pqlimit: Option<i64>,
     det_penalty: Option<f64>,
+    merge_errors: Option<bool>,
 ) -> PyResult<PyDecoderSpec> {
     let det_beam = det_beam
         .map(|value| usize_value("det_beam", value, false))
@@ -342,6 +346,7 @@ fn tesseract(
     Ok(PyDecoderSpec::new(pecos_decoders::DecoderSpec::Tesseract(
         TesseractConfig {
             preset: tesseract_preset(preset)?,
+            merge_errors,
             det_beam,
             beam_climbing,
             verbose,
@@ -368,6 +373,58 @@ fn guided_frontier_rust(helper_detectors: Option<Vec<usize>>) -> PyDecoderSpec {
 }
 
 #[pyfunction]
+#[pyo3(signature = (*, beam_width=None, beam_eps=None, future_detcost_scale=None, verbose=None, merge_errors=None, ranking_mode=None))]
+fn tesseract_trellis(
+    beam_width: Option<i64>,
+    beam_eps: Option<f64>,
+    future_detcost_scale: Option<f64>,
+    verbose: Option<bool>,
+    merge_errors: Option<bool>,
+    ranking_mode: Option<&str>,
+) -> PyResult<PyDecoderSpec> {
+    let defaults = TesseractTrellisConfig::default();
+    Ok(PyDecoderSpec::new(
+        pecos_decoders::DecoderSpec::TesseractTrellis(TesseractTrellisConfig {
+            beam_width: beam_width
+                .map(|value| usize_value("beam_width", value, false))
+                .transpose()?
+                .unwrap_or(defaults.beam_width),
+            beam_eps: match optional_non_negative("beam_eps", beam_eps)? {
+                Some(value) if value >= 1.0 => {
+                    return Err(PyValueError::new_err(
+                        "beam_eps must be in [0, 1); at 1 or above the beam keeps a single state",
+                    ));
+                }
+                Some(value) => value,
+                None => defaults.beam_eps,
+            },
+            future_detcost_scale: optional_non_negative(
+                "future_detcost_scale",
+                future_detcost_scale,
+            )?
+            .unwrap_or(defaults.future_detcost_scale),
+            verbose: verbose.unwrap_or(defaults.verbose),
+            merge_errors: merge_errors.unwrap_or(defaults.merge_errors),
+            ranking_mode: match ranking_mode {
+                None => defaults.ranking_mode,
+                Some("mass") => TesseractTrellisRankingMode::MassOnly,
+                Some("future_detcost") => TesseractTrellisRankingMode::FutureDetcostRanked,
+                Some("future_active_detcost") => {
+                    TesseractTrellisRankingMode::FutureActiveDetcostRanked
+                }
+                Some(value) => {
+                    return Err(invalid_choice(
+                        "ranking_mode",
+                        value,
+                        "'mass', 'future_detcost', 'future_active_detcost'",
+                    ));
+                }
+            },
+        }),
+    ))
+}
+
+#[pyfunction]
 #[pyo3(signature = (*, error_rate=None, max_iter=100, bp_schedule="parallel", ms_scaling_factor=None, osd_order=0, random_schedule_seed=None))]
 fn bp_osd(
     error_rate: Option<f64>,
@@ -389,49 +446,80 @@ fn bp_osd(
     )))
 }
 
+/// BP+LSD paper defaults. None scaling selects product-sum unless bp_method is set.
+/// Explicit minimum-sum with None uses 0.625; product-sum ignores scaling.
+/// `lsd_order`: 0 = LSD-0, no reprocessing; > 0 = combination-sweep (OSD-CS) reprocessing of that order.
 #[pyfunction]
-#[pyo3(signature = (*, error_rate=None, max_iter=100, bp_schedule="parallel", ms_scaling_factor=None, lsd_order=0, bits_per_step=0, random_schedule_seed=None))]
+#[pyo3(signature = (*, error_rate=None, max_iter=None, bp_schedule=None, ms_scaling_factor=Some(pecos_decoders::bp_lsd_defaults::MS_SCALING_FACTOR), lsd_order=None, bits_per_step=None, random_schedule_seed=None, bp_method=None))]
+#[pyo3(
+    text_signature = "(*, error_rate=None, max_iter=None, bp_schedule=None, ms_scaling_factor=0.625, lsd_order=None, bits_per_step=None, random_schedule_seed=None, bp_method=None)"
+)]
 fn bp_lsd(
     error_rate: Option<f64>,
-    max_iter: i64,
-    bp_schedule: &str,
+    max_iter: Option<i64>,
+    bp_schedule: Option<&str>,
+    #[pyo3(from_py_with = crate::decoder_bindings::optional_bp_lsd_factor)]
     ms_scaling_factor: Option<f64>,
-    lsd_order: i64,
-    bits_per_step: i64,
+    lsd_order: Option<&Bound<'_, PyAny>>,
+    bits_per_step: Option<&Bound<'_, PyAny>>,
     random_schedule_seed: Option<i64>,
+    bp_method: Option<&str>,
 ) -> PyResult<PyDecoderSpec> {
+    use pecos_decoders::bp_lsd_defaults as defaults;
+    let factor = crate::decoder_bindings::resolve_bp_lsd_scaling(
+        bp_method
+            .map(crate::decoder_bindings::parse_bp_method)
+            .transpose()?,
+        ms_scaling_factor,
+    );
     Ok(PyDecoderSpec::new(pecos_decoders::DecoderSpec::BpLsd(
         BpLsdConfig {
             error_rate: optional_probability("error_rate", error_rate)?,
-            max_iter: usize_value("max_iter", max_iter, false)?,
-            bp_schedule: self::bp_schedule(bp_schedule)?,
-            ms_scaling_factor: optional_non_negative("ms_scaling_factor", ms_scaling_factor)?,
-            lsd_order: usize_value("lsd_order", lsd_order, true)?,
-            bits_per_step: usize_value("bits_per_step", bits_per_step, true)?,
+            max_iter: max_iter
+                .map(|value| usize_value("max_iter", value, false))
+                .transpose()?
+                .unwrap_or(defaults::MAX_ITER),
+            bp_schedule: bp_schedule.map(self::bp_schedule).transpose()?.unwrap_or(
+                match defaults::BP_SCHEDULE {
+                    pecos_decoders::BpSchedule::Parallel => BpSchedule::Parallel,
+                    pecos_decoders::BpSchedule::Serial => BpSchedule::Serial,
+                    pecos_decoders::BpSchedule::SerialRelative => BpSchedule::SerialRelative,
+                },
+            ),
+            ms_scaling_factor: factor,
+            lsd_order: lsd_order
+                .map(|value| crate::decoder_bindings::non_negative_integer(value, "lsd_order"))
+                .transpose()?
+                .unwrap_or(defaults::LSD_ORDER),
+            bits_per_step: bits_per_step
+                .map(|value| crate::decoder_bindings::non_negative_integer(value, "bits_per_step"))
+                .transpose()?
+                .unwrap_or(defaults::BITS_PER_STEP),
             random_schedule_seed: optional_i32("random_schedule_seed", random_schedule_seed)?,
         },
     )))
 }
 
 #[pyfunction]
-#[pyo3(signature = (*, correlated=false, solver="auto"))]
-fn fusion_blossom(correlated: bool, solver: &str) -> PyResult<PyDecoderSpec> {
+#[pyo3(signature = (*, correlated=false, solver="auto", irreducible="refuse"))]
+fn fusion_blossom(correlated: bool, solver: &str, irreducible: &str) -> PyResult<PyDecoderSpec> {
     Ok(PyDecoderSpec::new(
         pecos_decoders::DecoderSpec::FusionBlossom(FusionBlossomConfig {
+            irreducible: irreducible_policy(irreducible)?,
             correlated,
             solver_type: fusion_solver(solver)?,
         }),
     ))
 }
 
+/// Construct Relay-BP. Leg-zero memory defaults to 0.35; pass None to disable it.
 #[pyfunction]
 #[pyo3(
-    signature = (*, error_rate=None, max_iter=200, alpha=None, alpha_iteration_scaling_factor=1.0, gamma0=0.65, pre_iter=80, num_sets=300, set_max_iter=60, gamma_dist_interval=(-0.24, 0.66), stopping_criterion=PyRelayStoppingCriterion::default(), seed=0),
-    text_signature = "(*, error_rate=None, max_iter=200, alpha=None, alpha_iteration_scaling_factor=1.0, gamma0=0.65, pre_iter=80, num_sets=300, set_max_iter=60, gamma_dist_interval=(-0.24, 0.66), stopping_criterion='first_convergence', seed=0)"
+    signature = (*, error_rate=None, alpha=None, alpha_iteration_scaling_factor=1.0, gamma0=Some(pecos_decoders::RELAY_BP_DEFAULT_GAMMA0), pre_iter=80, num_sets=300, set_max_iter=60, gamma_dist_interval=(-0.24, 0.66), stopping_criterion=PyRelayStoppingCriterion::default(), seed=0),
+    text_signature = "(*, error_rate=None, alpha=None, alpha_iteration_scaling_factor=1.0, gamma0=0.35, pre_iter=80, num_sets=300, set_max_iter=60, gamma_dist_interval=(-0.24, 0.66), stopping_criterion='first_convergence', seed=0)"
 )]
 fn relay_bp(
     error_rate: Option<f64>,
-    max_iter: i64,
     alpha: Option<f64>,
     alpha_iteration_scaling_factor: f64,
     gamma0: Option<f64>,
@@ -453,9 +541,8 @@ fn relay_bp(
     Ok(PyDecoderSpec::new(pecos_decoders::DecoderSpec::RelayBp(
         RelayBpConfig {
             error_rate: optional_probability("error_rate", error_rate)?,
-            max_iter: usize_value("max_iter", max_iter, false)?,
             alpha: optional_non_negative("alpha", alpha)?,
-            alpha_iteration_scaling_factor: non_negative(
+            alpha_iteration_scaling_factor: positive(
                 "alpha_iteration_scaling_factor",
                 alpha_iteration_scaling_factor,
             )?,
@@ -487,50 +574,52 @@ fn min_sum_bp(
 }
 
 #[pyfunction]
-#[pyo3(signature = (*, preset="fast"))]
-fn pecos_uf(preset: &str) -> PyResult<PyDecoderSpec> {
+#[pyo3(signature = (*, preset="fast", irreducible="refuse"))]
+fn pecos_uf(preset: &str, irreducible: &str) -> PyResult<PyDecoderSpec> {
     Ok(PyDecoderSpec::new(pecos_decoders::DecoderSpec::PecosUf(
-        pecos_uf_preset(preset)?,
+        PecosUfConfig {
+            preset: pecos_uf_preset(preset)?,
+            irreducible: irreducible_policy(irreducible)?,
+        },
     )))
 }
 
 #[pyfunction]
-#[pyo3(signature = (*, mode="standard"))]
-fn belief_matching(mode: &str) -> PyResult<PyDecoderSpec> {
+#[pyo3(signature = (*, mode="standard", irreducible="refuse"))]
+fn belief_matching(mode: &str, irreducible: &str) -> PyResult<PyDecoderSpec> {
+    let mode = belief_matching_mode(mode)?;
+    let irreducible = irreducible_policy(irreducible)?;
+    if mode == BeliefMatchingMode::Hybrid && irreducible != IrreduciblePolicy::Refuse {
+        return Err(PyValueError::new_err(
+            "belief_matching_hybrid does not support an irreducible policy",
+        ));
+    }
     Ok(PyDecoderSpec::new(
         pecos_decoders::DecoderSpec::BeliefMatching(BeliefMatchingConfig {
-            mode: belief_matching_mode(mode)?,
+            irreducible,
+            mode,
             embedded_full_dem: None,
         }),
     ))
 }
 
+/// Whole-component streaming decoder; inner, buffer, and step are required.
+///
+/// Step must be at least 1. The buffer relates to code distance: a buffer of
+/// at least d is a sufficient worst-case condition for preserving fault distance
+/// (Bombin et al., https://arxiv.org/abs/2303.04846); smaller buffers are often
+/// enough in practice. Step is a latency and throughput choice: step=d with
+/// buffer=d favors throughput; step=1 with a small window favors latency.
+/// Real-time decoding requires one window to take less than step rounds of
+/// syndrome extraction (Skoric et al., https://arxiv.org/abs/2209.08552).
 #[pyfunction]
-#[pyo3(signature = (*, step=0, buffer=0, mode="auto", seam=0, core_extend=0, commit_weight_max=0.0, inner=None, sandwich_phase2=None))]
-fn windowed(
-    step: i64,
-    buffer: i64,
-    mode: &str,
-    seam: i64,
-    core_extend: i64,
-    commit_weight_max: f64,
-    inner: Option<PyRef<'_, PyDecoderSpec>>,
-    sandwich_phase2: Option<PyRef<'_, PyDecoderSpec>>,
-) -> PyResult<PyDecoderSpec> {
-    let defaults = WindowedConfig::default();
+#[pyo3(signature = (*, inner, buffer, step))]
+fn windowed(inner: PyRef<'_, PyDecoderSpec>, buffer: i64, step: i64) -> PyResult<PyDecoderSpec> {
     Ok(PyDecoderSpec::new(pecos_decoders::DecoderSpec::Windowed(
         WindowedConfig {
-            step_size: usize_value("step", step, true)?,
+            step_size: usize_value("step", step, false)?,
             buffer_size: usize_value("buffer", buffer, true)?,
-            mode: windowed_mode(mode)?,
-            seam_half_width: usize_value("seam", seam, true)?,
-            core_extend: usize_value("core_extend", core_extend, true)?,
-            commit_weight_max: non_negative("commit_weight_max", commit_weight_max)?,
-            inner: Box::new(cloned_or_default(inner, &defaults.inner)),
-            sandwich_phase2: Box::new(cloned_or_default(
-                sandwich_phase2,
-                &defaults.sandwich_phase2,
-            )),
+            inner: Box::new(inner.inner.clone()),
         },
     )))
 }
@@ -620,18 +709,24 @@ fn ensemble(members: &Bound<'_, PyTuple>) -> PyResult<PyDecoderSpec> {
 }
 
 #[pyfunction]
-#[pyo3(signature = (*, k=10))]
-fn k_mwpm(k: i64) -> PyResult<PyDecoderSpec> {
+#[pyo3(signature = (*, k=10, irreducible="refuse"))]
+fn k_mwpm(k: i64, irreducible: &str) -> PyResult<PyDecoderSpec> {
     Ok(PyDecoderSpec::new(pecos_decoders::DecoderSpec::KMwpm(
         KMwpmConfig {
+            irreducible: irreducible_policy(irreducible)?,
             k: usize_value("k", k, false)?,
         },
     )))
 }
 
 #[pyfunction]
-fn astar() -> PyDecoderSpec {
-    PyDecoderSpec::new(pecos_decoders::DecoderSpec::AStar)
+#[pyo3(signature = (*, irreducible="refuse"))]
+fn astar(irreducible: &str) -> PyResult<PyDecoderSpec> {
+    Ok(PyDecoderSpec::new(pecos_decoders::DecoderSpec::AStar(
+        AStarConfig {
+            irreducible: irreducible_policy(irreducible)?,
+        },
+    )))
 }
 
 #[pyfunction]
@@ -650,17 +745,34 @@ fn belief_find() -> PyDecoderSpec {
 }
 
 #[pyfunction]
-#[pyo3(signature = (*, k=5, sigma=0.5, seed=42))]
-fn perturbed_fb_corr(k: i64, sigma: f64, seed: u64) -> PyResult<PyDecoderSpec> {
+#[pyo3(signature = (*, k=5, sigma=0.5, seed=42, irreducible="refuse"))]
+fn perturbed_fb_corr(k: i64, sigma: f64, seed: u64, irreducible: &str) -> PyResult<PyDecoderSpec> {
     Ok(PyDecoderSpec::new(
         pecos_decoders::DecoderSpec::PerturbedFusionBlossomCorrelated(
             PerturbedFusionBlossomConfig {
+                irreducible: irreducible_policy(irreducible)?,
                 k: usize_value("k", k, false)?,
                 sigma: non_negative("sigma", sigma)?,
                 seed,
             },
         ),
     ))
+}
+
+fn irreducible_policy(value: &str) -> PyResult<IrreduciblePolicy> {
+    match value {
+        "refuse" => Ok(IrreduciblePolicy::Refuse),
+        "drop" => Ok(IrreduciblePolicy::Drop),
+        _ => Err(PyValueError::new_err(format!(
+            "irreducible must be refuse|drop, got '{value}'"
+        ))),
+    }
+}
+
+fn push_irreducible(args: &mut Vec<String>, policy: IrreduciblePolicy) {
+    if policy != IrreduciblePolicy::Refuse {
+        args.push("irreducible=\"drop\"".into());
+    }
 }
 
 fn py_bool(value: bool) -> &'static str {
@@ -684,8 +796,9 @@ fn spec_family_name(spec: &pecos_decoders::DecoderSpec) -> &'static str {
     match spec {
         pecos_decoders::DecoderSpec::PyMatching(_) => "pymatching",
         pecos_decoders::DecoderSpec::Tesseract(_) => "tesseract",
+        pecos_decoders::DecoderSpec::TesseractTrellis(_) => "tesseract_trellis",
         pecos_decoders::DecoderSpec::KMwpm(_) => "k_mwpm",
-        pecos_decoders::DecoderSpec::AStar => "astar",
+        pecos_decoders::DecoderSpec::AStar(_) => "astar",
         pecos_decoders::DecoderSpec::AStarFull => "astar_full",
         pecos_decoders::DecoderSpec::FusionBlossom(_) => "fusion_blossom",
         pecos_decoders::DecoderSpec::PerturbedFusionBlossomCorrelated(_) => "perturbed_fb_corr",
@@ -712,12 +825,53 @@ fn spec_repr(spec: &pecos_decoders::DecoderSpec) -> String {
             // `correlated` is a required argument, so the repr always shows it.
             let mut args = vec![format!("correlated={}", py_bool(config.correlated))];
             push_option(&mut args, "error_probability", config.error_probability);
+            push_irreducible(&mut args, config.irreducible);
             finish_repr("pymatching", args)
+        }
+        pecos_decoders::DecoderSpec::TesseractTrellis(config) => {
+            let defaults = TesseractTrellisConfig::default();
+            let mut args = Vec::new();
+            if config.beam_width != defaults.beam_width {
+                args.push(format!("beam_width={}", config.beam_width));
+            }
+            if config.beam_eps.partial_cmp(&defaults.beam_eps) != Some(std::cmp::Ordering::Equal) {
+                args.push(format!("beam_eps={}", config.beam_eps));
+            }
+            if config
+                .future_detcost_scale
+                .partial_cmp(&defaults.future_detcost_scale)
+                != Some(std::cmp::Ordering::Equal)
+            {
+                args.push(format!(
+                    "future_detcost_scale={}",
+                    config.future_detcost_scale
+                ));
+            }
+            if config.verbose != defaults.verbose {
+                args.push(format!("verbose={}", py_bool(config.verbose)));
+            }
+            if config.merge_errors != defaults.merge_errors {
+                args.push(format!("merge_errors={}", py_bool(config.merge_errors)));
+            }
+            if config.ranking_mode != defaults.ranking_mode {
+                let name = match config.ranking_mode {
+                    TesseractTrellisRankingMode::MassOnly => "mass",
+                    TesseractTrellisRankingMode::FutureDetcostRanked => "future_detcost",
+                    TesseractTrellisRankingMode::FutureActiveDetcostRanked => {
+                        "future_active_detcost"
+                    }
+                };
+                args.push(format!("ranking_mode={name:?}"));
+            }
+            finish_repr("tesseract_trellis", args)
         }
         pecos_decoders::DecoderSpec::Tesseract(config) => {
             let mut args = Vec::new();
             if config.preset != TesseractPreset::Default {
                 args.push(format!("preset={:?}", tesseract_preset_name(config.preset)));
+            }
+            if let Some(value) = config.merge_errors {
+                args.push(format!("merge_errors={}", py_bool(value)));
             }
             push_option(&mut args, "det_beam", config.det_beam);
             if let Some(value) = config.beam_climbing {
@@ -734,13 +888,18 @@ fn spec_repr(spec: &pecos_decoders::DecoderSpec) -> String {
             finish_repr("tesseract", args)
         }
         pecos_decoders::DecoderSpec::KMwpm(config) => {
-            let args = (config.k != KMwpmConfig::default().k)
+            let mut args = (config.k != KMwpmConfig::default().k)
                 .then(|| format!("k={}", config.k))
                 .into_iter()
                 .collect();
+            push_irreducible(&mut args, config.irreducible);
             finish_repr("k_mwpm", args)
         }
-        pecos_decoders::DecoderSpec::AStar => finish_repr("astar", Vec::new()),
+        pecos_decoders::DecoderSpec::AStar(config) => {
+            let mut args = Vec::new();
+            push_irreducible(&mut args, config.irreducible);
+            finish_repr("astar", args)
+        }
         pecos_decoders::DecoderSpec::AStarFull => finish_repr("astar_full", Vec::new()),
         pecos_decoders::DecoderSpec::FusionBlossom(config) => {
             let mut args = Vec::new();
@@ -753,6 +912,7 @@ fn spec_repr(spec: &pecos_decoders::DecoderSpec) -> String {
                     fusion_solver_name(config.solver_type)
                 ));
             }
+            push_irreducible(&mut args, config.irreducible);
             finish_repr("fusion_blossom", args)
         }
         pecos_decoders::DecoderSpec::PerturbedFusionBlossomCorrelated(config) => {
@@ -767,6 +927,7 @@ fn spec_repr(spec: &pecos_decoders::DecoderSpec) -> String {
             if config.seed != default.seed {
                 args.push(format!("seed={}", config.seed));
             }
+            push_irreducible(&mut args, config.irreducible);
             finish_repr("perturbed_fb_corr", args)
         }
         pecos_decoders::DecoderSpec::BpOsd(config) => bp_osd_repr(config),
@@ -793,11 +954,12 @@ fn spec_repr(spec: &pecos_decoders::DecoderSpec) -> String {
             push_option(&mut args, "alpha", config.alpha);
             finish_repr("min_sum_bp", args)
         }
-        pecos_decoders::DecoderSpec::PecosUf(preset) => {
-            let args = (*preset != PecosUfPreset::Fast)
-                .then(|| format!("preset={:?}", pecos_uf_preset_name(*preset)))
+        pecos_decoders::DecoderSpec::PecosUf(config) => {
+            let mut args = (config.preset != PecosUfPreset::Fast)
+                .then(|| format!("preset={:?}", pecos_uf_preset_name(config.preset)))
                 .into_iter()
                 .collect();
+            push_irreducible(&mut args, config.irreducible);
             finish_repr("pecos_uf", args)
         }
         pecos_decoders::DecoderSpec::BeliefMatching(config) => {
@@ -809,6 +971,7 @@ fn spec_repr(spec: &pecos_decoders::DecoderSpec) -> String {
                 // The embedded DEM can be megabytes; never inline it in a repr.
                 args.push(format!("embedded_full_dem=<{} bytes>", full_dem.len()));
             }
+            push_irreducible(&mut args, config.irreducible);
             finish_repr("belief_matching", args)
         }
         pecos_decoders::DecoderSpec::Windowed(config) => windowed_repr(config),
@@ -859,7 +1022,12 @@ fn bp_lsd_repr(config: &BpLsdConfig) -> String {
             bp_schedule_name(config.bp_schedule)
         ));
     }
-    push_option(&mut args, "ms_scaling_factor", config.ms_scaling_factor);
+    if config.ms_scaling_factor != default.ms_scaling_factor {
+        match config.ms_scaling_factor {
+            Some(value) => args.push(format!("ms_scaling_factor={value:?}")),
+            None => args.push("ms_scaling_factor=None".to_string()),
+        }
+    }
     if config.lsd_order != default.lsd_order {
         args.push(format!("lsd_order={}", config.lsd_order));
     }
@@ -878,9 +1046,6 @@ fn relay_bp_repr(config: &RelayBpConfig) -> String {
     let default = RelayBpConfig::default();
     let mut args = Vec::new();
     push_option(&mut args, "error_rate", config.error_rate);
-    if config.max_iter != default.max_iter {
-        args.push(format!("max_iter={}", config.max_iter));
-    }
     push_option(&mut args, "alpha", config.alpha);
     if config.alpha_iteration_scaling_factor.to_bits()
         != default.alpha_iteration_scaling_factor.to_bits()
@@ -921,35 +1086,11 @@ fn relay_bp_repr(config: &RelayBpConfig) -> String {
 }
 
 fn windowed_repr(config: &WindowedConfig) -> String {
-    let default = WindowedConfig::default();
-    let mut args = Vec::new();
-    if config.step_size != default.step_size {
-        args.push(format!("step={}", config.step_size));
-    }
-    if config.buffer_size != default.buffer_size {
-        args.push(format!("buffer={}", config.buffer_size));
-    }
-    if config.mode != default.mode {
-        args.push(format!("mode={:?}", windowed_mode_name(config.mode)));
-    }
-    if config.seam_half_width != default.seam_half_width {
-        args.push(format!("seam={}", config.seam_half_width));
-    }
-    if config.core_extend != default.core_extend {
-        args.push(format!("core_extend={}", config.core_extend));
-    }
-    if config.commit_weight_max.to_bits() != default.commit_weight_max.to_bits() {
-        args.push(format!("commit_weight_max={:?}", config.commit_weight_max));
-    }
-    if config.inner != default.inner {
-        args.push(format!("inner={}", spec_repr(&config.inner)));
-    }
-    if config.sandwich_phase2 != default.sandwich_phase2 {
-        args.push(format!(
-            "sandwich_phase2={}",
-            spec_repr(&config.sandwich_phase2)
-        ));
-    }
+    let args = vec![
+        format!("inner={}", spec_repr(&config.inner)),
+        format!("buffer={}", config.buffer_size),
+        format!("step={}", config.step_size),
+    ];
     finish_repr("windowed", args)
 }
 
@@ -1053,14 +1194,6 @@ fn belief_matching_mode_name(value: BeliefMatchingMode) -> &'static str {
         BeliefMatchingMode::Hybrid => "hybrid",
     }
 }
-fn windowed_mode_name(value: WindowedMode) -> &'static str {
-    match value {
-        WindowedMode::Auto => "auto",
-        WindowedMode::Sandwich => "sandwich",
-        WindowedMode::Overlap => "overlap",
-        WindowedMode::NonOverlapping => "non_overlapping",
-    }
-}
 fn mwpf_solver_name(value: MwpfSolverType) -> &'static str {
     match value {
         MwpfSolverType::UnionFind => "union_find",
@@ -1083,6 +1216,7 @@ pub fn register_decoder_specs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<PyDecoderSpec>()?;
     module.add_function(wrap_pyfunction!(pymatching, module)?)?;
     module.add_function(wrap_pyfunction!(tesseract, module)?)?;
+    module.add_function(wrap_pyfunction!(tesseract_trellis, module)?)?;
     module.add_function(wrap_pyfunction!(bp_osd, module)?)?;
     module.add_function(wrap_pyfunction!(bp_lsd, module)?)?;
     module.add_function(wrap_pyfunction!(fusion_blossom, module)?)?;
@@ -1103,4 +1237,66 @@ pub fn register_decoder_specs(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(belief_find, module)?)?;
     module.add_function(wrap_pyfunction!(perturbed_fb_corr, module)?)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod bp_lsd_tests {
+    use super::*;
+
+    #[test]
+    fn bp_lsd_factory_resolves_none_and_method_aliases() {
+        Python::initialize();
+        Python::attach(|py| {
+            let factory = wrap_pyfunction!(bp_lsd, py).unwrap();
+            for (method, factor, expected) in [
+                (None, None, Some(0.625_f64)),
+                (None, Some(None), None),
+                (None, Some(Some(0.5)), Some(0.5)),
+                (Some("ps"), Some(Some(0.5)), None),
+                (Some("ms"), Some(None), Some(0.625)),
+                (Some("product_sum"), None, None),
+                (Some("minimum_sum"), Some(None), Some(0.625)),
+            ] {
+                let kwargs = pyo3::types::PyDict::new(py);
+                if let Some(method) = method {
+                    kwargs.set_item("bp_method", method).unwrap();
+                }
+                if let Some(factor) = factor {
+                    kwargs.set_item("ms_scaling_factor", factor).unwrap();
+                }
+                let spec = factory.call((), Some(&kwargs)).unwrap();
+                let spec = spec.extract::<PyRef<'_, PyDecoderSpec>>().unwrap();
+                let pecos_decoders::DecoderSpec::BpLsd(config) = &spec.inner else {
+                    panic!("expected BP+LSD spec");
+                };
+                assert_eq!(
+                    config.ms_scaling_factor.map(f64::to_bits),
+                    expected.map(f64::to_bits)
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn bp_lsd_factory_preserves_growth_options() {
+        Python::initialize();
+        Python::attach(|py| {
+            let factory = wrap_pyfunction!(bp_lsd, py).unwrap();
+            for order in [0, 2] {
+                for bits in [0, 2] {
+                    let kwargs = pyo3::types::PyDict::new(py);
+                    kwargs.set_item("lsd_order", order).unwrap();
+                    kwargs.set_item("bits_per_step", bits).unwrap();
+                    let spec = factory.call((), Some(&kwargs)).unwrap();
+                    let spec = spec.extract::<PyRef<'_, PyDecoderSpec>>().unwrap();
+                    let pecos_decoders::DecoderSpec::BpLsd(config) = &spec.inner else {
+                        panic!("expected BP+LSD spec");
+                    };
+                    // The native half is checked by bp_lsd_spec_growth_options_reach_inner_decoder.
+                    assert_eq!(config.lsd_order, order);
+                    assert_eq!(config.bits_per_step, bits);
+                }
+            }
+        });
+    }
 }

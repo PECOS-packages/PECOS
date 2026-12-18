@@ -39,7 +39,7 @@ fn y_commutes_with_y() {
     dag.mz(&[0]);
 
     let analyzer = DagFaultAnalyzer::new(&dag);
-    let map = analyzer.build_influence_map();
+    let map = analyzer.build_influence_map().unwrap();
 
     // Find the first H gate's after-location (node with lowest index)
     // At this point the backward-propagated observable should have Y on qubit 0.
@@ -104,10 +104,11 @@ fn t1_t2_biased_idle_noise() {
     assert!(pp.total() > 0.0, "Total should be > 0");
 }
 
-/// Verify uniform depolarizing idle gives equal X/Y/Z.
+/// Verify `uniform` leaves idle noise off and depolarizing idle gives equal X/Y/Z.
 #[test]
 fn uniform_idle_noise() {
-    let noise = NoiseConfig::uniform(0.001);
+    assert_eq!(NoiseConfig::uniform(0.001).idle_noise_request(), None);
+    let noise = NoiseConfig::uniform(0.001).set_idle(0.001);
     let pp = noise.idle_pauli_probs(1.0);
 
     let eps = 1e-15;
@@ -132,6 +133,7 @@ fn custom_p1_weights_affect_decoder() {
         .expect("refs are from this circuit");
 
     let map = InfluenceBuilder::new(&dag)
+        .unwrap()
         .with_circuit_annotations()
         .expect("annotations resolve against the circuit")
         .build()
@@ -139,7 +141,7 @@ fn custom_p1_weights_affect_decoder() {
 
     // Uniform weights
     let noise_uniform = NoiseConfig::uniform(0.001);
-    let d_uniform = LookupDecoder::build(&map, &noise_uniform, 2);
+    let d_uniform = LookupDecoder::build(&map, &noise_uniform, 2).unwrap();
 
     // Biased weights: Z only
     let noise_biased = NoiseConfig::uniform(0.001).set_p1_weights(PauliWeights::from([
@@ -147,7 +149,7 @@ fn custom_p1_weights_affect_decoder() {
         (Y(0), 0.0),
         (Z(0), 1.0),
     ]));
-    let d_biased = LookupDecoder::build(&map, &noise_biased, 2);
+    let d_biased = LookupDecoder::build(&map, &noise_biased, 2).unwrap();
 
     // Both should build successfully
     assert!(d_uniform.num_syndromes() > 0);
@@ -208,6 +210,7 @@ fn prep_gate_stops_propagation() {
     dag.mz(&[0]);
 
     let map = InfluenceBuilder::new(&dag)
+        .unwrap()
         .with_circuit_annotations()
         .expect("annotations resolve against the circuit")
         .build()
@@ -245,7 +248,7 @@ fn faults_after_reset_propagate() {
     dag.mz(&[0]);
 
     let analyzer = DagFaultAnalyzer::new(&dag);
-    let map = analyzer.build_influence_map();
+    let map = analyzer.build_influence_map().unwrap();
 
     // H gate after-location should have detector influence
     // (backward from MZ through H: observable is X at H location)
@@ -271,7 +274,7 @@ fn faults_after_reset_propagate() {
 // DagCircuit annotation methods
 // ============================================================================
 
-/// Verify `detector()` auto-derives Z Pauli from measurement nodes.
+/// Verify detector measurement bases resolve from their measurement nodes.
 #[test]
 fn detector_derives_pauli_from_measurements() {
     let mut dag = DagCircuit::new();
@@ -282,11 +285,23 @@ fn detector_derives_pauli_from_measurements() {
         .expect("refs are from this circuit");
 
     let ann = &dag.annotations()[0];
-    // Pauli should be Z on both measured qubits
-    let paulis = ann.pauli.paulis();
-    assert_eq!(paulis.len(), 2);
-    assert_eq!(paulis[0].0, pecos_core::Pauli::Z);
-    assert_eq!(paulis[1].0, pecos_core::Pauli::Z);
+    let pecos_quantum::AnnotationKind::Detector {
+        measurement_ids, ..
+    } = &ann.kind
+    else {
+        panic!("expected detector")
+    };
+    let paulis: Vec<_> = measurement_ids
+        .iter()
+        .map(|&id| dag.measured_pauli(id).unwrap())
+        .collect();
+    assert_eq!(
+        paulis,
+        vec![
+            (pecos_core::Pauli::Z, pecos_core::QubitId(0)),
+            (pecos_core::Pauli::Z, pecos_core::QubitId(1))
+        ]
+    );
 }
 
 /// Verify `tracked_pauli` normalizes phase to +1.
@@ -303,7 +318,10 @@ fn tracked_pauli_normalizes_phase() {
 
     // After storage, phase should be normalized to +1
     let ann = &dag.annotations()[0];
-    assert_eq!(ann.pauli.get_phase(), pecos_core::QuarterPhase::PlusOne);
+    let pecos_quantum::AnnotationKind::TrackedPauli { pauli } = &ann.kind else {
+        panic!("expected tracked Pauli")
+    };
+    assert_eq!(pauli.get_phase(), pecos_core::QuarterPhase::PlusOne);
 }
 
 /// Verify probability sums to 1.0 with the per-gate noise model.
@@ -318,13 +336,14 @@ fn probability_sums_to_one() {
         .expect("refs are from this circuit");
 
     let map = InfluenceBuilder::new(&dag)
+        .unwrap()
         .with_circuit_annotations()
         .expect("annotations resolve against the circuit")
         .build()
         .expect("circuit is replayable");
 
     let noise = NoiseConfig::uniform(0.001);
-    let decoder = LookupDecoder::build(&map, &noise, 3);
+    let decoder = LookupDecoder::build(&map, &noise, 3).unwrap();
 
     assert!(
         decoder.truncation_bound() < 1e-4,

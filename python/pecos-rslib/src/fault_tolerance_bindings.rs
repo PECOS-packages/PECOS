@@ -43,23 +43,31 @@
 //! ```
 
 use crate::code_matrix_bindings::PyParityCheckMatrix;
-use crate::dag_circuit_bindings::PyTickCircuit;
+use crate::dag_circuit_bindings::{PyDagCircuit, PyTickCircuit};
 use crate::decoder_spec_bindings::PyDecoderSpec;
 use crate::pecos_array::{Array, ArrayData};
 use crate::stabilizer_code_spec_bindings::PyStabilizerCodeSpec;
 use pecos_core::gate_type::GateType;
+use pecos_decoder_core::clifford_frame::{
+    TwoPatchClifford as RustTwoPatchClifford,
+    transform_two_patch_pauli as rust_transform_two_patch_pauli,
+};
 use pecos_qec::fault_tolerance::dem_builder::{
     ComparisonMethod as RustComparisonMethod,
     ContributionEffectSummary as RustContributionEffectSummary,
     ContributionRenderRecord as RustContributionRenderRecord,
     ContributionRenderStrategy as RustContributionRenderStrategy,
-    ContributionRenderSummary as RustContributionRenderSummary, DemBuilder as RustDemBuilder,
-    DemSampler as RustNewDemSampler, DemSamplerBuilder as RustNewDemSamplerBuilder,
-    DetectorErrorModel as RustDetectorErrorModel, DirectSourceFamily as RustDirectSourceFamily,
-    EquivalenceResult as RustEquivalenceResult, FaultContribution as RustFaultContribution,
-    FaultSourceType as RustFaultSourceType, IdleNoiseFamily, MeasurementCrosstalkDemMode,
-    MeasurementCrosstalkTransitionModel, NoiseConfig, OutputMode, PAULI_2Q_ORDER,
-    ParsedDem as RustParsedDem, PauliWeights, ReplacementBranchApproximation,
+    ContributionRenderSummary as RustContributionRenderSummary,
+    DemBoundaryKind as RustDemBoundaryKind, DemBuilder as RustDemBuilder,
+    DemDetectorPlacement as RustDemDetectorPlacement, DemSampler as RustNewDemSampler,
+    DemSamplerBuilder as RustNewDemSamplerBuilder, DemSlice as RustDemSlice,
+    DemSliceInstance as RustDemSliceInstance, DemSliceRoundSchedule as RustDemSliceRoundSchedule,
+    DemWindowSpec as RustDemWindowSpec, DetectorErrorModel as RustDetectorErrorModel,
+    DirectSourceFamily as RustDirectSourceFamily, EquivalenceResult as RustEquivalenceResult,
+    FaultContribution as RustFaultContribution, FaultSourceType as RustFaultSourceType,
+    IdleNoiseFamily, MeasurementCrosstalkDemMode, MeasurementCrosstalkTransitionModel, NoiseConfig,
+    OutputMode, PAULI_2Q_ORDER, ParsedDem as RustParsedDem, PauliWeights,
+    ReplacementBranchApproximation,
     TwoDetectorDirectRenderPolicy as RustTwoDetectorDirectRenderPolicy,
     compare_dems_exact as rust_compare_dems_exact,
     compare_dems_statistical as rust_compare_dems_statistical,
@@ -105,12 +113,14 @@ use pecos_qec::{
     ClassicalDistanceSearchOutcome as RustClassicalDistanceSearchOutcome,
     DistanceProblem as RustDistanceProblem, DistanceResult as RustDistanceResult,
     StabilizerDistanceSearchOutcome as RustStabilizerDistanceSearchOutcome,
+    block_cyclic_translation as rust_block_cyclic_translation,
     bounded_enumeration_code_distance as rust_bounded_enumeration_code_distance,
     bounded_enumeration_stabilizer_distance as rust_bounded_enumeration_stabilizer_distance,
     bounded_enumeration_x_distance as rust_bounded_enumeration_x_distance,
     bounded_enumeration_z_distance as rust_bounded_enumeration_z_distance,
     certified_distance as rust_certified_distance,
     connected_cluster_code_distance as rust_connected_cluster_code_distance,
+    connected_cluster_code_distance_with_symmetry as rust_connected_cluster_code_distance_with_symmetry,
     stabilizer_code_distance as rust_stabilizer_code_distance,
     subsystem_dressed_distance as rust_subsystem_dressed_distance, x_distance as rust_x_distance,
     z_distance as rust_z_distance,
@@ -122,18 +132,21 @@ use pyo3::prelude::*;
 use pyo3::types::PyString;
 
 use crate::observable_flips_bindings::{PyObservableFlips, obsmask_to_py, py_to_obsmask};
-use std::collections::BTreeMap;
+use pecos_decoders::batch::{DecoderFactory, SampleBatch};
+use std::collections::{BTreeMap, BTreeSet};
 use std::str::FromStr;
+use std::sync::Arc;
 
 mod batch_decode;
 mod decoder_comparison;
-mod decoder_scoring;
+mod projection;
 mod sample_corpus;
 mod sampler_decode;
 
 use decoder_comparison::{
     PyDecoderComparisonResult, compare_decoder_outcomes, validate_comparison_arguments,
 };
+use projection::{DemInput, PyProjectionReport};
 use sample_corpus::{CorpusError, CorpusToSave, LoadedCorpus};
 
 type PyDemMechanismTuple = (f64, Vec<u32>, Vec<u32>);
@@ -191,23 +204,45 @@ fn parse_p2_weights(weights: BTreeMap<String, f64>) -> PyResult<PauliWeights> {
 
     let mut entries = Vec::with_capacity(weights.len());
     let mut replacement_entries = Vec::new();
+    let mut normalized_labels = BTreeSet::new();
     let mut sum = 0.0;
     for (label, weight) in weights {
-        let label = label.trim().to_ascii_uppercase();
-        let (replacement, label) = match label.strip_prefix('*') {
-            Some(stripped) => (true, stripped.to_string()),
-            None => (false, label),
-        };
-        let replacement_identity = replacement && label == "II";
-        if !replacement_identity && !PAULI_2Q_ORDER.contains(&label.as_str()) {
+        let input_label = label.trim().to_ascii_uppercase();
+        let (replacement, label) = if let Some(stripped) = input_label.strip_prefix(":REPLACE:") {
+            (true, stripped.to_string())
+        } else if let Some(stripped) = input_label.strip_prefix('~') {
+            (true, stripped.to_string())
+        } else if let Some(stripped) = input_label.strip_prefix('*') {
+            let replacement = format!("~{stripped}");
             let msg = format!(
-                "p2_weights keys must be one of {PAULI_2Q_ORDER:?} or prefixed with '*' for replacement branches, got {label:?}"
+                "p2_weights replacement label {input_label:?} uses the removed '*' syntax; use {replacement:?} (or \":replace:{stripped}\") instead"
+            );
+            return Err(pyo3::exceptions::PyValueError::new_err(msg));
+        } else {
+            (false, input_label.clone())
+        };
+        if !normalized_labels.insert((replacement, label.clone())) {
+            let canonical = if replacement {
+                format!("~{label}")
+            } else {
+                label.clone()
+            };
+            let msg = format!(
+                "p2_weights contains duplicate label {canonical:?} after normalization; use only one spelling for each branch"
+            );
+            return Err(pyo3::exceptions::PyValueError::new_err(msg));
+        }
+        let identity_pair = label == "II";
+        if !identity_pair && !PAULI_2Q_ORDER.contains(&label.as_str()) {
+            let msg = format!(
+                "p2_weights keys must be one of {PAULI_2Q_ORDER:?}, or use '~' / ':replace:' before a two-qubit Pauli label for a replacement branch; got {input_label:?}"
             );
             return Err(pyo3::exceptions::PyValueError::new_err(msg));
         }
         if !weight.is_finite() || weight < 0.0 {
-            let msg =
-                format!("p2_weights[{label:?}] must be finite and non-negative, got {weight}");
+            let msg = format!(
+                "p2_weights[{input_label:?}] must be finite and non-negative, got {weight}"
+            );
             return Err(pyo3::exceptions::PyValueError::new_err(msg));
         }
         let mut pauli = None;
@@ -229,13 +264,10 @@ fn parse_p2_weights(weights: BTreeMap<String, f64>) -> PyResult<PauliWeights> {
         let pauli = if let Some(pauli) = pauli {
             pauli
         } else if replacement {
-            pecos_core::PauliString::with_phase_and_paulis(
-                pecos_core::QuarterPhase::PlusOne,
-                Vec::new(),
-            )
+            pecos_core::PauliString::identity()
         } else {
             return Err(pyo3::exceptions::PyValueError::new_err(
-                "plain p2_weights cannot contain identity pair 'II'; use '*II' for a replacement branch that only omits the gate",
+                "plain p2_weights cannot contain identity pair 'II'; use '~II' (or ':replace:II') for a replacement branch that only omits the gate",
             ));
         };
         sum += weight;
@@ -250,6 +282,65 @@ fn parse_p2_weights(weights: BTreeMap<String, f64>) -> PyResult<PauliWeights> {
         return Err(pyo3::exceptions::PyValueError::new_err(msg));
     }
     Ok(PauliWeights::with_replacement(entries, replacement_entries))
+}
+
+#[cfg(test)]
+mod p2_weight_parser_tests {
+    use super::*;
+
+    fn parse_error(weights: BTreeMap<String, f64>) -> String {
+        pyo3::Python::initialize();
+        parse_p2_weights(weights).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn accepts_both_replacement_label_spellings_case_insensitively() {
+        use pecos_core::pauli::X;
+
+        for label in [" ~xx ", " :RePlAcE:xX "] {
+            let parsed = parse_p2_weights(BTreeMap::from([(label.to_string(), 1.0)])).unwrap();
+
+            assert_eq!(parsed.entries(), []);
+            assert_eq!(parsed.replacement_entries(), &[(X(0) & X(1), 1.0)]);
+        }
+    }
+
+    #[test]
+    fn accepts_omission_only_replacement_label() {
+        let parsed = parse_p2_weights(BTreeMap::from([("~II".to_string(), 1.0)])).unwrap();
+
+        assert_eq!(parsed.entries(), []);
+        assert_eq!(
+            parsed.replacement_entries(),
+            &[(pecos_core::PauliString::identity(), 1.0)]
+        );
+    }
+
+    #[test]
+    fn rejects_removed_star_replacement_syntax_with_migration_hint() {
+        let message = parse_error(BTreeMap::from([("*XX".to_string(), 1.0)]));
+
+        assert!(message.contains("~XX"));
+        assert!(message.contains(":replace:XX"));
+    }
+
+    #[test]
+    fn rejects_duplicate_replacement_aliases_after_normalization() {
+        let message = parse_error(BTreeMap::from([
+            ("~XX".to_string(), 0.5),
+            (":replace:XX".to_string(), 0.5),
+        ]));
+
+        assert!(message.contains("duplicate label"));
+    }
+
+    #[test]
+    fn rejects_plain_identity_with_replacement_spelling_hint() {
+        let message = parse_error(BTreeMap::from([("II".to_string(), 1.0)]));
+
+        assert!(message.contains("~II"));
+        assert!(message.contains(":replace:II"));
+    }
 }
 
 fn parse_replacement_approximation(
@@ -548,6 +639,7 @@ pub struct PyFaultLocation {
     qubits: Vec<usize>,
     before: bool,
     gate_type: String,
+    noiseless: bool,
 }
 
 #[pymethods]
@@ -576,6 +668,12 @@ impl PyFaultLocation {
         self.gate_type.clone()
     }
 
+    /// Whether the owning gate suppresses all noise sources at this location.
+    #[getter]
+    fn noiseless(&self) -> bool {
+        self.noiseless
+    }
+
     fn __repr__(&self) -> String {
         let timing = if self.before { "before" } else { "after" };
         format!(
@@ -592,6 +690,7 @@ impl From<&DagSpacetimeLocation> for PyFaultLocation {
             qubits: loc.qubits.iter().map(QubitId::index).collect(),
             before: loc.before,
             gate_type: format!("{:?}", loc.gate_type),
+            noiseless: loc.noiseless,
         }
     }
 }
@@ -661,12 +760,19 @@ impl PyDagFaultInfluenceMap {
     ///
     /// Returns:
     ///     List of `FaultLocation` objects.
-    fn get_locations(&self) -> Vec<PyFaultLocation> {
+    ///
+    /// Raises:
+    ///     `ValueError`: A gate has a non-boolean `noiseless` attribute.
+    fn get_locations(&self) -> PyResult<Vec<PyFaultLocation>> {
         self.inner
+            .validate_noise_attributes()
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        Ok(self
+            .inner
             .locations
             .iter()
             .map(PyFaultLocation::from)
-            .collect()
+            .collect())
     }
 
     /// Get a specific fault location by index.
@@ -676,8 +782,14 @@ impl PyDagFaultInfluenceMap {
     ///
     /// Returns:
     ///     `FaultLocation` object or None if index is out of range.
-    fn get_location(&self, loc_idx: usize) -> Option<PyFaultLocation> {
-        self.inner.get_location(loc_idx).map(PyFaultLocation::from)
+    ///
+    /// Raises:
+    ///     `ValueError`: A gate has a non-boolean `noiseless` attribute.
+    fn get_location(&self, loc_idx: usize) -> PyResult<Option<PyFaultLocation>> {
+        self.inner
+            .validate_noise_attributes()
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        Ok(self.inner.get_location(loc_idx).map(PyFaultLocation::from))
     }
 
     /// Classify a fault at the given location.
@@ -839,7 +951,10 @@ impl PyDagFaultInfluenceMap {
             dem_output_data_y,
             dem_output_offsets_z,
             dem_output_data_z,
-        ) = self.inner.export_csr();
+        ) = self
+            .inner
+            .export_csr()
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
         let dict = pyo3::types::PyDict::new(py);
         dict.set_item("num_locations", num_locations)?;
@@ -950,10 +1065,15 @@ impl PyDagFaultAnalyzer {
     ///
     /// Returns:
     ///     `DagFaultInfluenceMap` with O(1) fault classification.
-    fn build_influence_map(&self) -> PyDagFaultInfluenceMap {
+    ///
+    /// Raises:
+    ///     ValueError: The circuit contains a gate Pauli propagation cannot represent.
+    fn build_influence_map(&self) -> PyResult<PyDagFaultInfluenceMap> {
         let analyzer = RustDagFaultAnalyzer::new(&self.dag);
-        let inner = analyzer.build_influence_map();
-        PyDagFaultInfluenceMap { inner }
+        let inner = analyzer
+            .build_influence_map()
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        Ok(PyDagFaultInfluenceMap { inner })
     }
 
     /// Maximum node index in the DAG.
@@ -1042,9 +1162,17 @@ impl PyInfluenceBuilder {
     ///
     /// Returns:
     ///     Self for method chaining.
-    fn with_tracked_x(mut slf: PyRefMut<'_, Self>, qubits: Vec<usize>) -> PyRefMut<'_, Self> {
+    fn with_tracked_x(
+        mut slf: PyRefMut<'_, Self>,
+        qubits: Vec<usize>,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        if let Some(&qubit) = pecos_core::duplicate_qubits(qubits.iter().copied()).first() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                pecos_core::ParsePauliStringError::DuplicateQubit { qubit }.to_string(),
+            ));
+        }
         slf.tracked_x_qubits = qubits;
-        slf
+        Ok(slf)
     }
 
     /// Add a Z-string tracked Pauli.
@@ -1056,9 +1184,17 @@ impl PyInfluenceBuilder {
     ///
     /// Returns:
     ///     Self for method chaining.
-    fn with_tracked_z(mut slf: PyRefMut<'_, Self>, qubits: Vec<usize>) -> PyRefMut<'_, Self> {
+    fn with_tracked_z(
+        mut slf: PyRefMut<'_, Self>,
+        qubits: Vec<usize>,
+    ) -> PyResult<PyRefMut<'_, Self>> {
+        if let Some(&qubit) = pecos_core::duplicate_qubits(qubits.iter().copied()).first() {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                pecos_core::ParsePauliStringError::DuplicateQubit { qubit }.to_string(),
+            ));
+        }
         slf.tracked_z_qubits = qubits;
-        slf
+        Ok(slf)
     }
 
     /// Add a tracked Pauli.
@@ -1088,11 +1224,13 @@ impl PyInfluenceBuilder {
                 Ok((pauli, pecos_core::QubitId::from(*qubit)))
             })
             .collect::<PyResult<_>>()?;
-        slf.tracked_paulis
-            .push(pecos_core::PauliString::with_phase_and_paulis(
+        slf.tracked_paulis.push(
+            pecos_core::PauliString::with_phase_and_paulis(
                 pecos_core::QuarterPhase::PlusOne,
                 paulis,
-            ));
+            )
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?,
+        );
         Ok(slf)
     }
 
@@ -1120,17 +1258,23 @@ impl PyInfluenceBuilder {
     ///     `DagFaultInfluenceMap` with proper detector definitions and tracked Paulis.
     ///
     /// Raises:
-    ///     ValueError: A circuit annotation cannot be resolved -- an observable
+    ///     ValueError: A circuit gate cannot be Pauli-propagated, symbolic replay
+    ///         cannot represent a gate, or a circuit annotation cannot be resolved -- an observable
     ///         referencing a missing node or a non-measurement gate, or a
     ///         tracked Pauli with no meta gate.
     fn build(&self) -> PyResult<PyDagFaultInfluenceMap> {
-        let mut builder = RustInfluenceBuilder::new(&self.dag);
+        let mut builder = RustInfluenceBuilder::new(&self.dag)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
 
         if !self.tracked_x_qubits.is_empty() {
-            builder = builder.with_x(&self.tracked_x_qubits);
+            builder = builder
+                .with_x(&self.tracked_x_qubits)
+                .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
         }
         if !self.tracked_z_qubits.is_empty() {
-            builder = builder.with_z(&self.tracked_z_qubits);
+            builder = builder
+                .with_z(&self.tracked_z_qubits)
+                .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
         }
 
         if self.use_circuit_tracked_paulis {
@@ -1431,7 +1575,6 @@ fn parse_fault_distance_osd_method(value: &str) -> PyResult<RustFaultDistanceOsd
 impl PyFaultDistanceUpperBoundConfig {
     #[new]
     #[pyo3(signature = (samples, seed, observable_subset_strategy, error_rate, max_iterations, bp_method, bp_schedule, min_sum_scaling_factor, osd_method, osd_order, omp_threads))]
-    #[allow(clippy::too_many_arguments)]
     fn new(
         samples: usize,
         seed: u64,
@@ -1556,7 +1699,461 @@ impl PyFaultDistanceUpperBoundResult {
 /// ```
 #[pyclass(subclass, name = "DetectorErrorModel", module = "pecos_rslib.qec")]
 pub struct PyDetectorErrorModel {
-    inner: RustDetectorErrorModel,
+    pub(crate) inner: RustDetectorErrorModel,
+}
+
+/// A decoder built from standard DEM text plus the object's `fault_sector` labels.
+#[pyclass(name = "StructuredDemDecoder", module = "pecos_rslib.qec", unsendable)]
+pub struct PyStructuredDemDecoder {
+    /// Prepared model in standard DEM text, for inspecting the chosen components.
+    #[pyo3(get)]
+    dem: String,
+    /// Shared projection diagnostics. `None` means no projection was needed, or a
+    /// composition without a shared policy projected inside members with no shared report.
+    #[pyo3(get)]
+    projection: Option<PyProjectionReport>,
+    inner: Box<dyn pecos_decoders::ObservableDecoder>,
+    num_observables: usize,
+}
+
+#[pymethods]
+impl PyStructuredDemDecoder {
+    /// Decode one detector-event syndrome.
+    fn decode_syndrome(&mut self, syndrome: Vec<u8>) -> PyResult<PyObservableFlips> {
+        self.inner
+            .decode_obs(&syndrome)
+            .map(|mask| PyObservableFlips::from_mask_value(mask, self.num_observables))
+            .map_err(decoder_build_error_to_py)
+    }
+
+    /// Number of detector bits expected by the decoder, when declared by the backend.
+    #[getter]
+    fn num_detectors(&self) -> Option<usize> {
+        self.inner.num_detectors()
+    }
+}
+
+/// One reusable, absolute-round-independent DEM slice compiled from a bounded physical fixture.
+#[pyclass(name = "CachedDemSlice", module = "pecos_rslib.qec")]
+pub struct PyCachedDemSlice {
+    inner: Arc<RustDemSlice>,
+}
+
+#[pymethods]
+impl PyCachedDemSlice {
+    /// Human-readable cached slice name.
+    #[getter]
+    fn name(&self) -> String {
+        self.inner.name().to_owned()
+    }
+
+    /// Validated ``(past_rounds, future_rounds)`` temporal horizon.
+    #[getter]
+    fn temporal_horizon(&self) -> (u32, u32) {
+        let horizon = self.inner.horizon();
+        (horizon.past_rounds, horizon.future_rounds)
+    }
+
+    /// Number of independent physical-source contributions in the cached slice.
+    #[getter]
+    fn num_contributions(&self) -> usize {
+        self.inner.contributions().len()
+    }
+
+    /// Slice-local standard DEM-output identities.
+    #[getter]
+    fn dem_outputs(&self) -> Vec<u32> {
+        self.inner.local_dem_outputs().collect()
+    }
+
+    /// Slice-local PECOS tracked-Pauli identities.
+    #[getter]
+    fn tracked_paulis(&self) -> Vec<u32> {
+        self.inner.local_tracked_paulis().collect()
+    }
+
+    fn __repr__(&self) -> String {
+        let (past, future) = self.temporal_horizon();
+        format!(
+            "CachedDemSlice(name={:?}, num_contributions={}, temporal_horizon=({}, {}))",
+            self.inner.name(),
+            self.inner.contributions().len(),
+            past,
+            future
+        )
+    }
+}
+
+/// A reusable round schedule compiled from one source-tracked DEM and annotated circuit.
+///
+/// Compile this once and call ``compose`` for each decoding window. The schedule
+/// owns its relative DEM slices, so subsequent window assembly does not repeat
+/// detector-stream discovery or source-ownership partitioning.
+#[pyclass(name = "DemSliceRoundSchedule", module = "pecos_rslib.qec")]
+pub struct PyDemSliceRoundSchedule {
+    inner: RustDemSliceRoundSchedule,
+}
+
+fn parse_dem_boundary_kind(forward_boundary: &str) -> PyResult<RustDemBoundaryKind> {
+    match forward_boundary {
+        "soft" => Ok(RustDemBoundaryKind::Soft),
+        "hard" => Ok(RustDemBoundaryKind::Hard),
+        _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "forward_boundary must be 'soft' or 'hard', got {forward_boundary:?}"
+        ))),
+    }
+}
+
+type PySliceOutputRoutings = BTreeMap<i64, BTreeMap<u32, Vec<u32>>>;
+type PyDetectorOrderRoutings = BTreeMap<i64, BTreeMap<u32, u32>>;
+
+fn validate_detector_order_routings(
+    routings: Option<&PyDetectorOrderRoutings>,
+    known_by_round: &BTreeMap<i64, BTreeSet<u32>>,
+) -> PyResult<()> {
+    let Some(routings) = routings else {
+        return Ok(());
+    };
+    for (&round, routing) in routings {
+        let Some(known) = known_by_round.get(&round) else {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "detector_order_routings contains unknown owner round {round}"
+            )));
+        };
+        let sources: BTreeSet<_> = routing.keys().copied().collect();
+        let targets: BTreeSet<_> = routing.values().copied().collect();
+        if &sources != known || &targets != known {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "detector_order_routings[{round}] must be a permutation of detector streams {known:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_slice_output_routings(
+    argument: &str,
+    routings: Option<&PySliceOutputRoutings>,
+    known_by_round: &BTreeMap<i64, BTreeSet<u32>>,
+    declared_outputs: &BTreeSet<u32>,
+) -> PyResult<()> {
+    let Some(routings) = routings else {
+        return Ok(());
+    };
+    for (&round, local_routings) in routings {
+        let Some(known_outputs) = known_by_round.get(&round) else {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "{argument} contains unknown owner round {round}"
+            )));
+        };
+        for (&local_output, global_outputs) in local_routings {
+            if !known_outputs.contains(&local_output) {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "{argument}[{round}] contains unknown local output {local_output}"
+                )));
+            }
+            for global_output in global_outputs {
+                if !declared_outputs.contains(global_output) {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "{argument}[{round}][{local_output}] targets undeclared output {global_output}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_slice_output_schema(
+    kind: &str,
+    expected: &BTreeSet<u32>,
+    declared: &BTreeSet<u32>,
+    known_by_round: &BTreeMap<i64, BTreeSet<u32>>,
+    routings: Option<&PySliceOutputRoutings>,
+) -> PyResult<()> {
+    if expected != declared {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "output_model declares {kind} {declared:?}, but the assembled circuit expects {expected:?}"
+        )));
+    }
+
+    for (&round, local_outputs) in known_by_round {
+        for &local_output in local_outputs {
+            let routed = routings
+                .and_then(|by_round| by_round.get(&round))
+                .and_then(|by_output| by_output.get(&local_output));
+            let unexpected = routed.map_or(!expected.contains(&local_output), |targets| {
+                targets.iter().any(|target| !expected.contains(target))
+            });
+            if unexpected {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "cached slice {kind} {local_output} at owner round {round} is not projected or routed into the expected output schema {expected:?}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[pymethods]
+impl PyDemSliceRoundSchedule {
+    /// Assemble a schedule from cached slices at requested absolute rounds.
+    ///
+    /// Identity stream and output mappings are used. ``output_model`` supplies
+    /// only standard-output and tracked-Pauli declarations; its detector and
+    /// contribution contents are ignored. ``coordinate_offset`` translates
+    /// every available cached slice-local detector coordinate at instantiation.
+    /// ``detector_coordinate_offsets`` adds a further translation selected by
+    /// local detector-stream ID, allowing independently placed code blocks.
+    /// ``detector_order_routings`` optionally supplies a full stream-order
+    /// permutation for selected absolute rounds. It changes dense detector-ID
+    /// order without changing stable stream identity or relative targeting.
+    /// Output routings select a GF(2) target set by owner round and local output;
+    /// repeated targets cancel, and an empty target set projects a column away.
+    /// The expected output lists are an independent declaration of the assembled
+    /// circuit schema. They must exactly match ``output_model`` and every
+    /// unprojected cached slice output must route into them.
+    #[staticmethod]
+    #[pyo3(signature = (output_model, cached_slices, expected_dem_outputs, expected_tracked_paulis, coordinate_offset=None, detector_coordinate_offsets=None, dem_output_routings=None, tracked_pauli_routings=None, detector_order_routings=None))]
+    fn from_cached_slices(
+        py: Python<'_>,
+        output_model: &PyDetectorErrorModel,
+        cached_slices: Vec<(Py<PyCachedDemSlice>, i64)>,
+        expected_dem_outputs: Vec<u32>,
+        expected_tracked_paulis: Vec<u32>,
+        coordinate_offset: Option<(f64, f64)>,
+        detector_coordinate_offsets: Option<BTreeMap<u32, (f64, f64)>>,
+        dem_output_routings: Option<PySliceOutputRoutings>,
+        tracked_pauli_routings: Option<PySliceOutputRoutings>,
+        detector_order_routings: Option<PyDetectorOrderRoutings>,
+    ) -> PyResult<Self> {
+        if let Some((x, y)) = coordinate_offset
+            && (!x.is_finite() || !y.is_finite())
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "coordinate_offset values must be finite",
+            ));
+        }
+        if let Some(offsets) = &detector_coordinate_offsets {
+            for (&detector, &(x, y)) in offsets {
+                if !x.is_finite() || !y.is_finite() {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "detector_coordinate_offsets[{detector}] values must be finite"
+                    )));
+                }
+                let known = cached_slices.iter().any(|(cached_slice, _)| {
+                    cached_slice
+                        .borrow(py)
+                        .inner
+                        .detectors()
+                        .iter()
+                        .any(|candidate| candidate.id == detector)
+                });
+                if !known {
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "detector_coordinate_offsets contains unknown detector stream {detector}"
+                    )));
+                }
+            }
+        }
+        let mut known_dem_outputs = BTreeMap::<i64, BTreeSet<u32>>::new();
+        let mut known_tracked_paulis = BTreeMap::<i64, BTreeSet<u32>>::new();
+        let mut known_detectors = BTreeMap::<i64, BTreeSet<u32>>::new();
+        for (cached_slice, round) in &cached_slices {
+            let cached_slice = cached_slice.borrow(py);
+            known_detectors.entry(*round).or_default().extend(
+                cached_slice
+                    .inner
+                    .detectors()
+                    .iter()
+                    .map(|detector| detector.id),
+            );
+            known_dem_outputs
+                .entry(*round)
+                .or_default()
+                .extend(cached_slice.inner.local_dem_outputs());
+            known_tracked_paulis
+                .entry(*round)
+                .or_default()
+                .extend(cached_slice.inner.local_tracked_paulis());
+        }
+        let declared_dem_outputs = output_model
+            .inner
+            .observables()
+            .map(|output| output.id)
+            .collect();
+        let declared_tracked_paulis = output_model
+            .inner
+            .iter_tracked_paulis()
+            .map(|output| output.id)
+            .collect();
+        let expected_dem_outputs = expected_dem_outputs.into_iter().collect();
+        let expected_tracked_paulis = expected_tracked_paulis.into_iter().collect();
+        validate_detector_order_routings(detector_order_routings.as_ref(), &known_detectors)?;
+        validate_slice_output_routings(
+            "dem_output_routings",
+            dem_output_routings.as_ref(),
+            &known_dem_outputs,
+            &declared_dem_outputs,
+        )?;
+        validate_slice_output_routings(
+            "tracked_pauli_routings",
+            tracked_pauli_routings.as_ref(),
+            &known_tracked_paulis,
+            &declared_tracked_paulis,
+        )?;
+        validate_slice_output_schema(
+            "standard outputs",
+            &expected_dem_outputs,
+            &declared_dem_outputs,
+            &known_dem_outputs,
+            dem_output_routings.as_ref(),
+        )?;
+        validate_slice_output_schema(
+            "tracked Paulis",
+            &expected_tracked_paulis,
+            &declared_tracked_paulis,
+            &known_tracked_paulis,
+            tracked_pauli_routings.as_ref(),
+        )?;
+        let instances = cached_slices
+            .into_iter()
+            .map(|(cached_slice, round)| -> PyResult<_> {
+                let cached_slice = cached_slice.borrow(py);
+                let mut instance =
+                    RustDemSliceInstance::identity(Arc::clone(&cached_slice.inner), round);
+                if coordinate_offset.is_some() || detector_coordinate_offsets.is_some() {
+                    let (global_x, global_y) = coordinate_offset.unwrap_or((0.0, 0.0));
+                    for detector in cached_slice.inner.detectors() {
+                        if let Some([x, y]) = detector.coords {
+                            let (local_x, local_y) = detector_coordinate_offsets
+                                .as_ref()
+                                .and_then(|offsets| offsets.get(&detector.id))
+                                .copied()
+                                .unwrap_or((0.0, 0.0));
+                            let translated = [x + global_x + local_x, y + global_y + local_y];
+                            if !translated.into_iter().all(f64::is_finite) {
+                                return Err(pyo3::exceptions::PyValueError::new_err(
+                                    "translated detector coordinates must be finite",
+                                ));
+                            }
+                            instance = instance.with_detector_placement(
+                                detector.id,
+                                RustDemDetectorPlacement::new(detector.id).with_coords(translated),
+                            );
+                        }
+                    }
+                }
+                if let Some(routings) = dem_output_routings
+                    .as_ref()
+                    .and_then(|routings| routings.get(&round))
+                {
+                    for (&local_output, global_outputs) in routings {
+                        instance = instance
+                            .with_dem_output_targets(local_output, global_outputs.iter().copied());
+                    }
+                }
+                if let Some(routings) = tracked_pauli_routings
+                    .as_ref()
+                    .and_then(|routings| routings.get(&round))
+                {
+                    for (&local_output, global_outputs) in routings {
+                        instance = instance.with_tracked_pauli_targets(
+                            local_output,
+                            global_outputs.iter().copied(),
+                        );
+                    }
+                }
+                Ok(instance)
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        Ok(Self {
+            inner: RustDemSliceRoundSchedule::from_instances(&output_model.inner, instances)
+                .with_detector_order_routings(detector_order_routings.unwrap_or_default()),
+        })
+    }
+
+    /// Number of scheduled owner rounds.
+    #[getter]
+    fn num_instances(&self) -> usize {
+        self.inner.instances().len()
+    }
+
+    /// Owner rounds in deterministic assembly order.
+    fn rounds(&self) -> Vec<i64> {
+        self.inner
+            .instances()
+            .iter()
+            .map(RustDemSliceInstance::round)
+            .collect()
+    }
+
+    /// Extract one compiled owner-round slice for caching and later reuse.
+    fn cached_slice(&self, owner_round: i64) -> PyResult<PyCachedDemSlice> {
+        let instance = self
+            .inner
+            .instances()
+            .iter()
+            .find(|instance| instance.round() == owner_round)
+            .ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "DEM round schedule has no cached slice at owner round {owner_round}"
+                ))
+            })?;
+        Ok(PyCachedDemSlice {
+            inner: Arc::clone(instance.slice()),
+        })
+    }
+
+    /// Return the exact minimum safe look-ahead for a commit region.
+    fn required_buffer_rounds(&self, start_round: i64, commit_rounds: u32) -> PyResult<u32> {
+        self.inner
+            .required_buffer_rounds(start_round, commit_rounds)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+    }
+
+    /// Assemble one structured commit-plus-buffer window.
+    ///
+    /// ``buffer_rounds=None`` derives the minimum safe look-ahead from this
+    /// schedule. An explicit undersized buffer fails instead of truncating a
+    /// commit-region correlation.
+    #[pyo3(signature = (start_round, commit_rounds, buffer_rounds=None, forward_boundary="soft"))]
+    fn compose(
+        &self,
+        start_round: i64,
+        commit_rounds: u32,
+        buffer_rounds: Option<u32>,
+        forward_boundary: &str,
+    ) -> PyResult<PyDetectorErrorModel> {
+        let forward_boundary = parse_dem_boundary_kind(forward_boundary)?;
+        let buffer_rounds = match buffer_rounds {
+            Some(buffer_rounds) => buffer_rounds,
+            None => self
+                .inner
+                .required_buffer_rounds(start_round, commit_rounds)
+                .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?,
+        };
+        let composed = self
+            .inner
+            .compose(RustDemWindowSpec::new(
+                start_round,
+                commit_rounds,
+                buffer_rounds,
+                forward_boundary,
+            ))
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        Ok(PyDetectorErrorModel {
+            inner: composed.model,
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "DemSliceRoundSchedule(num_instances={}, rounds={:?})",
+            self.inner.instances().len(),
+            self.rounds()
+        )
+    }
 }
 
 fn split_dem_outputs_for_dem(
@@ -1722,6 +2319,7 @@ fn contribution_record_to_pydict(
     dict.set_item("before_flags", contribution.source_before_flags.to_vec())?;
     if let Some(family) = contribution.direct_source_family {
         let family_label = match family {
+            RustDirectSourceFamily::MeasurementRecordFlip => "MeasurementRecordFlip",
             RustDirectSourceFamily::ExclusiveSignature => "ExclusiveSignature",
             RustDirectSourceFamily::SingleLocation => "SingleLocation",
             RustDirectSourceFamily::SingleLocationY => "SingleLocationY",
@@ -1793,9 +2391,25 @@ fn contribution_record_to_pydict(
     Ok(dict.unbind())
 }
 
+fn python_circuit_uses_inline_noise(circuit: &Bound<'_, pyo3::PyAny>) -> bool {
+    use pecos_qec::fault_tolerance::dem_builder::{tick_uses_inline_noise, uses_inline_noise};
+    if let Ok(dag) = circuit.extract::<PyRef<'_, PyDagCircuit>>() {
+        uses_inline_noise(&dag.inner)
+    } else if let Ok(tick) = circuit.extract::<PyRef<'_, PyTickCircuit>>() {
+        tick_uses_inline_noise(&tick.inner)
+    } else {
+        false
+    }
+}
+
 #[pymethods]
 impl PyDetectorErrorModel {
     /// Build a DetectorErrorModel directly from a circuit and noise.
+    ///
+    /// Inline Pauli circuits use their channel payloads and reject additional
+    /// nonzero noise rates. Omitted scalar rates resolve to zero for inline
+    /// circuits, or the legacy (.001, .01, .001, .001) values for ideal circuits.
+    /// The pecos_noise_source="inline" attribute also declares a zero-noise circuit.
     ///
     /// Accepts both `TickCircuit` and `DagCircuit`. Reads detector/tracked-Pauli
     /// definitions from circuit metadata.
@@ -1804,15 +2418,21 @@ impl PyDetectorErrorModel {
     ///     >>> dem = DetectorErrorModel.from_circuit(tc, p2=0.01)
     ///     >>> print(dem.to_string())
     ///     >>> sampler = dem.to_sampler()
+    ///
+    /// `p1_gate_rates` and `p2_gate_rates` keys name the gate as scheduled;
+    /// runtime-traced circuits schedule rotations such as `RZZ`, `RXYXY2Q`, and `RXY1Q`,
+    /// so key by those or lower the circuit first. Nonzero keys naming the
+    /// Clifford action of a different scheduled gate are rejected, even if
+    /// another scheduled gate matches the key.
     #[staticmethod]
-    #[pyo3(signature = (circuit, p1=0.001, p2=0.01, p_meas=0.001, p_prep=0.001, p_idle=None, t1=None, t2=None, idle_rz=None, p_idle_linear_rate=None, p_idle_quadratic_rate=None, p_idle_x_linear_rate=None, p_idle_y_linear_rate=None, p_idle_z_linear_rate=None, p_idle_x_quadratic_rate=None, p_idle_y_quadratic_rate=None, p_idle_z_quadratic_rate=None, p_idle_quadratic_sine_rate=None, p_idle_x_quadratic_sine_rate=None, p_idle_y_quadratic_sine_rate=None, p_idle_z_quadratic_sine_rate=None, p1_weights=None, p2_weights=None, p2_replacement_approximation=None, p_meas_crosstalk_local=None, p_meas_crosstalk_global=None, p_meas_crosstalk_model=None, measurement_crosstalk_dem_mode=None, p2_gate_rates=None, p1_gate_rates=None))]
+    #[pyo3(signature = (circuit, p1=None, p2=None, p_meas=None, p_prep=None, p_idle=None, t1=None, t2=None, idle_rz=None, p_idle_linear_rate=None, p_idle_quadratic_rate=None, p_idle_x_linear_rate=None, p_idle_y_linear_rate=None, p_idle_z_linear_rate=None, p_idle_x_quadratic_rate=None, p_idle_y_quadratic_rate=None, p_idle_z_quadratic_rate=None, p_idle_quadratic_sine_rate=None, p_idle_x_quadratic_sine_rate=None, p_idle_y_quadratic_sine_rate=None, p_idle_z_quadratic_sine_rate=None, p1_weights=None, p2_weights=None, p2_replacement_approximation=None, p_meas_crosstalk_local=None, p_meas_crosstalk_global=None, p_meas_crosstalk_model=None, measurement_crosstalk_dem_mode=None, p2_gate_rates=None, p1_gate_rates=None))]
     #[allow(clippy::too_many_arguments)]
     fn from_circuit(
         circuit: &pyo3::Bound<'_, pyo3::PyAny>,
-        p1: f64,
-        p2: f64,
-        p_meas: f64,
-        p_prep: f64,
+        p1: Option<f64>,
+        p2: Option<f64>,
+        p_meas: Option<f64>,
+        p_prep: Option<f64>,
         p_idle: Option<f64>,
         t1: Option<f64>,
         t2: Option<f64>,
@@ -1841,8 +2461,14 @@ impl PyDetectorErrorModel {
     ) -> PyResult<Self> {
         use pecos_qec::fault_tolerance::dem_builder::DemBuilder;
 
+        let inline = python_circuit_uses_inline_noise(circuit);
         let noise = apply_noise_options(
-            NoiseConfig::new(p1, p2, p_meas, p_prep),
+            NoiseConfig::new(
+                p1.unwrap_or(if inline { 0.0 } else { 0.001 }),
+                p2.unwrap_or(if inline { 0.0 } else { 0.01 }),
+                p_meas.unwrap_or(if inline { 0.0 } else { 0.001 }),
+                p_prep.unwrap_or(if inline { 0.0 } else { 0.001 }),
+            ),
             p_idle,
             t1,
             t2,
@@ -1888,6 +2514,73 @@ impl PyDetectorErrorModel {
         }
     }
 
+    /// Construct a DEM from independent Bernoulli mechanisms, keeping each
+    /// probability exactly instead of recovering it from sampler thresholds.
+    /// Mechanisms with the same effect are XOR-combined in ascending probability
+    /// order. This does not accept categorical branches:
+    /// callers must first convert those to independent mechanisms.
+    #[staticmethod]
+    #[pyo3(signature = (mechanisms, *, num_detectors, num_observables, detector_coordinates=None))]
+    fn from_independent_mechanisms(
+        mechanisms: Vec<(f64, Vec<u32>, Vec<u32>)>,
+        num_detectors: u32,
+        num_observables: u32,
+        detector_coordinates: Option<Vec<Option<Vec<f64>>>>,
+    ) -> PyResult<Self> {
+        use pecos_qec::fault_tolerance::dem_builder::{DemOutput, DetectorDef, FaultMechanism};
+        let invalid = pyo3::exceptions::PyValueError::new_err;
+        if let Some(coords) = &detector_coordinates
+            && (coords.len() != num_detectors as usize
+                || coords.iter().flatten().flatten().any(|x| !x.is_finite()))
+        {
+            return Err(invalid(
+                "detector_coordinates must contain one finite vector or None per detector",
+            ));
+        }
+        for (p, detectors, observables) in &mechanisms {
+            if !p.is_finite() || !(0.0..=1.0).contains(p) {
+                return Err(invalid(
+                    "mechanism probabilities must be finite and in [0, 1]",
+                ));
+            }
+            for (targets, count) in [(detectors, num_detectors), (observables, num_observables)] {
+                let unique: std::collections::BTreeSet<_> = targets.iter().collect();
+                if targets.iter().any(|&i| i >= count) || unique.len() != targets.len() {
+                    return Err(invalid(
+                        "mechanism targets must be distinct and within declared dimensions",
+                    ));
+                }
+            }
+        }
+        let mut inner =
+            RustDetectorErrorModel::with_capacity(num_detectors as usize, num_observables as usize);
+        for id in 0..num_detectors {
+            let mut detector = DetectorDef::new(id);
+            detector.coords = detector_coordinates
+                .as_ref()
+                .and_then(|coords| coords[id as usize].clone());
+            inner.add_detector(detector);
+        }
+        for id in 0..num_observables {
+            inner.add_observable(DemOutput::new(id));
+        }
+        for (p, detectors, observables) in mechanisms {
+            if p > 0.0 && (!detectors.is_empty() || !observables.is_empty()) {
+                inner.add_direct_contribution(
+                    FaultMechanism::from_unsorted(detectors, observables),
+                    p,
+                );
+            }
+        }
+        Ok(Self { inner })
+    }
+
+    /// Return grouped independent mechanisms at full floating-point precision.
+    /// Each tuple is (probability, detector IDs, observable IDs).
+    fn independent_mechanisms(&self) -> Vec<(f64, Vec<u32>, Vec<u32>)> {
+        self.inner.to_mechanisms().0
+    }
+
     /// Build a DetectorErrorModel from PECOS DEM metadata JSON.
     ///
     /// This imports observable and tracked-Pauli metadata only; mechanism
@@ -1925,6 +2618,163 @@ impl PyDetectorErrorModel {
     #[getter]
     fn num_tracked_paulis(&self) -> usize {
         self.inner.num_tracked_paulis()
+    }
+
+    /// Detector identities and their optional annotation coordinate vectors.
+    fn detector_coordinates(&self) -> Vec<(u32, Option<Vec<f64>>)> {
+        self.inner
+            .detectors
+            .iter()
+            .map(|detector| (detector.id, detector.coords.clone()))
+            .collect()
+    }
+
+    /// Detector identities and their optional fault sectors.
+    fn detector_fault_sectors(&self) -> Vec<(u32, Option<&str>)> {
+        self.inner
+            .detectors
+            .iter()
+            .map(|detector| (detector.id, detector.fault_sector.as_deref()))
+            .collect()
+    }
+
+    /// Detector X/Z families in detector id order, read from the fault sectors.
+    fn detector_bases(&self) -> PyResult<Vec<&'static str>> {
+        use pecos_decoder_core::dem_views::DetectorBasis;
+
+        self.inner
+            .detector_bases()
+            .map(|bases| {
+                bases
+                    .into_iter()
+                    .map(|basis| match basis {
+                        DetectorBasis::X => "X",
+                        DetectorBasis::Z => "Z",
+                    })
+                    .collect()
+            })
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+    }
+
+    /// Build a decoder from this object's standard text plus its `fault_sector` labels.
+    ///
+    /// Windowed and beam-search specifications consume the structured model directly;
+    /// backends that only expose a text parser are rendered at their leaf boundary.
+    fn build_decoder(&self, decoder: &Bound<'_, PyAny>) -> PyResult<PyStructuredDemDecoder> {
+        let spec = if decoder.is_instance_of::<PyString>() {
+            pecos_decoders::DecoderSpec::parse(decoder.extract::<&str>()?)
+                .map_err(decoder_parse_error_to_py)?
+        } else if let Ok(spec) = decoder.extract::<PyRef<'_, PyDecoderSpec>>() {
+            spec.inner.clone()
+        } else {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "decoder must be a pecos.decoders.DecoderSpec or legacy decoder string",
+            ));
+        };
+        let model = self
+            .inner
+            .to_structured_decoder_dem()
+            .map_err(decoder_build_error_to_py)?;
+        let num_observables = model.num_observables;
+        let prepared = spec
+            .decode_structured_model(&model)
+            .map_err(decoder_build_error_to_py)?;
+        let inner = spec
+            .build(&prepared.model)
+            .map_err(decoder_build_error_to_py)?;
+        let dem = match &prepared.model {
+            pecos_decoders::DecodeModel::StructuredDem(model) => model.to_dem_string(),
+            pecos_decoders::DecodeModel::SingleDem(text) => text.clone(),
+            pecos_decoders::DecodeModel::HybridDem { .. } => {
+                unreachable!("structured preparation refuses Hybrid")
+            }
+        };
+        Ok(PyStructuredDemDecoder {
+            dem,
+            projection: prepared.projection.map(Into::into),
+            inner,
+            num_observables,
+        })
+    }
+
+    /// Compile a reusable round schedule from this source-tracked model.
+    ///
+    /// The influence map and DAG circuit must be the same pair used to build
+    /// the model. Every referenced gate must carry an integer
+    /// ``dem_slice_round`` attribute. Composed windows number detectors in this
+    /// model's order within each round.
+    fn round_schedule(
+        &self,
+        influence_map: &PyDagFaultInfluenceMap,
+        circuit: &PyDagCircuit,
+    ) -> PyResult<PyDemSliceRoundSchedule> {
+        let inner = RustDemSliceRoundSchedule::from_annotated_circuit(
+            "python DEM round",
+            &self.inner,
+            &influence_map.inner,
+            &circuit.inner,
+        )
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        Ok(PyDemSliceRoundSchedule { inner })
+    }
+
+    /// Return the minimum safe look-ahead for an annotated round window.
+    ///
+    /// Sources owned by the commit region, plus source-halo contributions that
+    /// reach it, determine the required buffer. The result includes all of
+    /// their later detector targets.
+    ///
+    /// Raises:
+    ///     ValueError: If metadata, ownership, mapping, or round validation fails.
+    fn required_buffer_rounds(
+        &self,
+        influence_map: &PyDagFaultInfluenceMap,
+        circuit: &PyDagCircuit,
+        start_round: i64,
+        commit_rounds: u32,
+    ) -> PyResult<u32> {
+        let schedule = self.round_schedule(influence_map, circuit)?;
+        schedule
+            .inner
+            .required_buffer_rounds(start_round, commit_rounds)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+    }
+
+    /// Build a structured DEM for one annotated commit-plus-buffer round window.
+    ///
+    /// The influence map and DAG circuit must be the same pair used to build
+    /// this source-tracked model. Every physical gate referenced by the map must
+    /// carry an integer ``dem_slice_round`` attribute. Detector ``[x, y, t]``
+    /// coordinates define stable streams and syndrome rounds.
+    ///
+    /// Args:
+    ///     influence_map: Source influence map for this model.
+    ///     circuit: Annotated physical DAG circuit.
+    ///     start_round: First round included in the window.
+    ///     commit_rounds: Number of rounds whose corrections may be committed.
+    ///     buffer_rounds: Look-ahead rounds after the commit region. ``None``
+    ///         derives the minimum safe value from source correlations.
+    ///     forward_boundary: ``"soft"`` for a sliding window or ``"hard"``
+    ///         for a terminal window.
+    ///
+    /// Raises:
+    ///     ValueError: If metadata, ownership, mapping, or boundary validation fails.
+    #[pyo3(signature = (influence_map, circuit, start_round, commit_rounds, buffer_rounds=None, forward_boundary="soft"))]
+    fn composed_round_window(
+        &self,
+        influence_map: &PyDagFaultInfluenceMap,
+        circuit: &PyDagCircuit,
+        start_round: i64,
+        commit_rounds: u32,
+        buffer_rounds: Option<u32>,
+        forward_boundary: &str,
+    ) -> PyResult<Self> {
+        self.round_schedule(influence_map, circuit)?.compose(
+            start_round,
+            commit_rounds,
+            buffer_rounds,
+            forward_boundary,
+        )
     }
 
     /// Compute exact fault distance when every mechanism is graphlike.
@@ -2010,9 +2860,11 @@ impl PyDetectorErrorModel {
 
     /// Convert the DEM to a source-informed graphlike decomposition.
     ///
-    /// Source-carried components are recursively decomposed only using
-    /// graphlike pieces that are themselves source-carried components in this
-    /// DEM. Residual hyperedges remain hyperedges.
+    /// Source-carried component structure is used first. Components that are
+    /// still hyperedges are decomposed with graphlike mechanisms that appear
+    /// as source-carried components or source-tracked alternatives in this
+    /// DEM, introducing graphlike remnants when needed. Residual hyperedges
+    /// remain hyperedges.
     fn to_string_source_graphlike_decomposed(&self) -> String {
         self.inner.to_string_source_graphlike_decomposed()
     }
@@ -2021,10 +2873,16 @@ impl PyDetectorErrorModel {
     ///
     /// Raw mechanisms are first grouped exactly as in `to_string()`. Each raw
     /// effect is then projected to graphlike terminal components using detector
-    /// coordinates. This is a decoder-facing representation for graph matchers,
-    /// not source-proof decomposition.
-    fn to_string_terminal_graphlike_decomposed(&self) -> String {
-        self.inner.to_string_terminal_graphlike_decomposed()
+    /// coordinates. Prefer `to_string_source_graphlike_decomposed()` for graph
+    /// matchers; this coordinate-based approximation can invent nonphysical
+    /// components and decode less accurately. Raises `ValueError` if observable labels
+    /// conflict, no consistent terminal pairing exists, or the bounded search
+    /// is exhausted. Effects are processed by descending grouped probability;
+    /// emitted labels constrain later effects, and the output is checked again.
+    fn to_string_terminal_graphlike_decomposed(&self) -> PyResult<String> {
+        self.inner
+            .to_string_terminal_graphlike_decomposed()
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
     }
 
     /// Convert the DEM using the explicit historical graphlike-search renderer.
@@ -2108,9 +2966,7 @@ impl PyDetectorErrorModel {
 
     /// Build a `DemSampler` directly from this DEM — no string round-trip.
     fn to_sampler(&self) -> PyResult<PyDemSampler> {
-        use pecos_qec::fault_tolerance::dem_builder::DemSampler;
-
-        let inner = DemSampler::from_detector_error_model(&self.inner);
+        let inner = self.inner.to_sampler();
         Ok(PyDemSampler { inner })
     }
 
@@ -2227,6 +3083,46 @@ impl PyDetectorErrorModel {
 // DEM Builder
 // =============================================================================
 
+/// Reject an influence map whose measurement records differ from a circuit's.
+fn check_map_records(
+    map: &RustDagFaultInfluenceMap,
+    measurements: &[(usize, usize, u8)],
+    meas_ids: &[pecos_core::MeasId],
+) -> PyResult<()> {
+    let record_count = map
+        .measurements
+        .len()
+        .max(map.meas_ids.len())
+        .max(measurements.len())
+        .max(meas_ids.len());
+    let Some(record) = (0..record_count).find(|&index| {
+        (map.measurements.get(index), map.meas_ids.get(index))
+            != (measurements.get(index), meas_ids.get(index))
+    }) else {
+        return Ok(());
+    };
+    let describe = |measurements: &[(usize, usize, u8)], meas_ids: &[pecos_core::MeasId]| match (
+        measurements.get(record),
+        meas_ids.get(record),
+    ) {
+        (Some(&(node, qubit, basis)), Some(id)) => format!(
+            "node {node} qubit {qubit} basis {basis} meas_id {}",
+            id.index()
+        ),
+        (Some(&(node, qubit, basis)), None) => {
+            format!("node {node} qubit {qubit} basis {basis}")
+        }
+        (None, Some(id)) => format!("meas_id {} with no measurement", id.index()),
+        (None, None) => "no record".to_owned(),
+    };
+    Err(pyo3::exceptions::PyValueError::new_err(format!(
+        "influence map and circuit disagree at measurement record {record}: map has {}, \
+         circuit has {}; build the influence map from circuit.to_dag_circuit()",
+        describe(&map.measurements, &map.meas_ids),
+        describe(measurements, meas_ids),
+    )))
+}
+
 /// Advanced builder for Detector Error Models (DEMs).
 ///
 /// For most use cases, prefer `DetectorErrorModel.from_circuit()` or
@@ -2265,9 +3161,9 @@ pub struct PyDemBuilder {
     influence_map: RustDagFaultInfluenceMap,
     noise: NoiseConfig,
     detectors_json: Option<String>,
+    measurement_classes_json: Option<String>,
     observables_json: Option<String>,
     num_measurements: Option<usize>,
-    measurement_order: Option<Vec<usize>>,
     exact_branch_circuit: Option<DagCircuit>,
 }
 
@@ -2283,9 +3179,9 @@ impl PyDemBuilder {
             influence_map: influence_map.inner.clone(),
             noise: NoiseConfig::default(),
             detectors_json: None,
+            measurement_classes_json: None,
             observables_json: None,
             num_measurements: None,
-            measurement_order: None,
             exact_branch_circuit: None,
         }
     }
@@ -2303,8 +3199,13 @@ impl PyDemBuilder {
     ///
     /// Returns:
     ///     Self for method chaining.
+    ///
+    /// `p1_gate_rates` and `p2_gate_rates` keys name the gate as scheduled;
+    /// runtime-traced circuits schedule rotations such as `RZZ`, `RXYXY2Q`, and `RXY1Q`,
+    /// so key by those or lower the circuit first. Nonzero keys naming the
+    /// Clifford action of a different scheduled gate are rejected, even if
+    /// another scheduled gate matches the key.
     #[pyo3(signature = (p1, p2, p_meas, p_prep, p_idle=None, t1=None, t2=None, idle_rz=None, p_idle_linear_rate=None, p_idle_quadratic_rate=None, p_idle_x_linear_rate=None, p_idle_y_linear_rate=None, p_idle_z_linear_rate=None, p_idle_x_quadratic_rate=None, p_idle_y_quadratic_rate=None, p_idle_z_quadratic_rate=None, p_idle_quadratic_sine_rate=None, p_idle_x_quadratic_sine_rate=None, p_idle_y_quadratic_sine_rate=None, p_idle_z_quadratic_sine_rate=None, p1_weights=None, p2_weights=None, p2_replacement_approximation=None, p_meas_crosstalk_local=None, p_meas_crosstalk_global=None, p_meas_crosstalk_model=None, measurement_crosstalk_dem_mode=None, p2_gate_rates=None, p1_gate_rates=None))]
-    #[allow(clippy::too_many_arguments)]
     fn with_noise(
         mut slf: PyRefMut<'_, Self>,
         p1: f64,
@@ -2382,10 +3283,143 @@ impl PyDemBuilder {
         slf
     }
 
+    /// Copy detector, observable, measurement-class and count metadata from a tick circuit.
+    ///
+    /// Absent attributes preserve earlier settings, as do blank `detectors`,
+    /// `observables` and `num_measurements` strings. A blank `measurement_classes`
+    /// string is kept, and `build()` rejects it as malformed, as it does malformed
+    /// class JSON.
+    ///
+    /// Only attributes are copied, after checking them against the circuit: the
+    /// influence map must hold the measurement records of `circuit.to_dag_circuit()`,
+    /// a declared count must equal the circuit's, ids must be unique, references must
+    /// resolve, and attributes must agree with any annotations on ids, measurements
+    /// and labels. The map check compares only each measurement's node, qubit, basis
+    /// and id, so a map from another circuit with the same records passes whatever
+    /// its other gates, as do annotated outputs merged into the map from elsewhere.
+    /// Build the map from this circuit.
+    ///
+    /// Use `DetectorErrorModel.from_circuit` for circuits defined by annotation alone.
+    /// A map that already carries annotated observables, from a circuit with no
+    /// `observables` attribute, needs the separate setters. Those setters do not check
+    /// agreement with observables the map carries, so omit those observables.
+    ///
+    /// Tracked Pauli annotations are not copied. They reach the DEM only through the
+    /// influence map.
+    ///
+    /// Returns:
+    ///     Self for method chaining.
+    ///
+    /// Raises:
+    ///     `ValueError`: If an attribute is not a string or the circuit does not
+    ///         convert to a DAG, `num_measurements` is invalid or differs from the
+    ///         circuit's count, the influence map holds different measurement
+    ///         records, `detectors` or `observables` is malformed or fails those
+    ///         checks, or the circuit has detector or observable annotations and
+    ///         the matching attribute defines nothing.
+    fn with_circuit_metadata<'py>(
+        mut slf: PyRefMut<'py, Self>,
+        circuit: &PyTickCircuit,
+    ) -> PyResult<PyRefMut<'py, Self>> {
+        use pecos_qec::fault_tolerance::circuit_definitions::{
+            AnnotationDefinition, DefinitionError, DefinitionKind, check_measurement_count,
+            dag_circuit_emission, resolve_definitions,
+        };
+        use pecos_quantum::Attribute;
+        use pyo3::exceptions::PyValueError;
+
+        let attribute = |name: &str| -> PyResult<Option<&str>> {
+            match circuit.inner.get_meta(name) {
+                None => Ok(None),
+                Some(Attribute::String(value)) => Ok(Some(value.as_str())),
+                Some(value) => Err(PyValueError::new_err(format!(
+                    "attribute {name:?} must be a string, got {value:?}",
+                ))),
+            }
+        };
+        let not_blank = |value: &&str| !value.trim().is_empty();
+        let detectors = attribute("detectors")?.filter(not_blank);
+        let observables = attribute("observables")?.filter(not_blank);
+        let classes = attribute("measurement_classes")?;
+        let count = attribute("num_measurements")?.filter(not_blank);
+
+        // The DAG is what build() and from_circuit resolve against: it mints the ids
+        // of measurements the tick circuit left without one.
+        let dag = DagCircuit::try_from(&circuit.inner)
+            .map_err(|error| PyValueError::new_err(error.to_string()))?;
+        let (measurements, meas_ids) = RustDagFaultAnalyzer::new(&dag).extract_measurements();
+        check_map_records(&slf.influence_map, &measurements, &meas_ids)?;
+
+        let invalid = |error: DefinitionError| {
+            PyValueError::new_err(format!("invalid circuit definitions: {error}"))
+        };
+        let emission = dag_circuit_emission(&dag);
+        check_measurement_count(count, emission.len()).map_err(invalid)?;
+        let annotations: Vec<_> = dag
+            .annotations()
+            .iter()
+            .filter_map(AnnotationDefinition::from_annotation)
+            .collect();
+        let resolve = |annotations: &[AnnotationDefinition]| {
+            resolve_definitions(detectors, observables, annotations, &emission).map_err(invalid)
+        };
+        let attributes = resolve(&[])?;
+        let annotates = |is_detector: bool| {
+            annotations.iter().any(|annotation| {
+                matches!(annotation.kind, DefinitionKind::Detector { .. }) == is_detector
+            })
+        };
+        for (kind, annotated, defined) in [
+            (
+                "detector",
+                annotates(true),
+                !attributes.detectors.is_empty(),
+            ),
+            (
+                "observable",
+                annotates(false),
+                !attributes.observables.is_empty(),
+            ),
+        ] {
+            if annotated && !defined {
+                return Err(PyValueError::new_err(format!(
+                    "circuit has {kind} annotations but its \"{kind}s\" attribute defines \
+                     none; with_circuit_metadata reads attributes only, so use \
+                     DetectorErrorModel.from_circuit or set the attribute",
+                )));
+            }
+        }
+        resolve(&annotations)?;
+
+        if let Some(value) = detectors {
+            slf.detectors_json = Some(value.to_owned());
+        }
+        if let Some(value) = observables {
+            slf.observables_json = Some(value.to_owned());
+        }
+        if let Some(value) = classes {
+            slf.measurement_classes_json = Some(value.to_owned());
+        }
+        if count.is_some() {
+            slf.num_measurements = Some(emission.len());
+        }
+        Ok(slf)
+    }
+
+    /// Set measurement classes in influence-map record order, not stamped-id order.
+    fn with_measurement_classes_json(
+        mut slf: PyRefMut<'_, Self>,
+        json: String,
+    ) -> PyRefMut<'_, Self> {
+        slf.measurement_classes_json = Some(json);
+        slf
+    }
+
     /// Set the observable definitions from JSON.
     ///
-    /// Tracked Paulis are carried by the influence map; this helper is for
-    /// observable metadata.
+    /// This helper is for observable metadata. Tracked Paulis reach the DEM only
+    /// through the influence map, and `DagFaultAnalyzer.build_influence_map()` carries
+    /// none.
     fn with_observables_json(mut slf: PyRefMut<'_, Self>, json: String) -> PyRefMut<'_, Self> {
         slf.observables_json = Some(json);
         slf
@@ -2403,31 +3437,10 @@ impl PyDemBuilder {
         slf
     }
 
-    /// Set the measurement order from the original circuit.
-    ///
-    /// The measurement order is a list of qubits in the order they were measured
-    /// in the original circuit (e.g., `TickCircuit`). This allows proper mapping
-    /// between record offsets (which use `TickCircuit` order) and influence map
-    /// indices (which may use a different order based on DAG topology).
-    ///
-    /// Args:
-    ///     order: List of qubit indices in measurement execution order.
-    ///            order[i] is the qubit measured at `TickCircuit` measurement index i.
-    ///
-    /// Returns:
-    ///     Self for method chaining.
-    fn with_measurement_order(
-        mut slf: PyRefMut<'_, Self>,
-        order: Vec<usize>,
-    ) -> PyRefMut<'_, Self> {
-        slf.measurement_order = Some(order);
-        slf
-    }
-
     /// Attach the original circuit for exact replacement-branch replay.
     ///
     /// This is only needed when using `p2_replacement_approximation="exact_branch_replay"`
-    /// with starred p2 replacement branches. The influence map still determines
+    /// with p2 replacement branches. The influence map still determines
     /// ordinary Pauli propagation; the circuit context lets PECOS replay the
     /// omitted-gate branch and fail loudly if it is not DEM-representable.
     fn with_exact_branch_replay_circuit<'py>(
@@ -2446,7 +3459,8 @@ impl PyDemBuilder {
     /// Raises:
     ///     `ValueError`: If the detector or observable JSON is malformed, or
     ///         a used record offset / `meas_id` is out of range for the
-    ///         configured measurement count.
+    ///         configured measurement count, measurement classes have the wrong
+    ///         length, or an explicit fault sector disagrees with the derived label.
     fn build(&self) -> PyResult<PyDetectorErrorModel> {
         let mut builder =
             RustDemBuilder::new(&self.influence_map).with_noise_config(self.noise.clone());
@@ -2459,13 +3473,15 @@ impl PyDemBuilder {
             builder = builder.with_num_measurements(num);
         }
 
-        if let Some(ref order) = self.measurement_order {
-            builder = builder.with_measurement_order(order.clone());
-        }
-
         if let Some(ref json) = self.detectors_json {
             builder = builder
                 .with_detectors_json(json)
+                .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
+        }
+
+        if let Some(ref json) = self.measurement_classes_json {
+            builder = builder
+                .with_measurement_classes_json(json)
                 .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
         }
 
@@ -2513,56 +3529,74 @@ fn subgraph_to_dem_string(graph: &pecos_decoder_core::DemMatchingGraph) -> Strin
         }
         lines.push(format!("error({p}) {}", targets.join(" ")));
     }
+    if let Some(last) = graph.num_detectors.checked_sub(1) {
+        lines.push(format!("detector D{last}"));
+    }
+    if let Some(last) = graph.num_observables.checked_sub(1) {
+        lines.push(format!("logical_observable L{last}"));
+    }
     lines.join("\n")
 }
 
-/// Convert a decoder-spec parse error into Python's invalid-value exception.
-/// Convert a decoder type-string parse error into the legacy `ValueError`.
+/// Classify spec parse errors, keeping configuration messages without a category prefix.
 pub(crate) fn decoder_parse_error_to_py(error: pecos_decoders::DecoderError) -> PyErr {
-    let message = match error {
-        pecos_decoders::DecoderError::InvalidConfiguration(message) => message,
+    let message = match &error {
+        pecos_decoders::DecoderError::InvalidConfiguration(message) => message.clone(),
         error => error.to_string(),
     };
-    PyErr::new::<pyo3::exceptions::PyValueError, _>(message)
+    crate::errors::decoder_error(&error, message)
 }
 
-/// Convert a decoder build error into the public Python exception categories.
+/// Classify build and execution errors, keeping internal messages without a category prefix.
 fn decoder_build_error_to_py(error: pecos_decoders::DecoderError) -> PyErr {
-    match &error {
-        pecos_decoders::DecoderError::BackendUnavailable { family: "mwpf", .. } => {
-            PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "MWPF decoder is not available in this build. \
-                 Install cmake (run `pecos setup`) and rebuild. \
-                 See: https://github.com/PECOS-packages/PECOS/blob/dev/docs/user-guide/cmake-setup.md",
-            )
-        }
-        pecos_decoders::DecoderError::BackendUnavailable { .. } => {
-            PyErr::new::<pyo3::exceptions::PyValueError, _>(error.to_string())
-        }
-        pecos_decoders::DecoderError::InternalError(message) => {
-            PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(message.clone())
-        }
-        _ => PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(error.to_string()),
-    }
+    let message = match &error {
+        pecos_decoders::DecoderError::InternalError(message) => message.clone(),
+        _ => error.to_string(),
+    };
+    crate::errors::decoder_error(&error, message)
 }
 
-/// Create an `ObservableDecoder` from a DEM string and decoder type name.
+/// Build an inner decoder for a sub-DEM generated here from the caller's DEM.
 ///
-/// This shared factory is used by decoder-object construction and comparison.
-fn create_observable_decoder(
-    dem: &str,
-    decoder_type: &str,
-) -> PyResult<Box<dyn pecos_decoders::ObservableDecoder>> {
-    let spec =
-        pecos_decoders::DecoderSpec::parse(decoder_type).map_err(decoder_parse_error_to_py)?;
+/// The caller parses `spec` up front, so a bad spec string is reported as
+/// caller input before any sub-DEM exists. `InvalidConfiguration` and
+/// `BackendUnavailable` still come from the caller: the spec's options or
+/// missing backend, or the priors of the caller's DEM (for example an
+/// `error_rate=0` model leaves no uncertain mechanism in the reduced support,
+/// and a matching backend cannot weight a prior above 0.5). Backends report
+/// such prior errors as configuration errors. Any other failure means the generated
+/// text or graph was rejected, which is an internal error; this includes an upstream
+/// PyMatching or Stim rejection, which PyMatching reports as `InvalidGraph`.
+/// PyMatching checks edge weights only when the matcher is first built, at decode,
+/// so that check is not remapped here. A generated sub-DEM cannot fail it: the
+/// only weight it rejects needs a prior of 1, and `subgraphs_from_membership`
+/// rejects every caller prior above 0.5 with `check_matching_prior` before projecting.
+fn build_subdem_decoder(
+    sub_dem: &str,
+    spec: &pecos_decoders::DecoderSpec,
+) -> Result<Box<dyn pecos_decoders::ObservableDecoder>, pecos_decoders::DecoderError> {
+    use pecos_decoders::DecoderError;
     let model = spec.embedded_hybrid_full_dem().map_or_else(
-        || pecos_decoders::DecodeModel::SingleDem(dem.to_string()),
+        || pecos_decoders::DecodeModel::SingleDem(sub_dem.to_string()),
         |full| pecos_decoders::DecodeModel::HybridDem {
             full: full.to_string(),
-            decomposed: dem.to_string(),
+            decomposed: sub_dem.to_string(),
         },
     );
-    spec.build(&model).map_err(decoder_build_error_to_py)
+    spec.build(&model).map_err(|error| match error {
+        DecoderError::InvalidConfiguration(_)
+        | DecoderError::BackendUnavailable { .. }
+        | DecoderError::InternalError(_) => error,
+        error => DecoderError::InternalError(format!(
+            "failed to build a decoder for an internally generated sub-DEM: {error}"
+        )),
+    })
+}
+
+/// A loaded corpus's exact DEM text and its dense detector fault-sector labels.
+struct EmbeddedDem {
+    text: String,
+    fault_sectors: Vec<Option<String>>,
 }
 
 /// Pre-generated sample batch held in Rust memory.
@@ -2588,15 +3622,10 @@ fn create_observable_decoder(
 /// ```
 #[pyclass(name = "SampleBatch", module = "pecos_rslib.qec")]
 pub struct PySampleBatch {
-    /// Columnar bit-packed detector columns: det_columns[det_idx][word_idx]
-    det_columns: Vec<Vec<u64>>,
-    /// Columnar bit-packed observable columns: obs_columns[obs_idx][word_idx]
-    obs_columns: Vec<Vec<u64>>,
-    num_detectors: usize,
-    num_shots: usize,
+    samples: SampleBatch,
     raw_measurements: bool,
     seed: Option<u64>,
-    dem: Option<String>,
+    embedded: Option<EmbeddedDem>,
     metadata_json: Option<String>,
     generator: Option<String>,
     format_version: Option<u32>,
@@ -2605,14 +3634,7 @@ pub struct PySampleBatch {
 impl PySampleBatch {
     /// Extract syndrome for one shot into a pre-allocated buffer.
     fn extract_syndrome(&self, shot: usize, buf: &mut [u8]) {
-        buf.fill(0);
-        let word_idx = shot / 64;
-        let bit_mask = 1u64 << (shot % 64);
-        for (det_idx, col) in self.det_columns.iter().enumerate() {
-            if col[word_idx] & bit_mask != 0 {
-                buf[det_idx] = 1;
-            }
-        }
+        self.samples.syndrome_into(shot, buf);
     }
 
     /// Reject raw-measurement batches before treating their rows as syndromes.
@@ -2628,15 +3650,7 @@ impl PySampleBatch {
     /// Extract the observable mask for one shot as a wide [`ObsMask`], with no
     /// 64-observable cap (the columnar storage already supports >64 columns).
     fn extract_obs_mask_wide(&self, shot: usize) -> pecos_decoder_core::obs_mask::ObsMask {
-        let word_idx = shot / 64;
-        let bit_mask = 1u64 << (shot % 64);
-        let mut mask = pecos_decoder_core::obs_mask::ObsMask::new();
-        for (obs_idx, col) in self.obs_columns.iter().enumerate() {
-            if col[word_idx] & bit_mask != 0 {
-                mask.set(obs_idx);
-            }
-        }
-        mask
+        self.samples.observable_flips(shot)
     }
 
     /// Build from columnar sampling data.
@@ -2646,15 +3660,20 @@ impl PySampleBatch {
         num_shots: usize,
         seed: Option<u64>,
     ) -> Self {
-        let num_detectors = det_columns.len();
+        Self::from_samples(
+            SampleBatch::from_columnar(det_columns, obs_columns, num_shots)
+                .expect("sampler columns match the shot count"),
+            seed,
+        )
+    }
+
+    /// Wrap validated detector events with their resolved sampling seed.
+    fn from_samples(samples: SampleBatch, seed: Option<u64>) -> Self {
         Self {
-            det_columns,
-            obs_columns,
-            num_detectors,
-            num_shots,
+            samples,
             raw_measurements: false,
             seed,
-            dem: None,
+            embedded: None,
             metadata_json: None,
             generator: None,
             format_version: None,
@@ -2734,39 +3753,16 @@ impl PySampleBatch {
         observable_masks: &[pecos_decoder_core::obs_mask::ObsMask],
         num_observables: usize,
     ) -> Self {
-        let num_shots = detection_events.len();
-        let num_detectors = detection_events.first().map_or(0, Vec::len);
-        let num_words = num_shots.div_ceil(64);
-
-        // Convert row-major → columnar
-        let mut det_columns = vec![vec![0u64; num_words]; num_detectors];
-        for (shot, row) in detection_events.iter().enumerate() {
-            let word_idx = shot / 64;
-            let bit_mask = 1u64 << (shot % 64);
-            for (det_idx, &val) in row.iter().enumerate() {
-                if val != 0 {
-                    det_columns[det_idx][word_idx] |= bit_mask;
-                }
-            }
-        }
-
-        let mut obs_columns = vec![vec![0u64; num_words]; num_observables];
-        for (shot, mask) in observable_masks.iter().enumerate() {
-            let word_idx = shot / 64;
-            let bit_mask = 1u64 << (shot % 64);
-            for obs_idx in mask.iter_set_bits() {
-                obs_columns[obs_idx][word_idx] |= bit_mask;
-            }
-        }
-
         Self {
-            det_columns,
-            obs_columns,
-            num_detectors,
-            num_shots,
+            samples: SampleBatch::from_row_major(
+                &detection_events,
+                observable_masks,
+                num_observables,
+            )
+            .expect("Python constructor validated rows and observable masks"),
             raw_measurements: false,
             seed: None,
-            dem: None,
+            embedded: None,
             metadata_json: None,
             generator: None,
             format_version: None,
@@ -2775,16 +3771,40 @@ impl PySampleBatch {
 
     fn from_corpus(corpus: LoadedCorpus) -> Self {
         Self {
-            num_detectors: corpus.det_columns.len(),
-            det_columns: corpus.det_columns,
-            obs_columns: corpus.obs_columns,
-            num_shots: corpus.num_shots,
+            samples: SampleBatch::from_columnar(
+                corpus.det_columns,
+                corpus.obs_columns,
+                corpus.num_shots,
+            )
+            .expect("corpus loader validated packed columns"),
             raw_measurements: false,
             seed: corpus.seed,
-            dem: Some(corpus.dem),
+            embedded: Some(EmbeddedDem {
+                text: corpus.dem,
+                fault_sectors: corpus.detector_fault_sectors,
+            }),
             metadata_json: corpus.metadata_json,
             generator: Some(corpus.generator),
             format_version: Some(corpus.format_version),
+        }
+    }
+
+    fn embedded_dem(&self) -> PyResult<DemInput> {
+        let embedded = self.embedded.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyValueError::new_err(
+                "dem is required because this SampleBatch has no embedded DEM",
+            )
+        })?;
+        let text = embedded.text.clone();
+        if embedded.fault_sectors.iter().any(Option::is_some) {
+            let structured = pecos_decoder_core::window::StructuredDem::from_dem_str(&text)
+                .and_then(|parsed| {
+                    parsed.with_detector_fault_sectors(embedded.fault_sectors.clone())
+                })
+                .map_err(decoder_build_error_to_py)?;
+            Ok(DemInput::Object { text, structured })
+        } else {
+            Ok(DemInput::Text(text))
         }
     }
 
@@ -2793,8 +3813,8 @@ impl PySampleBatch {
         if allow_dem_mismatch {
             return Ok(());
         }
-        if let Some(embedded_dem) = &self.dem
-            && embedded_dem != dem
+        if let Some(embedded) = &self.embedded
+            && embedded.text != dem
         {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "supplied DEM differs from the DEM embedded in this loaded SampleBatch; pass \
@@ -2888,7 +3908,7 @@ impl PySampleBatch {
     /// Number of shots in this batch.
     #[getter]
     fn num_shots(&self) -> usize {
-        self.num_shots
+        self.samples.num_shots()
     }
 
     /// Stored observable-column width, i.e. the length of one row of
@@ -2899,7 +3919,7 @@ impl PySampleBatch {
     /// observables, so this is a width rather than a promise about the code.
     #[getter]
     fn num_observables(&self) -> usize {
-        self.obs_columns.len()
+        self.samples.num_observables()
     }
 
     /// Resolved random seed used to generate this batch, if known.
@@ -2911,7 +3931,17 @@ impl PySampleBatch {
     /// Exact detector error model stored with a loaded corpus, if any.
     #[getter]
     fn dem(&self) -> Option<&str> {
-        self.dem.as_deref()
+        self.embedded
+            .as_ref()
+            .map(|embedded| embedded.text.as_str())
+    }
+
+    /// Dense detector labels stored with a loaded corpus, returned as a fresh list.
+    #[getter]
+    fn dem_fault_sectors(&self) -> Option<Vec<Option<String>>> {
+        self.embedded
+            .as_ref()
+            .map(|embedded| embedded.fault_sectors.clone())
     }
 
     /// Opaque caller metadata JSON stored with a loaded corpus, if any.
@@ -2934,9 +3964,14 @@ impl PySampleBatch {
 
     /// Save this serially captured shot batch as a self-describing corpus.
     ///
+    /// Every save writes format v2; new readers accept v1 and v2, but older PECOS
+    /// installations reject v2. Objects supply their own labels. Equal embedded
+    /// text preserves stored labels, even with the mismatch override; other text
+    /// writes all-null labels. Saving does not attach a model to this batch.
+    ///
     /// Args:
     ///     path: Destination file path.
-    ///     dem: DEM text associated with the samples. For a generated or
+    ///     dem: DEM text or a DetectorErrorModel object associated with the samples. For a generated or
     ///         Python-constructed batch, only detector and observable dimensions
     ///         can be checked. This catches gross mismatches, but cannot prove DEM
     ///         identity or detect a different model with the same dimensions. For
@@ -2953,12 +3988,20 @@ impl PySampleBatch {
     fn save(
         &self,
         path: std::path::PathBuf,
-        dem: &str,
+        dem: &Bound<'_, PyAny>,
         metadata_json: Option<&str>,
         clear_metadata: bool,
         allow_dem_mismatch: bool,
     ) -> PyResult<()> {
-        self.ensure_dem_matches(dem, allow_dem_mismatch)?;
+        let dem = DemInput::extract(dem)?;
+        self.ensure_dem_matches(dem.text(), allow_dem_mismatch)?;
+        let labels = match &dem {
+            DemInput::Object { structured, .. } => structured.detector_fault_sectors.clone(),
+            DemInput::Text(text) => match &self.embedded {
+                Some(embedded) if embedded.text == *text => embedded.fault_sectors.clone(),
+                _ => vec![None; self.samples.num_detectors()],
+            },
+        };
         if clear_metadata && metadata_json.is_some() {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "metadata_json and clear_metadata=True are mutually exclusive",
@@ -2972,18 +4015,21 @@ impl PySampleBatch {
         sample_corpus::save(
             &path,
             CorpusToSave {
-                det_columns: &self.det_columns,
-                obs_columns: &self.obs_columns,
-                num_shots: self.num_shots,
+                det_columns: self.samples.det_columns(),
+                obs_columns: self.samples.obs_columns(),
+                num_shots: self.samples.num_shots(),
                 seed: self.seed,
-                dem,
+                dem: dem.text(),
+                detector_fault_sectors: &labels,
                 metadata_json,
             },
         )
         .map_err(|error| Self::map_corpus_error(error, &path))
     }
 
-    /// Load and validate a self-describing shot corpus.
+    /// Load and validate a v1 or v2 shot corpus, reporting its on-disk version.
+    /// Version 1 loads unlabelled. Version 2 preserves detector fault-sector labels.
+    /// Every save writes v2, which older PECOS installations reject.
     #[staticmethod]
     fn load(path: std::path::PathBuf) -> PyResult<Self> {
         sample_corpus::load(&path)
@@ -2993,13 +4039,13 @@ impl PySampleBatch {
 
     /// Get the syndrome for shot `i` as a list of u8 values.
     fn get_syndrome(&self, i: usize) -> PyResult<Vec<u8>> {
-        if i >= self.num_shots {
+        if i >= self.samples.num_shots() {
             return Err(PyErr::new::<pyo3::exceptions::PyIndexError, _>(format!(
                 "Shot index {i} out of range (num_shots={})",
-                self.num_shots
+                self.samples.num_shots()
             )));
         }
-        let mut buf = vec![0u8; self.num_detectors];
+        let mut buf = vec![0u8; self.samples.num_detectors()];
         self.extract_syndrome(i, &mut buf);
         Ok(buf)
     }
@@ -3008,7 +4054,7 @@ impl PySampleBatch {
     ///
     /// The result has shape (`num_shots`, `num_detectors`).
     fn detector_events(&self) -> Vec<Vec<bool>> {
-        Self::columns_as_rows(&self.det_columns, self.num_shots)
+        Self::columns_as_rows(self.samples.det_columns(), self.samples.num_shots())
     }
 
     /// Return all observable flips as shots-major boolean lists.
@@ -3020,7 +4066,7 @@ impl PySampleBatch {
     /// width zero). Sampler-produced columns contain all DEM outputs, which can
     /// be a superset of the logical observables.
     fn observable_flips(&self) -> Vec<Vec<bool>> {
-        Self::columns_as_rows(&self.obs_columns, self.num_shots)
+        Self::columns_as_rows(self.samples.obs_columns(), self.samples.num_shots())
     }
 
     /// Observable flips for shot `i` as an [`ObservableFlips`] value.
@@ -3031,61 +4077,56 @@ impl PySampleBatch {
     /// [`observable_flips`] and carries the same caveat about sampler-produced
     /// columns being a superset of the logical observables.
     fn get_observable_flips(&self, i: usize) -> PyResult<PyObservableFlips> {
-        if i >= self.num_shots {
+        if i >= self.samples.num_shots() {
             return Err(PyErr::new::<pyo3::exceptions::PyIndexError, _>(format!(
                 "Shot index {i} out of range (num_shots={})",
-                self.num_shots
+                self.samples.num_shots()
             )));
         }
         Ok(PyObservableFlips::from_mask_value(
             self.extract_obs_mask_wide(i),
-            self.obs_columns.len(),
+            self.samples.num_observables(),
         ))
     }
 
     /// Decode and score every shot using a typed decoder specification or a
-    /// legacy decoder string.
+    /// legacy decoder string, or an optional decoder-provider specification.
     ///
     /// `dem=None` uses the exact DEM embedded by `SampleBatch.load`; generated
-    /// batches require an explicit DEM. Automatic execution honors decoder
+    /// batches require an explicit DEM. Stored labels use object semantics; providers
+    /// refuse labelled embedded models. All-null labels retain text semantics.
+    /// Explicit objects use their own labels. Explicit text (including loaded.dem)
+    /// is unlabelled. Corpus identity compares standard text only, never labels.
+    /// Automatic execution honors decoder
     /// statefulness, uses native batching where available, and otherwise chooses
     /// sequential or bounded parallel per-shot execution. Set `workers` to opt
-    /// into an exact worker count, `predictions` to retain wide per-shot masks,
-    /// and `timing` to retain per-shot elapsed-time statistics.
+    /// into that many workers, bounded by one per shot (and never below one)
+    /// and reported as `workers_used`; `predictions` to retain wide per-shot
+    /// masks; and `timing` to retain per-shot elapsed-time statistics.
     #[pyo3(signature = (dem=None, decoder=None, *, workers=None, predictions=false, timing=false, allow_dem_mismatch=false))]
     fn decode(
         &self,
         py: Python<'_>,
-        dem: Option<&str>,
+        dem: Option<&Bound<'_, PyAny>>,
         decoder: Option<&Bound<'_, PyAny>>,
         workers: Option<i64>,
         predictions: bool,
         timing: bool,
         allow_dem_mismatch: bool,
     ) -> PyResult<batch_decode::PyDecodeResult> {
-        let resolved_dem = dem.or(self.dem.as_deref()).ok_or_else(|| {
-            pyo3::exceptions::PyValueError::new_err(
-                "dem is required because this SampleBatch has no embedded DEM",
-            )
-        })?;
+        let resolved_dem = match dem {
+            Some(dem) => DemInput::extract(dem)?,
+            None => self.embedded_dem()?,
+        };
 
         // Preserve the legacy validation precedence: reject raw rows and an
         // embedded-model mismatch before inspecting or constructing a decoder.
-        self.ensure_dem_matches(resolved_dem, allow_dem_mismatch)?;
+        self.ensure_dem_matches(resolved_dem.text(), allow_dem_mismatch)?;
 
         let decoder = decoder.ok_or_else(|| {
             pyo3::exceptions::PyTypeError::new_err("decoder is a required argument")
         })?;
-        let spec = if decoder.is_instance_of::<PyString>() {
-            let decoder_type = decoder.extract::<&str>()?;
-            pecos_decoders::DecoderSpec::parse(decoder_type).map_err(decoder_parse_error_to_py)?
-        } else if let Ok(spec) = decoder.extract::<PyRef<'_, PyDecoderSpec>>() {
-            spec.inner.clone()
-        } else {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "decoder must be a pecos.decoders.DecoderSpec or legacy decoder string",
-            ));
-        };
+        let spec = crate::batch_decoder_spec::BatchDecoderSpec::extract(decoder)?;
 
         let explicit_workers = workers
             .map(|workers| {
@@ -3101,22 +4142,31 @@ impl PySampleBatch {
                 })
             })
             .transpose()?;
-        let traits = spec.execution_traits();
-        let plan =
-            pecos_decoders::batch::plan_execution(pecos_decoders::batch::ExecutionPlanInputs {
-                traits,
-                num_shots: self.num_shots,
-                native_batch_capable: spec.native_batch_capable(),
-                timing,
-                explicit_workers,
-                available_threads: rayon::current_num_threads(),
-            })
-            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        let mut options = pecos_decoders::batch::DecodeOptions::default()
+            .predictions(predictions)
+            .timing(timing);
+        options.workers = explicit_workers;
+        if dem.is_none()
+            && matches!(resolved_dem, DemInput::Object { .. })
+            && matches!(
+                spec,
+                crate::batch_decoder_spec::BatchDecoderSpec::Provider { .. }
+            )
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "decoder providers require DEM text by protocol; the embedded model carries fault-sector labels; passing loaded.dem text decodes without them",
+            ));
+        }
 
         let output = py
-            .detach(|| batch_decode::execute(self, resolved_dem, &spec, &plan, predictions, timing))
-            .map_err(batch_decode::BatchExecutionError::into_pyerr)?;
-        batch_decode::PyDecodeResult::from_execution(py, self.num_shots, plan, output)
+            .detach(|| match &resolved_dem {
+                DemInput::Text(text) => self.samples.decode_with(text, &spec, &options),
+                DemInput::Object { structured, .. } => self
+                    .samples
+                    .decode_structured_with(structured, &spec, &options),
+            })
+            .map_err(batch_decode::batch_error_to_py)?;
+        batch_decode::PyDecodeResult::from_result(py, output)
     }
 
     /// Decode every shot with a decoder under test (DUT) and a reference decoder.
@@ -3128,7 +4178,8 @@ impl PySampleBatch {
     /// 64-observable limit.
     ///
     /// Args:
-    ///     dem: DEM string shared by both decoders.
+    ///     dem: DEM text or DetectorErrorModel object shared by both decoders.
+    ///         An object decodes its standard text plus its `fault_sector` labels.
     ///     `dut_decoder_type`: Decoder type string for the decoder under test.
     ///     `reference_decoder_type`: Decoder type string for the reference.
     ///     alpha: Tail probability for equal-tailed Jeffreys intervals.
@@ -3136,23 +4187,52 @@ impl PySampleBatch {
     /// Returns:
     ///     A `DecoderComparisonResult` containing the raw 3x3 counts and
     ///     headline DUT-only-failure and both-failed proportions.
+    ///
+    /// Raises:
+    ///     ValueError: If either decoder's model has a different detector
+    ///         count than this batch; checked once, before any shot is decoded.
     #[pyo3(signature = (dem, dut_decoder_type, reference_decoder_type, alpha=0.05, *, allow_dem_mismatch=false))]
     fn compare_decoders(
         &self,
-        dem: &str,
+        dem: &Bound<'_, PyAny>,
         dut_decoder_type: &str,
         reference_decoder_type: &str,
         alpha: f64,
         allow_dem_mismatch: bool,
     ) -> PyResult<PyDecoderComparisonResult> {
-        validate_comparison_arguments(self.num_shots, alpha)
+        validate_comparison_arguments(self.samples.num_shots(), alpha)
             .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
-        self.ensure_dem_matches(dem, allow_dem_mismatch)?;
-        let mut dut = create_observable_decoder(dem, dut_decoder_type)?;
-        let mut reference = create_observable_decoder(dem, reference_decoder_type)?;
-        let mut syndrome = vec![0u8; self.num_detectors];
+        let dem = DemInput::extract(dem)?;
+        self.ensure_dem_matches(dem.text(), allow_dem_mismatch)?;
+        let dut_spec = pecos_decoders::DecoderSpec::parse(dut_decoder_type)
+            .map_err(decoder_parse_error_to_py)?;
+        let reference_spec = pecos_decoders::DecoderSpec::parse(reference_decoder_type)
+            .map_err(decoder_parse_error_to_py)?;
+        let dut_prepared = dem.prepare(&dut_spec).map_err(decoder_build_error_to_py)?;
+        let reference_prepared = dem
+            .prepare(&reference_spec)
+            .map_err(decoder_build_error_to_py)?;
+        let mut dut = dut_spec
+            .build(&dut_prepared.model)
+            .map_err(decoder_build_error_to_py)?;
+        let mut reference = reference_spec
+            .build(&reference_prepared.model)
+            .map_err(decoder_build_error_to_py)?;
+        // A width mismatch would fail every shot; reject it once instead of
+        // counting it as per-shot decode errors.
+        let batch_detectors = self.samples.num_detectors();
+        for (role, decoder) in [("DUT", &dut), ("reference", &reference)] {
+            if let Some(decoder_detectors) = decoder.num_detectors()
+                && decoder_detectors != batch_detectors
+            {
+                return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                    "SampleBatch has {batch_detectors} detectors, but the {role} decoder model has {decoder_detectors}"
+                )));
+            }
+        }
+        let mut syndrome = vec![0u8; batch_detectors];
         let counts = compare_decoder_outcomes(
-            self.num_shots,
+            self.samples.num_shots(),
             &mut syndrome,
             |shot, buffer| {
                 self.extract_syndrome(shot, buffer);
@@ -3161,12 +4241,15 @@ impl PySampleBatch {
             dut.as_mut(),
             reference.as_mut(),
         );
-        PyDecoderComparisonResult::new(counts, alpha)
-            .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))
+        let mut result = PyDecoderComparisonResult::new(counts, alpha)
+            .map_err(|error| pyo3::exceptions::PyRuntimeError::new_err(error.to_string()))?;
+        result.dut_projection = dut_prepared.projection.map(Into::into);
+        result.reference_projection = reference_prepared.projection.map(Into::into);
+        Ok(result)
     }
 
     fn __repr__(&self) -> String {
-        format!("SampleBatch(num_shots={})", self.num_shots)
+        format!("SampleBatch(num_shots={})", self.samples.num_shots())
     }
 }
 
@@ -3303,15 +4386,21 @@ impl PyDemSampler {
     /// Example:
     ///     >>> sampler = DemSampler.from_circuit(dag, p1=0.001, p2=0.01)
     ///     >>> sampler = DemSampler.from_circuit(tc, p2=0.01)  # TickCircuit also works
+    ///
+    /// `p1_gate_rates` and `p2_gate_rates` keys name the gate as scheduled;
+    /// runtime-traced circuits schedule rotations such as `RZZ`, `RXYXY2Q`, and `RXY1Q`,
+    /// so key by those or lower the circuit first. Nonzero keys naming the
+    /// Clifford action of a different scheduled gate are rejected, even if
+    /// another scheduled gate matches the key.
     #[staticmethod]
-    #[pyo3(signature = (circuit, p1=0.001, p2=0.01, p_meas=0.001, p_prep=0.001, p_idle=None, t1=None, t2=None, idle_rz=None, p_idle_linear_rate=None, p_idle_quadratic_rate=None, p_idle_x_linear_rate=None, p_idle_y_linear_rate=None, p_idle_z_linear_rate=None, p_idle_x_quadratic_rate=None, p_idle_y_quadratic_rate=None, p_idle_z_quadratic_rate=None, p_idle_quadratic_sine_rate=None, p_idle_x_quadratic_sine_rate=None, p_idle_y_quadratic_sine_rate=None, p_idle_z_quadratic_sine_rate=None, p1_weights=None, p2_weights=None, p2_replacement_approximation=None, p_meas_crosstalk_local=None, p_meas_crosstalk_global=None, p_meas_crosstalk_model=None, measurement_crosstalk_dem_mode=None, p2_gate_rates=None, p1_gate_rates=None))]
+    #[pyo3(signature = (circuit, p1=None, p2=None, p_meas=None, p_prep=None, p_idle=None, t1=None, t2=None, idle_rz=None, p_idle_linear_rate=None, p_idle_quadratic_rate=None, p_idle_x_linear_rate=None, p_idle_y_linear_rate=None, p_idle_z_linear_rate=None, p_idle_x_quadratic_rate=None, p_idle_y_quadratic_rate=None, p_idle_z_quadratic_rate=None, p_idle_quadratic_sine_rate=None, p_idle_x_quadratic_sine_rate=None, p_idle_y_quadratic_sine_rate=None, p_idle_z_quadratic_sine_rate=None, p1_weights=None, p2_weights=None, p2_replacement_approximation=None, p_meas_crosstalk_local=None, p_meas_crosstalk_global=None, p_meas_crosstalk_model=None, measurement_crosstalk_dem_mode=None, p2_gate_rates=None, p1_gate_rates=None))]
     #[allow(clippy::too_many_arguments)]
     fn from_circuit(
         circuit: &Bound<'_, pyo3::PyAny>,
-        p1: f64,
-        p2: f64,
-        p_meas: f64,
-        p_prep: f64,
+        p1: Option<f64>,
+        p2: Option<f64>,
+        p_meas: Option<f64>,
+        p_prep: Option<f64>,
         p_idle: Option<f64>,
         t1: Option<f64>,
         t2: Option<f64>,
@@ -3338,8 +4427,14 @@ impl PyDemSampler {
         p2_gate_rates: Option<BTreeMap<String, f64>>,
         p1_gate_rates: Option<BTreeMap<String, f64>>,
     ) -> PyResult<Self> {
+        let inline = python_circuit_uses_inline_noise(circuit);
         let noise = apply_noise_options(
-            NoiseConfig::new(p1, p2, p_meas, p_prep),
+            NoiseConfig::new(
+                p1.unwrap_or(if inline { 0.0 } else { 0.001 }),
+                p2.unwrap_or(if inline { 0.0 } else { 0.01 }),
+                p_meas.unwrap_or(if inline { 0.0 } else { 0.001 }),
+                p_prep.unwrap_or(if inline { 0.0 } else { 0.001 }),
+            ),
             p_idle,
             t1,
             t2,
@@ -3416,37 +4511,18 @@ impl PyDemSampler {
         let mut mechanisms = Vec::new();
 
         for line in dem_string.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-
-            // Parse: error(prob) D0 D3 L0
-            let Some(rest) = line.strip_prefix("error(") else {
+            let Some(instruction) = pecos_decoder_core::dem::grammar::parse_line(line)
+                .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?
+            else {
                 continue;
             };
-            let Some(paren_end) = rest.find(')') else {
+            if instruction.kind != pecos_decoder_core::dem::grammar::Kind::Error {
                 continue;
-            };
-            let prob: f64 = rest[..paren_end].parse().map_err(|e| {
-                pyo3::exceptions::PyValueError::new_err(format!("bad probability: {e}"))
-            })?;
-            let tokens = rest[paren_end + 1..].split_whitespace();
-            let mut dets = Vec::new();
-            let mut obs = Vec::new();
-            for tok in tokens {
-                if let Some(d) = tok.strip_prefix('D') {
-                    let id: u32 = d.parse().map_err(|e| {
-                        pyo3::exceptions::PyValueError::new_err(format!("bad detector: {e}"))
-                    })?;
-                    dets.push(id);
-                } else if let Some(l) = tok.strip_prefix('L') {
-                    let id: u32 = l.parse().map_err(|e| {
-                        pyo3::exceptions::PyValueError::new_err(format!("bad observable: {e}"))
-                    })?;
-                    obs.push(id);
-                }
             }
+            let prob = instruction.args[0];
+            let (dets, obs) = instruction
+                .effect()
+                .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
             if prob > 0.0 {
                 mechanisms.push((prob, dets, obs));
             }
@@ -3458,6 +4534,8 @@ impl PyDemSampler {
     }
 
     /// Create a sampler in raw measurement mode with uniform noise.
+    ///
+    /// Idle gates receive no noise, as in `from_influence_map`.
     #[staticmethod]
     #[pyo3(signature = (influence_map, p_error))]
     fn raw_uniform(influence_map: &PyDagFaultInfluenceMap, p_error: f64) -> PyResult<Self> {
@@ -3480,9 +4558,14 @@ impl PyDemSampler {
     /// Create a sampler in detector-event mode.
     ///
     /// The `observables` argument defines observables.
+    ///
+    /// `p1_gate_rates` and `p2_gate_rates` keys name the gate as scheduled;
+    /// runtime-traced circuits schedule rotations such as `RZZ`, `RXYXY2Q`, and `RXY1Q`,
+    /// so key by those or lower the circuit first. Nonzero keys naming the
+    /// Clifford action of a different scheduled gate are rejected, even if
+    /// another scheduled gate matches the key.
     #[staticmethod]
     #[pyo3(signature = (influence_map, detectors, observables, p1, p2, p_meas, p_prep, p_idle=None, t1=None, t2=None, idle_rz=None, p_idle_linear_rate=None, p_idle_quadratic_rate=None, p_idle_x_linear_rate=None, p_idle_y_linear_rate=None, p_idle_z_linear_rate=None, p_idle_x_quadratic_rate=None, p_idle_y_quadratic_rate=None, p_idle_z_quadratic_rate=None, p_idle_quadratic_sine_rate=None, p_idle_x_quadratic_sine_rate=None, p_idle_y_quadratic_sine_rate=None, p_idle_z_quadratic_sine_rate=None, p1_weights=None, p2_weights=None, p2_replacement_approximation=None, p_meas_crosstalk_local=None, p_meas_crosstalk_global=None, p_meas_crosstalk_model=None, measurement_crosstalk_dem_mode=None, p2_gate_rates=None, p1_gate_rates=None))]
-    #[allow(clippy::too_many_arguments)]
     fn with_detectors(
         influence_map: &PyDagFaultInfluenceMap,
         detectors: Vec<Vec<i32>>,
@@ -3557,7 +4640,9 @@ impl PyDemSampler {
     ///
     /// Args:
     ///     `influence_map`: A `DagFaultInfluenceMap` from `DagFaultAnalyzer` or `InfluenceBuilder`.
-    ///     `p_error`: Uniform depolarizing error probability per fault location.
+    ///     `p_error`: Uniform depolarizing error probability per gate,
+    ///         preparation, and measurement location. Idle gates receive no
+    ///         noise; use `DemSamplerBuilder.with_noise(..., p_idle=...)` for that.
     #[staticmethod]
     fn from_influence_map(influence_map: &PyDagFaultInfluenceMap, p_error: f64) -> PyResult<Self> {
         let inner = RustNewDemSamplerBuilder::new(&influence_map.inner)
@@ -3583,6 +4668,13 @@ impl PyDemSampler {
             .build()
             .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
         Ok(Self { inner })
+    }
+
+    /// Reconstruct the detector error model from the compiled sampling mechanisms.
+    fn to_detector_error_model(&self) -> PyDetectorErrorModel {
+        PyDetectorErrorModel {
+            inner: self.inner.to_detector_error_model(),
+        }
     }
 
     /// Number of mechanisms in the sampler.
@@ -3673,8 +4765,11 @@ impl PyDemSampler {
                 Some(actual_seed),
             );
         }
-        let (det_columns, obs_columns) = self.inner.sample_batch_geometric(num_shots, &mut rng);
-        PySampleBatch::from_columnar(det_columns, obs_columns, num_shots, Some(actual_seed))
+        let samples = self
+            .inner
+            .sample_shots(num_shots, &mut rng)
+            .expect("raw-measurement mode returned above, so detector sampling cannot fail");
+        PySampleBatch::from_samples(samples, Some(actual_seed))
     }
 
     /// Sample multiple shots and XOR a known Pauli-frame mask into the outputs.
@@ -3788,7 +4883,9 @@ impl PyDemSampler {
     ///
     /// Args:
     ///     `num_shots`: Number of shots to sample.
-    ///     seed: Optional random seed for reproducibility.
+    ///     seed: Optional random seed for reproducibility. Results reproduce for a
+    ///         fixed thread count: larger DEMs split shots into chunks sized by the
+    ///         number of threads, so results can differ between thread counts.
     ///
     /// Returns:
     ///     Dictionary with statistics:
@@ -3897,13 +4994,15 @@ impl PyDemSampler {
     /// their observables.
     ///
     /// Args:
-    ///     dem: DEM text used to construct the decoder. It may deliberately be
-    ///         a different projection from the sampler's own model.
+    ///     dem: DEM text or DetectorErrorModel object used to construct the decoder. It may deliberately be
+    ///         a different projection from the sampler's own model. An object decodes
+    ///         its standard text plus its `fault_sector` labels.
     ///     `num_shots`: Number of shots to sample and decode.
-    ///     decoder: A typed `DecoderSpec` or legacy decoder string.
+    ///     decoder: A typed `DecoderSpec`, legacy decoder string, or optional decoder-provider specification.
     ///     seed: Optional sampling seed. The resolved seed is returned as
     ///         `sampling_seed_used` and can replay the run.
-    ///     workers: Optional exact worker count.
+    ///     workers: Optional worker count, bounded by one per 1024-shot
+    ///         sampling chunk and reported as `workers_used`.
     ///     predictions: Retain predictions in absolute shot order.
     ///     timing: Retain decode-call timings. Sampling time is excluded from
     ///         individual samples but included in `wall_elapsed`.
@@ -3914,7 +5013,7 @@ impl PyDemSampler {
     fn decode(
         &self,
         py: Python<'_>,
-        dem: &str,
+        dem: &Bound<'_, PyAny>,
         num_shots: usize,
         decoder: Option<&Bound<'_, PyAny>>,
         seed: Option<u64>,
@@ -3935,16 +5034,7 @@ impl PyDemSampler {
         let decoder = decoder.ok_or_else(|| {
             pyo3::exceptions::PyTypeError::new_err("decoder is a required argument")
         })?;
-        let spec = if decoder.is_instance_of::<PyString>() {
-            let decoder_type = decoder.extract::<&str>()?;
-            pecos_decoders::DecoderSpec::parse(decoder_type).map_err(decoder_parse_error_to_py)?
-        } else if let Ok(spec) = decoder.extract::<PyRef<'_, PyDecoderSpec>>() {
-            spec.inner.clone()
-        } else {
-            return Err(pyo3::exceptions::PyTypeError::new_err(
-                "decoder must be a pecos.decoders.DecoderSpec or legacy decoder string",
-            ));
-        };
+        let spec = crate::batch_decoder_spec::BatchDecoderSpec::extract(decoder)?;
 
         let explicit_workers = workers
             .map(|workers| {
@@ -3981,11 +5071,12 @@ impl PyDemSampler {
 
         // Resolve entropy once before dispatch, including for an empty run.
         let actual_seed = seed.unwrap_or_else(|| rand::rng().random());
+        let dem = DemInput::extract(dem)?;
         let output = py
             .detach(|| {
                 sampler_decode::execute(
                     &self.inner,
-                    dem,
+                    &dem,
                     &spec,
                     &plan,
                     num_shots,
@@ -4025,7 +5116,6 @@ pub struct PyDemSamplerBuilder {
     noise: NoiseConfig,
     detectors_json: Option<String>,
     observables_json: Option<String>,
-    measurement_order: Option<Vec<usize>>,
 }
 
 #[pymethods]
@@ -4038,13 +5128,17 @@ impl PyDemSamplerBuilder {
             noise: NoiseConfig::default(),
             detectors_json: None,
             observables_json: None,
-            measurement_order: None,
         }
     }
 
     /// Set noise parameters.
+    ///
+    /// `p1_gate_rates` and `p2_gate_rates` keys name the gate as scheduled;
+    /// runtime-traced circuits schedule rotations such as `RZZ`, `RXYXY2Q`, and `RXY1Q`,
+    /// so key by those or lower the circuit first. Nonzero keys naming the
+    /// Clifford action of a different scheduled gate are rejected, even if
+    /// another scheduled gate matches the key.
     #[pyo3(signature = (p1, p2, p_meas, p_prep, p_idle=None, t1=None, t2=None, idle_rz=None, p_idle_linear_rate=None, p_idle_quadratic_rate=None, p_idle_x_linear_rate=None, p_idle_y_linear_rate=None, p_idle_z_linear_rate=None, p_idle_x_quadratic_rate=None, p_idle_y_quadratic_rate=None, p_idle_z_quadratic_rate=None, p_idle_quadratic_sine_rate=None, p_idle_x_quadratic_sine_rate=None, p_idle_y_quadratic_sine_rate=None, p_idle_z_quadratic_sine_rate=None, p1_weights=None, p2_weights=None, p2_replacement_approximation=None, p_meas_crosstalk_local=None, p_meas_crosstalk_global=None, p_meas_crosstalk_model=None, measurement_crosstalk_dem_mode=None, p2_gate_rates=None, p1_gate_rates=None))]
-    #[allow(clippy::too_many_arguments)]
     fn with_noise(
         mut slf: PyRefMut<'_, Self>,
         p1: f64,
@@ -4119,19 +5213,11 @@ impl PyDemSamplerBuilder {
 
     /// Set observable definitions from JSON.
     ///
-    /// Tracked Paulis are carried by the influence map; this helper is for
-    /// observable metadata.
+    /// This helper is for observable metadata. Tracked Paulis reach the DEM only
+    /// through the influence map, and `DagFaultAnalyzer.build_influence_map()` carries
+    /// none.
     fn with_observables_json(mut slf: PyRefMut<'_, Self>, json: String) -> PyRefMut<'_, Self> {
         slf.observables_json = Some(json);
-        slf
-    }
-
-    /// Set the measurement order mapping from `TickCircuit`.
-    fn with_measurement_order(
-        mut slf: PyRefMut<'_, Self>,
-        order: Vec<usize>,
-    ) -> PyRefMut<'_, Self> {
-        slf.measurement_order = Some(order);
         slf
     }
 
@@ -4150,10 +5236,6 @@ impl PyDemSamplerBuilder {
             builder = builder
                 .with_observables_json(json)
                 .map_err(pyo3::exceptions::PyValueError::new_err)?;
-        }
-
-        if let Some(ref order) = self.measurement_order {
-            builder = builder.with_measurement_order(order.clone());
         }
 
         let inner = builder
@@ -4384,12 +5466,15 @@ impl PyParsedDem {
 
     /// Aggregate mechanisms by their effect.
     ///
-    /// Returns a dictionary mapping (`detector_tuple`, `observable_tuple`) to
-    /// combined probability. Probabilities are combined using the independent
+    /// Returns a dictionary mapping (detectors, observables, `tracked_paulis`) to
+    /// combined probability. Each field is a sorted tuple of integer IDs, with an
+    /// empty `tracked_paulis` tuple for mechanisms without tracked Paulis, so the
+    /// key matches the Rust effect key field for field.
+    /// Probabilities are combined using the independent
     /// error formula: p1*(1-p2) + p2*(1-p1).
     ///
     /// Returns:
-    ///     Dictionary of {(detectors, observables): probability}.
+    ///     Dictionary of {(detectors, observables, tracked_paulis): probability}.
     fn aggregate(&self, py: Python<'_>) -> PyResult<Py<pyo3::types::PyDict>> {
         let agg = self.inner.aggregate();
         let dict = pyo3::types::PyDict::new(py);
@@ -4397,8 +5482,15 @@ impl PyParsedDem {
         for (key, prob) in agg {
             let det_tuple = pyo3::types::PyTuple::new(py, key.detectors.iter())?;
             let obs_tuple = pyo3::types::PyTuple::new(py, key.observables.iter())?;
-            let key_tuple =
-                pyo3::types::PyTuple::new(py, [det_tuple.as_any(), obs_tuple.as_any()])?;
+            let tracked_pauli_tuple = pyo3::types::PyTuple::new(py, key.tracked_paulis.iter())?;
+            let key_tuple = pyo3::types::PyTuple::new(
+                py,
+                [
+                    det_tuple.as_any(),
+                    obs_tuple.as_any(),
+                    tracked_pauli_tuple.as_any(),
+                ],
+            )?;
             dict.set_item(key_tuple, prob)?;
         }
 
@@ -4688,7 +5780,7 @@ impl PyCssUfDecoder {
             z_dem,
             pecos_decoders::UfDecoderConfig::accurate(),
         )
-        .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+        .map_err(decoder_build_error_to_py)?;
         Ok(Self { inner })
     }
 
@@ -4703,7 +5795,7 @@ impl PyCssUfDecoder {
     fn decode_css(&mut self, x_syndrome: &[u8], z_syndrome: &[u8]) -> PyResult<(u64, u64)> {
         self.inner
             .decode_css(x_syndrome, z_syndrome)
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))
+            .map_err(decoder_build_error_to_py)
     }
 
     /// Number of matched qubit pairs between X and Z graphs.
@@ -4714,9 +5806,14 @@ impl PyCssUfDecoder {
     }
 
     /// Count erasures the intersection would produce for given syndromes.
-    fn count_erasures(&mut self, x_syndrome: &[u8], z_syndrome: &[u8]) -> usize {
+    ///
+    /// Raises:
+    ///     `ValueError`: If a syndrome length differs from its DEM's detector
+    ///         count.
+    fn count_erasures(&mut self, x_syndrome: &[u8], z_syndrome: &[u8]) -> PyResult<usize> {
         self.inner
             .count_intersection_erasures(x_syndrome, z_syndrome)
+            .map_err(decoder_build_error_to_py)
     }
 
     /// Decode a batch of syndromes and return the error count.
@@ -4726,26 +5823,44 @@ impl PyCssUfDecoder {
     ///
     /// Args:
     ///     syndromes: List of concatenated syndrome byte arrays.
-    ///     `true_obs_masks`: True observable masks for each shot.
-    ///     `x_num_detectors`: Length of the X syndrome prefix.
+    ///     `true_obs_masks`: True observable masks for each shot, one per
+    ///         entry of `syndromes`.
+    ///     `x_num_detectors`: Length of the X syndrome prefix; must equal the
+    ///         decoder's X width (the X DEM's detector count).
     ///
     /// Returns:
     ///     Number of logical errors.
+    ///
+    /// Raises:
+    ///     `ValueError`: If `x_num_detectors` differs from the decoder's X
+    ///         width, if `syndromes` and `true_obs_masks` have different
+    ///         lengths, or if a shot has the wrong length.
     fn decode_count_batch(
         &mut self,
         syndromes: Vec<Vec<u8>>,
         true_obs_masks: Vec<u64>,
         x_num_detectors: usize,
     ) -> PyResult<usize> {
+        use pecos_decoder_core::ObservableDecoder;
+        if x_num_detectors != self.inner.x_num_detectors() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "x_num_detectors is {x_num_detectors}, but the decoder's X DEM has {} detectors; pass the X DEM's detector count",
+                self.inner.x_num_detectors()
+            )));
+        }
+        if syndromes.len() != true_obs_masks.len() {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "true_obs_masks has {} entries, but syndromes has {}; pass one mask per syndrome",
+                true_obs_masks.len(),
+                syndromes.len()
+            )));
+        }
         let mut errors = 0;
         for (syn, &true_obs) in syndromes.iter().zip(true_obs_masks.iter()) {
-            let x_syn = &syn[..x_num_detectors.min(syn.len())];
-            let z_syn = &syn[x_num_detectors.min(syn.len())..];
-            let (x_obs, z_obs) = self
+            let predicted = self
                 .inner
-                .decode_css(x_syn, z_syn)
-                .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-            let predicted = x_obs ^ z_obs;
+                .decode_to_observables(syn)
+                .map_err(decoder_build_error_to_py)?;
             if predicted != true_obs {
                 errors += 1;
             }
@@ -4846,19 +5961,20 @@ impl PyLogicalSubgraphDecoder {
             });
         }
 
+        let inner_spec =
+            pecos_decoders::DecoderSpec::parse(inner_decoder).map_err(decoder_parse_error_to_py)?;
         let inner = LogicalSubgraphDecoder::from_dem_windowed(
             dem,
             &rust_stab_coords,
             max_time_radius,
             |subgraph| {
                 let sub_dem = subgraph_to_dem_string(subgraph);
-                let decoder = create_observable_decoder(&sub_dem, inner_decoder)
-                    .map_err(|e| pecos_decoders::DecoderError::InternalError(e.to_string()))?;
+                let decoder = build_subdem_decoder(&sub_dem, &inner_spec)?;
                 Ok(Box::new(SendWrapper(decoder))
                     as Box<dyn pecos_decoders::ObservableDecoder + Send + Sync>)
             },
         )
-        .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+        .map_err(decoder_build_error_to_py)?;
 
         Ok(Self {
             inner,
@@ -4882,14 +5998,15 @@ impl PyLogicalSubgraphDecoder {
     ) -> PyResult<Self> {
         use pecos_decoder_core::logical_subgraph::LogicalSubgraphDecoder;
 
+        let inner_spec =
+            pecos_decoders::DecoderSpec::parse(inner_decoder).map_err(decoder_parse_error_to_py)?;
         let inner = LogicalSubgraphDecoder::from_membership(dem, &membership, |subgraph| {
             let sub_dem = subgraph_to_dem_string(subgraph);
-            let decoder = create_observable_decoder(&sub_dem, inner_decoder)
-                .map_err(|e| pecos_decoders::DecoderError::InternalError(e.to_string()))?;
+            let decoder = build_subdem_decoder(&sub_dem, &inner_spec)?;
             Ok(Box::new(SendWrapper(decoder))
                 as Box<dyn pecos_decoders::ObservableDecoder + Send + Sync>)
         })
-        .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+        .map_err(decoder_build_error_to_py)?;
 
         Ok(Self {
             inner,
@@ -4907,7 +6024,7 @@ impl PyLogicalSubgraphDecoder {
         let mask = self
             .inner
             .decode_obs(&syndrome)
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+            .map_err(decoder_build_error_to_py)?;
         obsmask_to_py(py, &mask)
     }
 
@@ -4944,7 +6061,7 @@ impl PyLogicalSubgraphDecoder {
             let mask = self
                 .inner
                 .decode_obs(syn)
-                .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+                .map_err(decoder_build_error_to_py)?;
             results.push(obsmask_to_py(py, &mask)?);
         }
         Ok(results)
@@ -4961,19 +6078,20 @@ impl PyLogicalSubgraphDecoder {
     ///     Number of logical errors.
     fn decode_count(&mut self, batch: &PySampleBatch) -> PyResult<usize> {
         batch.ensure_detector_events()?;
-        let detection_events: Vec<Vec<u8>> = (0..batch.num_shots)
+        let detection_events: Vec<Vec<u8>> = (0..batch.samples.num_shots())
             .map(|i| {
-                let mut s = vec![0u8; batch.num_detectors];
+                let mut s = vec![0u8; batch.samples.num_detectors()];
                 batch.extract_syndrome(i, &mut s);
                 s
             })
             .collect();
-        let observable_masks: Vec<pecos_decoder_core::obs_mask::ObsMask> = (0..batch.num_shots)
-            .map(|i| batch.extract_obs_mask_wide(i))
-            .collect();
+        let observable_masks: Vec<pecos_decoder_core::obs_mask::ObsMask> =
+            (0..batch.samples.num_shots())
+                .map(|i| batch.extract_obs_mask_wide(i))
+                .collect();
         self.inner
             .decode_count_batched(&detection_events, &observable_masks)
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))
+            .map_err(decoder_build_error_to_py)
     }
 
     /// Decode a `SampleBatch` in parallel using rayon.
@@ -5016,15 +6134,15 @@ impl PyLogicalSubgraphDecoder {
         let dem_str = dem.to_string();
         // Reuse the backend chosen at construction unless the caller overrides,
         // so parallel workers decode identically to the serial path.
-        let inner_str = inner_decoder
-            .unwrap_or(self.inner_decoder.as_str())
-            .to_string();
-        let n = batch.num_shots;
+        let inner_spec =
+            pecos_decoders::DecoderSpec::parse(inner_decoder.unwrap_or(&self.inner_decoder))
+                .map_err(decoder_parse_error_to_py)?;
+        let n = batch.samples.num_shots();
 
         // Materialize row-major data for parallel decode.
         let events: Vec<Vec<u8>> = (0..n)
             .map(|i| {
-                let mut s = vec![0u8; batch.num_detectors];
+                let mut s = vec![0u8; batch.samples.num_detectors()];
                 batch.extract_syndrome(i, &mut s);
                 s
             })
@@ -5054,10 +6172,7 @@ impl PyLogicalSubgraphDecoder {
                         max_time_radius,
                         |subgraph| {
                             let sub_dem = subgraph_to_dem_string(subgraph);
-                            let d =
-                                create_observable_decoder(&sub_dem, &inner_str).map_err(|e| {
-                                    pecos_decoders::DecoderError::InternalError(e.to_string())
-                                })?;
+                            let d = build_subdem_decoder(&sub_dem, &inner_spec)?;
                             Ok(Box::new(SendWrapper(d))
                                 as Box<dyn pecos_decoders::ObservableDecoder + Send + Sync>)
                         },
@@ -5073,7 +6188,7 @@ impl PyLogicalSubgraphDecoder {
                 .try_reduce(|| 0, |a, b| Ok(a + b))
         });
 
-        errors.map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))
+        errors.map_err(decoder_build_error_to_py)
     }
 
     /// Number of detectors in each subgraph.
@@ -5131,7 +6246,8 @@ impl PyLogicalSubgraphDecoder {
             });
         }
 
-        let edges = extract_ghost_edges_from_dem(dem, &sc);
+        let edges = extract_ghost_edges_from_dem(dem, &sc)
+            .map_err(|err| pyo3::exceptions::PyValueError::new_err(err.to_string()))?;
         let num_qubits = sc.len();
         Ok((edges.len(), num_qubits))
     }
@@ -5140,8 +6256,8 @@ impl PyLogicalSubgraphDecoder {
     ///
     /// NOTE: these strings carry NO `detector(...)` coordinate lines (subgraph
     /// graphs drop coordinates), so they are NOT suitable for *time-windowed*
-    /// decoding -- a windowed decoder would see no detector times and collapse to
-    /// a single window. For windowing, use the coord-preserving
+    /// decoding: the window constructor rejects missing detector times.
+    /// For windowing, use the coord-preserving
     /// `LogicalSubgraphWindowPlan` path (the `WindowedLogicalSubgraphDecoder` /
     /// logical-circuit windowed budget already do). These strings are fine for
     /// full (non-windowed) per-subgraph decoding.
@@ -5177,16 +6293,15 @@ impl PyLogicalSubgraphDecoder {
 /// Prevents the observing region from spanning the full circuit.
 ///
 /// Partitions the DEM per observable, then windows each subgraph with proper
-/// sliding-window core-commit (only correction edges whose both endpoints lie
-/// in a window's core are committed). The inner decoder is the native
-/// edge-tracking union-find decoder, which core-commit requires.
+/// whole-component commits and a separate residual in each subgraph.
+/// The inner decoder is native union-find with complete correction edge reporting.
 ///
 /// Args:
 ///     dem: DEM string.
 ///     `stab_coords`: Stabilizer coordinates per logical qubit.
-///     step: Core window size in time steps.
-///     buffer: Buffer size on each side for matching context (0 =
-///         non-overlapping; recommend ~code distance).
+///     step: Required core window size in time steps, at least 1.
+///     buffer: Required forward matching context, at least the maximum column span.
+///         Recommend the code distance.
 #[pyclass(name = "WindowedLogicalSubgraphDecoder", module = "pecos_rslib.qec")]
 pub struct PyWindowedLogicalSubgraphDecoder {
     inner: pecos_decoders::WindowedLogicalSubgraphDecoder,
@@ -5195,7 +6310,7 @@ pub struct PyWindowedLogicalSubgraphDecoder {
 #[pymethods]
 impl PyWindowedLogicalSubgraphDecoder {
     #[new]
-    #[pyo3(signature = (dem, stab_coords, step=8, buffer=4))]
+    #[pyo3(signature = (dem, stab_coords, step, buffer))]
     fn new(
         dem: &str,
         stab_coords: Vec<pyo3::Bound<'_, pyo3::types::PyDict>>,
@@ -5220,15 +6335,11 @@ impl PyWindowedLogicalSubgraphDecoder {
             });
         }
 
-        let config = pecos_decoders::WindowedConfig {
-            step_size: step,
-            buffer_size: buffer,
-            ..Default::default()
-        };
+        let config = pecos_decoders::WindowedConfig { step, buffer };
 
         let inner =
             pecos_decoders::WindowedLogicalSubgraphDecoder::from_dem(dem, &sc, None, config)
-                .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+                .map_err(decoder_build_error_to_py)?;
 
         Ok(Self { inner })
     }
@@ -5238,7 +6349,7 @@ impl PyWindowedLogicalSubgraphDecoder {
         let mask = self
             .inner
             .decode_obs(&syndrome)
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+            .map_err(decoder_build_error_to_py)?;
         obsmask_to_py(py, &mask)
     }
 
@@ -5246,13 +6357,13 @@ impl PyWindowedLogicalSubgraphDecoder {
         use pecos_decoder_core::ObservableDecoder;
         batch.ensure_detector_events()?;
         let mut errors = 0usize;
-        let mut syndrome = vec![0u8; batch.num_detectors];
-        for i in 0..batch.num_shots {
+        let mut syndrome = vec![0u8; batch.samples.num_detectors()];
+        for i in 0..batch.samples.num_shots() {
             batch.extract_syndrome(i, &mut syndrome);
             let predicted = self
                 .inner
                 .decode_obs(&syndrome)
-                .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+                .map_err(decoder_build_error_to_py)?;
             if predicted != batch.extract_obs_mask_wide(i) {
                 errors += 1;
             }
@@ -5285,14 +6396,120 @@ fn req_bit(
             ))
         })?
         .extract()?;
-    // Every boundary-gate bit indexes a u64 observable frame (`1u64 << bit`), so
-    // it must be < 64 -- reject out-of-range here rather than shift-overflow later.
-    if bit >= 64 {
-        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-            "boundary gate '{gate_type}' field '{key}' = {bit} exceeds the 64-observable frame limit"
-        )));
-    }
     Ok(bit)
+}
+
+struct ParsedAlgorithmDescriptor<'py> {
+    full_dem: String,
+    segment_dicts: Vec<pyo3::Bound<'py, pyo3::types::PyDict>>,
+    algorithm: pecos_decoder_core::logical_algorithm::AlgorithmDescriptor,
+}
+
+/// Parse the cheap descriptor metadata needed for validation before constructing
+/// any full-DEM decoder or logical subgraphs.
+fn parse_algorithm_descriptor<'py>(
+    descriptor: &pyo3::Bound<'py, pyo3::types::PyDict>,
+) -> PyResult<ParsedAlgorithmDescriptor<'py>> {
+    use pecos_decoder_core::logical_algorithm::{
+        AlgorithmDescriptor, BoundaryGate, SegmentDescriptor,
+    };
+
+    let full_dem: String = descriptor
+        .get_item("full_dem")?
+        .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("full_dem"))?
+        .extract()?;
+    let segment_dicts: Vec<pyo3::Bound<'py, pyo3::types::PyDict>> = descriptor
+        .get_item("segments")?
+        .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("segments"))?
+        .extract()?;
+    let num_observables: usize = descriptor
+        .get_item("num_observables")?
+        .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("num_observables"))?
+        .extract()?;
+    let num_frame_slots: usize = descriptor
+        .get_item("num_frame_slots")?
+        .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("num_frame_slots"))?
+        .extract()?;
+
+    let mut segments = Vec::with_capacity(segment_dicts.len());
+    for (segment_index, segment) in segment_dicts.iter().enumerate() {
+        let num_detectors: usize = segment
+            .get_item("num_detectors")?
+            .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("num_detectors"))?
+            .extract()?;
+        let segment_dem: String = segment
+            .get_item("dem")?
+            .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("dem"))?
+            .extract()?;
+        let parsed_segment_dem = segment_dem.parse::<RustParsedDem>().map_err(|error| {
+            PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "invalid DEM for algorithm segment {segment_index}: {error}"
+            ))
+        })?;
+        let segment_num_observables = usize::try_from(parsed_segment_dem.num_observables())
+            .map_err(|_| {
+                PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                    "observable count for algorithm segment {segment_index} does not fit usize"
+                ))
+            })?;
+        segments.push(SegmentDescriptor {
+            num_detectors,
+            num_observables: segment_num_observables,
+        });
+    }
+
+    let boundary_dicts: Vec<Vec<pyo3::Bound<'py, pyo3::types::PyDict>>> = descriptor
+        .get_item("boundary_gates")?
+        .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("boundary_gates"))?
+        .extract()?;
+    let mut boundary_gates = Vec::with_capacity(boundary_dicts.len());
+    for gates in &boundary_dicts {
+        let mut parsed_gates = Vec::with_capacity(gates.len());
+        for gate in gates {
+            let gate_type: String = gate
+                .get_item("type")?
+                .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("type"))?
+                .extract()?;
+            let parsed_gate = match gate_type.as_str() {
+                "Hadamard" => BoundaryGate::Hadamard {
+                    x_obs_bit: req_bit(gate, "x_obs_bit", &gate_type)?,
+                    z_obs_bit: req_bit(gate, "z_obs_bit", &gate_type)?,
+                },
+                "Cnot" => BoundaryGate::Cnot {
+                    ctrl_x_bit: req_bit(gate, "ctrl_x_bit", &gate_type)?,
+                    ctrl_z_bit: req_bit(gate, "ctrl_z_bit", &gate_type)?,
+                    tgt_x_bit: req_bit(gate, "tgt_x_bit", &gate_type)?,
+                    tgt_z_bit: req_bit(gate, "tgt_z_bit", &gate_type)?,
+                },
+                "SZGate" => BoundaryGate::SZGate {
+                    x_obs_bit: req_bit(gate, "x_obs_bit", &gate_type)?,
+                    z_obs_bit: req_bit(gate, "z_obs_bit", &gate_type)?,
+                },
+                "TGateInjection" => BoundaryGate::TGateInjection {
+                    z_obs_bit: req_bit(gate, "z_obs_bit", &gate_type)?,
+                    ancilla_z_bit: req_bit(gate, "ancilla_z_bit", &gate_type)?,
+                },
+                _ => {
+                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                        "Unknown gate type: {gate_type}"
+                    )));
+                }
+            };
+            parsed_gates.push(parsed_gate);
+        }
+        boundary_gates.push(parsed_gates);
+    }
+
+    Ok(ParsedAlgorithmDescriptor {
+        full_dem,
+        segment_dicts,
+        algorithm: AlgorithmDescriptor {
+            segments,
+            boundary_gates,
+            num_observables,
+            num_frame_slots,
+        },
+    })
 }
 
 /// Decoder for logical quantum algorithms with per-segment logical-subgraph decoder and
@@ -5321,30 +6538,21 @@ impl PyLogicalAlgorithmDecoder {
         descriptor: &pyo3::Bound<'_, pyo3::types::PyDict>,
         inner_decoder: &str,
     ) -> PyResult<Self> {
-        use pecos_decoder_core::logical_algorithm::{
-            AlgorithmDescriptor, BoundaryGate, LogicalAlgorithmDecoder, SegmentDescriptor,
-        };
+        use pecos_decoder_core::logical_algorithm::LogicalAlgorithmDecoder;
         use pecos_decoder_core::logical_subgraph::{LogicalSubgraphDecoder, QubitStabCoords};
 
-        // Parse full DEM and stab_coords for full-circuit logical-subgraph decoder
-        let full_dem: String = descriptor
-            .get_item("full_dem")?
-            .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("full_dem"))?
-            .extract()?;
+        let ParsedAlgorithmDescriptor {
+            full_dem,
+            segment_dicts: seg_list,
+            algorithm: algo_desc,
+        } = parse_algorithm_descriptor(descriptor)?;
+        algo_desc.validate().map_err(decoder_parse_error_to_py)?;
+        algo_desc
+            .reject_unsupported_decision_points()
+            .map_err(decoder_parse_error_to_py)?;
 
-        // Use first segment's stab_coords as the base (they have the
-        // original X/Z assignment; the full-circuit DEM uses original coords).
-        let seg_list: Vec<pyo3::Bound<'_, pyo3::types::PyDict>> = descriptor
-            .get_item("segments")?
-            .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("segments"))?
-            .extract()?;
-
-        let num_obs: usize = descriptor
-            .get_item("num_observables")?
-            .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("num_observables"))?
-            .extract()?;
-
-        // Parse stab_coords from the first segment (original orientation)
+        // Full-DEM/subgraph construction starts only after cheap descriptor validation.
+        // Use the first segment's original X/Z orientation as the full-circuit base.
         let first_seg = seg_list.first().ok_or_else(|| {
             PyErr::new::<pyo3::exceptions::PyValueError, _>("algorithm descriptor has no segments")
         })?;
@@ -5368,91 +6576,20 @@ impl PyLogicalAlgorithmDecoder {
             });
         }
 
-        let inner_str = inner_decoder.to_string();
+        let inner_spec =
+            pecos_decoders::DecoderSpec::parse(inner_decoder).map_err(decoder_parse_error_to_py)?;
 
         // Build full-circuit logical-subgraph decoder from the full DEM
         let full_osd = LogicalSubgraphDecoder::from_dem(&full_dem, &rust_sc, |subgraph| {
             let sub_dem = subgraph_to_dem_string(subgraph);
-            let d = create_observable_decoder(&sub_dem, &inner_str)
-                .map_err(|e| pecos_decoders::DecoderError::InternalError(e.to_string()))?;
+            let d = build_subdem_decoder(&sub_dem, &inner_spec)?;
             Ok(Box::new(SendWrapper(d))
                 as Box<dyn pecos_decoders::ObservableDecoder + Send + Sync>)
         })
-        .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+        .map_err(decoder_build_error_to_py)?;
 
-        // Parse segment descriptors (for metadata)
-        let mut seg_descs = Vec::with_capacity(seg_list.len());
-        for seg_dict in &seg_list {
-            let n_det: usize = seg_dict
-                .get_item("num_detectors")?
-                .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("num_detectors"))?
-                .extract()?;
-            seg_descs.push(SegmentDescriptor {
-                num_detectors: n_det,
-                num_observables: num_obs,
-            });
-        }
-
-        // Parse boundary gates
-        let bg_list: Vec<Vec<pyo3::Bound<'_, pyo3::types::PyDict>>> = descriptor
-            .get_item("boundary_gates")?
-            .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("boundary_gates"))?
-            .extract()?;
-
-        let mut boundary_gates = Vec::with_capacity(bg_list.len());
-        for gates in &bg_list {
-            let mut bg_vec = Vec::new();
-            for gate_dict in gates {
-                let gate_type: String = gate_dict
-                    .get_item("type")?
-                    .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("type"))?
-                    .extract()?;
-                match gate_type.as_str() {
-                    "Hadamard" => {
-                        bg_vec.push(BoundaryGate::Hadamard {
-                            x_obs_bit: req_bit(gate_dict, "x_obs_bit", &gate_type)?,
-                            z_obs_bit: req_bit(gate_dict, "z_obs_bit", &gate_type)?,
-                        });
-                    }
-                    "Cnot" => {
-                        bg_vec.push(BoundaryGate::Cnot {
-                            ctrl_x_bit: req_bit(gate_dict, "ctrl_x_bit", &gate_type)?,
-                            ctrl_z_bit: req_bit(gate_dict, "ctrl_z_bit", &gate_type)?,
-                            tgt_x_bit: req_bit(gate_dict, "tgt_x_bit", &gate_type)?,
-                            tgt_z_bit: req_bit(gate_dict, "tgt_z_bit", &gate_type)?,
-                        });
-                    }
-                    "SGate" => {
-                        bg_vec.push(BoundaryGate::SGate {
-                            x_obs_bit: req_bit(gate_dict, "x_obs_bit", &gate_type)?,
-                            z_obs_bit: req_bit(gate_dict, "z_obs_bit", &gate_type)?,
-                        });
-                    }
-                    "TGateInjection" => {
-                        let z = req_bit(gate_dict, "z_obs_bit", &gate_type)?;
-                        let a = req_bit(gate_dict, "ancilla_z_bit", &gate_type)?;
-                        bg_vec.push(BoundaryGate::TGateInjection {
-                            z_obs_bit: z,
-                            ancilla_z_bit: a,
-                        });
-                    }
-                    _ => {
-                        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                            "Unknown gate type: {gate_type}"
-                        )));
-                    }
-                }
-            }
-            boundary_gates.push(bg_vec);
-        }
-
-        let algo_desc = AlgorithmDescriptor {
-            segments: seg_descs,
-            boundary_gates,
-            num_observables: num_obs,
-        };
-
-        let algo_dec = LogicalAlgorithmDecoder::new(Box::new(full_osd), algo_desc);
+        let algo_dec = LogicalAlgorithmDecoder::new(Box::new(full_osd), algo_desc)
+            .map_err(decoder_parse_error_to_py)?;
         let inner = pecos_decoder_core::logical_algorithm::StreamingLogicalDecoder::new(algo_dec);
         Ok(Self { inner })
     }
@@ -5466,7 +6603,7 @@ impl PyLogicalAlgorithmDecoder {
         let mask = self
             .inner
             .decode_shot_obs(&syndrome)
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+            .map_err(decoder_build_error_to_py)?;
         obsmask_to_py(py, &mask)
     }
 
@@ -5474,14 +6611,14 @@ impl PyLogicalAlgorithmDecoder {
     fn decode_count(&mut self, batch: &PySampleBatch) -> PyResult<usize> {
         batch.ensure_detector_events()?;
         let mut errors = 0usize;
-        let mut syndrome = vec![0u8; batch.num_detectors];
-        for i in 0..batch.num_shots {
+        let mut syndrome = vec![0u8; batch.samples.num_detectors()];
+        for i in 0..batch.samples.num_shots() {
             batch.extract_syndrome(i, &mut syndrome);
             self.inner.reset();
             let predicted = self
                 .inner
                 .decode_shot_obs(&syndrome)
-                .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+                .map_err(decoder_build_error_to_py)?;
             if predicted != batch.extract_obs_mask_wide(i) {
                 errors += 1;
             }
@@ -5492,20 +6629,26 @@ impl PyLogicalAlgorithmDecoder {
     // -- Streaming mode --
 
     /// Feed sparse detection events: list of (`detector_index`, value) pairs.
-    fn feed_sparse(&mut self, detectors: Vec<(u32, u8)>) {
-        self.inner.feed_sparse(&detectors);
+    ///
+    /// Raises ``ValueError`` if any index is not below the total detector count.
+    fn feed_sparse(&mut self, detectors: Vec<(u32, u8)>) -> PyResult<()> {
+        self.inner
+            .feed_sparse(&detectors)
+            .map_err(decoder_build_error_to_py)
     }
 
     /// Feed a dense syndrome (all detectors in order).
-    fn feed_dense(&mut self, syndrome: Vec<u8>) {
-        self.inner.feed_dense(&syndrome);
+    ///
+    /// Raises ``ValueError`` if the length differs from the total detector count.
+    fn feed_dense(&mut self, syndrome: Vec<u8>) -> PyResult<()> {
+        self.inner
+            .feed_dense(&syndrome)
+            .map_err(decoder_build_error_to_py)
     }
 
     /// Decode the accumulated syndrome. Call at segment boundaries or end.
     fn flush(&mut self) -> PyResult<u64> {
-        self.inner
-            .flush()
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))
+        self.inner.flush().map_err(decoder_build_error_to_py)
     }
 
     /// Reset syndrome buffer for the next shot.
@@ -5520,7 +6663,7 @@ impl PyLogicalAlgorithmDecoder {
     fn accumulated_obs(&self) -> PyResult<u64> {
         self.inner
             .accumulated_obs()
-            .map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))
+            .map_err(decoder_build_error_to_py)
     }
 
     /// Current accumulated observable correction as an arbitrary-precision int.
@@ -5549,7 +6692,7 @@ impl PyLogicalAlgorithmDecoder {
 ///
 /// Selects decode strategy based on available reaction time:
 /// - ``"unlimited"``: full-circuit logical-subgraph decoder (Clifford circuits, offline)
-/// - ``"windowed"``: default windowed logical-subgraph decoder (~1ms reaction time)
+/// - ``"windowed"``: request a 1ms budget; currently uses the full-subgraph fallback
 /// - ``"10ms"``, ``"1000us"``, etc.: explicit reaction time budget
 ///
 /// The reaction time is the time available at feed-forward decision
@@ -5587,29 +6730,20 @@ impl PyLogicalCircuitDecoder {
         strict: bool,
     ) -> PyResult<Self> {
         use pecos_decoder_core::decode_budget::DecodeBudget;
-        use pecos_decoder_core::logical_algorithm::{
-            AlgorithmDescriptor, BoundaryGate, FullCircuitStrategy, LogicalCircuitDecoder,
-            SegmentDescriptor,
-        };
+        use pecos_decoder_core::logical_algorithm::{FullCircuitStrategy, LogicalCircuitDecoder};
         use pecos_decoder_core::logical_subgraph::{LogicalSubgraphDecoder, QubitStabCoords};
 
-        // Parse full DEM
-        let full_dem: String = descriptor
-            .get_item("full_dem")?
-            .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("full_dem"))?
-            .extract()?;
+        let ParsedAlgorithmDescriptor {
+            full_dem,
+            segment_dicts: seg_list,
+            algorithm: algo_desc,
+        } = parse_algorithm_descriptor(descriptor)?;
+        algo_desc.validate().map_err(decoder_parse_error_to_py)?;
+        algo_desc
+            .reject_unsupported_decision_points()
+            .map_err(decoder_parse_error_to_py)?;
 
-        let seg_list: Vec<pyo3::Bound<'_, pyo3::types::PyDict>> = descriptor
-            .get_item("segments")?
-            .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("segments"))?
-            .extract()?;
-
-        let num_obs: usize = descriptor
-            .get_item("num_observables")?
-            .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("num_observables"))?
-            .extract()?;
-
-        // Parse stab_coords from first segment
+        // Full-DEM/subgraph construction starts only after cheap descriptor validation.
         let first_seg = seg_list.first().ok_or_else(|| {
             PyErr::new::<pyo3::exceptions::PyValueError, _>("algorithm descriptor has no segments")
         })?;
@@ -5634,87 +6768,15 @@ impl PyLogicalCircuitDecoder {
         }
         let num_qubits = rust_sc.len();
 
-        let inner_str = inner_decoder.to_string();
+        let inner_spec =
+            pecos_decoders::DecoderSpec::parse(inner_decoder).map_err(decoder_parse_error_to_py)?;
         let full_osd = LogicalSubgraphDecoder::from_dem(&full_dem, &rust_sc, |subgraph| {
             let sub_dem = subgraph_to_dem_string(subgraph);
-            let d = create_observable_decoder(&sub_dem, &inner_str)
-                .map_err(|e| pecos_decoders::DecoderError::InternalError(e.to_string()))?;
+            let d = build_subdem_decoder(&sub_dem, &inner_spec)?;
             Ok(Box::new(SendWrapper(d))
                 as Box<dyn pecos_decoders::ObservableDecoder + Send + Sync>)
         })
-        .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
-
-        // Parse segments
-        let mut seg_descs = Vec::with_capacity(seg_list.len());
-        for seg_dict in &seg_list {
-            let n_det: usize = seg_dict
-                .get_item("num_detectors")?
-                .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("num_detectors"))?
-                .extract()?;
-            seg_descs.push(SegmentDescriptor {
-                num_detectors: n_det,
-                num_observables: num_obs,
-            });
-        }
-
-        // Parse boundary gates
-        let bg_list: Vec<Vec<pyo3::Bound<'_, pyo3::types::PyDict>>> = descriptor
-            .get_item("boundary_gates")?
-            .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("boundary_gates"))?
-            .extract()?;
-
-        let mut boundary_gates = Vec::with_capacity(bg_list.len());
-        for gates in &bg_list {
-            let mut bg_vec = Vec::new();
-            for gate_dict in gates {
-                let gate_type: String = gate_dict
-                    .get_item("type")?
-                    .ok_or_else(|| PyErr::new::<pyo3::exceptions::PyKeyError, _>("type"))?
-                    .extract()?;
-                match gate_type.as_str() {
-                    "Hadamard" => {
-                        bg_vec.push(BoundaryGate::Hadamard {
-                            x_obs_bit: req_bit(gate_dict, "x_obs_bit", &gate_type)?,
-                            z_obs_bit: req_bit(gate_dict, "z_obs_bit", &gate_type)?,
-                        });
-                    }
-                    "Cnot" => {
-                        bg_vec.push(BoundaryGate::Cnot {
-                            ctrl_x_bit: req_bit(gate_dict, "ctrl_x_bit", &gate_type)?,
-                            ctrl_z_bit: req_bit(gate_dict, "ctrl_z_bit", &gate_type)?,
-                            tgt_x_bit: req_bit(gate_dict, "tgt_x_bit", &gate_type)?,
-                            tgt_z_bit: req_bit(gate_dict, "tgt_z_bit", &gate_type)?,
-                        });
-                    }
-                    "SGate" => {
-                        bg_vec.push(BoundaryGate::SGate {
-                            x_obs_bit: req_bit(gate_dict, "x_obs_bit", &gate_type)?,
-                            z_obs_bit: req_bit(gate_dict, "z_obs_bit", &gate_type)?,
-                        });
-                    }
-                    "TGateInjection" => {
-                        let z = req_bit(gate_dict, "z_obs_bit", &gate_type)?;
-                        let a = req_bit(gate_dict, "ancilla_z_bit", &gate_type)?;
-                        bg_vec.push(BoundaryGate::TGateInjection {
-                            z_obs_bit: z,
-                            ancilla_z_bit: a,
-                        });
-                    }
-                    _ => {
-                        return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                            "Unknown gate type: {gate_type}"
-                        )));
-                    }
-                }
-            }
-            boundary_gates.push(bg_vec);
-        }
-
-        let algo_desc = AlgorithmDescriptor {
-            segments: seg_descs,
-            boundary_gates,
-            num_observables: num_obs,
-        };
+        .map_err(decoder_build_error_to_py)?;
 
         // Select budget: "unlimited" for full-circuit, "windowed" for
         // bounded-latency, or a cycle time in microseconds like "1000us".
@@ -5787,10 +6849,14 @@ impl PyLogicalCircuitDecoder {
                 // Coord-preserving window plan (reports whether real windowing is
                 // even possible for this circuit depth).
                 let full_coords = pecos_decoder_core::DemMatchingGraph::from_dem_str(&full_dem)
-                    .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?
+                    .map_err(decoder_build_error_to_py)?
                     .detector_coords;
                 let plan = full_osd.window_plan(&full_coords);
-                let step = decode_budget.code_distance.max(1);
+                // Use the known code distance as a throughput-oriented commit step.
+                let step =
+                    std::num::NonZeroUsize::new(decode_budget.code_distance).ok_or_else(|| {
+                        pyo3::exceptions::PyValueError::new_err("step must be at least 1")
+                    })?;
                 can_window = plan.effective_windowing(step) == EffectiveWindowing::RealWindowed;
 
                 // `strict` rejects only when genuine windowing was POSSIBLE (the
@@ -5821,26 +6887,25 @@ impl PyLogicalCircuitDecoder {
                 effective_windowing = EffectiveWindowing::FullFallback.as_str().to_string();
                 actual_num_windows = vec![1usize; sub_dems.len()];
 
-                let fallback_inner = inner_decoder.to_string();
+                let num_detectors = full_osd.num_detectors();
                 let wosd = WindowedLogicalSubgraphStrategy::new(
                     sub_dems,
                     det_maps,
                     obs_indices,
+                    num_detectors,
                     |dem_str| {
-                        let dec =
-                            create_observable_decoder(dem_str, &fallback_inner).map_err(|e| {
-                                pecos_decoders::DecoderError::InternalError(e.to_string())
-                            })?;
+                        let dec = build_subdem_decoder(dem_str, &inner_spec)?;
                         Ok(Box::new(SendWrapper(dec))
                             as Box<dyn pecos_decoders::ObservableDecoder + Send + Sync>)
                     },
                 )
-                .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+                .map_err(decoder_build_error_to_py)?;
 
                 Box::new(wosd)
             };
 
-        let inner = LogicalCircuitDecoder::new(algo_desc, strategy, decode_budget, num_qubits);
+        let inner = LogicalCircuitDecoder::new(algo_desc, strategy, decode_budget)
+            .map_err(decoder_parse_error_to_py)?;
         Ok(Self {
             inner,
             effective_windowing,
@@ -5883,7 +6948,7 @@ impl PyLogicalCircuitDecoder {
         let mask = self
             .inner
             .decode_obs(&syndrome)
-            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+            .map_err(decoder_build_error_to_py)?;
         obsmask_to_py(py, &mask)
     }
 
@@ -5892,13 +6957,13 @@ impl PyLogicalCircuitDecoder {
         use pecos_decoder_core::ObservableDecoder;
         batch.ensure_detector_events()?;
         let mut errors = 0usize;
-        let mut syndrome = vec![0u8; batch.num_detectors];
-        for i in 0..batch.num_shots {
+        let mut syndrome = vec![0u8; batch.samples.num_detectors()];
+        for i in 0..batch.samples.num_shots() {
             batch.extract_syndrome(i, &mut syndrome);
             let predicted = self
                 .inner
                 .decode_obs(&syndrome)
-                .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+                .map_err(decoder_build_error_to_py)?;
             if predicted != batch.extract_obs_mask_wide(i) {
                 errors += 1;
             }
@@ -5916,13 +6981,14 @@ impl PyLogicalCircuitDecoder {
         self.inner.total_detectors()
     }
 
-    /// Whether the circuit has feed-forward decision points (T gates).
-    /// If False, the reaction time budget doesn't matter — Clifford only.
+    /// Always `false` in phase 0: descriptors containing decision points are
+    /// rejected at construction (issue #596). Phase 2 restores its meaning.
     fn has_decision_points(&self) -> bool {
         self.inner.has_decision_points()
     }
 
-    /// Number of decision points.
+    /// Always `0` in phase 0: descriptors containing decision points are
+    /// rejected at construction (issue #596). Phase 2 restores its meaning.
     fn num_decision_points(&self) -> usize {
         self.inner.num_decision_points()
     }
@@ -6117,11 +7183,14 @@ fn mechanisms_to_dem_string(mechanisms: Vec<(f64, Vec<u32>, Vec<u32>)>) -> Strin
     fmt_inner(&mechs)
 }
 
-/// Query whether a decoder type requires decomposed (graphlike) DEMs.
+/// Query the legacy graphlike-model classification of a decoder type.
 ///
-/// Returns ``"graphlike"`` for MWPM decoders that need decomposed DEMs
-/// (hyperedges cause errors), ``"any"`` for decoders that handle both
-/// raw and decomposed DEMs.
+/// Graph decoder specs project raw hyperedges using their irreducible policy
+/// (default: refuse faults that cannot be decomposed), and still accept supplied
+/// graphlike decompositions. ``"graphlike"`` describes the backend model, not a
+/// requirement to decompose raw input beforehand. Hybrid and beam phase 1 retain
+/// their separate graphlike-input requirements; ``"any"`` is the legacy category
+/// for decoders accepting either representation.
 ///
 /// Raises ``ValueError`` for unknown decoder types.
 #[pyfunction]
@@ -6129,7 +7198,7 @@ fn decoder_dem_requirement(decoder_type: &str) -> PyResult<String> {
     let base = decoder_type.split(':').next().unwrap_or(decoder_type);
     // "perturbed" wraps an arbitrary inner decoder ("perturbed:K=15,inner=TYPE"),
     // so its requirement is the inner decoder's. `inner=` takes the rest of the
-    // string, matching how create_observable_decoder parses nested specs.
+    // string, matching how `DecoderSpec::parse` reads nested specs.
     if base == "perturbed" {
         let inner = decoder_type
             .split_once("inner=")
@@ -6156,8 +7225,10 @@ fn decoder_dem_requirement(decoder_type: &str) -> PyResult<String> {
         | "belief_matching_mgbp"
         | "belief_matching_hybrid"
         | "ensemble" => Ok("graphlike".to_string()),
-        "tesseract" | "astar" | "astar_full" | "bp_osd" | "bp_lsd" | "belief_find"
-        | "union_find" | "min_sum_bp" | "relay_bp" | "mwpf" | "chromobius" => Ok("any".to_string()),
+        "tesseract" | "tesseract_trellis" | "astar" | "astar_full" | "bp_osd" | "bp_lsd"
+        | "belief_find" | "union_find" | "min_sum_bp" | "relay_bp" | "mwpf" | "chromobius" => {
+            Ok("any".to_string())
+        }
         _ => Err(pyo3::exceptions::PyValueError::new_err(format!(
             "Unknown decoder type: {decoder_type:?}",
         ))),
@@ -6552,7 +7623,7 @@ fn logical_slices(logicals: &[(Vec<usize>, Vec<usize>)]) -> Vec<(&[usize], &[usi
 ///
 /// The analyzer owns a clone of the supplied circuit. Rust's ``PauliPropChecker`` and
 /// ``FaultChecker`` intentionally borrow a circuit, so each method constructs a fresh checker;
-/// checker construction only extracts circuit locations and is cheap at these analysis scales.
+/// checker construction validates the circuit and extracts locations before analysis.
 #[pyclass(name = "CircuitFaultAnalyzer", module = "pecos_rslib.qec")]
 pub struct PyCircuitFaultAnalyzer {
     circuit: pecos_quantum::TickCircuit,
@@ -6571,6 +7642,9 @@ impl PyCircuitFaultAnalyzer {
     ///
     /// With no Pauli-selection keyword, X, Y, and Z faults are all included. Setting any of
     /// ``x_only``, ``y_only``, or ``z_only`` restricts enumeration to the selected union.
+    ///
+    /// Raises:
+    ///     ValueError: A circuit gate cannot be Pauli-propagated.
     #[pyo3(signature = (data_qubits, z_ancillas, x_ancillas, logicals, min_data_weight, *, x_only=false, y_only=false, z_only=false))]
     fn hook_errors(
         &self,
@@ -6582,13 +7656,14 @@ impl PyCircuitFaultAnalyzer {
         x_only: bool,
         y_only: bool,
         z_only: bool,
-    ) -> PyHookErrorReport {
+    ) -> PyResult<PyHookErrorReport> {
         // Checkers borrow TickCircuit by design. The Python owner retains a clone and checker
-        // construction (location extraction) is cheap enough to repeat for each method call.
+        // construction validates the owned circuit before each method call.
         let checker = PauliPropChecker::new(&self.circuit)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?
             .with_config(selected_fault_config(x_only, y_only, z_only));
         let logicals = logical_slices(&logicals);
-        checker
+        Ok(checker
             .diagnose_hook_errors(
                 &data_qubits,
                 &z_ancillas,
@@ -6596,10 +7671,13 @@ impl PyCircuitFaultAnalyzer {
                 &logicals,
                 min_data_weight,
             )
-            .into()
+            .into())
     }
 
     /// Verify the propagated-fault part of the Chao-Reichardt t-flag condition.
+    ///
+    /// Raises:
+    ///     ValueError: A circuit gate cannot be Pauli-propagated.
     #[pyo3(signature = (data_qubits, flag_qubits, measured_stabilizer, t, *, x_only=false, y_only=false, z_only=false))]
     fn flag_fault_condition(
         &self,
@@ -6610,20 +7688,24 @@ impl PyCircuitFaultAnalyzer {
         x_only: bool,
         y_only: bool,
         z_only: bool,
-    ) -> PyFlagFaultToleranceReport {
+    ) -> PyResult<PyFlagFaultToleranceReport> {
         let checker = PauliPropChecker::new(&self.circuit)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?
             .with_config(selected_fault_config(x_only, y_only, z_only));
-        checker
+        Ok(checker
             .verify_flag_fault_tolerance(
                 &data_qubits,
                 &flag_qubits,
                 (&measured_stabilizer.0, &measured_stabilizer.1),
                 t,
             )
-            .into()
+            .into())
     }
 
     /// Find the minimum undetectable logical fault weight through ``max_weight``.
+    ///
+    /// Raises:
+    ///     ValueError: A circuit gate cannot be Pauli-propagated.
     #[pyo3(signature = (z_ancillas, x_ancillas, logicals, max_weight, *, x_only=false, y_only=false, z_only=false))]
     fn fault_distance(
         &self,
@@ -6634,16 +7716,20 @@ impl PyCircuitFaultAnalyzer {
         x_only: bool,
         y_only: bool,
         z_only: bool,
-    ) -> Option<PyCircuitDistanceResult> {
+    ) -> PyResult<Option<PyCircuitDistanceResult>> {
         let checker = FaultChecker::new(&self.circuit)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?
             .with_config(selected_fault_config(x_only, y_only, z_only));
         let logicals = logical_slices(&logicals);
-        checker
+        Ok(checker
             .circuit_fault_distance(&z_ancillas, &x_ancillas, &logicals, max_weight)
-            .map(PyCircuitDistanceResult::from)
+            .map(PyCircuitDistanceResult::from))
     }
 
     /// Find one fault distance result for each supplied logical operator.
+    ///
+    /// Raises:
+    ///     ValueError: A circuit gate cannot be Pauli-propagated.
     #[pyo3(signature = (z_ancillas, x_ancillas, logicals, max_weight, *, x_only=false, y_only=false, z_only=false))]
     fn per_logical_fault_distances(
         &self,
@@ -6654,15 +7740,16 @@ impl PyCircuitFaultAnalyzer {
         x_only: bool,
         y_only: bool,
         z_only: bool,
-    ) -> Vec<Option<PyCircuitDistanceResult>> {
+    ) -> PyResult<Vec<Option<PyCircuitDistanceResult>>> {
         let checker = FaultChecker::new(&self.circuit)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?
             .with_config(selected_fault_config(x_only, y_only, z_only));
         let logicals = logical_slices(&logicals);
-        checker
+        Ok(checker
             .per_logical_circuit_fault_distances(&z_ancillas, &x_ancillas, &logicals, max_weight)
             .into_iter()
             .map(|result| result.map(PyCircuitDistanceResult::from))
-            .collect()
+            .collect())
     }
 
     fn __repr__(&self) -> String {
@@ -7224,6 +8311,28 @@ fn connected_cluster_code_distance(
         .map(PyFaultDistanceResult::from)
 }
 
+/// Constructs a within-block cyclic shift; this does not express the general BB x-shift.
+#[pyfunction]
+fn block_cyclic_translation(num_qubits: usize, period: usize) -> PyResult<Vec<usize>> {
+    rust_block_cyclic_translation(num_qubits, period)
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+}
+
+/// Computes distance using verified permutation symmetries, returning the first minimum witness.
+///
+/// The sorted witness need not be lexicographically smallest. Invalid symmetries raise ValueError.
+#[pyfunction]
+fn connected_cluster_code_distance_with_symmetry(
+    h: &PyParityCheckMatrix,
+    l: &PyParityCheckMatrix,
+    max_weight: usize,
+    generators: Vec<Vec<usize>>,
+) -> PyResult<Option<PyFaultDistanceResult>> {
+    rust_connected_cluster_code_distance_with_symmetry(&h.inner, &l.inner, max_weight, &generators)
+        .map(|result| result.map(PyFaultDistanceResult::from))
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+}
+
 /// Samples natively verified qubit witnesses for a binary code-distance upper bound.
 ///
 /// Returned ``mechanism_indices`` are qubit indices. A return value is only an upper bound and
@@ -7486,6 +8595,97 @@ impl PyBivariateBicycleCode {
     }
 }
 
+/// Discovered record parities and their noiseless reference bits.
+#[pyclass(name = "DiscoveredDetectors", module = "pecos_rslib.qec")]
+pub struct PyDiscoveredDetectors {
+    #[pyo3(get)]
+    detectors: Vec<(Vec<usize>, u8)>,
+    #[pyo3(get)]
+    observables: Vec<(Vec<usize>, u8)>,
+}
+
+#[pymethods]
+impl PyDiscoveredDetectors {
+    fn __repr__(&self) -> String {
+        format!(
+            "DiscoveredDetectors(detectors={}, observables={})",
+            self.detectors.len(),
+            self.observables.len()
+        )
+    }
+}
+
+/// Discover Clifford detectors, completing observables with random-source records.
+/// Supply one conjugate (before_tick, pauli_string) per observable. The string
+/// uses `PauliString`'s sparse ("X0 X3") or dense syntax; its phase is ignored.
+/// `before_tick=1` injects after tick 0. Each conjugate must flip only its own
+/// completed observable; pairing also rejects dependent observables.
+/// Detectors are cleaned by taking the XOR with the observables whose conjugates flip them,
+/// including reference bits, then selected independently with unflipped detectors
+/// preferred. Undeclared deterministic logical parities still become detectors.
+///
+/// Precondition: each conjugate is a genuine logical operator, commuting with
+/// every measured check and anticommuting with its own observable only. Records
+/// alone cannot identify logical content or verify this: a wrong conjugate can
+/// pass pairing and silently lower the fault distance.
+/// Invalid observables, counts, tick/qubit bounds, pairing or strings raise `ValueError`;
+/// conjugate arguments are parsed before the observables are validated.
+#[pyfunction]
+#[pyo3(signature = (tc, observables = Vec::new(), conjugates = Vec::new()), text_signature = "(tc, observables=(), conjugates=())")]
+fn discover_detectors(
+    py: Python<'_>,
+    tc: &PyTickCircuit,
+    observables: Vec<Vec<Py<PyAny>>>,
+    conjugates: Vec<(Py<PyAny>, String)>,
+) -> PyResult<PyDiscoveredDetectors> {
+    let observables = observables
+        .iter()
+        .enumerate()
+        .map(|(observable, records)| {
+            records
+                .iter()
+                .map(|record| match record.extract::<usize>(py) {
+                    Ok(index) => Ok(index),
+                    Err(_) => Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "observable {observable} record {} must be a nonnegative integer that fits a record index",
+                        record.bind(py).repr()?
+                    ))),
+                })
+                .collect::<PyResult<Vec<_>>>()
+        })
+        .collect::<PyResult<Vec<_>>>()?;
+    let conjugates = conjugates.iter().enumerate().map(|(conjugate, (tick, pauli))| {
+        let Ok(before_tick) = tick.extract::<usize>(py) else {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "conjugate {conjugate} before_tick {} must be a nonnegative integer that fits a tick index",
+                tick.bind(py).repr()?
+            )));
+        };
+        let pauli = pauli.parse::<pecos_core::PauliString>().map_err(|error| {
+            pyo3::exceptions::PyValueError::new_err(format!(
+                "conjugate {conjugate} pauli {pauli:?} is invalid: {error}; supply a sparse or dense Pauli string"
+            ))
+        })?;
+        Ok(pecos_qec::fault_tolerance::detector_discovery::Conjugate { before_tick, pauli })
+    }).collect::<PyResult<Vec<_>>>()?;
+    let discovered = pecos_qec::fault_tolerance::detector_discovery::discover_detectors(
+        &tc.inner,
+        &observables,
+        &conjugates,
+    )
+    .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+    let convert = |relations: Vec<(Vec<usize>, bool)>| {
+        relations
+            .into_iter()
+            .map(|(records, reference)| (records, u8::from(reference)))
+            .collect()
+    };
+    Ok(PyDiscoveredDetectors {
+        detectors: convert(discovered.detectors),
+        observables: convert(discovered.observables),
+    })
+}
+
 /// Build the Table 5 bivariate-bicycle memory circuit.
 #[pyfunction]
 fn bb_memory_circuit(
@@ -7532,9 +8732,30 @@ fn coloration_memory_circuit(
     Ok(PyTickCircuit { inner })
 }
 
+/// Transform a sign-free two-patch Pauli mask through H0, H1, or CX.
+#[pyfunction]
+fn transform_two_patch_pauli(pauli: u8, gate: &str) -> PyResult<u8> {
+    let gate = match gate {
+        "h0" => RustTwoPatchClifford::HadamardFirst,
+        "h1" => RustTwoPatchClifford::HadamardSecond,
+        "cx" => RustTwoPatchClifford::Cnot,
+        _ => {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unknown two-patch Clifford gate {gate:?}"
+            )));
+        }
+    };
+    Ok(rust_transform_two_patch_pauli(pauli, gate))
+}
+
 /// Register the QEC fault tolerance module.
 pub fn register_qec_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     let qec = PyModule::new(m.py(), "qec")?;
+    crate::dem_inference_bindings::register(&qec)?;
+    qec.add(
+        "DEM_SLICE_ROUND_ATTRIBUTE",
+        pecos_qec::fault_tolerance::dem_builder::DEM_SLICE_ROUND_ATTRIBUTE,
+    )?;
 
     qec.add_class::<PyObservableFlips>()?;
     qec.add_class::<PyFaultLocation>()?;
@@ -7546,9 +8767,14 @@ pub fn register_qec_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     qec.add_class::<PyFaultDistanceUpperBoundConfig>()?;
     qec.add_class::<PyFaultDistanceUpperBoundResult>()?;
     qec.add_class::<PyDetectorErrorModel>()?;
+    qec.add_class::<PyStructuredDemDecoder>()?;
+    qec.add_class::<PyCachedDemSlice>()?;
+    qec.add_class::<PyDemSliceRoundSchedule>()?;
     qec.add_class::<PyDemBuilder>()?;
     qec.add_class::<PySampleBatch>()?;
     qec.add_class::<batch_decode::PyDecodeResult>()?;
+    qec.add_class::<batch_decode::PyDecodeRecovery>()?;
+    qec.add_class::<PyProjectionReport>()?;
     qec.add_class::<PyDecoderComparisonResult>()?;
     qec.add_class::<PyCssUfDecoder>()?;
     qec.add_class::<PyLogicalSubgraphDecoder>()?;
@@ -7580,7 +8806,12 @@ pub fn register_qec_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     qec.add_function(wrap_pyfunction!(compare_dems_statistical, &qec)?)?;
     qec.add_function(wrap_pyfunction!(verify_dem_equivalence, &qec)?)?;
     qec.add_function(wrap_pyfunction!(assert_dems_equivalent, &qec)?)?;
+    qec.add_function(wrap_pyfunction!(block_cyclic_translation, &qec)?)?;
     qec.add_function(wrap_pyfunction!(connected_cluster_code_distance, &qec)?)?;
+    qec.add_function(wrap_pyfunction!(
+        connected_cluster_code_distance_with_symmetry,
+        &qec
+    )?)?;
     qec.add_function(wrap_pyfunction!(
         randomized_code_distance_upper_bound,
         &qec
@@ -7613,8 +8844,11 @@ pub fn register_qec_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     qec.add_function(wrap_pyfunction!(certified_stabilizer_coset_weight, &qec)?)?;
     qec.add_function(wrap_pyfunction!(logical_generator_coset_weights, &qec)?)?;
     qec.add_function(wrap_pyfunction!(certified_classical_distance, &qec)?)?;
+    qec.add_class::<PyDiscoveredDetectors>()?;
+    qec.add_function(wrap_pyfunction!(discover_detectors, &qec)?)?;
     qec.add_function(wrap_pyfunction!(bb_memory_circuit, &qec)?)?;
     qec.add_function(wrap_pyfunction!(coloration_memory_circuit, &qec)?)?;
+    qec.add_function(wrap_pyfunction!(transform_two_patch_pauli, &qec)?)?;
 
     // Add Pauli constants
     qec.add("PAULI_I", 0u8)?;
@@ -7634,4 +8868,162 @@ pub fn register_qec_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     modules.set_item("pecos_rslib.qec", &qec)?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod corpus_sector_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_labels_change_prepared_projection_components() {
+        let dem = "error(0.01) D0 D1\nerror(0.01) D0 D1 D2 D3\nerror(0.01) D0 D2\nerror(0.01) D1 D3\nerror(0.01) D2 D3\n";
+        let batch = PySampleBatch::from_corpus(LoadedCorpus {
+            det_columns: vec![vec![0]; 4],
+            obs_columns: vec![],
+            num_shots: 1,
+            seed: None,
+            dem: dem.into(),
+            detector_fault_sectors: ["X", "Z", "X", "Z"].map(|s| Some(s.into())).to_vec(),
+            metadata_json: None,
+            generator: "test".into(),
+            format_version: 2,
+        });
+        let spec = pecos_decoders::DecoderSpec::parse("pymatching").unwrap();
+        let labelled = batch.embedded_dem().unwrap().prepare(&spec).unwrap();
+        let text = DemInput::Text(dem.into()).prepare(&spec).unwrap();
+        let pecos_decoders::DecodeModel::StructuredDem(labelled) = labelled.model else {
+            panic!("expected prepared graphlike model");
+        };
+        let pecos_decoders::DecodeModel::StructuredDem(text) = text.model else {
+            panic!("expected prepared graphlike model");
+        };
+        assert_eq!(labelled.errors[1].components[0].detectors, vec![0, 2]);
+        assert_eq!(labelled.errors[1].components[1].detectors, vec![1, 3]);
+        assert_eq!(text.errors[1].components[0].detectors, vec![0, 1]);
+        assert_eq!(text.errors[1].components[1].detectors, vec![2, 3]);
+    }
+}
+
+#[cfg(test)]
+mod map_record_tests {
+    use super::*;
+    use pecos_core::MeasId;
+
+    const MEASUREMENT: (usize, usize, u8) = (2, 0, 0);
+
+    fn error(
+        map_measurements: Vec<(usize, usize, u8)>,
+        map_ids: &[usize],
+        measurements: &[(usize, usize, u8)],
+        ids: &[usize],
+    ) -> Option<String> {
+        pyo3::Python::initialize();
+        let mut map = RustDagFaultInfluenceMap::default();
+        map.measurements = map_measurements;
+        map.meas_ids = map_ids.iter().copied().map(MeasId::from_raw).collect();
+        let ids: Vec<_> = ids.iter().copied().map(MeasId::from_raw).collect();
+        check_map_records(&map, measurements, &ids)
+            .err()
+            .map(|error| error.to_string())
+    }
+
+    #[test]
+    fn equal_records_pass() {
+        assert_eq!(error(vec![MEASUREMENT], &[5], &[MEASUREMENT], &[5]), None);
+        assert_eq!(error(vec![MEASUREMENT], &[], &[MEASUREMENT], &[]), None);
+        assert_eq!(error(vec![], &[], &[], &[]), None);
+    }
+
+    #[test]
+    fn names_an_id_past_the_measurements() {
+        let map_surplus = error(vec![MEASUREMENT], &[5, 9], &[MEASUREMENT], &[5]).unwrap();
+        assert!(
+            map_surplus
+                .contains("record 1: map has meas_id 9 with no measurement, circuit has no record"),
+            "{map_surplus}"
+        );
+        let circuit_surplus = error(vec![], &[], &[], &[9]).unwrap();
+        assert!(
+            circuit_surplus
+                .contains("record 0: map has no record, circuit has meas_id 9 with no measurement"),
+            "{circuit_surplus}"
+        );
+    }
+
+    #[test]
+    fn names_an_absent_id() {
+        let message = error(vec![MEASUREMENT], &[], &[MEASUREMENT], &[5]).unwrap();
+        assert!(
+            message.contains(
+                "record 0: map has node 2 qubit 0 basis 0, circuit has node 2 qubit 0 basis 0 meas_id 5"
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn compares_each_part_of_a_measurement() {
+        for other in [(3, 0, 0), (2, 1, 0), (2, 0, 1)] {
+            let message = error(vec![other], &[5], &[MEASUREMENT], &[5]).unwrap();
+            assert!(message.contains("record 0:"), "{message}");
+        }
+    }
+
+    #[test]
+    fn compares_lengths_without_ids() {
+        let map_longer = error(vec![MEASUREMENT], &[], &[], &[]).unwrap();
+        assert!(
+            map_longer.contains("record 0: map has node 2 qubit 0 basis 0, circuit has no record"),
+            "{map_longer}"
+        );
+        let circuit_longer = error(vec![], &[], &[MEASUREMENT], &[]).unwrap();
+        assert!(
+            circuit_longer
+                .contains("record 0: map has no record, circuit has node 2 qubit 0 basis 0"),
+            "{circuit_longer}"
+        );
+    }
+
+    #[test]
+    fn reports_the_first_difference() {
+        let map_measurements = vec![MEASUREMENT, (3, 5, 0), (4, 6, 0)];
+        let measurements = [MEASUREMENT, (3, 1, 0), (4, 2, 0)];
+        let message = error(map_measurements, &[], &measurements, &[]).unwrap();
+        assert!(
+            message.contains("record 1: map has node 3 qubit 5 basis 0"),
+            "{message}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod subdem_build_tests {
+    use super::*;
+
+    // `LogicalSubgraphDecoder` and the windowed strategy derive each sub-DEM
+    // from a caller DEM that already parsed, so no Python input reaches a
+    // rejected sub-DEM; feed the builder malformed text directly.
+    #[test]
+    fn rejected_generated_sub_dem_is_an_internal_error() {
+        let spec = pecos_decoders::DecoderSpec::parse("pymatching").unwrap();
+        let error = build_subdem_decoder("error(0.1) D0 L0 bad_target", &spec)
+            .err()
+            .expect("malformed sub-DEM text must be rejected");
+        assert!(
+            matches!(error, pecos_decoders::DecoderError::InternalError(_)),
+            "{error:?}"
+        );
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|py| {
+            let error = decoder_build_error_to_py(error);
+            assert!(error.is_instance_of::<pyo3::exceptions::PyRuntimeError>(py));
+            let message = error.to_string();
+            assert!(
+                message.starts_with(
+                    "RuntimeError: failed to build a decoder for an internally generated sub-DEM: "
+                ),
+                "{message}"
+            );
+        });
+    }
 }

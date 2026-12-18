@@ -126,27 +126,48 @@ fn snapshot_result(result: FrontierResult) -> SnapshotOutcome {
 }
 
 fn assert_results_bitwise_equal(left: &FrontierResult, right: &FrontierResult) {
-    assert_eq!(left.predicted, right.predicted);
-    assert_eq!(left.log_evidence.to_bits(), right.log_evidence.to_bits());
+    let FrontierResult {
+        predicted,
+        log_evidence,
+        runner_up_gap,
+        peak_retained_states,
+        processed_columns,
+        transitions,
+        dropped_states,
+        dropped_log_mass,
+        bp_seconds,
+        bp_runs,
+        escalation_rungs_used,
+        status,
+        logical_masses,
+    } = left;
+    assert_eq!(*predicted, right.predicted);
+    assert_eq!(log_evidence.to_bits(), right.log_evidence.to_bits());
     assert_eq!(
-        left.runner_up_gap.map(f64::to_bits),
+        runner_up_gap.map(f64::to_bits),
         right.runner_up_gap.map(f64::to_bits)
     );
-    assert_eq!(left.peak_retained_states, right.peak_retained_states);
-    assert_eq!(left.processed_columns, right.processed_columns);
-    assert_eq!(left.transitions, right.transitions);
-    assert_eq!(left.dropped_states, right.dropped_states);
+    assert_eq!(*peak_retained_states, right.peak_retained_states);
+    assert_eq!(*processed_columns, right.processed_columns);
+    assert_eq!(*transitions, right.transitions);
+    assert_eq!(*dropped_states, right.dropped_states);
     assert_eq!(
-        left.dropped_log_mass.to_bits(),
-        right.dropped_log_mass.to_bits()
+        dropped_log_mass.expect("enabled diagnostic").to_bits(),
+        right
+            .dropped_log_mass
+            .expect("enabled diagnostic")
+            .to_bits()
     );
-    assert_eq!(left.bp_seconds.to_bits(), right.bp_seconds.to_bits());
-    assert_eq!(left.status, right.status);
-    assert_eq!(left.logical_masses.len(), right.logical_masses.len());
-    for (left_mass, right_mass) in left.logical_masses.iter().zip(&right.logical_masses) {
-        assert_eq!(left_mass.logical, right_mass.logical);
-        assert_eq!(left_mass.log_mass.to_bits(), right_mass.log_mass.to_bits());
+    assert_eq!(bp_seconds.to_bits(), right.bp_seconds.to_bits());
+    assert_eq!(*status, right.status);
+    assert_eq!(logical_masses.len(), right.logical_masses.len());
+    for (left_mass, right_mass) in logical_masses.iter().zip(&right.logical_masses) {
+        let pecos_frontier::FrontierLogicalMass { logical, log_mass } = left_mass;
+        assert_eq!(*logical, right_mass.logical);
+        assert_eq!(log_mass.to_bits(), right_mass.log_mass.to_bits());
     }
+    assert_eq!(*bp_runs, right.bp_runs);
+    assert_eq!(*escalation_rungs_used, right.escalation_rungs_used);
 }
 
 fn collect_snapshot() -> SnapshotFile {
@@ -172,6 +193,10 @@ fn collect_snapshot() -> SnapshotFile {
                     column_order: None,
                     merge_indistinguishable: false,
                     bp_score_iterations: 0,
+                    metric_mode: pecos_frontier::MetricMode::default(),
+                    int_metric_scale: 1024,
+                    dropped_mass: false,
+                    incremental_score: false,
                 },
             ),
             (
@@ -183,6 +208,10 @@ fn collect_snapshot() -> SnapshotFile {
                     column_order: None,
                     merge_indistinguishable: false,
                     bp_score_iterations: 0,
+                    metric_mode: pecos_frontier::MetricMode::default(),
+                    int_metric_scale: 1024,
+                    dropped_mass: false,
+                    incremental_score: false,
                 },
             ),
         ] {
@@ -226,6 +255,10 @@ fn collect_snapshot() -> SnapshotFile {
                 column_order: Some(fixture.forward_ordering),
                 merge_indistinguishable: false,
                 bp_score_iterations: 0,
+                metric_mode: pecos_frontier::MetricMode::default(),
+                int_metric_scale: 1024,
+                dropped_mass: false,
+                incremental_score: false,
             },
         )
         .expect("fixture committee construction must succeed");
@@ -271,6 +304,63 @@ fn decode_outputs_match_bitwise_snapshot() {
 }
 
 #[test]
+fn parallel_committee_matches_sequential_committee_bitwise() {
+    let order_fixtures: FixtureFile<OrderFixture> =
+        serde_json::from_str(ORDER_FIXTURES_JSON).expect("order fixtures must parse");
+    assert!(!order_fixtures.fixtures.is_empty(), "need order fixtures");
+
+    for fixture in order_fixtures.fixtures {
+        let dem = sparse_dem(
+            fixture.mechanisms,
+            fixture.num_detectors,
+            fixture.num_observables,
+        );
+        let mut committee = FrontierCommittee::from_sparse_dem(
+            &dem,
+            FrontierConfig {
+                dropped_mass: true,
+                incremental_score: false,
+                k: fixture.pruned.k,
+                delta: fixture.pruned.delta,
+                score_alpha: 0.8,
+                column_order: Some(fixture.forward_ordering),
+                merge_indistinguishable: false,
+                bp_score_iterations: 0,
+                metric_mode: pecos_frontier::MetricMode::default(),
+                int_metric_scale: 1024,
+            },
+        )
+        .expect("fixture committee construction must succeed");
+        for syndrome_mask in fixture.syndromes {
+            let syndrome = dense_syndrome(syndrome_mask, fixture.num_detectors);
+            match (
+                committee.decode(&syndrome),
+                committee.decode_parallel(&syndrome),
+            ) {
+                (Ok(sequential), Ok(parallel)) => {
+                    assert_results_bitwise_equal(&sequential.selected, &parallel.selected);
+                    assert_eq!(sequential.direction, parallel.direction);
+                    for (left, right) in [
+                        (sequential.forward, parallel.forward),
+                        (sequential.backward, parallel.backward),
+                    ] {
+                        assert_eq!(left.status, right.status);
+                        assert_eq!(left.log_evidence.to_bits(), right.log_evidence.to_bits());
+                    }
+                }
+                (Err(sequential), Err(parallel)) => {
+                    assert_eq!(sequential.to_string(), parallel.to_string());
+                }
+                (sequential, parallel) => panic!(
+                    "{} syndrome {syndrome_mask}: sequential={sequential:?}, parallel={parallel:?}",
+                    fixture.name
+                ),
+            }
+        }
+    }
+}
+
+#[test]
 fn bp_flag_is_bitwise_inert_on_the_unpruned_fast_path() {
     let fixtures: FixtureFile<Fixture> =
         serde_json::from_str(UPSTREAM_FIXTURES_JSON).expect("upstream fixtures must parse");
@@ -283,12 +373,16 @@ fn bp_flag_is_bitwise_inert_on_the_unpruned_fast_path() {
             fixture.num_observables,
         );
         let off_config = FrontierConfig {
+            dropped_mass: true,
+            incremental_score: false,
             k: usize::MAX,
             delta: f64::INFINITY,
             score_alpha: 0.8,
             column_order: None,
             merge_indistinguishable: false,
             bp_score_iterations: 0,
+            metric_mode: pecos_frontier::MetricMode::default(),
+            int_metric_scale: 1024,
         };
         let mut off = FrontierDecoder::from_sparse_dem(&dem, off_config.clone()).unwrap();
         let mut on = FrontierDecoder::from_sparse_dem(

@@ -89,3 +89,24 @@ density-matrix implementation applies the exact reset channel without sampling.
 Full measurement reports any local basis level. Computational measurement is
 strict: it returns an error when a site has population outside `|0>, |1>`, avoiding
 an implicit device-specific rule for assigning leakage to a detector outcome.
+
+## Verifying the column-only CX update
+
+Run `just verus` from the repository root with the toolchain pinned in the
+[Verus workflow](../../.github/workflows/verus.yml). The
+[CX driver](verification/dense_cx.rs) imports the Rust kernel that
+`DenseStabColOnly` calls on its stabilizer and destabilizer planes.
+
+For distinct control and target qubits in a register of size `n`, each plane
+has `n` columns of `ceil(n / 64)` words. CX adds the control X column into the
+target X column and the target Z column into the control Z column by XOR.
+The stored phase applies to X factors followed by Z factors. In this
+convention CX leaves that phase unchanged, including when X and Z overlap.
+
+Verus checks index bounds, the exact update and every untouched word. It
+connects each bit to the action on computational basis states and checks that
+zero padding and the symplectic pairing are preserved. The proof assumes
+the allocated shape and valid operands. The constructor and gate checks
+establish those preconditions. The public wiring and sign storage are covered
+by the `col_only_cx_matches_row_tableaux` test. The dual-layout `DenseStab`
+and measurement routines are outside this proof.

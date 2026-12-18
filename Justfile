@@ -588,9 +588,10 @@ bench profile="release" features="" pattern="": _msvc-bootstrap (validate-bench-
 bench-smoke: _msvc-bootstrap
     cargo bench -p benchmarks --bench benchmarks -- --test
 
-# Verify Pauli basis and product phases (Verus version in .github/workflows/verus.yml)
+# Verify production kernels (Verus version in .github/workflows/verus.yml)
 [group('test')]
 verus:
+    verus --crate-type=lib --no-cheating crates/pecos-simulators/verification/dense_cx.rs
     verus --crate-type=lib --no-cheating crates/pecos-core/verification/basis_action.rs
     verus --crate-type=lib --no-cheating crates/pecos-core/verification/product_phase.rs
 

@@ -242,3 +242,40 @@ fn logical_batch_length_names_shot() {
         "{error}"
     );
 }
+
+#[test]
+fn logical_batch_offset_overflow_is_rejected_and_rebase_keeps_source() {
+    use pecos_decoder_core::logical_subgraph::LogicalSubgraphDecoder;
+    let mut decoder = LogicalSubgraphDecoder::from_membership(
+        "error(0.1) D3 L0\ndetector D4",
+        &[vec![3, 4]],
+        |sg| {
+            Ok(Box::new(UfDecoder::from_matching_graph(
+                sg,
+                UfDecoderConfig::default(),
+            )?) as Box<dyn ObservableDecoder + Send + Sync>)
+        },
+    )
+    .unwrap();
+    let error = decoder
+        .decode_count_batched_with_offset(&[vec![0; 5], vec![0; 4]], &[], usize::MAX)
+        .unwrap_err();
+    assert!(
+        matches!(error, DecoderError::InvalidConfiguration(ref m) if m.contains("first_shot")),
+        "{error}"
+    );
+
+    let rebased = DecoderError::Shot {
+        shot: 3,
+        source: Box::new(DecoderError::InvalidSyndrome("bad".into())),
+    }
+    .rebase_shot(usize::MAX);
+    assert!(
+        matches!(
+            rebased,
+            DecoderError::Shot { shot: usize::MAX, ref source }
+                if matches!(**source, DecoderError::InvalidSyndrome(_))
+        ),
+        "{rebased}"
+    );
+}

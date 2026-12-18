@@ -43,13 +43,13 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   shot order. Inner batch errors are rebased to global shot indices, including
   sub-batch diagnostic messages. PyMatching dense/packed batches use typed shot
   context for unflippable errors. Python shot context retains internal-message
-  formatting and adds a shot note to Python decoder exceptions.
+  formatting.
   This includes `irreducible=drop` shots whose fired detector's mechanisms were
   all dropped. The `union_find` spec drops impossible mechanisms; certain
   mechanisms retain their previous zero weight pending the parity check in #1868. Union Find
   rejects invalid caller-built PCM lengths and row/column indices with `InvalidInput`
   before FFI. BP-OSD, BP-LSD, soft-information BP, Flip, BeliefFind and quantum MBP also
-  validate caller-built matrices, including dimensions above the signed C++ `i32::MAX` limit (including combined MBP rows).
+  validate caller-built matrices, including matrices whose rows plus columns plus entries exceed the C++ `int` limit (`i32::MAX`), and the combined HX/HZ matrix for MBP.
   Union Find rejects unflippable-detector and non-binary shots before C++, so it
   no longer hangs on these shots. Native Tesseract `decode_detections` and the
   Python `TesseractDecoder` and `TesseractTrellisDecoder` classes continue reporting

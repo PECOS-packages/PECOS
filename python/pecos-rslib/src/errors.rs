@@ -49,7 +49,8 @@ fn exception_with_shot_note(exception: PyErr, shot: usize) -> PyErr {
 
 /// Classify the original decoder error while retaining boundary-specific context.
 ///
-/// A Python exception a Python-implemented decoder raised is returned unchanged.
+/// A Python exception a Python-implemented decoder raised is returned as is; when
+/// it is wrapped in `DecoderError::Shot`, it gains a "decoder failed on shot N" note.
 pub(crate) fn decoder_error(error: &pecos_decoder_core::DecoderError, message: String) -> PyErr {
     use pecos_decoder_core::DecoderError;
     if let Some(exception) = python_exception(error) {

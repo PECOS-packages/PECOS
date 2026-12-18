@@ -91,16 +91,16 @@ pub enum DecoderError {
 
 impl DecoderError {
     /// Translate a batch-local shot index into the caller's shot space.
-    /// Errors without shot context are unchanged. An overflowing offset returns
-    /// `InvalidConfiguration` rather than reporting a wrapped index.
+    ///
+    /// Errors without shot context are unchanged, and the source error is always
+    /// kept. Callers that accept an offset check `first_shot + batch length` up
+    /// front; the index saturates rather than wrapping if one does not.
     #[must_use]
     pub fn rebase_shot(self, first_shot: usize) -> Self {
         match self {
-            Self::Shot { shot, source } => match first_shot.checked_add(shot) {
-                Some(shot) => Self::Shot { shot, source },
-                None => Self::InvalidConfiguration(
-                    "batch shot offset overflows usize; use a smaller offset".into(),
-                ),
+            Self::Shot { shot, source } => Self::Shot {
+                shot: first_shot.saturating_add(shot),
+                source,
             },
             other => other,
         }

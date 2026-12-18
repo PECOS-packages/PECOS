@@ -156,6 +156,20 @@ impl SparseMatrix {
                 self.col_indices.len()
             )));
         }
+        // The C++ matrix counts row heads, column heads and entries in one `int`.
+        let total = self
+            .rows
+            .checked_add(self.cols)
+            .and_then(|heads| heads.checked_add(self.row_indices.len()));
+        if total.is_none_or(|total| total > i32::MAX as usize) {
+            return Err(crate::LdpcError::InvalidInput(format!(
+                "PCM rows {} + columns {} + entries {} exceed i32::MAX ({}), the C++ matrix's int limit; use a smaller matrix",
+                self.rows,
+                self.cols,
+                self.row_indices.len(),
+                i32::MAX
+            )));
+        }
         for (name, indices, bound) in [
             ("row", &self.row_indices, rows),
             ("column", &self.col_indices, cols),

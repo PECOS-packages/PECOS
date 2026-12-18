@@ -881,7 +881,7 @@ def test_logical_batch_routes_name_first_bad_shot():
         decoder.decode_batch([[0] * 5, [0] * 4])
 
 
-def test_logical_parallel_names_lowest_bad_shot():
+def test_logical_parallel_names_first_failing_chunk_shot():
     """Pin the result, not the scheduling race in the old try_reduce implementation."""
     dem = "error(0.1) D3 L0\ndetector(1,0,0) D3\ndetector(1,0,0) D4"
     coords = [{"X": [(1.0, 0.0)], "Z": []}]
@@ -893,7 +893,7 @@ def test_logical_parallel_names_lowest_bad_shot():
 
 
 def test_logical_parallel_inner_error_names_global_shot():
-    dem = "error(0.1) D0 L0\nerror(0.1) D1 D2 L1\ndetector(1,0,0) D0\n" "detector(2,0,0) D1\ndetector(2,0,0) D2"
+    dem = "error(0.1) D0 L0\nerror(0.1) D1 D2 L1\ndetector(1,0,0) D0\ndetector(2,0,0) D1\ndetector(2,0,0) D2"
     coords = [{"X": [(1.0, 0.0)], "Z": []}, {"X": [(2.0, 0.0)], "Z": []}]
     # A D1 boundary mechanism establishes the observing region but is impossible.
     dem += "\nerror(0) D1 L1"

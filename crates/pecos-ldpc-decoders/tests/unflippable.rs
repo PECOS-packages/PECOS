@@ -202,6 +202,20 @@ fn dimensions_fit_ffi() {
             matches!(error, LdpcError::InvalidInput(ref m) if m.contains(name) && m.contains("i32::MAX"))
         );
     }
+    // Each dimension fits, but rows + columns + entries does not.
+    let pcm = SparseMatrix {
+        rows: i32::MAX as usize,
+        cols: 1,
+        row_indices: vec![],
+        col_indices: vec![],
+    };
+    let error = pecos_ldpc_decoders::FlipDecoder::new(&pcm, 1, 1, 0)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, LdpcError::InvalidInput(ref m) if m.contains("entries") && m.contains("i32::MAX")),
+        "{error}"
+    );
 }
 
 #[test]
@@ -248,17 +262,22 @@ fn zero_dimension_has_actionable_error() {
 }
 
 #[test]
-fn mbp_combined_rows_fit_signed_ffi() {
-    for rows in [usize::MAX, i32::MAX as usize] {
+fn mbp_combined_matrix_fits_signed_ffi() {
+    // The first two overflow the row sum; the third fits the rows but not rows + columns.
+    for (rows, cols) in [
+        (usize::MAX, 1),
+        (i32::MAX as usize, 1),
+        (i32::MAX as usize - 2, 2),
+    ] {
         let hx = SparseMatrix {
             rows,
-            cols: 1,
+            cols,
             row_indices: vec![],
             col_indices: vec![],
         };
         let hz = SparseMatrix {
             rows: 1,
-            cols: 1,
+            cols,
             row_indices: vec![],
             col_indices: vec![],
         };
@@ -275,7 +294,7 @@ fn mbp_combined_rows_fit_signed_ffi() {
         .err()
         .unwrap();
         assert!(
-            matches!(error, LdpcError::InvalidInput(ref message) if message.contains("combined HX/HZ row count")),
+            matches!(error, LdpcError::InvalidInput(ref message) if message.contains("combined HX/HZ rows")),
             "{error}"
         );
     }

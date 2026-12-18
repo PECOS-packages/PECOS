@@ -4400,14 +4400,16 @@ mod tests {
             .h(&[QubitId(5)])
             .cx(&[(QubitId(4), QubitId(5))])
             .h(&[QubitId(1)])
-            .sz(&[QubitId(0), QubitId(0), QubitId(4)])
+            .sz(&[QubitId(0), QubitId(4)])
+            .sz(&[QubitId(0)])
             .h(&[QubitId(2)]);
         dense
             .sz(&[QubitId(2)])
             .h(&[QubitId(5)])
             .cx(&[(QubitId(4), QubitId(5))])
             .h(&[QubitId(1)])
-            .sz(&[QubitId(0), QubitId(0), QubitId(4)])
+            .sz(&[QubitId(0), QubitId(4)])
+            .sz(&[QubitId(0)])
             .h(&[QubitId(2)]);
         stab.flush_all_cliff_frames();
         stab.flush_all_pending_rz();

@@ -87,20 +87,7 @@ impl<'a> CircuitExecutor<'a> {
         if let Some(capacity) = sim.qubit_capacity() {
             for (_, tick) in self.circuit.iter_ticks() {
                 for batch in tick.iter_gate_batches() {
-                    let gate = batch.as_gate();
-                    for qubit in &gate.qubits {
-                        if qubit.index() >= capacity {
-                            return Err(format!(
-                                "Gate {:?} targets qubit {} but the simulator holds {capacity} qubits; {}",
-                                gate.gate_type,
-                                qubit.index(),
-                                crate::qubit_validation::qubit_index_remedy(
-                                    qubit.index(),
-                                    capacity
-                                )
-                            ));
-                        }
-                    }
+                    check_gate_capacity(batch.as_gate(), capacity)?;
                 }
             }
         }
@@ -126,6 +113,73 @@ impl<'a> CircuitExecutor<'a> {
     ) -> Result<(), String> {
         execute_gate_command(sim, batch, measurements)
     }
+}
+
+/// Applies one gate command to a Clifford simulator after checking it.
+///
+/// This is the checked entry point for code that drives a simulator directly.
+/// The [`CliffordGateable`] and [`CliffordRotation`] methods do not check that
+/// a batch is free of repeated qubits; their callers must ensure it. This
+/// function checks every operand against [`QuantumSimulator::qubit_capacity`]
+/// and runs [`Gate::validate`], which rejects repeated qubits, before it
+/// dispatches the gate. It covers the gate types that [`GateType`] names and
+/// Clifford dispatch supports. Measurement outcomes are appended to
+/// `measurements` in operand order.
+///
+/// [`QuantumSimulator::qubit_capacity`]: crate::QuantumSimulator::qubit_capacity
+///
+/// # Errors
+///
+/// Returns an error before applying anything when:
+/// - an operand exceeds simulator capacity;
+/// - [`Gate::validate`] rejects the gate, for example for a repeated qubit, the
+///   wrong angle count, or a qubit count that is not a multiple of its arity;
+/// - the gate type is not supported by Clifford dispatch, such as `T` or
+///   `QFree`;
+/// - a rotation is not recognized as Clifford. Each angle must lie on the
+///   Clifford grid (a multiple of pi/2, within the snapping tolerance) on its
+///   own, so some parameterizations that are Clifford as a whole, such as
+///   `U(pi, 0.3, 0.3)`, are rejected.
+///
+/// # Examples
+///
+/// ```rust
+/// use pecos_core::{Gate, QubitId};
+/// use pecos_simulators::{SparseStab, try_apply_gate};
+///
+/// let mut sim = SparseStab::new(3);
+/// let mut measurements = Vec::new();
+/// try_apply_gate(&mut sim, &Gate::h(&[QubitId(0)]), &mut measurements).unwrap();
+///
+/// // Overlapping pairs in one batch are rejected before anything runs.
+/// let overlapping = Gate::cx(&[(QubitId(1), QubitId(2)), (QubitId(0), QubitId(1))]);
+/// assert!(try_apply_gate(&mut sim, &overlapping, &mut measurements).is_err());
+/// ```
+pub fn try_apply_gate<S: CliffordGateable>(
+    sim: &mut S,
+    gate: &Gate,
+    measurements: &mut Vec<MeasurementResult>,
+) -> Result<(), String> {
+    if let Some(capacity) = sim.qubit_capacity() {
+        check_gate_capacity(gate, capacity)?;
+    }
+    // `execute_gate_command` runs `Gate::validate` before touching the simulator.
+    execute_gate_command(sim, gate, measurements)
+}
+
+/// Rejects a gate whose operands do not fit a simulator holding `capacity` qubits.
+fn check_gate_capacity(gate: &Gate, capacity: usize) -> Result<(), String> {
+    for qubit in &gate.qubits {
+        if qubit.index() >= capacity {
+            return Err(format!(
+                "Gate {:?} targets qubit {} but the simulator holds {capacity} qubits; {}",
+                gate.gate_type,
+                qubit.index(),
+                crate::qubit_validation::qubit_index_remedy(qubit.index(), capacity)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Executes one full-fidelity `TickCircuit` gate command on a simulator.
@@ -284,7 +338,7 @@ fn execute_gate_command<S: CliffordGateable>(
         }
         other => {
             return Err(format!(
-                "Unsupported gate type in circuit executor: {other:?}"
+                "Gate type {other:?} is not supported by Clifford gate dispatch; call the simulator's own method for it instead (non-Clifford rotations are on ArbitraryRotationGateable)"
             ));
         }
     }
@@ -304,6 +358,9 @@ pub trait GateSystem<S: CliffordGateable> {
     fn gate_type(&self) -> GateType;
 
     /// Execute the system on a batch of qubits.
+    ///
+    /// The batch is not checked. The [`CliffordGateable`] batched-target
+    /// precondition applies: it must not repeat a qubit.
     fn execute(&self, sim: &mut S, qubits: &[QubitId]);
 }
 
@@ -425,6 +482,117 @@ mod tests {
             .expect_err("wrong rotation arity must fail");
 
         assert_eq!(err, "Gate RZ expected 1 angle parameters, got 0");
+    }
+
+    #[test]
+    fn try_apply_gate_dispatches_and_records_measurements() {
+        let mut sim = SparseStab::new(2);
+        let mut measurements = Vec::new();
+
+        try_apply_gate(&mut sim, &Gate::x(&[QubitId(1)]), &mut measurements).unwrap();
+        try_apply_gate(
+            &mut sim,
+            &Gate::mz(&[QubitId(0), QubitId(1)]),
+            &mut measurements,
+        )
+        .unwrap();
+
+        let outcomes: Vec<bool> = measurements.iter().map(|m| m.outcome).collect();
+        assert_eq!(outcomes, [false, true]);
+        assert!(measurements.iter().all(|m| m.is_deterministic));
+    }
+
+    #[test]
+    fn try_apply_gate_rejects_repeated_qubits_before_applying() {
+        let rejected = [
+            (
+                Gate::cx(&[(QubitId(1), QubitId(2)), (QubitId(0), QubitId(1))]),
+                "Gate CX requires distinct qubits within one gate command; duplicated qubits: [1]",
+            ),
+            (
+                Gate::h(&[QubitId(0), QubitId(0)]),
+                "Gate H requires distinct qubits within one gate command; duplicated qubits: [0]",
+            ),
+            (
+                Gate::mz(&[QubitId(2), QubitId(0), QubitId(2)]),
+                "Gate MZ requires distinct qubits within one gate command; duplicated qubits: [2]",
+            ),
+        ];
+        for (gate, expected) in rejected {
+            let mut sim = SparseStab::new(3);
+            sim.h(&[QubitId(0)]);
+            let before = sim.full_tableau();
+            let mut measurements = Vec::new();
+
+            let err = try_apply_gate(&mut sim, &gate, &mut measurements).unwrap_err();
+
+            assert_eq!(err, expected);
+            assert_eq!(sim.full_tableau(), before, "{gate:?} changed the state");
+            assert!(measurements.is_empty());
+        }
+    }
+
+    #[test]
+    fn try_apply_gate_rejects_qubits_beyond_capacity_before_applying() {
+        let mut sim = SparseStab::new(2);
+        let before = sim.full_tableau();
+
+        let err = try_apply_gate(
+            &mut sim,
+            &Gate::h(&[QubitId(0), QubitId(2)]),
+            &mut Vec::new(),
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            err,
+            "Gate H targets qubit 2 but the simulator holds 2 qubits; use a qubit index below 2, or construct the simulator with more qubits"
+        );
+        assert_eq!(sim.full_tableau(), before);
+    }
+
+    #[test]
+    fn try_apply_gate_rejects_unsupported_and_non_clifford_gates_before_applying() {
+        let zero = [Angle64::ZERO; 3];
+        // U2q applies `after`, then `interaction`, then `before`. Both earlier
+        // parts are non-identity Cliffords and only `before[0]` is not, so a
+        // partial application would change the state before the error.
+        let late_non_clifford = Gate::u2q(
+            [
+                [pecos_core::radians!(0.3), Angle64::ZERO, Angle64::ZERO],
+                zero,
+            ],
+            [Angle64::QUARTER_TURN, Angle64::ZERO, Angle64::ZERO],
+            [[Angle64::ZERO, Angle64::ZERO, Angle64::QUARTER_TURN], zero],
+            &[(QubitId(0), QubitId(1))],
+        );
+        let rejected = [
+            (
+                Gate::t(&[QubitId(0)]),
+                "Gate type T is not supported by Clifford gate dispatch; call the simulator's own method for it instead (non-Clifford rotations are on ArbitraryRotationGateable)",
+            ),
+            (late_non_clifford, "U2q is not a Clifford rotation"),
+        ];
+        for (gate, expected) in rejected {
+            let mut sim = SparseStab::new(2);
+            sim.h(&[QubitId(0)]).cx(&[(QubitId(0), QubitId(1))]);
+            let before = sim.full_tableau();
+            let mut measurements = Vec::new();
+
+            let err = try_apply_gate(&mut sim, &gate, &mut measurements).unwrap_err();
+
+            assert_eq!(err, expected);
+            assert_eq!(sim.full_tableau(), before, "{gate:?} changed the state");
+            assert!(measurements.is_empty());
+        }
+    }
+
+    #[test]
+    fn try_apply_gate_skips_capacity_for_growable_simulators() {
+        let mut sim = crate::PauliProp::new();
+        assert_eq!(crate::QuantumSimulator::qubit_capacity(&sim), None);
+
+        try_apply_gate(&mut sim, &Gate::h(&[QubitId(1000)]), &mut Vec::new()).unwrap();
     }
 
     #[test]

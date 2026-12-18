@@ -404,7 +404,8 @@ fn g_bitset_amplitude_matches_word_and_wide_support() {
     }
     let mut ch = CHFormGeneric::<BitSet>::with_seed(100, 9);
     ch.h(&[QubitId(97), QubitId(98)])
-        .cx(&[(QubitId(97), QubitId(99)), (QubitId(98), QubitId(97))]);
+        .cx(&[(QubitId(97), QubitId(99))])
+        .cx(&[(QubitId(98), QubitId(97))]);
     // These identity rows/columns prove that any of the 97 low bits being
     // nonzero violates the CH support constraint, for every high-bit pattern.
     let f = ch.arc_f();
@@ -452,7 +453,8 @@ fn g_entry_sampler_support_and_uniformity() {
         let n = 3 + circuit % 4;
         let mut ch = CHFormGeneric::<BitSet>::with_seed(n, 7);
         ch.h(&[QubitId(0)])
-            .cx(&[(QubitId(0), QubitId(1)), (QubitId(1), QubitId(2))]);
+            .cx(&[(QubitId(0), QubitId(1))])
+            .cx(&[(QubitId(1), QubitId(2))]);
         if circuit == 0 {
             let f = ch.arc_f();
             let mut square_row = BitSet::with_capacity(n);
@@ -821,7 +823,7 @@ fn g_rz_growth_switches_immediately_with_exact_distribution() {
 fn g_growth_crossover_preserves_enclosing_gates_and_frames() {
     fn trigger<T: CliffordGateable + ArbitraryRotationGateable>(sim: &mut T, gate: &str) {
         let qubits = [QubitId(0), QubitId(1), QubitId(2)];
-        let pairs = [(QubitId(0), QubitId(1)), (QubitId(1), QubitId(2))];
+        let pairs = [(QubitId(0), QubitId(1)), (QubitId(2), QubitId(3))];
         match gate {
             "H" => {
                 sim.h(&qubits);
@@ -885,12 +887,12 @@ fn g_growth_crossover_preserves_enclosing_gates_and_frames() {
             "H", "H3", "H4", "CX", "CY", "CZ", "SXX", "SXXdg", "SYY", "SYYdg", "SZZ", "SZZdg",
             "RZ", "RX", "RY", "RXX", "RYY", "RZZ",
         ] {
-            let mut sim = StabVec::builder(3)
+            let mut sim = StabVec::builder(4)
                 .seed(9)
                 .pruning_threshold(0.0)
                 .unwrap()
                 .build();
-            let mut dense = StateVecSoA::with_seed(3, 9);
+            let mut dense = StateVecSoA::with_seed(4, 9);
             for op in [
                 Op::H(0),
                 Op::H(1),

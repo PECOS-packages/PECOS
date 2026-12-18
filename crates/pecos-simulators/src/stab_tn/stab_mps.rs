@@ -4512,10 +4512,12 @@ mod tests {
             .max_truncation_error(0.0)
             .build();
         stn.h(&[QubitId(1), QubitId(2)]);
-        stn.cx(&[(QubitId(2), QubitId(0)), (QubitId(1), QubitId(0))]);
+        stn.cx(&[(QubitId(2), QubitId(0))]);
+        stn.cx(&[(QubitId(1), QubitId(0))]);
         stn.h(&[QubitId(0)]);
         stn.rz(t, &[QubitId(0)]);
-        stn.sz(&[QubitId(0), QubitId(0)]);
+        stn.sz(&[QubitId(0)]);
+        stn.sz(&[QubitId(0)]);
         stn.cx(&[(QubitId(2), QubitId(1))]);
         stn.rz(t, &[QubitId(0)]);
         stn.cx(&[(QubitId(2), QubitId(0))]);
@@ -4531,7 +4533,8 @@ mod tests {
         stn.sz(&[QubitId(2)]);
         stn.h(&[QubitId(1)]);
         stn.rz(t, &[QubitId(1)]);
-        stn.sz(&[QubitId(1), QubitId(1)]);
+        stn.sz(&[QubitId(1)]);
+        stn.sz(&[QubitId(1)]);
         stn.h(&[QubitId(1)]);
         stn.rz(t, &[QubitId(1)]);
         stn.flush();
@@ -4605,17 +4608,20 @@ mod tests {
             .build();
         stn.h(&[QubitId(0), QubitId(1), QubitId(2), QubitId(3)]);
         stn.sz(&[QubitId(0)]);
-        stn.cx(&[(QubitId(0), QubitId(3)), (QubitId(2), QubitId(0))]);
+        stn.cx(&[(QubitId(0), QubitId(3))]);
+        stn.cx(&[(QubitId(2), QubitId(0))]);
         stn.rz(t, &[QubitId(3)]);
         stn.cx(&[(QubitId(0), QubitId(1))]);
         stn.h(&[QubitId(1)]);
         stn.cx(&[(QubitId(2), QubitId(3))]);
         stn.rz(t, &[QubitId(2)]);
-        stn.h(&[QubitId(2), QubitId(1), QubitId(2)]);
+        stn.h(&[QubitId(2), QubitId(1)]);
+        stn.h(&[QubitId(2)]);
         stn.cx(&[(QubitId(1), QubitId(2))]);
         stn.rz(t, &[QubitId(0)]);
         stn.h(&[QubitId(0)]);
-        stn.cx(&[(QubitId(3), QubitId(2)), (QubitId(1), QubitId(3))]);
+        stn.cx(&[(QubitId(3), QubitId(2))]);
+        stn.cx(&[(QubitId(1), QubitId(3))]);
         stn.sz(&[QubitId(1)]);
         stn.rz(t, &[QubitId(0)]);
         stn.flush();

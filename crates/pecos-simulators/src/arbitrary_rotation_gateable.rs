@@ -34,6 +34,15 @@ type QubitBuf = SmallVec<[QubitId; 8]>;
 /// - `rx`: Rotation around the X-axis.
 /// - `rz`: Rotation around the Z-axis.
 /// - `rzz`: Two-qubit rotation around the ZZ-axis.
+///
+/// # Batched-target precondition
+///
+/// Like [`CliffordGateable`], these methods do not check that a batch is free
+/// of repeated qubits: a batch must not repeat a qubit, including across all
+/// pairs of a two-qubit batch.
+/// The result of a batch that breaks this rule is not defined. Callers that
+/// need the check can run [`pecos_core::Gate::validate`] on the command before
+/// dispatching its qubits.
 pub trait ArbitraryRotationGateable: CliffordGateable {
     /// Applies a rotation around the X-axis by an angle `theta`.
     ///
@@ -682,13 +691,11 @@ mod tests {
 
         let theta = pecos_core::radians!(0.73);
         let phi = pecos_core::radians!(-0.41);
-        // Include disjoint, overlapping and reversed pairs, as well as an
-        // empty batch. Qubit 4 is a spectator in every case.
-        let batches: &[&[(QubitId, QubitId)]] = &[
-            &[],
-            &[(QubitId(2), QubitId(0)), (QubitId(1), QubitId(3))],
-            &[(QubitId(2), QubitId(0)), (QubitId(0), QubitId(1))],
-        ];
+        // Include disjoint and reversed pairs, as well as an empty batch.
+        // Qubit 4 is a spectator in every case. Overlapping pairs are outside
+        // the batched-target precondition, so they are not covered.
+        let batches: &[&[(QubitId, QubitId)]] =
+            &[&[], &[(QubitId(2), QubitId(0)), (QubitId(1), QubitId(3))]];
         for pairs in batches {
             let mut batched = StateVecSoA32::new(5);
             let mut sequential = StateVecSoA32::new(5);

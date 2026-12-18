@@ -232,8 +232,6 @@ fn check_bounds_hook<S: CliffordGateable>(mut sim: S) {
     sim.validate_qubits(&repeated);
     sim.identity(&repeated);
     sim.apply_global_phase(pecos_core::Angle64::QUARTER_TURN, &repeated);
-    sim.mx(&[QubitId(0), QubitId(0)]);
-    sim.my(&[QubitId(1), QubitId(1)]);
 }
 
 #[test]
@@ -344,7 +342,7 @@ fn command_buffer_flush_rejects_bounds_before_mutation() {
         };
         let buffered_before = format!("{buffer:?}");
         let error = catch_unwind(AssertUnwindSafe(|| buffer.flush(&mut sim)))
-            .expect_err("flush must reject all invalid buffers before the first phase");
+            .expect_err("flush must reject an invalid buffer before applying any gate");
         let message = error.downcast_ref::<String>().expect("descriptive panic");
         assert!(message.contains("qubit 5"), "{gate}: {message}");
         assert!(message.contains("3-qubit"), "{gate}: {message}");

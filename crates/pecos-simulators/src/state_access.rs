@@ -1196,10 +1196,11 @@ mod tests {
         let mut state_vec = StateVec::new(3);
         let mut sparse = SparseStab::new(3);
         let mut dense = DenseStab::new(3);
-        let pairs = [(QubitId(0), QubitId(1)), (QubitId(0), QubitId(2))];
-        state_vec.h(&qid(0)).cx(&pairs);
-        sparse.h(&qid(0)).cx(&pairs);
-        dense.h(&qid(0)).cx(&pairs);
+        let first = [(QubitId(0), QubitId(1))];
+        let second = [(QubitId(0), QubitId(2))];
+        state_vec.h(&qid(0)).cx(&first).cx(&second);
+        sparse.h(&qid(0)).cx(&first).cx(&second);
+        dense.h(&qid(0)).cx(&first).cx(&second);
 
         for pauli in [
             X(0) & X(1) & X(2),
@@ -1446,9 +1447,10 @@ mod tests {
     fn dense_stabilizer_to_state_vector_matches_ghz_statevec() {
         let mut dense = DenseStab::new(3);
         let mut state_vec = StateVec::new(3);
-        let pairs = [(QubitId(0), QubitId(1)), (QubitId(0), QubitId(2))];
-        dense.h(&qid(0)).cx(&pairs);
-        state_vec.h(&qid(0)).cx(&pairs);
+        let first = [(QubitId(0), QubitId(1))];
+        let second = [(QubitId(0), QubitId(2))];
+        dense.h(&qid(0)).cx(&first).cx(&second);
+        state_vec.h(&qid(0)).cx(&first).cx(&second);
 
         let dense_state = dense.to_state_vector().unwrap();
         assert_state_vectors_close(&dense_state, &state_vec.state_vector().unwrap());

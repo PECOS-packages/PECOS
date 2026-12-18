@@ -115,7 +115,8 @@ fn repetition_memory_annotations_analytic_and_physical() {
             }
         }
         physical.cx(&[(QubitId(0), QubitId(3)), (QubitId(2), QubitId(4))]);
-        physical.cx(&[(QubitId(1), QubitId(3)), (QubitId(1), QubitId(4))]);
+        physical.cx(&[(QubitId(1), QubitId(3))]);
+        physical.cx(&[(QubitId(1), QubitId(4))]);
         let checks = physical.mz(&[QubitId(3), QubitId(4)]);
         let data = physical.mz(&[QubitId(0), QubitId(1), QubitId(2)]);
         let expected = [

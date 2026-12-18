@@ -2000,6 +2000,32 @@ mod tests {
         narrow_count(1u128 << 32);
     }
 
+    // Exercise the actual Vec dispatch, including the commutation check in
+    // debug builds of multiply_with_phase. The Kani step checks the arithmetic
+    // without materializing the prefix in CI.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    #[ignore = "requires about 2 GiB for the operands and product"]
+    fn wide_vec_product_crosses_u32_boundary() {
+        let words = (1usize << 32) / 64;
+        let mut x = PauliBitmaskVec {
+            x_bits: vec![u64::MAX; words + 1],
+            z_bits: vec![],
+        };
+        let z = PauliBitmaskVec {
+            x_bits: vec![],
+            z_bits: vec![u64::MAX; words + 1],
+        };
+        for tail in [0, 1] {
+            x.x_bits[words] = tail;
+            assert_eq!(x.weight_wide(), (1u128 << 32) + u128::from(tail));
+            assert_eq!(x.commutes_with(&z), tail == 0);
+            let (product, phase) = x.multiply_with_phase(&z);
+            assert_eq!(phase, if tail == 0 { 0 } else { 3 });
+            assert!(product.x_bits == x.x_bits && product.z_bits == z.z_bits);
+        }
+    }
+
     #[test]
     fn wide_weight_counts_y_once_across_word_boundaries() {
         let p = PauliBitmask::y(63).multiply(&PauliBitmask::x(64));
@@ -2730,6 +2756,31 @@ mod verification {
         assert_eq!(next - count, u128::from(word.count_ones()));
         assert!(next <= 64 * (i + 1) as u128);
         assert_eq!(next % 2, (count % 2) ^ u128::from(word.count_ones() % 2));
+    }
+
+    /// Extend a prefix of XZ overlaps by one arbitrary X mask against all Z.
+    /// Each overlap contributes three quarter turns. This includes totals on
+    /// both sides of 2^32 without allocating the prefix in the harness.
+    #[kani::proof]
+    #[kani::unwind(3)]
+    fn wide_pauli_xz_product_phase() {
+        let prefix: u128 = kani::any();
+        kani::assume(prefix <= 64 * (usize::MAX - 1) as u128);
+        let word: u64 = kani::any();
+        let x = PauliBitmaskVec {
+            x_bits: vec![word],
+            z_bits: vec![],
+        };
+        let z = PauliBitmaskVec {
+            x_bits: vec![],
+            z_bits: vec![u64::MAX],
+        };
+        let (_, phase) = x.multiply_with_phase(&z);
+        let total = add_word_count(prefix, word);
+        // A u32 wrap would preserve parity and phase, so check the exact count too.
+        assert_eq!(total, prefix + x.weight_wide());
+        assert_eq!((3 * prefix + u128::from(phase)) % 4, (3 * total) % 4);
+        assert_eq!(x.commutes_with(&z), phase % 2 == 0);
     }
 
     /// Product phase exponent from the Y = iXZ derivation, over 128 qubits.

@@ -5990,76 +5990,70 @@ mod tests {
         assert_opts_match(&mut opt, &mut opt2, "roundtrip complex state");
     }
 
-    /// Test that parallel execution produces the same results as sequential.
-    /// This test is only run when the `parallel` feature is enabled.
+    /// Call the pointer kernels directly so the dispatch threshold cannot
+    /// silently turn this into a comparison of two sequential executions.
     #[test]
     #[cfg(feature = "parallel")]
     fn test_parallel_execution_correctness() {
-        // Use 16 qubits to exceed the parallel threshold (14)
-        let num_qubits = 16;
-
-        // Create two simulators: one sequential, one parallel
-        let mut seq = StateVecSoA::with_seed(num_qubits, 12345);
-        let mut par = StateVecSoA::with_seed(num_qubits, 12345);
-        par.set_parallel(true);
-
-        // Apply a variety of gates
-        for q in 0..num_qubits {
-            seq.h(&[QubitId(q)]);
-            par.h(&[QubitId(q)]);
+        // Four blocks of 16, with distinct complex amplitudes to expose
+        // swapped lanes and incorrect offsets.
+        let mut seq = StateVecSoA::with_seed(6, 12345);
+        for i in 0..64u32 {
+            seq.set_amplitude(i as usize, Complex64::new(f64::from(i), f64::from(63 - i)));
         }
-        for q in 0..num_qubits {
-            seq.sz(&[QubitId(q)]);
-            par.sz(&[QubitId(q)]);
-        }
-        for q in 0..num_qubits {
-            seq.sx(&[QubitId(q)]);
-            par.sx(&[QubitId(q)]);
-        }
+        let mut par = seq.clone();
+        let pair = [(QubitId(2), QubitId(3))];
+        let angle = Angle64::QUARTER_TURN;
+        let (sin, cos) = FRAC_PI_4.sin_cos();
 
-        // Compare states
-        let seq_state = seq.state();
-        let par_state = par.state();
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build_scoped(rayon::ThreadBuilder::run, |pool| {
+                pool.install(|| {
+                    seq.sx(&[QubitId(2)]);
+                    par.apply_fused_matrix_parallel(2, &gate_matrices::SX);
+                    assert_states_match(&mut seq, &mut par, "fused SX");
 
-        for (i, (s, p)) in seq_state.iter().zip(par_state.iter()).enumerate() {
-            let diff = (*s - *p).norm();
-            assert!(
-                diff < 1e-10,
-                "State mismatch at index {i}: seq={s}, par={p}, diff={diff}"
-            );
-        }
+                    seq.cx(&[(QubitId(3), QubitId(0))]);
+                    par.cx_parallel_scalar(8, 1, 1, 8);
+                    assert_states_match(&mut seq, &mut par, "scalar CX");
+
+                    seq.cx(&pair);
+                    par.cx_parallel(4, 8, 4, 8);
+                    assert_states_match(&mut seq, &mut par, "SIMD CX");
+
+                    seq.cz(&pair);
+                    par.cz_parallel(4 | 8, 4, 8);
+                    assert_states_match(&mut seq, &mut par, "CZ");
+
+                    seq.rxx(angle, &pair);
+                    par.rxx_ryy_parallel(4, 8, cos, sin, RxxRyyKind::Rxx);
+                    assert_states_match(&mut seq, &mut par, "RXX");
+
+                    seq.ryy(angle, &pair);
+                    par.rxx_ryy_parallel(4, 8, cos, sin, RxxRyyKind::Ryy);
+                    assert_states_match(&mut seq, &mut par, "RYY");
+
+                    seq.rzz(angle, &pair);
+                    par.rzz_parallel(2, 3, cos, sin, cos, -sin);
+                    assert_states_match(&mut seq, &mut par, "RZZ");
+                });
+            })
+            .unwrap();
     }
 
     /// Test that parallel execution with custom thread count produces correct results.
     #[test]
     #[cfg(feature = "parallel")]
     fn test_parallel_with_custom_threads() {
-        let num_qubits = 16;
+        let mut default_threads = StateVecSoA::with_seed(6, 12345);
+        let mut limited_threads = default_threads.clone();
+        limited_threads.num_threads(Some(2));
 
-        // Create two simulators: one with default threads, one with limited threads
-        let mut default_threads = StateVecSoA::with_seed(num_qubits, 12345);
-        default_threads.parallel(true);
-
-        let mut limited_threads = StateVecSoA::with_seed(num_qubits, 12345);
-        limited_threads.parallel(true).num_threads(Some(2));
-
-        // Apply gates
-        for q in 0..num_qubits {
-            default_threads.h(&[QubitId(q)]);
-            limited_threads.h(&[QubitId(q)]);
-        }
-
-        // Compare states - they should be identical
-        let state1 = default_threads.state();
-        let state2 = limited_threads.state();
-
-        for (i, (s1, s2)) in state1.iter().zip(state2.iter()).enumerate() {
-            let diff = (*s1 - *s2).norm();
-            assert!(
-                diff < 1e-10,
-                "State mismatch at index {i}: default={s1}, limited={s2}, diff={diff}"
-            );
-        }
+        // Both calls must reach the pool selection below the dispatch threshold.
+        default_threads.apply_fused_matrix_parallel(2, &gate_matrices::H);
+        limited_threads.apply_fused_matrix_parallel(2, &gate_matrices::H);
+        assert_states_match(&mut default_threads, &mut limited_threads, "custom pool");
     }
 
     /// Test the builder-style API for parallel configuration.

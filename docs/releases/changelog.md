@@ -6,6 +6,18 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- **Fixed:** Fusion Blossom (and k-MWPM, which uses it) now returns an error naming
+  the fired detectors when a syndrome has an odd number of detection events in a
+  part of the matching graph with no boundary, instead of panicking or hanging
+  (#1834; the Fusion Blossom and k-MWPM part of #1266). Defects on virtual
+  (boundary) vertices, such as those of standard-code decoders, are now rejected;
+  previously they could hang or return results the library does not define.
+
+- **Breaking:** the Rust `FusionBlossomError` enum has a new variant,
+  `NoMatching { detectors }`, for the no-matching error above. Exhaustive matches
+  on `FusionBlossomError` need a new arm; the error still converts to
+  `DecoderError::InvalidSyndrome` and raises `ValueError` in Python.
+
 - `pecos_rslib.array` converts rectangular nested lists of plain floats, ints or
   bools in a single typed pass, as it already did for flat lists, so a
   100 x 1000 list of floats no longer costs about five times a flat list of the

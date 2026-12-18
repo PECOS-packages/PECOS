@@ -80,6 +80,8 @@ fn xor_cols(data: &mut [u64], words_per_col: usize, col_a: usize, col_b: usize) 
     let base_b = col_b * words_per_col;
     debug_assert!(base_a + words_per_col <= data.len());
     debug_assert!(base_b + words_per_col <= data.len());
+    // SAFETY: apply_cx bounds both qubits before calling this helper. Each column
+    // has words_per_col words, and all loads and stores stay within that width.
     unsafe {
         match words_per_col {
             1 => {
@@ -261,11 +263,17 @@ impl DenseStabColOnly<PecosRng> {
 }
 
 impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
+    /// Construct a tableau with the supplied random number generator.
+    ///
+    /// # Panics
+    /// Panics if the packed tableau size overflows `usize`.
     #[inline]
     #[must_use]
     pub fn with_rng(num_qubits: usize, rng: R) -> Self {
         let words_per_col = num_qubits.div_ceil(64);
-        let col_size = num_qubits * words_per_col;
+        let col_size = num_qubits
+            .checked_mul(words_per_col)
+            .expect("DenseStabColOnly tableau size overflows usize");
         let sign_size = words_per_col;
 
         let mut sim = Self {
@@ -329,7 +337,13 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
         }
     }
 
+    #[inline]
     fn apply_cx(&mut self, control: usize, target: usize) {
+        crate::qubit_validation::check_qubit(
+            control.max(target),
+            self.num_qubits,
+            "DenseStabColOnly",
+        );
         Self::apply_cx_to_gens(
             &mut self.stab_col_x,
             &mut self.stab_col_z,

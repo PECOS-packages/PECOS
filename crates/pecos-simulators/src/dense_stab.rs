@@ -108,6 +108,8 @@ fn xor_cols(data: &mut [u64], words_per_col: usize, col_a: usize, col_b: usize) 
     debug_assert!(base_b + words_per_col <= data.len());
 
     // Manual unrolling for common small sizes to avoid loop overhead
+    // SAFETY: CX validates both qubits before calling this helper. Each column
+    // has words_per_col words, and all loads and stores stay within that width.
     unsafe {
         match words_per_col {
             1 => {
@@ -288,7 +290,8 @@ fn col_is_empty(data: &[u64], words_per_col: usize, qubit: usize) -> bool {
     let base = qubit * words_per_col;
     debug_assert!(base + words_per_col <= data.len());
     for w in 0..words_per_col {
-        // SAFETY: bounds are guaranteed by caller
+        // SAFETY: mz and mz_forced validate the qubit before selecting this
+        // column, and w stays within its words_per_col words.
         unsafe {
             if *data.get_unchecked(base + w) != 0 {
                 return false;
@@ -352,27 +355,36 @@ impl DenseStab<PecosRng> {
 
 impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
     #[inline]
+    fn check_qubit(&self, qubit: usize) {
+        crate::qubit_validation::check_qubit(qubit, self.num_qubits, "DenseStab");
+    }
+
+    /// Construct a tableau with the supplied random number generator.
+    ///
+    /// # Panics
+    /// Panics if the packed tableau size overflows `usize`.
+    #[inline]
     #[must_use]
     pub fn with_rng(num_qubits: usize, rng: R) -> Self {
         let words_per_row = num_qubits.div_ceil(64);
-        let words_per_col = num_qubits.div_ceil(64);
-
-        let row_size = num_qubits * words_per_row;
-        let col_size = num_qubits * words_per_col;
+        let words_per_col = words_per_row;
+        let matrix_size = num_qubits
+            .checked_mul(words_per_row)
+            .expect("DenseStab tableau size overflows usize");
         let sign_size = words_per_col;
 
         let mut sim = Self {
             num_qubits,
             words_per_row,
             words_per_col,
-            stab_row_x: vec![0; row_size],
-            stab_row_z: vec![0; row_size],
-            stab_col_x: vec![0; col_size],
-            stab_col_z: vec![0; col_size],
-            destab_row_x: vec![0; row_size],
-            destab_row_z: vec![0; row_size],
-            destab_col_x: vec![0; col_size],
-            destab_col_z: vec![0; col_size],
+            stab_row_x: vec![0; matrix_size],
+            stab_row_z: vec![0; matrix_size],
+            stab_col_x: vec![0; matrix_size],
+            stab_col_z: vec![0; matrix_size],
+            destab_row_x: vec![0; matrix_size],
+            destab_row_z: vec![0; matrix_size],
+            destab_col_x: vec![0; matrix_size],
+            destab_col_z: vec![0; matrix_size],
             stab_signs_minus: vec![0; sign_size],
             stab_signs_i: vec![0; sign_size],
             destab_signs_minus: vec![0; sign_size],
@@ -467,10 +479,13 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
         let col_base = control * words_per_col;
         debug_assert!(col_base + words_per_col <= col_x.len());
         for w in 0..words_per_col {
+            // SAFETY: CX validated the control column and w is within it.
             let mut gen_mask = unsafe { *col_x.get_unchecked(col_base + w) };
             while gen_mask != 0 {
                 let g = w * 64 + gen_mask.trailing_zeros() as usize;
                 debug_assert!(g * words_per_row + target_word < row_x.len());
+                // SAFETY: padding bits are zero, so g is a generator index.
+                // CX validated the qubit that selects the word within its row.
                 unsafe {
                     *row_x.get_unchecked_mut(g * words_per_row + target_word) ^= target_mask;
                 }
@@ -485,10 +500,13 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
         let col_base = target * words_per_col;
         debug_assert!(col_base + words_per_col <= col_z.len());
         for w in 0..words_per_col {
+            // SAFETY: CX validated the target column and w is within it.
             let mut gen_mask = unsafe { *col_z.get_unchecked(col_base + w) };
             while gen_mask != 0 {
                 let g = w * 64 + gen_mask.trailing_zeros() as usize;
                 debug_assert!(g * words_per_row + control_word < row_z.len());
+                // SAFETY: padding bits are zero, so g is a generator index.
+                // CX validated the qubit that selects the word within its row.
                 unsafe {
                     *row_z.get_unchecked_mut(g * words_per_row + control_word) ^= control_mask;
                 }
@@ -501,6 +519,7 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
     }
 
     fn apply_h(&mut self, qubit: usize) {
+        self.check_qubit(qubit);
         let words_per_row = self.words_per_row;
         let words_per_col = self.words_per_col;
         let num_qubits = self.num_qubits;
@@ -553,6 +572,8 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
 
         // Update phases for Y -> -Y and swap X/Z columns in one pass
         for w in 0..words_per_col {
+            // SAFETY: the gate validated the column. Its length and the
+            // length of each sign vector are both words_per_col.
             unsafe {
                 let cx = *col_x.get_unchecked(col_base + w);
                 let cz = *col_z.get_unchecked(col_base + w);
@@ -569,6 +590,7 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
             let row_idx = g * words_per_row + qubit_word;
             debug_assert!(row_idx < row_x.len());
             debug_assert!(row_idx < row_z.len());
+            // SAFETY: g indexes a row and the validated qubit selects a word in it.
             unsafe {
                 let rx = *row_x.get_unchecked(row_idx);
                 let rz = *row_z.get_unchecked(row_idx);
@@ -580,6 +602,7 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
     }
 
     fn apply_s(&mut self, qubit: usize) {
+        self.check_qubit(qubit);
         let words_per_row = self.words_per_row;
         let words_per_col = self.words_per_col;
         let num_qubits = self.num_qubits;
@@ -640,6 +663,8 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
         debug_assert!(words_per_col <= signs_i.len());
 
         for w in 0..words_per_col {
+            // SAFETY: the gate validated the column. Its length and the
+            // length of each sign vector are both words_per_col.
             unsafe {
                 let x_gens = *col_x.get_unchecked(col_base + w);
                 // i * i = -1: toggle minus for generators with both i and X
@@ -656,6 +681,7 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
             let row_idx = g * words_per_row + qubit_word;
             debug_assert!(row_idx < row_x.len());
             debug_assert!(row_idx < row_z.len());
+            // SAFETY: g indexes a row and the validated qubit selects a word in it.
             unsafe {
                 let rx = *row_x.get_unchecked(row_idx);
                 let x_bit_at_pos = rx & mask;
@@ -1040,7 +1066,11 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
     ///
     /// This is used for testing probability calculations by forcing specific
     /// measurement outcomes when the result would otherwise be random.
+    ///
+    /// # Panics
+    /// Panics if `qubit` is outside the register.
     pub fn mz_forced(&mut self, qubit: usize, forced_outcome: bool) -> MeasurementResult {
+        self.check_qubit(qubit);
         let deterministic = col_is_empty(&self.stab_col_x, self.words_per_col, qubit);
         if deterministic {
             self.deterministic_meas(qubit)
@@ -1084,6 +1114,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
         // Combined: toggle minus for X without i, then toggle i
         for &q in qubits {
             let qubit = q.index();
+            self.check_qubit(qubit);
             let col_base = qubit * self.words_per_col;
             let qubit_word = qubit / 64;
             let mask = 1u64 << (qubit % 64);
@@ -1104,6 +1135,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
                 let row_idx = g * self.words_per_row + qubit_word;
                 debug_assert!(row_idx < self.stab_row_x.len());
                 debug_assert!(row_idx < self.stab_row_z.len());
+                // SAFETY: g indexes a row and the validated qubit selects a word in it.
                 unsafe {
                     let rx = *self.stab_row_x.get_unchecked(row_idx);
                     let x_bit = rx & mask;
@@ -1124,6 +1156,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
                 let row_idx = g * self.words_per_row + qubit_word;
                 debug_assert!(row_idx < self.destab_row_x.len());
                 debug_assert!(row_idx < self.destab_row_z.len());
+                // SAFETY: g indexes a row and the validated qubit selects a word in it.
                 unsafe {
                     let rx = *self.destab_row_x.get_unchecked(row_idx);
                     let x_bit = rx & mask;
@@ -1173,7 +1206,8 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
     }
 
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
+        crate::clifford_gateable::validate_pairs(pairs, "CX", |a, b| self.check_qubit(a.max(b)));
+
         // DOD optimization: for multiple gates, batch stab updates then destab updates
         // This keeps each data structure hot in cache
         if pairs.len() > 1 {
@@ -1221,7 +1255,8 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
     }
 
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CZ");
+        crate::clifford_gateable::validate_pairs(pairs, "CZ", |a, b| self.check_qubit(a.max(b)));
+
         // CZ: X_1 -> X_1 Z_2, X_2 -> Z_1 X_2, Z -> Z
         // Sign: toggle minus for generators with X on both qubits
         for &(qa, qb) in pairs {
@@ -1262,6 +1297,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
                 debug_assert!(row_base + q2_word < self.stab_row_x.len());
                 debug_assert!(row_base + q1_word < self.stab_row_z.len());
                 debug_assert!(row_base + q2_word < self.stab_row_z.len());
+                // SAFETY: g indexes a row and both validated qubits select words in it.
                 unsafe {
                     let x1_bit = *self.stab_row_x.get_unchecked(row_base + q1_word) & q1_mask;
                     let x2_bit = *self.stab_row_x.get_unchecked(row_base + q2_word) & q2_mask;
@@ -1294,6 +1330,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
                 debug_assert!(row_base + q2_word < self.destab_row_x.len());
                 debug_assert!(row_base + q1_word < self.destab_row_z.len());
                 debug_assert!(row_base + q2_word < self.destab_row_z.len());
+                // SAFETY: g indexes a row and both validated qubits select words in it.
                 unsafe {
                     let x1_bit = *self.destab_row_x.get_unchecked(row_base + q1_word) & q1_mask;
                     let x2_bit = *self.destab_row_x.get_unchecked(row_base + q2_word) & q2_mask;
@@ -1315,6 +1352,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
 
         for &q in qubits {
             let qubit = q.index();
+            self.check_qubit(qubit);
             let deterministic = col_is_empty(&self.stab_col_x, self.words_per_col, qubit);
 
             let result = if deterministic {

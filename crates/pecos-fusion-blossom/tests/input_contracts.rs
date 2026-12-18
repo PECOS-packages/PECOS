@@ -1,4 +1,4 @@
-//! Size and index regressions for #1776. Huge solve-time allocations are excluded.
+//! Input contract regressions for #1776, #1834 and #1266. Huge solve-time allocations are excluded.
 use pecos_fusion_blossom::{
     DecodingOptions, FusionBlossomConfig, FusionBlossomDecoder, FusionBlossomError, StandardCode,
     SyndromeData,
@@ -774,4 +774,371 @@ fn sparse_matrix_unallocatable_shapes_are_errors() {
             matches!(FusionBlossomDecoder::from_sparse_matrix(vec![], vec![], shape), Err(DecoderError::MatrixError(message)) if message.contains(&format!("{}x{}",shape.0,shape.1)) && message.contains("pass a smaller shape"))
         );
     }
+}
+
+const BOUNDARYLESS_CHAIN: &str = "error(0.1) D0 D1 L0\nerror(0.1) D1 D2\n";
+
+fn decode_parity_case(
+    decoder: &mut FusionBlossomDecoder,
+    syndrome: &[u8],
+    fast: bool,
+) -> Result<(), FusionBlossomError> {
+    if fast {
+        decoder.decode_to_obs_mask(syndrome).map(|_| ())
+    } else {
+        decoder
+            .decode(&ndarray::ArrayView1::from(syndrome))
+            .map(|_| ())
+    }
+}
+
+fn assert_odd_component(result: Result<(), FusionBlossomError>, detectors: &str) {
+    let Err(error @ FusionBlossomError::NoMatching { .. }) = result else {
+        panic!("expected no matching, got {result:?}");
+    };
+    let message = error.to_string();
+    // Like InvalidSyndrome, the converted message drops the variant's category prefix.
+    let body = message
+        .strip_prefix("Invalid syndrome pattern: ")
+        .expect("NoMatching displays with the invalid-syndrome prefix");
+    assert!(matches!(pecos_decoder_core::DecoderError::from(error),
+        pecos_decoder_core::DecoderError::InvalidSyndrome(ref converted) if converted == body));
+    assert_odd_component_message(&message, detectors);
+}
+
+fn assert_odd_component_message(message: &str, detectors: &str) {
+    for text in [
+        "odd number of detection events",
+        "connected part of the matching graph with no boundary edge",
+        "no matching exists",
+        &format!("fired detectors: {detectors}"),
+        "syndrome does not match the decoding graph",
+        "graph is missing boundary edges",
+    ] {
+        assert!(message.contains(text), "{message:?} lacks {text:?}");
+    }
+}
+
+#[test]
+fn boundaryless_chain_rejects_odd_syndromes_before_every_solver() {
+    use pecos_fusion_blossom::SolverType;
+    for solver_type in [SolverType::Serial, SolverType::Legacy, SolverType::Parallel] {
+        for fast in [false, true] {
+            let mut decoder = FusionBlossomDecoder::new(FusionBlossomConfig {
+                num_nodes: Some(3),
+                solver_type,
+                ..Default::default()
+            })
+            .unwrap();
+            decoder.add_edge(0, 1, &[0], Some(1.0)).unwrap();
+            decoder.add_edge(1, 2, &[], Some(1.0)).unwrap();
+            if solver_type == SolverType::Parallel {
+                decoder.set_partition_config(fusion_blossom::util::PartitionConfig::new(3));
+            }
+            for (syndrome, detectors) in [([1, 0, 0], "[0]"), ([1, 1, 1], "[0, 1, 2]")] {
+                assert_odd_component(decode_parity_case(&mut decoder, &syndrome, fast), detectors);
+                decode_parity_case(&mut decoder, &[1, 1, 0], fast).unwrap();
+            }
+        }
+    }
+    for fast in [false, true] {
+        let mut decoder = FusionBlossomDecoder::from_dem(BOUNDARYLESS_CHAIN).unwrap();
+        decode_parity_case(&mut decoder, &[1, 1, 0], fast).unwrap();
+        assert_odd_component(decode_parity_case(&mut decoder, &[1, 0, 0], fast), "[0]");
+        assert_odd_component(
+            decode_parity_case(&mut decoder, &[1, 1, 1], fast),
+            "[0, 1, 2]",
+        );
+        decode_parity_case(&mut decoder, &[0, 0, 0], fast).unwrap();
+    }
+}
+
+#[test]
+fn isolated_detector_is_checked_independently_of_boundary_components() {
+    for fast in [false, true] {
+        let mut decoder =
+            FusionBlossomDecoder::from_dem("error(0.02) D0\nerror(0.03) D1\ndetector D2\n")
+                .unwrap();
+        for syndrome in [[0, 0, 1], [1, 0, 1]] {
+            assert_odd_component(decode_parity_case(&mut decoder, &syndrome, fast), "[2]");
+        }
+        decode_parity_case(&mut decoder, &[1, 0, 0], fast).unwrap();
+    }
+}
+
+#[test]
+fn only_boundaryless_components_require_even_parity() {
+    for fast in [false, true] {
+        let mut decoder =
+            FusionBlossomDecoder::from_dem("error(0.1) D0\nerror(0.1) D0 D1\nerror(0.1) D2 D3\n")
+                .unwrap();
+        decode_parity_case(&mut decoder, &[0, 1, 0, 0], fast).unwrap();
+        for syndrome in [[0, 0, 1, 0], [0, 1, 1, 0]] {
+            assert_odd_component(decode_parity_case(&mut decoder, &syndrome, fast), "[2]");
+        }
+        decode_parity_case(&mut decoder, &[0, 0, 1, 1], fast).unwrap();
+        decode_parity_case(&mut decoder, &[0, 1, 1, 1], fast).unwrap();
+    }
+}
+
+#[test]
+fn component_cache_tracks_boundary_and_ordinary_edges_after_rejection() {
+    for fast in [false, true] {
+        let mut decoder = FusionBlossomDecoder::from_dem(BOUNDARYLESS_CHAIN).unwrap();
+        assert_odd_component(decode_parity_case(&mut decoder, &[1, 0, 0], fast), "[0]");
+        decoder.add_boundary_edge(2, &[], Some(1.0)).unwrap();
+        decode_parity_case(&mut decoder, &[1, 0, 0], fast).unwrap();
+
+        let mut decoder =
+            FusionBlossomDecoder::from_dem("error(0.1) D0\nerror(0.1) D1 D2\n").unwrap();
+        decode_parity_case(&mut decoder, &[1, 0, 0], fast).unwrap();
+        assert_odd_component(decode_parity_case(&mut decoder, &[0, 1, 0], fast), "[1]");
+        decoder.add_edge(0, 1, &[], Some(0.0)).unwrap();
+        decode_parity_case(&mut decoder, &[0, 1, 0], fast).unwrap();
+    }
+}
+
+#[test]
+fn standard_code_virtual_vertices_are_boundaries() {
+    for code in standard_codes(3, 0.1, 500) {
+        let mut decoder =
+            FusionBlossomDecoder::from_standard_code(code, FusionBlossomConfig::default()).unwrap();
+        assert!(decoder.virtual_vertices.len() > 1);
+        let detector = (0..decoder.num_nodes())
+            .find(|v| !decoder.virtual_vertices.contains(v))
+            .unwrap();
+        let mut syndrome = vec![0; decoder.num_nodes()];
+        syndrome[detector] = 1;
+        for fast in [false, true] {
+            decode_parity_case(&mut decoder, &syndrome, fast).unwrap();
+            // Rebuilding the initializer must not append a spurious boundary vertex.
+            decoder.clear_solver_cache();
+            decode_parity_case(&mut decoder, &syndrome, fast).unwrap();
+        }
+    }
+}
+
+#[test]
+fn odd_component_message_is_sorted_deterministic_and_truncated() {
+    let mut decoder = FusionBlossomDecoder::new(FusionBlossomConfig {
+        num_nodes: Some(15),
+        ..Default::default()
+    })
+    .unwrap();
+    for vertex in 2..14 {
+        decoder
+            .add_edge(vertex, vertex + 1, &[], Some(1.0))
+            .unwrap();
+    }
+    // Vertex 0 is unfired; vertex 1 and the long chain are both odd components.
+    let defects = (1..15).rev().collect();
+    let result = decoder.decode_advanced(SyndromeData::from_defects(defects));
+    assert_odd_component(result.map(|_| ()), "[1]");
+    let defects = (2..15).rev().collect();
+    let result = decoder.decode_advanced(SyndromeData::from_defects(defects));
+    assert_odd_component(
+        result.map(|_| ()),
+        "[2, 3, 4, 5, 6, 7, 8, 9, 10, 11] (first 10 of 13 total)",
+    );
+    let mut syndrome = vec![1; 15];
+    syndrome[..2].fill(0);
+    assert_odd_component(
+        decode_parity_case(&mut decoder, &syndrome, true),
+        "[2, 3, 4, 5, 6, 7, 8, 9, 10, 11] (first 10 of 13 total)",
+    );
+}
+
+#[test]
+fn parity_uses_zero_weight_erased_and_dynamic_edges() {
+    let mut decoder = FusionBlossomDecoder::from_dem(BOUNDARYLESS_CHAIN).unwrap();
+    for data in [
+        SyndromeData::with_erasures(vec![0, 2], vec![0, 1]),
+        SyndromeData {
+            defects: vec![0, 2],
+            dynamic_weights: Some(vec![(0, 0), (1, 0)]),
+            ..Default::default()
+        },
+    ] {
+        decoder.decode_advanced(data.clone()).unwrap();
+        let odd = SyndromeData {
+            defects: vec![0],
+            ..data
+        };
+        assert_odd_component(decoder.decode_advanced(odd).map(|_| ()), "[0]");
+    }
+    let mut decoder = FusionBlossomDecoder::new(FusionBlossomConfig {
+        num_nodes: Some(3),
+        ..Default::default()
+    })
+    .unwrap();
+    decoder.add_edge(0, 1, &[], Some(0.0)).unwrap();
+    decoder.add_edge(1, 2, &[], Some(0.0)).unwrap();
+    for fast in [false, true] {
+        decode_parity_case(&mut decoder, &[1, 0, 1], fast).unwrap();
+        assert_odd_component(decode_parity_case(&mut decoder, &[0, 1, 0], fast), "[1]");
+    }
+}
+
+#[test]
+fn defect_validation_precedes_component_parity() {
+    let mut decoder = FusionBlossomDecoder::from_dem(BOUNDARYLESS_CHAIN).unwrap();
+    for (defects, expected) in [
+        (vec![0, 0, 1], "duplicate defect index 0"),
+        (vec![0, 3], "defect index 3 is out of range"),
+    ] {
+        let result = decoder.decode_advanced(SyndromeData::from_defects(defects));
+        assert!(
+            matches!(result, Err(FusionBlossomError::InvalidSyndrome(message)) if message.contains(expected))
+        );
+    }
+}
+
+#[test]
+fn trait_decode_routes_preserve_odd_component_errors() {
+    use pecos_decoder_core::correlated_decoder::MatchingDecoder;
+    use pecos_decoder_core::erasure::ObservableErasureDecoder;
+    use pecos_decoder_core::{AdvancedDecoder, Decoder, ErasureDecoder, ObservableDecoder};
+
+    let mut decoder = FusionBlossomDecoder::from_dem(BOUNDARYLESS_CHAIN).unwrap();
+    let syndrome = [1, 0, 0];
+    let view = ndarray::ArrayView1::from(&syndrome);
+    for result in [
+        Decoder::decode(&mut decoder, &view).map(|_| ()),
+        ErasureDecoder::decode_with_erasures(&mut decoder, &view, &[0]).map(|_| ()),
+        AdvancedDecoder::decode_advanced(
+            &mut decoder,
+            &view,
+            pecos_decoder_core::DecodingOptions::default(),
+        )
+        .map(|_| ()),
+    ] {
+        assert_odd_component(result, "[0]");
+    }
+    for result in [
+        decoder.decode_obs(&syndrome).map(|_| ()),
+        ObservableErasureDecoder::decode_with_erasures(&mut decoder, &syndrome, &[]).map(|_| ()),
+        ObservableErasureDecoder::decode_with_erasures(&mut decoder, &syndrome, &[0]).map(|_| ()),
+        decoder.decode_with_matching(&syndrome).map(|_| ()),
+        decoder
+            .decode_with_weights(&syndrome, &[0.0, 0.0])
+            .map(|_| ()),
+    ] {
+        let Err(pecos_decoder_core::DecoderError::InvalidSyndrome(message)) = result else {
+            panic!("expected core invalid syndrome, got {result:?}");
+        };
+        assert_odd_component_message(&message, "[0]");
+    }
+}
+
+#[test]
+fn k_mwpm_propagates_boundaryless_odd_syndromes() {
+    use pecos_decoder_core::ObservableDecoder;
+    use pecos_decoder_core::k_mwpm::{KMwpmConfig, KMwpmDecoder};
+
+    for (dem, syndrome, detectors) in [
+        (BOUNDARYLESS_CHAIN, [1, 0, 0], "[0]"),
+        (BOUNDARYLESS_CHAIN, [1, 1, 1], "[0, 1, 2]"),
+        (
+            "error(0.02) D0\nerror(0.03) D1\ndetector D2\n",
+            [0, 0, 1],
+            "[2]",
+        ),
+    ] {
+        let decoder = FusionBlossomDecoder::from_dem(dem).unwrap();
+        let mut decoder = KMwpmDecoder::new(decoder, KMwpmConfig::default());
+        let result = decoder.decode_obs(&syndrome);
+        let Err(pecos_decoder_core::DecoderError::InvalidSyndrome(message)) = result else {
+            panic!("expected core invalid syndrome, got {result:?}");
+        };
+        assert_odd_component_message(&message, detectors);
+    }
+}
+
+#[test]
+fn standard_code_virtual_defects_are_rejected_on_both_paths() {
+    let mut decoder = FusionBlossomDecoder::from_standard_code(
+        StandardCode::CodeCapacityPlanar {
+            d: 3,
+            p: 0.1,
+            max_half_weight: 500,
+        },
+        FusionBlossomConfig::default(),
+    )
+    .unwrap();
+    let detector = (0..decoder.num_nodes())
+        .find(|v| !decoder.virtual_vertices.contains(v))
+        .unwrap();
+    let mut virtual_vertices = decoder.virtual_vertices.clone();
+    virtual_vertices.sort_unstable();
+    // With detector 0 also fired, these give the syndromes {0, 2} and
+    // {0, 2, 3, 6, 7, 10, 11} for the upstream d=3 planar code.
+    for virtual_defects in [vec![virtual_vertices[0]], virtual_vertices] {
+        let mut syndrome = vec![0; decoder.num_nodes()];
+        syndrome[detector] = 1;
+        for &vertex in &virtual_defects {
+            syndrome[vertex] = 1;
+        }
+        for fast in [false, true] {
+            let result = decode_parity_case(&mut decoder, &syndrome, fast);
+            let Err(FusionBlossomError::InvalidSyndrome(message)) = result else {
+                panic!("expected invalid virtual defects, got {result:?}");
+            };
+            assert!(
+                message.contains(&format!("virtual defect indices: {virtual_defects:?}")),
+                "{message}"
+            );
+            assert!(message.contains("virtual (boundary) vertices cannot be detection events"));
+            assert!(message.contains("pass defects only on detector vertices"));
+        }
+        syndrome.fill(0);
+        syndrome[detector] = 1;
+        decode_parity_case(&mut decoder, &syndrome, true).unwrap();
+    }
+}
+
+#[test]
+fn virtual_defect_validation_is_sorted_truncated_and_follows_index_validation() {
+    let mut decoder = FusionBlossomDecoder::new(FusionBlossomConfig {
+        num_nodes: Some(14),
+        ..Default::default()
+    })
+    .unwrap();
+    // Vertex 0 is a boundaryless component. Virtual defects must be rejected before its parity.
+    decoder.virtual_vertices.extend(1..14);
+    for (defects, expected) in [
+        (
+            (0..14).rev().collect(),
+            "virtual defect indices: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] (first 10 of 13 total)",
+        ),
+        (vec![1, 1], "duplicate defect index 1"),
+        (vec![1, 14], "defect index 14 is out of range"),
+    ] {
+        let result = decoder.decode_advanced(SyndromeData::from_defects(defects));
+        assert!(
+            matches!(result, Err(FusionBlossomError::InvalidSyndrome(message)) if message.contains(expected))
+        );
+    }
+    let result = decoder.decode_to_obs_mask(&[1; 14]);
+    assert!(
+        matches!(result, Err(FusionBlossomError::InvalidSyndrome(message)) if message.contains("virtual defect indices: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] (first 10 of 13 total)"))
+    );
+}
+
+#[test]
+fn no_matching_retains_every_detector_for_relabeling() {
+    let mut decoder = FusionBlossomDecoder::new(FusionBlossomConfig {
+        num_nodes: Some(13),
+        ..Default::default()
+    })
+    .unwrap();
+    for vertex in 0..12 {
+        decoder
+            .add_edge(vertex, vertex + 1, &[], Some(1.0))
+            .unwrap();
+    }
+    let result = decoder.decode_advanced(SyndromeData::from_defects((0..13).rev().collect()));
+    let Err(FusionBlossomError::NoMatching { detectors }) = result else {
+        panic!("expected structured no matching, got {result:?}");
+    };
+    assert_eq!(detectors, (0..13).collect::<Vec<_>>());
 }

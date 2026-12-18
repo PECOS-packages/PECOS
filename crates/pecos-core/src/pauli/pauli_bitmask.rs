@@ -14,6 +14,9 @@ use crate::qubit_support::assert_distinct_qubits;
 use smallvec::SmallVec;
 use std::fmt;
 
+mod basis;
+use basis::basis_state_phase_exponent_words;
+
 /// Per-word quarter-phase contribution of a Pauli product, for the
 /// `u64`-word backends. `lx`/`lz` are the lhs X/Z plane words, `rx`/`rz`
 /// the rhs. Un-negated masks from both operands suppress zero-padding bits.
@@ -25,16 +28,6 @@ fn phase_terms_u64(lx: u64, lz: u64, rx: u64, rz: u64) -> u64 {
         + u64::from((!lx & lz & rx & !rz).count_ones()) // Z*X = iY   (+1)
         + u64::from((lx & lz & !rx & rz).count_ones()) // Y*Z = iX   (+1)
         + 3 * u64::from((!lx & lz & rx & rz).count_ones()) // Z*Y = -iX  (+3)
-}
-
-/// Per-word quarter-phase contribution of a Pauli acting on a computational
-/// basis state, for the `u64`-word backends. `x`/`z` are the Pauli X/Z plane
-/// words, `r` the basis-state word (set bit = that qubit is in state one).
-#[inline]
-fn basis_state_phase_terms_u64(x: u64, z: u64, r: u64) -> u64 {
-    u64::from((x & z & !r).count_ones()) // Y|0> = i|1>   (+1)
-        + 3 * u64::from((x & z & r).count_ones()) // Y|1> = -i|0>  (+3)
-        + 2 * u64::from((!x & z & r).count_ones()) // Z|1> = -|1>   (+2)
 }
 
 /// Symplectic inner-product population count across zero-padded `u64` words.
@@ -82,25 +75,6 @@ fn mul_phase_exponent_words(lx: &[u64], lz: &[u64], rx: &[u64], rz: &[u64]) -> u
         // Reduce mod 4 each word so the accumulator stays small
         // regardless of input length.
         total = (total + phase_terms_u64(lx, lz, rx, rz)) % 4;
-    }
-    (total % 4) as u8
-}
-
-/// Quarter-phase exponent of a Pauli acting on a basis state across `u64` words.
-fn basis_state_phase_exponent_words(x: &[u64], z: &[u64], state: &[u64]) -> u8 {
-    // Every term needs a Z bit, and each needs either an X bit or a set
-    // state bit, so words past those lengths cannot contribute. Padding
-    // within the bound is meaningful: an absent state word means those
-    // qubits are in state zero, and an absent X word means Z rather than Y.
-    let contributing_len = z.len().min(x.len().max(state.len()));
-    let mut total = 0u64;
-    for i in 0..contributing_len {
-        let x = x.get(i).copied().unwrap_or(0);
-        let z = z.get(i).copied().unwrap_or(0);
-        let r = state.get(i).copied().unwrap_or(0);
-        // Reduce mod 4 each word so the accumulator stays small
-        // regardless of input length.
-        total = (total + basis_state_phase_terms_u64(x, z, r)) % 4;
     }
     (total % 4) as u8
 }
@@ -218,15 +192,9 @@ impl BitmaskStorage for u128 {
         (total % 4) as u8
     }
     fn basis_state_phase_exponent(&self, self_z: &Self, state: &Self) -> u8 {
-        // Same three terms as `basis_state_phase_terms_u64`, on the full u128 width.
-        let x = *self;
-        let z = *self_z;
-        let r = *state;
-        let mut total = 0u64;
-        total += u64::from((x & z & !r).count_ones());
-        total += 3 * u64::from((x & z & r).count_ones());
-        total += 2 * u64::from((!x & z & r).count_ones());
-        (total % 4) as u8
+        let ys = (self & self_z).count_ones();
+        let signs = (state & self_z).count_ones();
+        ((ys + 2 * signs) % 4) as u8
     }
     fn is_zero(&self) -> bool {
         *self == 0
@@ -619,7 +587,9 @@ impl<B: BitmaskStorage> PauliBitmaskGeneric<B> {
     /// Phase exponent is in 0..4.
     ///
     /// A Pauli maps a basis state to a single basis state, so the image is
-    /// exact: `X` and `Y` flip their qubits, `Z` and `Y` contribute phase.
+    /// exact. X and Y flip their qubits. Y contributes a factor of i, and
+    /// both Z and Y contribute a minus sign for each corresponding one in
+    /// the input. Missing words in either the Pauli or the state count as zero.
     #[must_use]
     pub fn apply_to_basis_state(&self, state: &B) -> (B, u8) {
         let mut image = state.clone();
@@ -2653,14 +2623,12 @@ mod tests {
 
 /// Kani proofs for the bit-parallel phase arithmetic.
 ///
-/// The oracle is derived from the Y = iXZ convention rather than from the
-/// six-case product table the implementation uses. Writing a Pauli as
+/// The arithmetic oracle follows from the Y = iXZ convention. Writing a Pauli as
 /// `P(x, z) = i^(x z) X^x Z^z` and commuting `Z^za` past `X^xb` gives, per
 /// qubit, `P(a) P(b) = i^e P(a xor b)` with
 /// `e = xa za + xb zb + 2 za xb - xc zc` (mod 4), where `xc = xa xor xb`
-/// and `zc = za xor zb`. Acting on a basis state gives
-/// `P(x, z) |r> = i^(x z + 2 z r) |r xor x>`. Summing over qubits turns each
-/// product of bits into a population count.
+/// and `zc = za xor zb`. For basis states, use the single-qubit action
+/// table as an independent check of the optimized Y = iXZ formula.
 ///
 /// Run with `cargo kani -p pecos-core`.
 #[cfg(kani)]
@@ -2679,10 +2647,12 @@ mod verification {
         (e % 4) as u8
     }
 
-    /// Basis-state phase exponent from the Y = iXZ derivation, over 128 qubits.
+    /// Count the three nonzero entries of the one-qubit action table.
     fn spec_basis_exponent(x: u128, z: u128, r: u128) -> u8 {
-        let e = (x & z).count_ones() + 2 * (z & r).count_ones();
-        (e % 4) as u8
+        let y_on_zero = (x & z & !r).count_ones(); // Y|0> = i|1>
+        let y_on_one = (x & z & r).count_ones(); // Y|1> = -i|0>
+        let z_on_one = (!x & z & r).count_ones(); // Z|1> = -|1>
+        ((y_on_zero + 3 * y_on_one + 2 * z_on_one) % 4) as u8
     }
 
     /// A word plane of symbolic length 0..=2, plus its zero-padded u128 value.
@@ -2787,31 +2757,50 @@ mod verification {
     }
 
     #[kani::proof]
-    fn basis_state_phase_terms_u64_matches_spec() {
-        let (x, z, r): (u64, u64, u64) = kani::any();
-        let got = (basis_state_phase_terms_u64(x, z, r) % 4) as u8;
-        assert_eq!(got, spec_basis_exponent(x.into(), z.into(), r.into()));
+    fn u128_basis_action_matches_spec() {
+        let (x_bits, z_bits, state): (u128, u128, u128) = kani::any();
+        let op = PauliBitmask { x_bits, z_bits };
+        let (image, phase) = op.apply_to_basis_state(&state);
+        assert_eq!(image, state ^ x_bits);
+        assert_eq!(phase, spec_basis_exponent(x_bits, z_bits, state));
+    }
+
+    // Keep the lengths involved in cloning and resizing concrete for Kani.
+    // Each state length is checked with all three X lengths and a symbolic
+    // Z length. Every stored word is arbitrary, including trailing zeros.
+    fn check_vec_basis_action(x_bits: Vec<u64>, state: &Vec<u64>) {
+        let (z_bits, z) = any_plane();
+        let x = plane_value(&x_bits);
+        let op = PauliBitmaskVec { x_bits, z_bits };
+        let r = plane_value(state);
+        let (image, phase) = op.apply_to_basis_state(state);
+        assert_eq!(image.len(), state.len().max(op.x_bits.len()));
+        assert_eq!(plane_value(&image), r ^ x);
+        assert_eq!(phase, spec_basis_exponent(x, z, r));
+    }
+
+    fn check_vec_basis_state(state: Vec<u64>) {
+        check_vec_basis_action(Vec::new(), &state);
+        check_vec_basis_action(vec![kani::any()], &state);
+        check_vec_basis_action(vec![kani::any(), kani::any()], &state);
     }
 
     #[kani::proof]
-    fn u128_basis_state_phase_exponent_matches_spec() {
-        let (x, z, r): (u128, u128, u128) = kani::any();
-        assert_eq!(
-            x.basis_state_phase_exponent(&z, &r),
-            spec_basis_exponent(x, z, r)
-        );
+    #[kani::unwind(4)]
+    fn vec_basis_action_empty() {
+        check_vec_basis_state(Vec::new());
     }
 
     #[kani::proof]
-    #[kani::unwind(3)]
-    fn vec_basis_state_phase_exponent_matches_spec() {
-        let (x, x_v) = any_plane();
-        let (z, z_v) = any_plane();
-        let (r, r_v) = any_plane();
-        assert_eq!(
-            x.basis_state_phase_exponent(&z, &r),
-            spec_basis_exponent(x_v, z_v, r_v)
-        );
+    #[kani::unwind(4)]
+    fn vec_basis_action_one_word() {
+        check_vec_basis_state(vec![kani::any()]);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn vec_basis_action_two_words() {
+        check_vec_basis_state(vec![kani::any(), kani::any()]);
     }
 
     // Clifford conjugation. The unit tests `*_conjugations_match_canonical_matrices`

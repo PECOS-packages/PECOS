@@ -278,8 +278,8 @@ debug = 1            # line tables only — minimal size impact
 inherits = "release"
 
 [workspace.lints.rust]
-# Kani proof harnesses live under `#[cfg(kani)]`; `cargo kani` sets the cfg.
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+# Kani enables its harnesses and Verus enables proof-only contracts.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(verus_keep_ghost)'] }
 
 [workspace.lints.clippy]
 suspicious = { level = "warn", priority = -1 }

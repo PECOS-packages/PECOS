@@ -436,6 +436,7 @@ dependencies = [
  "pecos-core",
  "pecos-cppsparsestab",
  "pecos-cuquantum",
+ "pecos-eeg",
  "pecos-engines",
  "pecos-gpu-sims",
  "pecos-neo",

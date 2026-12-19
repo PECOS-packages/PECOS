@@ -11,10 +11,13 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   BP+OSD, BeliefFind, native Relay BP and Min-Sum BP, mwpf, and PyMatching now
   reject syndromes outside their own model's span before decoding (#1868).
   They return `InvalidSyndrome` (`ValueError` in Python), naming the fired
-  detectors in a violated even-parity rule. BP+LSD and BP+OSD syndrome inputs
-  also check length (`InvalidDimensions`) and reject non-binary bytes; BP+OSD
-  received vectors retain their existing interpretation. Composites still
-  propagate parity errors with inner detector indices; slice 2 will revise this.
+  detectors in a violated even-parity rule. BP+LSD, BP+OSD, Relay BP and Min-Sum
+  BP also reject a fired check that no column touches, with the unflippable-detector
+  wording above. BP+LSD and BP+OSD syndrome inputs also check length
+  (`InvalidDimensions`) and reject non-binary bytes; BP+OSD received vectors retain
+  their existing interpretation. Composite decoders report these errors with the
+  inner decoder's detector indices. The randomized fault-distance upper bound
+  treats a rejected sample as having no witness.
 
 - **Changed:** PyMatching's no-perfect-matching syndromes are now rejected as
   `PyMatchingError::Dem(DecoderError::InvalidSyndrome(..))` / Python `ValueError`
@@ -369,8 +372,7 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   maximum when the matcher is first built for decoding (a batch with no shots
   never builds it).
   `PyMatchingDecoder(2**62)` raises `ValueError` instead of ending the process.
-  Failures while decoding a syndrome, or sampling noise, stay `RuntimeError`,
-  including an odd-parity syndrome with no perfect matching. A rejected
+  Failures while decoding a syndrome, or sampling noise, stay `RuntimeError`. A rejected
   internally generated window or logical sub-DEM is reported as an internal
   error when its decoder is built. These public Rust signatures now return
   `Result`:

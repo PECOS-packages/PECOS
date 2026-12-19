@@ -152,7 +152,13 @@ fn deep_components_accept_their_columns() {
         vec![3, 5],
         vec![3, 6],
         vec![1, 3],
-        vec![7, 8, 9, 10, 11, 12, 13, 14],
+        vec![7, 8],
+        vec![7, 9],
+        vec![7, 10],
+        vec![7, 11],
+        vec![7, 12],
+        vec![7, 13],
+        vec![7, 14],
         vec![3, 7],
     ];
     let rules = ParityRules::new(15, columns);

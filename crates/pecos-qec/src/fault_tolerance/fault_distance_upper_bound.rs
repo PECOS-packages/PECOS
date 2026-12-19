@@ -339,7 +339,14 @@ fn randomized_distance_upper_bound(
             .build()?;
         let mut syndrome = Array1::zeros(detector_rows + 1);
         syndrome[detector_rows] = 1;
-        let decoded = decoder.decode(&syndrome.view())?;
+        let decoded = match decoder.decode(&syndrome.view()) {
+            Ok(decoded) => decoded,
+            // This syndrome is built here with the right length and binary entries, so a
+            // rejection means `[H; l_S] e = [0; 1]` has no solution: no fault flips this
+            // observable subset without a detector, and the sample has no witness.
+            Err(pecos_ldpc_decoders::LdpcError::InvalidSyndrome(_)) => continue,
+            Err(error) => return Err(error.into()),
+        };
         update_verified_upper_bound(
             problem,
             decoded.decoding.as_slice().unwrap_or(&[]),

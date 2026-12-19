@@ -262,9 +262,6 @@ impl UfDecoder {
         graph.ensure_observables_fit_u64()?;
 
         let num_detectors = graph.num_detectors;
-        let boundary_node = u32::try_from(num_detectors).map_err(|_| {
-            DecoderError::InvalidGraph("UF detector count must fit in a u32 node index".into())
-        })?;
         let num_nodes = num_detectors
             .checked_add(1)
             .filter(|&n| u32::try_from(n).is_ok())
@@ -273,6 +270,8 @@ impl UfDecoder {
                     "UF detector count must leave room for one boundary node in u32 indices".into(),
                 )
             })?;
+        let boundary_node =
+            u32::try_from(num_detectors).expect("num_detectors + 1 was just checked to fit in u32");
         for (index, edge) in graph.edges.iter().enumerate() {
             for (endpoint, node) in [("node1", Some(edge.node1)), ("node2", edge.node2)] {
                 if let Some(node) = node
@@ -348,13 +347,14 @@ impl UfDecoder {
                     .filter(|&d| d < num_detectors)
             }),
         );
+        // A self-loop touches its node in the adjacency list but flips nothing, so take
+        // the unflippable list from the rules rather than from adjacency.
+        let unflippable = parity_rules.untouched().to_vec();
         Ok(Self {
             parity_rules,
             edges,
             adj_data,
-            unflippable: (0..num_detectors)
-                .filter(|&d| adj_offset[d] == adj_offset[d + 1])
-                .collect(),
+            unflippable,
             adj_offset,
             num_detectors,
             config,
@@ -1254,8 +1254,14 @@ mod tests {
             let mut decoder =
                 UfDecoder::from_matching_graph(&graph, UfDecoderConfig::default()).unwrap();
             assert_eq!(decoder.decode_obs(&[1]).unwrap().to_u64(), Some(1));
-            assert_eq!(decoder.unflippable, decoder.parity_rules.untouched());
         }
+        // A self-loop flips nothing, so its detector stays unflippable.
+        let mut graph = DemMatchingGraph::from_dem_str("error(0.1) D0 L0\nerror(0.1) D1").unwrap();
+        graph.edges[0].node2 = Some(0);
+        let mut decoder =
+            UfDecoder::from_matching_graph(&graph, UfDecoderConfig::default()).unwrap();
+        let error = decoder.decode_obs(&[1, 0]).unwrap_err();
+        assert!(error.to_string().contains("detector 0 fired"), "{error}");
         for (node1, node2, endpoint) in [(2, None, "node1"), (0, Some(2), "node2")] {
             let mut graph = base.clone();
             graph.edges[0].node1 = node1;
@@ -1386,21 +1392,6 @@ error(0.01) D3
             for syn in syndromes {
                 let _ = dec.decode_syndrome(syn);
             }
-        }
-    }
-}
-
-#[cfg(test)]
-mod parity_list_tests {
-    use super::*;
-    #[test]
-    fn kept_list_equals_primitive() {
-        for dem in [
-            "error(0.1) D0 D1\ndetector D3",
-            "error(0.1) D1\ndetector D4",
-        ] {
-            let decoder = UfDecoder::from_dem(dem, UfDecoderConfig::default()).unwrap();
-            assert_eq!(decoder.unflippable, decoder.parity_rules.untouched());
         }
     }
 }

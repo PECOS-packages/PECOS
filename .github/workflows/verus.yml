@@ -10,6 +10,9 @@ on:
     paths:
       - 'crates/pecos-core/src/pauli/**'
       - 'crates/pecos-core/verification/**'
+      - 'crates/pecos-simulators/src/dense_stab_variants.rs'
+      - 'crates/pecos-simulators/src/dense_stab_variants/**'
+      - 'crates/pecos-simulators/verification/**'
       - 'Cargo.toml'
       - 'Justfile'
       - '.github/workflows/verus.yml'
@@ -18,6 +21,9 @@ on:
     paths:
       - 'crates/pecos-core/src/pauli/**'
       - 'crates/pecos-core/verification/**'
+      - 'crates/pecos-simulators/src/dense_stab_variants.rs'
+      - 'crates/pecos-simulators/src/dense_stab_variants/**'
+      - 'crates/pecos-simulators/verification/**'
       - 'Cargo.toml'
       - 'Justfile'
       - '.github/workflows/verus.yml'
@@ -58,5 +64,5 @@ jobs:
           echo "$SHA256  verus.zip" | sha256sum --check
           unzip -q verus.zip
           echo "$RUNNER_TEMP/verus-x86-linux" >> "$GITHUB_PATH"
-      - name: Verify Pauli basis and product phases
+      - name: Verify production kernels
         run: just verus

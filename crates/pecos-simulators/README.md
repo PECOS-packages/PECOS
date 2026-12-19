@@ -90,6 +90,25 @@ Full measurement reports any local basis level. Computational measurement is
 strict: it returns an error when a site has population outside `|0>, |1>`, avoiding
 an implicit device-specific rule for assigning leakage to a detector outcome.
 
+## Verifying the dual-layout CX row update
+
+`DenseStab` stores each plane twice, by generator and by qubit. For each
+source column word, CX toggles the destination bit in the rows selected by
+that word. Both X and Z use [the same loop](src/dense_stab/cx.rs), with the
+source and destination reversed for Z.
+
+`just verus` runs the [row proof](verification/dense_rows.rs). Given the
+allocated shape, the destination word and bit mask for a valid qubit,
+and zero source padding, the loop terminates, stays in bounds and
+changes exactly the selected bits. When the destination views agree
+before the update, the new row bit agrees with the XOR of the two input
+column bits. A set padding bit could select an unallocated row.
+
+The proof covers one source word. The `cx_preserves_dual_views` test covers
+the outer loops, column updates, phases and public single and batch calls.
+It computes both expected layouts from the input rows alone and checks
+the full buffers, including padding. Measurement is outside these checks.
+
 ## Verifying the column-only CX update
 
 Run `just verus` from the repository root with the toolchain pinned in the
@@ -108,8 +127,7 @@ connects each bit to the action on computational basis states and checks that
 zero padding and the symplectic pairing are preserved. The proof assumes
 the allocated shape and valid operands. The constructor and gate checks
 establish those preconditions. The public wiring and sign storage are covered
-by the `col_only_cx_matches_row_tableaux` test. The dual-layout `DenseStab`
-and measurement routines are outside this proof.
+by the `col_only_cx_matches_row_tableaux` test.
 
 To time disjoint CX batches without allocating or resetting a simulator
 inside the timed loop, run the following from the repository root.

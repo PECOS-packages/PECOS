@@ -202,20 +202,25 @@ fn dimensions_fit_ffi() {
             matches!(error, LdpcError::InvalidInput(ref m) if m.contains(name) && m.contains("i32::MAX"))
         );
     }
-    // Each dimension fits, but rows + columns + entries does not.
-    let pcm = SparseMatrix {
-        rows: i32::MAX as usize,
-        cols: 1,
-        row_indices: vec![],
-        col_indices: vec![],
-    };
-    let error = pecos_ldpc_decoders::FlipDecoder::new(&pcm, 1, 1, 0)
-        .err()
-        .unwrap();
-    assert!(
-        matches!(error, LdpcError::InvalidInput(ref m) if m.contains("entries") && m.contains("i32::MAX")),
-        "{error}"
-    );
+    // Each dimension fits, but rows + columns + entries exceeds i32::MAX by one.
+    // The first case needs the column term, the second the entry term. The entry
+    // is out of range, so a weakened total check fails on the coordinate check
+    // in Rust instead of asking C++ for a huge allocation.
+    for (rows, cols) in [(i32::MAX as usize - 2, 2), (i32::MAX as usize - 1, 1)] {
+        let pcm = SparseMatrix {
+            rows,
+            cols,
+            row_indices: vec![u32::MAX],
+            col_indices: vec![0],
+        };
+        let error = pecos_ldpc_decoders::FlipDecoder::new(&pcm, 1, 1, 0)
+            .err()
+            .unwrap();
+        assert!(
+            matches!(error, LdpcError::InvalidInput(ref m) if m.contains("entries") && m.contains("i32::MAX")),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -263,23 +268,30 @@ fn zero_dimension_has_actionable_error() {
 
 #[test]
 fn mbp_combined_matrix_fits_signed_ffi() {
-    // The first two overflow the row sum; the third fits the rows but not rows + columns.
-    for (rows, cols) in [
-        (usize::MAX, 1),
-        (i32::MAX as usize, 1),
-        (i32::MAX as usize - 2, 2),
+    // The first two overflow the row sum. The last two fit rows + columns exactly
+    // and exceed the limit by one entry: in HZ, which also needs the column term,
+    // then in HX. Those entries are out of range, so a weakened total check fails
+    // on the coordinate check in Rust instead of asking C++ for a huge allocation.
+    let entries = |count: usize| (vec![u32::MAX; count], vec![0; count]);
+    for (rows, cols, hx_entries, hz_entries) in [
+        (usize::MAX, 1, 0, 0),
+        (i32::MAX as usize, 1, 0, 0),
+        (i32::MAX as usize - 3, 2, 0, 1),
+        (i32::MAX as usize - 3, 2, 1, 0),
     ] {
+        let (row_indices, col_indices) = entries(hx_entries);
         let hx = SparseMatrix {
             rows,
             cols,
-            row_indices: vec![],
-            col_indices: vec![],
+            row_indices,
+            col_indices,
         };
+        let (row_indices, col_indices) = entries(hz_entries);
         let hz = SparseMatrix {
             rows: 1,
             cols,
-            row_indices: vec![],
-            col_indices: vec![],
+            row_indices,
+            col_indices,
         };
         let error = pecos_ldpc_decoders::MbpDecoder::new(
             &hx,

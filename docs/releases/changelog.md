@@ -49,7 +49,9 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   mechanisms retain their previous zero weight pending the parity check in #1868. Union Find
   rejects invalid caller-built PCM lengths and row/column indices with `InvalidInput`
   before FFI. BP-OSD, BP-LSD, soft-information BP, Flip, BeliefFind and quantum MBP also
-  validate caller-built matrices, including matrices whose rows plus columns plus entries exceed the C++ `int` limit (`i32::MAX`), and the combined HX/HZ matrix for MBP.
+  validate caller-built matrices. All of them, Union Find included, reject a matrix whose
+  rows plus columns plus entries exceed the C++ `int` limit (`i32::MAX`); for MBP the
+  limit applies to the combined HX/HZ matrix.
   Union Find rejects unflippable-detector and non-binary shots before C++, so it
   no longer hangs on these shots. Native Tesseract `decode_detections` and the
   Python `TesseractDecoder` and `TesseractTrellisDecoder` classes continue reporting

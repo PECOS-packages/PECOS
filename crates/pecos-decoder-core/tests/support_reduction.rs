@@ -293,7 +293,7 @@ fn dead_detector_count_grammar() {
 }
 
 #[test]
-fn shot_rebase_keeps_source_and_checks_overflow() {
+fn shot_rebase_keeps_source_and_saturates() {
     let error = DecoderError::Shot {
         shot: 2,
         source: Box::new(DecoderError::InvalidSyndrome("bad".into())),
@@ -308,5 +308,7 @@ fn shot_rebase_keeps_source_and_checks_overflow() {
         source: Box::new(DecoderError::InternalError("bad".into())),
     }
     .rebase_shot(usize::MAX);
-    assert!(matches!(overflow, DecoderError::InvalidConfiguration(_)));
+    assert!(
+        matches!(overflow, DecoderError::Shot { shot: usize::MAX, source } if matches!(*source, DecoderError::InternalError(_)))
+    );
 }

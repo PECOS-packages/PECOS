@@ -960,7 +960,7 @@ impl UnionFindDecoder {
     /// # Errors
     ///
     /// Returns `LdpcError::InvalidInput` for mismatched index lengths, an out-of-range
-    /// row/column, or dimensions above `i32::MAX`, or
+    /// row/column, or rows plus columns plus entries above `i32::MAX`, or
     /// `LdpcError::Ldpc` if the C++ decoder construction fails.
     pub fn new(pcm: &SparseMatrix, uf_method: UfMethod) -> Result<Self, LdpcError> {
         let pcm_repr = pcm.to_ffi_repr()?;

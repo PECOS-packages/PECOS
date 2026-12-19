@@ -696,14 +696,16 @@ impl LogicalSubgraphDecoder {
     /// Same validation and decode errors as [`Self::decode_count_batched`], with
     /// wrong-length and unflippable errors wrapped in `DecoderError::Shot`.
     /// Inner shot errors are rebased to `first_shot`. Returns
-    /// `InvalidConfiguration` if `first_shot` plus the batch length overflows.
+    /// `InvalidConfiguration` if the last shot index, `first_shot + len - 1`, overflows.
     pub fn decode_count_batched_with_offset(
         &mut self,
         syndromes: &[Vec<u8>],
         expected_masks: &[ObsMask],
         first_shot: usize,
     ) -> Result<usize, DecoderError> {
-        if first_shot.checked_add(syndromes.len()).is_none() {
+        if let Some(last) = syndromes.len().checked_sub(1)
+            && first_shot.checked_add(last).is_none()
+        {
             return Err(DecoderError::InvalidConfiguration(format!(
                 "first_shot {first_shot} plus {} shots overflows usize; use a smaller first_shot",
                 syndromes.len()

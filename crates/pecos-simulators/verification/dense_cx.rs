@@ -1,7 +1,7 @@
 // Copyright 2026 The PECOS Developers
 //
 // Licensed under the Apache License, Version 2.0
-//! Check the production DenseStabColOnly CX update with `just verus`.
+//! Check the production DenseStab and DenseStabColOnly CX kernels with `just verus`.
 //! The caller supplies the allocated plane lengths and distinct qubits
 //! inside the register. The same proof applies to stabilizer and
 //! destabilizer planes. No sign storage is passed into the kernel.
@@ -10,6 +10,7 @@ use vstd::prelude::*;
 
 #[path = "../src/dense_stab_variants/cx.rs"]
 mod cx;
+mod dense_rows;
 
 verus! {
 
@@ -113,24 +114,66 @@ proof fn spans(d: Seq<u64>, n: usize, w: usize, c: usize, t: usize)
     ;
 }
 
-// Require the complete production contract. Word i and bit k select an
-// arbitrary generator, including every unused lane of the last word.
-fn check_cx(x: &mut [u64], z: &mut [u64], n: usize, w: usize, c: usize, t: usize, i: usize, k: u32)
+// Both backends must implement the same conjugation on every generator,
+// including the unused lanes in the last column word.
+spec fn conjugated(
+    x: Seq<u64>,
+    z: Seq<u64>,
+    xx: Seq<u64>,
+    zz: Seq<u64>,
+    w: usize,
+    c: usize,
+    t: usize,
+) -> bool {
+    forall|i: usize, k: u32|
+        i < w && k < 64 ==> #[trigger] row(xx, zz, c * w + i, t * w + i, k) == conjugate(
+            row(x, z, c * w + i, t * w + i, k),
+        )
+}
+
+proof fn column_action(
+    x: Seq<u64>,
+    z: Seq<u64>,
+    xx: Seq<u64>,
+    zz: Seq<u64>,
+    w: usize,
+    c: usize,
+    t: usize,
+)
+    requires
+        valid(x, w, c, t),
+        x.len() == z.len(),
+        changed(x, xx, w, c, t),
+        changed(z, zz, w, t, c),
+    ensures
+        conjugated(x, z, xx, zz, w, c, t),
+{
+    assert forall|i: usize, k: u32| i < w && k < 64 implies #[trigger] row(
+        xx,
+        zz,
+        c * w + i,
+        t * w + i,
+        k,
+    ) == conjugate(row(x, z, c * w + i, t * w + i, k)) by {
+        let a = c * w + i;
+        let b = t * w + i;
+        xor_bit(x[b], x[a], k);
+        xor_bit(z[a], z[b], k);
+    }
+}
+
+fn check_cx(x: &mut [u64], z: &mut [u64], n: usize, w: usize, c: usize, t: usize)
     requires
         c < n,
         t < n,
         c != t,
         w == (n + 63) / 64,
-        i < w,
-        k < 64,
         old(x)@.len() == n * w,
         old(z)@.len() == n * w,
     ensures
         changed(old(x)@, final(x)@, w, c, t),
         changed(old(z)@, final(z)@, w, t, c),
-        row(final(x)@, final(z)@, c * w + i, t * w + i, k) == conjugate(
-            row(old(x)@, old(z)@, c * w + i, t * w + i, k),
-        ),
+        conjugated(old(x)@, old(z)@, final(x)@, final(z)@, w, c, t),
 {
     proof {
         spans(old(x)@, n, w, c, t);
@@ -139,10 +182,7 @@ fn check_cx(x: &mut [u64], z: &mut [u64], n: usize, w: usize, c: usize, t: usize
         cx::apply(x, z, w, c, t);
     }
     proof {
-        let a = c * w + i;
-        let b = t * w + i;
-        xor_bit(old(x)@[b], old(x)@[a], k);
-        xor_bit(old(z)@[a], old(z)@[b], k);
+        column_action(old(x)@, old(z)@, x@, z@, w, c, t);
     }
 }
 

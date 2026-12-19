@@ -2523,9 +2523,20 @@ mod tests {
             let mut col = DenseStabColOnly::with_seed(n, 42);
             let mut row = DenseStabRowOnly::with_seed(n, 42);
             let pairs = [(QubitId(0), QubitId(n - 1)), (QubitId(n - 2), QubitId(1))];
+            // H moves X to the stabilizers on the ends. The inner pair
+            // still has X on the destabilizers. Give both sets a -i phase.
             let ends = [QubitId(0), QubitId(n - 1)];
-            col.h(&ends).sz(&ends).z(&ends);
-            row.h(&ends).sz(&ends).z(&ends);
+            let active = [QubitId(0), QubitId(n - 1), QubitId(n - 2), QubitId(1)];
+            col.h(&ends).sz(&active).z(&active);
+            row.h(&ends).sz(&active).z(&active);
+            for signs in [
+                &col.stab_signs_minus,
+                &col.stab_signs_i,
+                &col.destab_signs_minus,
+                &col.destab_signs_i,
+            ] {
+                assert!(signs.iter().any(|&word| word != 0));
+            }
             let initial = col.clone();
             for _ in 0..2 {
                 col.cx(&pairs);

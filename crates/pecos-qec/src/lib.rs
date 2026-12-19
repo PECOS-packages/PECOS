@@ -140,6 +140,7 @@ pub use fault_tolerance::dem_builder::{
     FaultMechanism, IdleNoiseFamily, MeasurementNoiseKind, NoiseConfig, PecosDemMetadataError,
     TerminalDecompositionError, combine_probabilities,
 };
+pub use fault_tolerance::detector_sector::{DetectorSectorReduction, DetectorSectorReductionError};
 pub use fault_tolerance::{
     CircuitDistanceResult, CorrectionResult, DecoderAnalysis, DemOutputKind, DemOutputMetadata,
     ErrorClass, ErrorCorrectionChecker, ErrorCorrectionConfig, ErrorCorrectionError,

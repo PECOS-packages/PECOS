@@ -278,6 +278,15 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
         }
     }
 
+    // Keep the batch loop out of single-pair calls. Both paths share
+    // the distinctness preflight in cx and the bounds guard in apply_cx.
+    #[inline(never)]
+    fn cx_many(&mut self, pairs: &[(QubitId, QubitId)]) {
+        for &(control, target) in pairs {
+            self.apply_cx(control.index(), target.index());
+        }
+    }
+
     #[inline(always)]
     fn apply_cx(&mut self, control: usize, target: usize) {
         crate::qubit_validation::check_qubit(
@@ -714,11 +723,13 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStabColOnly
         self
     }
 
-    #[inline]
+    #[inline(always)]
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
-        for &(control, target) in pairs {
+        if let [(control, target)] = pairs {
             self.apply_cx(control.index(), target.index());
+        } else {
+            self.cx_many(pairs);
         }
         self
     }
@@ -2488,7 +2499,7 @@ mod tests {
         // The row helper also has an AVX2 arm. It runs only with
         // -C target-feature=+avx2 (or target-cpu=native on an AVX2 host), not in CI.
         // >= 8 words covers vector chunks and non-vector remainders.
-        for width in 1..=12 {
+        for width in 1..=19 {
             for (source, target) in [(0, 2), (2, 0), (1, 1)] {
                 let original: Vec<u64> = (0..3 * width).map(|i| (i as u64 + 1) * 17).collect();
                 let mut expected = original.clone();
@@ -2518,8 +2529,8 @@ mod tests {
     #[test]
     fn col_only_cx_matches_row_tableaux() {
         // Cross word boundaries and exercise both directions in one disjoint
-        // batch. Repeating it must restore the original signs and labels.
-        for n in [4, 64, 65, 129, 193, 257, 321, 385, 449, 513, 577, 641, 705] {
+        // batch. Undo it one pair at a time to exercise both call paths.
+        for n in [4, 64].into_iter().chain((1..=16).map(|w| 64 * w + 1)) {
             let mut col = DenseStabColOnly::with_seed(n, 42);
             let mut row = DenseStabRowOnly::with_seed(n, 42);
             let pairs = [(QubitId(0), QubitId(n - 1)), (QubitId(n - 2), QubitId(1))];
@@ -2538,12 +2549,16 @@ mod tests {
                 assert!(signs.iter().any(|&word| word != 0));
             }
             let initial = col.clone();
-            for _ in 0..2 {
-                col.cx(&pairs);
-                row.cx(&pairs);
-                assert_eq!(col.stab_tableau(), row.stab_tableau());
-                assert_eq!(col.destab_tableau(), row.destab_tableau());
+            col.cx(&pairs);
+            row.cx(&pairs);
+            assert_eq!(col.stab_tableau(), row.stab_tableau());
+            assert_eq!(col.destab_tableau(), row.destab_tableau());
+
+            for pair in &pairs {
+                col.cx(std::slice::from_ref(pair));
             }
+            assert_eq!(col.stab_tableau(), initial.stab_tableau());
+            assert_eq!(col.destab_tableau(), initial.destab_tableau());
             assert_eq!(col.stab_col_x, initial.stab_col_x);
             assert_eq!(col.stab_col_z, initial.stab_col_z);
             assert_eq!(col.destab_col_x, initial.destab_col_x);

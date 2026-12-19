@@ -49,6 +49,8 @@
 //! assert_eq!(results[0].outcome, results[1].outcome);
 //! ```
 
+mod cx;
+
 use crate::{CliffordGateable, MeasurementResult, QuantumSimulator, StabilizerTableauSimulator};
 use core::fmt::Debug;
 use pecos_core::{Pauli, PauliString, Phase, QuarterPhase, QubitId, RngManageable};
@@ -480,16 +482,11 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
         debug_assert!(col_base + words_per_col <= col_x.len());
         for w in 0..words_per_col {
             // SAFETY: CX validated the control column and w is within it.
-            let mut gen_mask = unsafe { *col_x.get_unchecked(col_base + w) };
-            while gen_mask != 0 {
-                let g = w * 64 + gen_mask.trailing_zeros() as usize;
-                debug_assert!(g * words_per_row + target_word < row_x.len());
-                // SAFETY: padding bits are zero, so g is a generator index.
-                // CX validated the qubit that selects the word within its row.
-                unsafe {
-                    *row_x.get_unchecked_mut(g * words_per_row + target_word) ^= target_mask;
-                }
-                gen_mask &= gen_mask - 1;
+            let selected = unsafe { *col_x.get_unchecked(col_base + w) };
+            // SAFETY: zero padding excludes unallocated rows and CX
+            // validated the destination qubit within each row.
+            unsafe {
+                cx::toggle_rows(row_x, words_per_row, target_word, target_mask, w, selected);
             }
         }
 
@@ -501,16 +498,18 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
         debug_assert!(col_base + words_per_col <= col_z.len());
         for w in 0..words_per_col {
             // SAFETY: CX validated the target column and w is within it.
-            let mut gen_mask = unsafe { *col_z.get_unchecked(col_base + w) };
-            while gen_mask != 0 {
-                let g = w * 64 + gen_mask.trailing_zeros() as usize;
-                debug_assert!(g * words_per_row + control_word < row_z.len());
-                // SAFETY: padding bits are zero, so g is a generator index.
-                // CX validated the qubit that selects the word within its row.
-                unsafe {
-                    *row_z.get_unchecked_mut(g * words_per_row + control_word) ^= control_mask;
-                }
-                gen_mask &= gen_mask - 1;
+            let selected = unsafe { *col_z.get_unchecked(col_base + w) };
+            // SAFETY: zero padding excludes unallocated rows and CX
+            // validated the destination qubit within each row.
+            unsafe {
+                cx::toggle_rows(
+                    row_z,
+                    words_per_row,
+                    control_word,
+                    control_mask,
+                    w,
+                    selected,
+                );
             }
         }
 
@@ -1625,6 +1624,111 @@ impl StabilizerSimulator for DenseStab<PecosRng> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // CX acts on individual Pauli labels, so the rows need not be independent
+    // or commuting. Populate coherent views without using any gate under test.
+    fn fill_plane(rows: &mut [u64], cols: &mut [u64], n: usize, offset: usize) {
+        let width = n.div_ceil(64);
+        rows.fill(0);
+        cols.fill(0);
+        for g in 0..n {
+            for q in 0..n {
+                if (3 * g + 5 * q + offset) % 11 < 6 {
+                    set_bit_row(rows, width, g, q);
+                    set_bit_col(cols, width, q, g);
+                }
+            }
+        }
+    }
+
+    // Derive both views from the pre-gate rows alone. Comparing whole
+    // allocations also checks row and column padding.
+    fn check_plane(
+        before: &[u64],
+        rows: &[u64],
+        cols: &[u64],
+        n: usize,
+        pairs: &[(QubitId, QubitId)],
+        z_plane: bool,
+    ) {
+        let width = n.div_ceil(64);
+        let mut expected = before.to_vec();
+        let mut transposed = vec![0; n * width];
+        for (g, row) in expected.chunks_exact_mut(width).enumerate() {
+            for &(QubitId(c), QubitId(t)) in pairs {
+                let (src, dst) = if z_plane { (t, c) } else { (c, t) };
+                let bit = (row[src / 64] >> (src % 64)) & 1;
+                row[dst / 64] ^= bit << (dst % 64);
+            }
+            for q in 0..n {
+                let bit = (row[q / 64] >> (q % 64)) & 1;
+                transposed[q * width + g / 64] |= bit << (g % 64);
+            }
+        }
+        assert_eq!(rows, expected, "rows at n={n}");
+        assert_eq!(cols, transposed, "columns at n={n}");
+    }
+
+    #[test]
+    fn cx_preserves_dual_views() {
+        for n in [4, 63, 64, 65, 127, 128, 129, 193, 257, 449, 513] {
+            let mut sim = DenseStab::with_seed(n, 42);
+            fill_plane(&mut sim.stab_row_x, &mut sim.stab_col_x, n, 0);
+            fill_plane(&mut sim.stab_row_z, &mut sim.stab_col_z, n, 2);
+            fill_plane(&mut sim.destab_row_x, &mut sim.destab_col_x, n, 4);
+            fill_plane(&mut sim.destab_row_z, &mut sim.destab_col_z, n, 6);
+            for g in 0..n {
+                let signs = match g % 4 {
+                    0 => &mut sim.stab_signs_minus,
+                    1 => &mut sim.stab_signs_i,
+                    2 => &mut sim.destab_signs_minus,
+                    _ => &mut sim.destab_signs_i,
+                };
+                set_sign(signs, g);
+            }
+            let pairs = [(QubitId(0), QubitId(n - 1)), (QubitId(n - 2), QubitId(1))];
+            for gates in [&pairs[..], &pairs[..1]] {
+                let before = sim.clone();
+                sim.cx(gates);
+                check_plane(
+                    &before.stab_row_x,
+                    &sim.stab_row_x,
+                    &sim.stab_col_x,
+                    n,
+                    gates,
+                    false,
+                );
+                check_plane(
+                    &before.stab_row_z,
+                    &sim.stab_row_z,
+                    &sim.stab_col_z,
+                    n,
+                    gates,
+                    true,
+                );
+                check_plane(
+                    &before.destab_row_x,
+                    &sim.destab_row_x,
+                    &sim.destab_col_x,
+                    n,
+                    gates,
+                    false,
+                );
+                check_plane(
+                    &before.destab_row_z,
+                    &sim.destab_row_z,
+                    &sim.destab_col_z,
+                    n,
+                    gates,
+                    true,
+                );
+                assert_eq!(sim.stab_signs_minus, before.stab_signs_minus);
+                assert_eq!(sim.stab_signs_i, before.stab_signs_i);
+                assert_eq!(sim.destab_signs_minus, before.destab_signs_minus);
+                assert_eq!(sim.destab_signs_i, before.destab_signs_i);
+            }
+        }
+    }
 
     #[test]
     fn test_disjoint_xor_ranges() {

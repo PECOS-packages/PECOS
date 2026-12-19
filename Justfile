@@ -592,6 +592,7 @@ bench-smoke: _msvc-bootstrap
 [group('test')]
 verus:
     verus --crate-type=lib --no-cheating crates/pecos-simulators/verification/dense_cx.rs
+    verus --crate-type=lib --no-cheating crates/pecos-simulators/verification/dense_rows.rs
     verus --crate-type=lib --no-cheating crates/pecos-core/verification/basis_action.rs
     verus --crate-type=lib --no-cheating crates/pecos-core/verification/product_phase.rs
 

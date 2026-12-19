@@ -156,7 +156,9 @@ impl SparseMatrix {
                 self.col_indices.len()
             )));
         }
-        // The C++ matrix counts row heads, column heads and entries in one `int`.
+        // The C++ matrix sums row heads, column heads and entries in one `int`. Its
+        // allocation counter can reach about twice that in block-size steps, which
+        // this does not bound; that needs tens of GB of entries allocated first.
         let total = self
             .rows
             .checked_add(self.cols)

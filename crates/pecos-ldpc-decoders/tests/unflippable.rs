@@ -202,25 +202,23 @@ fn dimensions_fit_ffi() {
             matches!(error, LdpcError::InvalidInput(ref m) if m.contains(name) && m.contains("i32::MAX"))
         );
     }
-    // Each dimension fits, but rows + columns + entries exceeds i32::MAX by one.
-    // The first case needs the column term, the second the entry term. The entry
-    // is out of range, so a weakened total check fails on the coordinate check
-    // in Rust instead of asking C++ for a huge allocation.
-    for (rows, cols) in [(i32::MAX as usize - 2, 2), (i32::MAX as usize - 1, 1)] {
-        let pcm = SparseMatrix {
-            rows,
-            cols,
-            row_indices: vec![u32::MAX],
-            col_indices: vec![0],
-        };
-        let error = pecos_ldpc_decoders::FlipDecoder::new(&pcm, 1, 1, 0)
-            .err()
-            .unwrap();
-        assert!(
-            matches!(error, LdpcError::InvalidInput(ref m) if m.contains("entries") && m.contains("i32::MAX")),
-            "{error}"
-        );
-    }
+    // Each dimension fits, but rows + columns + entries exceeds i32::MAX by one,
+    // and dropping any one term brings it back under. The entry is out of range,
+    // so a weakened total check fails on the coordinate check in Rust instead of
+    // asking C++ for a huge allocation.
+    let pcm = SparseMatrix {
+        rows: i32::MAX as usize - 2,
+        cols: 2,
+        row_indices: vec![u32::MAX],
+        col_indices: vec![0],
+    };
+    let error = pecos_ldpc_decoders::FlipDecoder::new(&pcm, 1, 1, 0)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(error, LdpcError::InvalidInput(ref m) if m.contains("entries") && m.contains("i32::MAX")),
+        "{error}"
+    );
 }
 
 #[test]
@@ -268,10 +266,11 @@ fn zero_dimension_has_actionable_error() {
 
 #[test]
 fn mbp_combined_matrix_fits_signed_ffi() {
-    // The first two overflow the row sum. The last two fit rows + columns exactly
-    // and exceed the limit by one entry: in HZ, which also needs the column term,
-    // then in HX. Those entries are out of range, so a weakened total check fails
-    // on the coordinate check in Rust instead of asking C++ for a huge allocation.
+    // The first overflows usize; the second puts the row sum alone past i32::MAX.
+    // The last two fit rows + columns exactly and exceed the limit by one entry,
+    // in HZ and then in HX, so each needs the row, column and its own entry term.
+    // Those entries are out of range, so a weakened total check fails on the
+    // coordinate check in Rust instead of asking C++ for a huge allocation.
     let entries = |count: usize| (vec![u32::MAX; count], vec![0; count]);
     for (rows, cols, hx_entries, hz_entries) in [
         (usize::MAX, 1, 0, 0),

@@ -264,4 +264,16 @@ fn logical_batch_offset_overflow_is_rejected() {
         matches!(error, DecoderError::InvalidConfiguration(ref m) if m.contains("first_shot")),
         "{error}"
     );
+    // A single shot at usize::MAX fits, so its own error is reported at that index.
+    let error = decoder
+        .decode_count_batched_with_offset(&[vec![0; 4]], &[], usize::MAX)
+        .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            DecoderError::Shot { shot: usize::MAX, ref source }
+                if matches!(**source, DecoderError::InvalidDimensions { .. })
+        ),
+        "{error}"
+    );
 }

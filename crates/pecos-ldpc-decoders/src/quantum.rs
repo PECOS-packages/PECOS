@@ -120,7 +120,8 @@ impl MbpDecoder {
             ));
         }
 
-        // The combined C++ matrix counts row heads, column heads and entries in one `int`.
+        // The combined C++ matrix sums row heads, column heads and entries in one
+        // `int`, with the same allocation-counter caveat as `validate_ffi_matrix`.
         let combined = hx
             .rows
             .checked_add(hz.rows)

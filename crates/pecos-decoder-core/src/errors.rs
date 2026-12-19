@@ -93,8 +93,8 @@ impl DecoderError {
     /// Translate a batch-local shot index into the caller's shot space.
     ///
     /// Errors without shot context are unchanged, and the source error is always
-    /// kept. Callers that accept an offset check `first_shot + batch length` up
-    /// front; the index saturates rather than wrapping if one does not.
+    /// kept. Callers that accept an offset check the last shot index up front;
+    /// the index saturates rather than wrapping if one does not.
     #[must_use]
     pub fn rebase_shot(self, first_shot: usize) -> Self {
         match self {

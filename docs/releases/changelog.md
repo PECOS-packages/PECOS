@@ -29,6 +29,7 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   running pair by pair. The flat-pair methods `cx_batched`, `cz_batched` and
   `cx_raw` now panic on an odd-length qubit list instead of silently dropping
   the last qubit (#1605).
+
 - **Fixed:** A*, PECOS UF (including correlated and BP modes), `CssUfDecoder`,
   PyMatching (including correlated mode), and the decoder-spec / `ObservableDecoder` routes
   for Tesseract and Tesseract Trellis reject shots firing detectors that no

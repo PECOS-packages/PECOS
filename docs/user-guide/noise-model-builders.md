@@ -615,6 +615,16 @@ decodes with any `DecoderSpec`, alongside a loss-blind baseline. Flags are treat
 and a lost readout is modelled as a random bit. The approximations used are listed in each
 `ShotDem`. Python bindings are not available yet.
 
+One of those approximations, `LosslessBackground`, propagates ordinary Pauli faults on the
+lossless circuit, including through two-qubit gates the engine suppresses because an operand
+is lost. It matters only when a suppressed gate's surviving atom stays present: with
+`lost_partner.loss_probability` below 1, or with a `before_two_qubit` events label that loses
+one leg (that gate does not spread). In rotated surface-code memory circuits up to distance 5,
+with partner loss probability 1, the background a decoder sees matched per-path propagation to
+rounding error. With partner loss probability 0, it differed by a median of 0.5 to 1.4 percent
+of its probability, and up to 11 percent. Replacing it did not measurably change BP-OSD
+logical failure rates in those runs.
+
 #### Published-model recipes
 
 The following recipes implement models from the papers listed below, checked on

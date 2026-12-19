@@ -17,18 +17,14 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   supported by Clifford gate dispatch; ..." with a remedy, instead of
   "Unsupported gate type in circuit executor: T".
 
-- **Fixed:** `CommandBuffer` runs buffered gates in the order they were added.
-  It used to group them by gate kind, so `h(&[0])` then `x(&[0])` ran X before
-  H, and gates that shared a qubit were merged into one batch. `BatchedOps` on
-  `SparseStab`, which `CommandBuffer` used, now forwards to the standard gate
-  methods. Its own kernels gave wrong states: `sz_batched` did not update the
-  tableau correctly, `cx_batched` and `cz_batched` gave wrong stabilizer signs
-  on states with Y or XX support, and the single-qubit kernels and `cz_batched`
-  ignored destabilizer sign tracking. A `cz_batched` call whose pairs share a
-  qubit now follows the batch precondition like other batch methods instead of
-  running pair by pair. The flat-pair methods `cx_batched`, `cz_batched` and
-  `cx_raw` now panic on an odd-length qubit list instead of silently dropping
-  the last qubit (#1605).
+- **Breaking:** removed `pecos_simulators::BatchedOps`, `RawOps` and
+  `CommandBuffer` (the `batched_ops` module). Use the standard
+  `CliffordGateable` methods, or `try_apply_gate` for a checked call. In the
+  last release their `SparseStab` kernels gave wrong states: `sz_batched` did
+  not update the tableau correctly, `cx_batched` and `cz_batched` gave wrong
+  stabilizer signs on states with Y or XX support, and the single-qubit kernels
+  and `cz_batched` ignored destabilizer sign tracking. `CommandBuffer` grouped
+  buffered gates by kind, so `h(&[0])` then `x(&[0])` ran X before H (#1605).
 
 - **Fixed:** Fusion Blossom (and k-MWPM, which uses it) now returns an error naming
   the fired detectors when a syndrome has an odd number of detection events in a

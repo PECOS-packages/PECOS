@@ -11,7 +11,6 @@
 // the License.
 
 pub mod arbitrary_rotation_gateable;
-pub mod batched_ops;
 #[doc(hidden)]
 pub mod bitmask_pauli_prop;
 pub mod circuit_executor;
@@ -62,7 +61,6 @@ pub mod symbolic_sparse_stab;
 pub mod symbolic_sparse_stab_bitset;
 
 pub use arbitrary_rotation_gateable::ArbitraryRotationGateable;
-pub use batched_ops::{BatchedOps, CommandBuffer, RawOps};
 #[doc(hidden)]
 pub use bitmask_pauli_prop::BitmaskPauliProp;
 pub use circuit_executor::{CircuitExecutor, GateSystem, GateSystemRegistry, try_apply_gate};

@@ -480,26 +480,48 @@ pub fn subgraphs_from_membership(
 // Decoder
 // ============================================================================
 
-fn unflippable_global(subgraphs: &[LogicalSubgraph]) -> Vec<usize> {
-    let mut result = Vec::new();
-    for sg in subgraphs {
-        let mut touched = vec![false; sg.detector_map.len()];
-        for edge in &sg.graph.edges {
-            touched[edge.node1 as usize] = true;
-            if let Some(node) = edge.node2 {
-                touched[node as usize] = true;
-            }
-        }
-        result.extend(
-            touched
-                .iter()
-                .enumerate()
-                .filter_map(|(d, &t)| (!t).then_some(sg.detector_map[d])),
-        );
-    }
+fn subgraph_rules(subgraphs: &[LogicalSubgraph]) -> Vec<crate::feasibility::ParityRules> {
+    subgraphs
+        .iter()
+        .map(|sg| {
+            crate::feasibility::ParityRules::new(
+                sg.detector_map.len(),
+                sg.graph.edges.iter().map(|edge| {
+                    std::iter::once(edge.node1 as usize).chain(edge.node2.map(|d| d as usize))
+                }),
+            )
+        })
+        .collect()
+}
+
+fn unflippable_global(
+    subgraphs: &[LogicalSubgraph],
+    rules: &[crate::feasibility::ParityRules],
+) -> Vec<usize> {
+    let mut result: Vec<_> = subgraphs
+        .iter()
+        .zip(rules)
+        .flat_map(|(sg, rules)| rules.untouched().iter().map(|&d| sg.detector_map[d]))
+        .collect();
     result.sort_unstable();
     result.dedup();
     result
+}
+
+fn check_subgraph_parity(
+    subgraphs: &[LogicalSubgraph],
+    rules: &[crate::feasibility::ParityRules],
+    syndrome: &[u8],
+) -> Result<(), DecoderError> {
+    for (sg, rules) in subgraphs.iter().zip(rules) {
+        if let Some(mut violation) = rules.check(|d| syndrome[sg.detector_map[d]] != 0) {
+            for d in &mut violation.set_detectors {
+                *d = sg.detector_map[*d];
+            }
+            return Err(DecoderError::InvalidSyndrome(violation.message()));
+        }
+    }
+    Ok(())
 }
 
 /// Per-logical-operator subgraph decoder.
@@ -510,7 +532,8 @@ fn unflippable_global(subgraphs: &[LogicalSubgraph]) -> Vec<usize> {
 pub struct LogicalSubgraphDecoder {
     subgraphs: Vec<LogicalSubgraph>,
     unflippable: Vec<usize>,
-    decoders: Vec<Box<dyn ObservableDecoder + Send + Sync>>,
+    parity_rules: Vec<crate::feasibility::ParityRules>,
+    decoders: Vec<Option<Box<dyn ObservableDecoder + Send + Sync>>>,
     num_observables: usize,
     /// Full-DEM detector count; every syndrome must have exactly this length.
     num_detectors: usize,
@@ -519,6 +542,9 @@ pub struct LogicalSubgraphDecoder {
 
 impl LogicalSubgraphDecoder {
     /// Build from a DEM string, stabilizer coordinates, and inner decoder factory.
+    ///
+    /// Edgeless subgraphs predict zero without calling the factory. Inner
+    /// backend/configuration errors therefore do not surface for those subgraphs.
     ///
     /// # Errors
     ///
@@ -540,6 +566,9 @@ impl LogicalSubgraphDecoder {
 
     /// [`Self::from_dem`] with `max_time_radius` padding around each boundary edge
     /// time (see [`MaxTimeRadius`]).
+    ///
+    /// Edgeless subgraphs predict zero without calling the factory. Inner
+    /// backend/configuration errors therefore do not surface for those subgraphs.
     ///
     /// # Errors
     ///
@@ -565,12 +594,18 @@ impl LogicalSubgraphDecoder {
         let mut decoders = Vec::with_capacity(subgraphs.len());
         let mut sub_syndromes = Vec::with_capacity(subgraphs.len());
         for sg in &subgraphs {
-            decoders.push(factory(&sg.graph)?);
+            decoders.push(if sg.graph.edges.is_empty() {
+                None
+            } else {
+                Some(factory(&sg.graph)?)
+            });
             sub_syndromes.push(vec![0u8; sg.detector_map.len()]);
         }
 
+        let parity_rules = subgraph_rules(&subgraphs);
         Ok(Self {
-            unflippable: unflippable_global(&subgraphs),
+            unflippable: unflippable_global(&subgraphs, &parity_rules),
+            parity_rules,
             subgraphs,
             decoders,
             num_observables,
@@ -590,6 +625,8 @@ impl LogicalSubgraphDecoder {
     ///
     /// # Errors
     ///
+    /// Edgeless subgraphs skip the factory and predict zero, so their inner
+    /// backend/configuration errors are not evaluated.
     /// Returns an error if the DEM is malformed, a membership id is out of range,
     /// a mechanism with a positive prior and at least one detector has a prior
     /// above 0.5 (whatever the membership), or the factory fails.
@@ -610,12 +647,18 @@ impl LogicalSubgraphDecoder {
         let mut decoders = Vec::with_capacity(subgraphs.len());
         let mut sub_syndromes = Vec::with_capacity(subgraphs.len());
         for sg in &subgraphs {
-            decoders.push(factory(&sg.graph)?);
+            decoders.push(if sg.graph.edges.is_empty() {
+                None
+            } else {
+                Some(factory(&sg.graph)?)
+            });
             sub_syndromes.push(vec![0u8; sg.detector_map.len()]);
         }
 
+        let parity_rules = subgraph_rules(&subgraphs);
         Ok(Self {
-            unflippable: unflippable_global(&subgraphs),
+            unflippable: unflippable_global(&subgraphs, &parity_rules),
+            parity_rules,
             subgraphs,
             decoders,
             num_observables,
@@ -680,7 +723,7 @@ impl LogicalSubgraphDecoder {
     ///
     /// Returns [`DecoderError::Shot`] wrapping `InvalidDimensions` if any syndrome's length
     /// differs from the full-DEM detector count, before decoding any shot, and
-    /// propagates inner decoder failures. Unflippable firings return
+    /// propagates inner decoder failures. Untouched-detector and parity violations return
     /// `Shot` wrapping `InvalidSyndrome`, naming a global detector before dispatch.
     pub fn decode_count_batched(
         &mut self,
@@ -694,7 +737,7 @@ impl LogicalSubgraphDecoder {
     ///
     /// # Errors
     /// Same validation and decode errors as [`Self::decode_count_batched`], with
-    /// wrong-length and unflippable errors wrapped in `DecoderError::Shot`.
+    /// wrong-length, untouched-detector and parity errors wrapped in `DecoderError::Shot`.
     /// Inner shot errors are rebased to `first_shot`. Returns
     /// `InvalidConfiguration` if the last shot index, `first_shot + len - 1`, overflows.
     pub fn decode_count_batched_with_offset(
@@ -728,6 +771,13 @@ impl LogicalSubgraphDecoder {
                 }
                 .rebase_shot(first_shot));
             }
+            check_subgraph_parity(&self.subgraphs, &self.parity_rules, syn).map_err(|source| {
+                DecoderError::Shot {
+                    shot: index,
+                    source: Box::new(source),
+                }
+                .rebase_shot(first_shot)
+            })?;
         }
         let num_shots = syndromes.len();
         if num_shots == 0 {
@@ -740,9 +790,9 @@ impl LogicalSubgraphDecoder {
 
         for (sg, dec) in self.subgraphs.iter().zip(self.decoders.iter_mut()) {
             let n = sg.detector_map.len();
-            if n == 0 {
+            let Some(dec) = dec.as_mut() else {
                 continue;
-            }
+            };
 
             // Build flat sub-syndrome buffer: num_shots × n bytes.
             let mut flat = vec![0u8; num_shots * n];
@@ -798,6 +848,7 @@ impl ObservableDecoder for LogicalSubgraphDecoder {
     fn decode_obs(&mut self, syndrome: &[u8]) -> Result<ObsMask, DecoderError> {
         check_syndrome_length(self.num_detectors, syndrome.len())?;
         crate::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
+        check_subgraph_parity(&self.subgraphs, &self.parity_rules, syndrome)?;
         let mut obs_mask = ObsMask::new();
 
         for (i, (sg, dec)) in self
@@ -807,9 +858,9 @@ impl ObservableDecoder for LogicalSubgraphDecoder {
             .enumerate()
         {
             let n = sg.detector_map.len();
-            if n == 0 {
+            let Some(dec) = dec.as_mut() else {
                 continue;
-            }
+            };
 
             let buf = &mut self.sub_syndromes[i];
             for (sub_idx, &full_idx) in sg.detector_map.iter().enumerate() {
@@ -831,13 +882,17 @@ impl ObservableDecoder for LogicalSubgraphDecoder {
 pub struct ParallelLogicalSubgraphDecoder {
     subgraphs: Vec<LogicalSubgraph>,
     unflippable: Vec<usize>,
-    decoders: Vec<std::sync::Mutex<Box<dyn ObservableDecoder + Send>>>,
+    parity_rules: Vec<crate::feasibility::ParityRules>,
+    decoders: Vec<std::sync::Mutex<Option<Box<dyn ObservableDecoder + Send>>>>,
     /// Full-DEM detector count; every syndrome must have exactly this length.
     num_detectors: usize,
 }
 
 impl ParallelLogicalSubgraphDecoder {
     /// Build from a DEM string, stabilizer coordinates, and inner decoder factory.
+    ///
+    /// Edgeless subgraphs predict zero without calling the factory. Inner
+    /// backend/configuration errors therefore do not surface for those subgraphs.
     ///
     /// # Errors
     ///
@@ -858,11 +913,17 @@ impl ParallelLogicalSubgraphDecoder {
 
         let mut decoders = Vec::with_capacity(subgraphs.len());
         for sg in &subgraphs {
-            decoders.push(std::sync::Mutex::new(factory(&sg.graph)?));
+            decoders.push(std::sync::Mutex::new(if sg.graph.edges.is_empty() {
+                None
+            } else {
+                Some(factory(&sg.graph)?)
+            }));
         }
 
+        let parity_rules = subgraph_rules(&subgraphs);
         Ok(Self {
-            unflippable: unflippable_global(&subgraphs),
+            unflippable: unflippable_global(&subgraphs, &parity_rules),
+            parity_rules,
             subgraphs,
             decoders,
             num_detectors: sdem.num_detectors,
@@ -875,12 +936,13 @@ impl ParallelLogicalSubgraphDecoder {
     ///
     /// Returns [`DecoderError::InvalidDimensions`] if the syndrome length differs
     /// from the full-DEM detector count, `InvalidSyndrome` naming a global
-    /// unflippable detector, or an error if any subgraph decoder fails.
+    /// untouched detector or parity violation, or an error if any subgraph decoder fails.
     pub fn decode_parallel(&self, syndrome: &[u8]) -> Result<u64, DecoderError> {
         use rayon::prelude::*;
 
         check_syndrome_length(self.num_detectors, syndrome.len())?;
         crate::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
+        check_subgraph_parity(&self.subgraphs, &self.parity_rules, syndrome)?;
 
         let results: Vec<Result<bool, DecoderError>> = self
             .subgraphs
@@ -888,16 +950,16 @@ impl ParallelLogicalSubgraphDecoder {
             .zip(self.decoders.par_iter())
             .map(|(sg, dec_mutex)| {
                 let n = sg.detector_map.len();
-                if n == 0 {
+                let mut guard = dec_mutex.lock().unwrap();
+                let Some(dec) = guard.as_mut() else {
                     return Ok(false);
-                }
+                };
 
                 let mut sub_syn = vec![0u8; n];
                 for (sub_idx, &full_idx) in sg.detector_map.iter().enumerate() {
                     sub_syn[sub_idx] = syndrome[full_idx];
                 }
 
-                let mut dec = dec_mutex.lock().unwrap();
                 let sub_obs = dec.decode_to_observables(&sub_syn)?;
                 Ok(sub_obs & 1 != 0)
             })
@@ -1340,11 +1402,14 @@ mod global_error_tests {
         for membership in [vec![vec![3, 4]], vec![vec![0], vec![3, 4]]] {
             let subgraphs = subgraphs_from_membership(&dem, &membership).unwrap();
             let decoder = ParallelLogicalSubgraphDecoder {
-                unflippable: unflippable_global(&subgraphs),
+                unflippable: unflippable_global(&subgraphs, &subgraph_rules(&subgraphs)),
+                parity_rules: subgraph_rules(&subgraphs),
                 decoders: subgraphs
                     .iter()
                     .map(|_| {
-                        std::sync::Mutex::new(Box::new(Zero) as Box<dyn ObservableDecoder + Send>)
+                        std::sync::Mutex::new(Some(
+                            Box::new(Zero) as Box<dyn ObservableDecoder + Send>
+                        ))
                     })
                     .collect(),
                 subgraphs,
@@ -1358,5 +1423,131 @@ mod global_error_tests {
                     .contains("detector 4 fired")
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod parity_composite_tests {
+    use super::*;
+    struct One;
+    impl ObservableDecoder for One {
+        fn decode_obs(&mut self, _: &[u8]) -> Result<ObsMask, DecoderError> {
+            Ok(ObsMask::from_u64(1))
+        }
+    }
+    const DEM: &str = "error(0.1) D3 D4 L1\nerror(0) D0 L0\ndetector(1,0,0) D0\nerror(0) D3 L1\ndetector(3,0,0) D3\ndetector(3,0,0) D4";
+    fn coords() -> StabCoords {
+        vec![
+            QubitStabCoords {
+                x_positions: vec![(1., 0.)],
+                z_positions: vec![],
+            },
+            QubitStabCoords {
+                x_positions: vec![(3., 0.)],
+                z_positions: vec![],
+            },
+        ]
+    }
+    fn serial() -> LogicalSubgraphDecoder {
+        LogicalSubgraphDecoder::from_membership(DEM, &[vec![0], vec![3, 4]], |g| {
+            assert!(!g.edges.is_empty(), "edgeless factory call");
+            Ok(Box::new(One))
+        })
+        .unwrap()
+    }
+    #[test]
+    fn parity_global_indices_empty_slots_and_batch_context() {
+        let mut decoder = serial();
+        assert_eq!(decoder.num_observables(), 2);
+        assert_eq!(
+            decoder.decode_obs(&[0, 0, 0, 1, 1]).unwrap().to_u64(),
+            Some(2)
+        );
+        assert_eq!(
+            decoder
+                .decode_count_batched(&[vec![0, 0, 0, 1, 1]], &[ObsMask::from_u64(2)])
+                .unwrap(),
+            0
+        );
+        assert!(
+            decoder
+                .decode_obs(&[0, 0, 0, 1, 0])
+                .unwrap_err()
+                .to_string()
+                .contains("detector 3 is set")
+        );
+        let err = decoder
+            .decode_count_batched_with_offset(&[vec![0, 0, 0, 1, 0]], &[ObsMask::new()], 12)
+            .unwrap_err();
+        assert!(err.to_string().contains("shot 12:"));
+        assert!(err.to_string().contains("detector 3 is set"));
+        let mut coord = LogicalSubgraphDecoder::from_dem(DEM, &coords(), |g| {
+            assert!(!g.edges.is_empty());
+            Ok(Box::new(One))
+        })
+        .unwrap();
+        assert_eq!(
+            coord.decode_obs(&[0, 0, 0, 1, 1]).unwrap().to_u64(),
+            Some(2)
+        );
+    }
+    #[test]
+    fn parallel_parity_global_indices_and_empty_slots() {
+        let decoder = ParallelLogicalSubgraphDecoder::from_dem(DEM, &coords(), |g| {
+            assert!(!g.edges.is_empty());
+            Ok(Box::new(One))
+        })
+        .unwrap();
+        assert_eq!(decoder.decode_parallel(&[0, 0, 0, 1, 1]).unwrap(), 2);
+        assert!(
+            decoder
+                .decode_parallel(&[0, 0, 0, 1, 0])
+                .unwrap_err()
+                .to_string()
+                .contains("detector 3 is set")
+        );
+    }
+    #[test]
+    fn committed_mask_breaks_full_model_rule() {
+        use crate::decode_budget::DetectorRegion;
+        let mut decoder = committed::CommittedLogicalSubgraphDecoder::new(serial());
+        decoder
+            .commit_range(&[0, 0, 0, 1, 1], &DetectorRegion { start: 3, end: 4 })
+            .unwrap();
+        assert!(
+            decoder
+                .decode_active(&[0, 0, 0, 1, 1])
+                .unwrap_err()
+                .to_string()
+                .contains("detector 4 is set")
+        );
+    }
+    #[test]
+    fn streaming_prefix_breaks_full_model_rule() {
+        use crate::logical_algorithm::{
+            AlgorithmDescriptor, LogicalAlgorithmDecoder, SegmentDescriptor,
+            StreamingLogicalDecoder,
+        };
+        let descriptor = AlgorithmDescriptor {
+            segments: vec![SegmentDescriptor {
+                num_detectors: 5,
+                num_observables: 2,
+            }],
+            boundary_gates: vec![],
+            num_observables: 2,
+            num_frame_slots: 2,
+        };
+        let inner = LogicalAlgorithmDecoder::new(Box::new(serial()), descriptor).unwrap();
+        let mut decoder = StreamingLogicalDecoder::new(inner);
+        decoder.feed_detection(3, 1).unwrap();
+        assert!(
+            decoder
+                .flush_obs()
+                .unwrap_err()
+                .to_string()
+                .contains("detector 3 is set")
+        );
+        decoder.feed_detection(4, 1).unwrap();
+        assert_eq!(decoder.flush_obs().unwrap().to_u64(), Some(2));
     }
 }

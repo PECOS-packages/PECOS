@@ -906,37 +906,20 @@ fn build_belief_find(_dem: &str) -> Result<Box<dyn ObservableDecoder>, DecoderEr
 
 #[cfg(feature = "ldpc")]
 fn build_union_find(dem: &str) -> Result<Box<dyn ObservableDecoder>, DecoderError> {
-    let mut matrix = pecos_decoder_core::DemCheckMatrix::from_dem_str(dem)?;
-    let kept: Vec<_> = matrix
-        .error_priors
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &p)| (p > 0.0).then_some(i))
-        .collect();
-    matrix.check_matrix = matrix
-        .check_matrix
-        .select(pecos_decoder_core::ndarray::Axis(1), &kept);
-    matrix.observable_matrix = matrix
-        .observable_matrix
-        .select(pecos_decoder_core::ndarray::Axis(1), &kept);
-    matrix.error_priors = kept.iter().map(|&i| matrix.error_priors[i]).collect();
-    matrix.num_mechanisms = kept.len();
+    let (matrix, support) = pecos_decoder_core::DemCheckMatrix::from_dem_str(dem)?.reduce_support();
+    matrix.ensure_nonempty_support()?;
     let sparse = crate::SparseMatrix::from_dense(&matrix.check_matrix.view());
     let decoder = crate::UnionFindDecoder::new(&sparse, crate::UfMethod::Inversion)
         .map_err(DecoderError::from)?;
     let llrs = matrix
         .error_priors
         .iter()
-        .map(|&probability| {
-            if probability > 0.0 && probability < 1.0 {
-                ((1.0 - probability) / probability).ln()
-            } else {
-                0.0
-            }
-        })
+        .map(|&probability| ((1.0 - probability) / probability).ln())
         .collect();
     Ok(Box::new(
-        crate::WeightedUnionFindDecoder::new(decoder, matrix, llrs).map_err(internal)?,
+        crate::WeightedUnionFindDecoder::new(decoder, matrix, llrs)
+            .map_err(internal)?
+            .with_support(support),
     ))
 }
 
@@ -3594,6 +3577,7 @@ mod unflippable_tests {
             });
         }
         for name in [
+            "union_find",
             "bp_osd",
             "bp_lsd",
             "belief_find",
@@ -3797,18 +3781,17 @@ mod unflippable_tests {
     fn union_find_certain_columns_do_not_add_hangs() {
         with_timeout(|| {
             let mut decoder = build_union_find("error(1) D0\nerror(0.1) D0 D1 L0").unwrap();
-            for (syndrome, expected) in [([0, 0], 0), ([1, 0], 0), ([0, 1], 1), ([1, 1], 1)] {
-                assert_eq!(
-                    decoder.decode_obs(&syndrome).unwrap().to_u64(),
-                    Some(expected)
-                );
+            for syndrome in [[0, 0], [1, 1]] {
+                assert!(matches!(
+                    decoder.decode_obs(&syndrome),
+                    Err(DecoderError::InvalidSyndrome(_))
+                ));
             }
-            assert!(
-                build_union_find("detector D0")
-                    .unwrap()
-                    .decode_obs(&[0])
-                    .is_ok()
-            );
+            assert_eq!(decoder.decode_obs(&[1, 0]).unwrap().to_u64(), Some(0));
+            assert_eq!(decoder.decode_obs(&[0, 1]).unwrap().to_u64(), Some(1));
+            assert!(build_union_find("detector D0").is_err());
+            let mut decoder = build_union_find("error(1) D0 L0\nerror(0.1) D0 L1").unwrap();
+            assert_eq!(decoder.decode_obs(&[0]).unwrap().to_u64(), Some(3));
         });
     }
 }

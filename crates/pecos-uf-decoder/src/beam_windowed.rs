@@ -24,12 +24,15 @@ pub struct BeamWindowConfig {
     pub step_size: usize,
     /// Buffer rounds on each side of the core. 0 = non-overlapping.
     /// Recommended: set equal to code distance for near-zero penalty.
+    /// With zero buffer, a truncated committed edge can leave an out-of-span
+    /// phase-2 residual. Edges must span no more rounds than the buffer.
     pub buffer_size: usize,
     /// Half-width of Type-2 seam windows in rounds. 0 = auto (step/2).
     pub seam_half_width: usize,
     /// Extend core by this many layers into the buffer on each side.
     /// Committed edges can touch the extended core, capturing more
     /// boundary corrections. 0 = strict core only (default).
+    /// Extending beyond the buffer can similarly produce an out-of-span residual.
     pub core_extend: usize,
     /// Maximum edge weight for Phase-1 commit. Only correction edges
     /// with weight below this are committed (high-confidence corrections).
@@ -112,6 +115,7 @@ struct Hypothesis {
 /// Per-window storage: K decoders (1 unperturbed + K-1 perturbed).
 struct BeamWindow<D> {
     decoders: Vec<D>,
+    parity_rules: pecos_decoder_core::feasibility::ParityRules,
     local_to_global: Vec<u32>,
     unflippable: Vec<usize>,
     is_core: Vec<bool>,
@@ -214,18 +218,13 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
             let (local_to_global, window_dem) = render_soft_window(dem, t_win_start, t_win_end)?;
 
             let graph = pecos_decoder_core::DemMatchingGraph::from_dem_str(&window_dem)?;
-            let mut touched = vec![false; local_to_global.len()];
-            for edge in &graph.edges {
-                touched[edge.node1 as usize] = true;
-                if let Some(node) = edge.node2 {
-                    touched[node as usize] = true;
-                }
-            }
-            let local_unflippable: Vec<_> = touched
-                .iter()
-                .enumerate()
-                .filter_map(|(d, &t)| (!t).then_some(d))
-                .collect();
+            let parity_rules = pecos_decoder_core::feasibility::ParityRules::new(
+                local_to_global.len(),
+                graph.edges.iter().map(|edge| {
+                    std::iter::once(edge.node1 as usize).chain(edge.node2.map(|d| d as usize))
+                }),
+            );
+            let local_unflippable = parity_rules.untouched().to_vec();
             unflippable.extend(
                 local_unflippable
                     .iter()
@@ -265,6 +264,7 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
 
                 windows.push(BeamWindow {
                     decoders,
+                    parity_rules,
                     local_to_global,
                     unflippable: local_unflippable,
                     is_core,
@@ -307,6 +307,8 @@ impl<D: EdgeTrackingDecoder> ObservableDecoder for BeamSearchWindowedDecoder<D> 
 
     /// # Errors
     /// Rejects a wrong syndrome length and propagates decoder errors.
+    /// A parity violation in any window returns `InvalidSyndrome` naming global
+    /// detectors before window dispatch.
     /// With Phase 2, a window commits nothing if a fired detector has no edge
     /// in its matching graph. Phase 2 decides feasibility on the residual
     /// syndrome and returns any error in its decoder family's own wording.
@@ -319,6 +321,18 @@ impl<D: EdgeTrackingDecoder> ObservableDecoder for BeamSearchWindowedDecoder<D> 
         check_syndrome_length(self.num_detectors, syndrome.len())?;
         if self.residual_decoder.is_none() {
             pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
+        }
+        let syndrome: Vec<_> = syndrome.iter().map(|&v| u8::from(v != 0)).collect();
+        for window in &self.windows {
+            if let Some(mut violation) = window
+                .parity_rules
+                .check(|d| syndrome[window.local_to_global[d] as usize] != 0)
+            {
+                for d in &mut violation.set_detectors {
+                    *d = window.local_to_global[*d] as usize;
+                }
+                return Err(DecoderError::InvalidSyndrome(violation.message()));
+            }
         }
         let k = self.beam_width;
         let commit_weight_max = self.commit_weight_max;

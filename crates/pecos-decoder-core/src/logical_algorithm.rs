@@ -599,6 +599,9 @@ impl StreamingLogicalDecoder {
 
     /// Wide variant of [`Self::flush`]: returns an [`ObsMask`] supporting more
     /// than 64 observables (no truncation). Updates the accumulated correction.
+    /// A prefix with future detectors still zero can violate an inner parity
+    /// rule even when the complete shot is in span. Returns `InvalidSyndrome`
+    /// for that prefix and leaves the accumulated correction unchanged.
     pub fn flush_obs(&mut self) -> Result<ObsMask, DecoderError> {
         let obs = self.inner.decode_obs(&self.syndrome)?;
         self.accumulated_obs = obs.clone();

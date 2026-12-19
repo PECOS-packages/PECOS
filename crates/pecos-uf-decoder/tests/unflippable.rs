@@ -322,3 +322,55 @@ fn dual_dem_matching_width_does_not_index_past_bp_syndrome() {
         Err(DecoderError::InvalidSyndrome(_))
     ));
 }
+
+#[test]
+fn dual_dem_trailing_detector_precedes_uf_parity() {
+    let mut decoder = BpUfDecoder::from_dual_dem(
+        "error(0.1) D0 D1\nerror(0.1) D2",
+        "error(0.1) D0 D1",
+        BpUfConfig::default(),
+    )
+    .unwrap();
+    assert!(
+        decoder
+            .decode_obs(&[1, 0, 1])
+            .unwrap_err()
+            .to_string()
+            .contains("detector 2 fired")
+    );
+    assert!(
+        decoder
+            .decode_obs(&[1, 0, 0])
+            .unwrap_err()
+            .to_string()
+            .contains("must have even parity")
+    );
+}
+
+#[test]
+fn css_parity_sector_and_concatenated_indices() {
+    use pecos_uf_decoder::CssUfDecoder;
+    let mut decoder = CssUfDecoder::from_dems(
+        "error(0.1) D0 D1",
+        "error(0.1) D0 D1",
+        UfDecoderConfig::default(),
+    )
+    .unwrap();
+    assert!(
+        decoder
+            .decode_css(&[0, 0], &[1, 0])
+            .unwrap_err()
+            .to_string()
+            .contains("Z sector:")
+    );
+    assert!(
+        decoder
+            .count_intersection_erasures(&[1, 0], &[0, 0])
+            .unwrap_err()
+            .to_string()
+            .contains("X sector:")
+    );
+    let error = decoder.decode_obs(&[0, 0, 1, 0]).unwrap_err().to_string();
+    assert!(error.contains("detector 2 is set"), "{error}");
+    decoder.decode_obs(&[2, 1, 0, 0]).unwrap();
+}

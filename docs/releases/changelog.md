@@ -16,9 +16,16 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   unflippable-detector wording of the #1266 entry below. BP+LSD, BP+OSD and
   BeliefFind syndrome inputs also check length (`InvalidDimensions`) and reject
   non-binary bytes; BP+OSD received vectors retain their existing interpretation.
-  Composite decoders report parity-rule errors with the inner decoder's detector
-  indices. The randomized fault-distance upper bound
-  treats a rejected sample as having no witness.
+  Logical-subgraph and beam-search composites report parity violations with
+  global detector indices; CSS UF checks each sector and names sector or
+  concatenated indices as appropriate. Other inner errors retain their indices.
+  The `union_find` spec folds certain mechanisms into deterministic syndrome and
+  observable biases before checking and decoding. Logical subgraphs with no edges
+  predict zero without constructing an inner decoder. This also fixes construction
+  failures when an observable's region has no edges and the inner spec is
+  `bp_osd`, `bp_lsd`, `belief_find`, `relay_bp`, or `min_sum_bp`.
+  The randomized
+  fault-distance upper bound treats a rejected sample as having no witness.
 
 - **Changed:** PyMatching's no-perfect-matching syndromes are now rejected as
   `PyMatchingError::Dem(DecoderError::InvalidSyndrome(..))` / Python `ValueError`
@@ -103,8 +110,8 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   context for unflippable errors. Python shot context retains internal-message
   formatting.
   This includes `irreducible=drop` shots whose fired detector's mechanisms were
-  all dropped. The `union_find` spec drops impossible mechanisms; certain
-  mechanisms retain their previous zero weight pending the parity check in #1868. Union Find
+  all dropped. The `union_find` spec drops impossible mechanisms and folds certain
+  mechanisms into a deterministic bias (#1868). Union Find
   rejects invalid caller-built PCM lengths and row/column indices with `InvalidInput`
   before FFI. BP-OSD, BP-LSD, soft-information BP, Flip, BeliefFind and quantum MBP also
   validate caller-built matrices. All of them, Union Find included, reject a matrix whose

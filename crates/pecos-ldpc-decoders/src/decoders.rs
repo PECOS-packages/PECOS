@@ -1114,9 +1114,17 @@ pub struct WeightedUnionFindDecoder {
     decoder: UnionFindDecoder,
     dem: pecos_decoder_core::DemCheckMatrix,
     llrs: Vec<f64>,
+    support: pecos_decoder_core::dem::DemSupport,
 }
 
 impl WeightedUnionFindDecoder {
+    /// Attach the deterministic bias and untouched rows from support reduction.
+    #[must_use]
+    pub fn with_support(mut self, support: pecos_decoder_core::dem::DemSupport) -> Self {
+        self.support = support;
+        self
+    }
+
     /// Wrap a Union-Find decoder with DEM priors and observable mappings.
     ///
     /// `llrs` is either empty (unweighted growth) or holds one weight per
@@ -1138,30 +1146,41 @@ impl WeightedUnionFindDecoder {
                 llrs.len()
             )));
         }
-        Ok(Self { decoder, dem, llrs })
+        Ok(Self {
+            decoder,
+            dem,
+            llrs,
+            support: pecos_decoder_core::dem::DemSupport::default(),
+        })
     }
 }
 
 impl pecos_decoder_core::ObservableDecoder for WeightedUnionFindDecoder {
     /// # Errors
     /// Returns `DecoderError::InvalidDimensions` for a wrong syndrome length.
-    /// Returns `DecoderError::InvalidSyndrome` for non-binary bytes or a fired
-    /// check with an all-zero PCM row
-    /// (called a detector in the message). Propagates native decode failures.
+    /// Returns `DecoderError::InvalidSyndrome` for non-binary bytes, a fired
+    /// untouched detector, or a model parity violation after biasing. Returns
+    /// `InvalidConfiguration` for inconsistent support dimensions, and propagates
+    /// native decode failures.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, pecos_decoder_core::DecoderError> {
-        let syndrome = Array1::from_vec(syndrome.to_vec());
+        let mut biased = syndrome.to_vec();
+        self.support
+            .bias_syndrome(&mut biased, self.dem.num_detectors)?;
+        let syndrome = Array1::from_vec(biased);
         // With LLRs, grow one bit at a time in LLR order; with empty LLRs
         // (unweighted), the C++ growth adds all candidates per step.
         let result = self
             .decoder
             .decode(&syndrome.view(), &self.llrs, 1)
             .map_err(pecos_decoder_core::DecoderError::from)?;
-        Ok(self
+        let mut observables = self
             .dem
-            .observables_obsmask_from_correction(result.decoding.as_slice().unwrap_or(&[])))
+            .observables_obsmask_from_correction(result.decoding.as_slice().unwrap_or(&[]));
+        observables ^= self.support.observable_bias();
+        Ok(observables)
     }
 }
 

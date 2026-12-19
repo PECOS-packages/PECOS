@@ -918,14 +918,14 @@ def test_logical_parallel_names_first_failing_chunk_shot():
             decoder.decode_count_parallel(batch, dem, coords, num_workers=4)
 
 
-def test_logical_parallel_inner_error_names_global_shot():
+def test_logical_parallel_parity_error_names_global_shot():
     dem = "error(0.1) D0 L0\nerror(0.1) D1 D2 L1\ndetector(1,0,0) D0\ndetector(2,0,0) D1\ndetector(2,0,0) D2"
     coords = [{"X": [(1.0, 0.0)], "Z": []}, {"X": [(2.0, 0.0)], "Z": []}]
     # A D1 boundary mechanism establishes the observing region but is impossible.
     dem += "\nerror(0) D1 L1"
     decoder = LogicalSubgraphDecoder(dem, coords, "fusion_blossom")
     batch = SampleBatch([[0, 0, 0]] * 3 + [[0, 1, 0]], [0] * 4)
-    with pytest.raises(ValueError, match="shot 3:.*odd number"):
+    with pytest.raises(ValueError, match="shot 3:.*detector 1 is set.*must have even parity"):
         decoder.decode_count_parallel(batch, dem, coords, num_workers=2)
 
 
@@ -998,3 +998,13 @@ def test_dem_aware_parity(family):
     decoder = DemAwareDecoder.from_dem("error(0.1) D0 D1 L0\nerror(0.1) D2", family)
     with pytest.raises(ValueError, match="must have even parity"):
         decoder.decode_syndrome([1, 0, 0])
+
+
+@pytest.mark.timeout(15, method="thread")
+@pytest.mark.parametrize("inner", ["union_find", "bp_osd"])
+def test_edgeless_first_logical_subgraph_keeps_observable_slots(inner):
+    dem = "error(0.1) D3 L1\ndetector(3,0,0) D3\nerror(0) D0 L0\ndetector(1,0,0) D0"
+    coords = [{"X": [(1.0, 0.0)], "Z": []}, {"X": [(3.0, 0.0)], "Z": []}]
+    decoder = LogicalSubgraphDecoder(dem, coords, inner)
+    batch = SampleBatch([[0, 0, 0, 1]], [2])
+    assert decoder.decode_count(batch) == 0

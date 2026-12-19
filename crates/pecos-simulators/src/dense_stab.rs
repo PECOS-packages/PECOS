@@ -31,7 +31,7 @@
 //!   fast access patterns depending on the operation
 //! - **Loop unrolling**: Manual unrolling for small word counts (1-4 words)
 //! - **Batched operations**: CX gates batch stabilizer/destabilizer updates
-//! - **AVX2 SIMD**: Explicit vectorization for large qubit counts (>=512 qubits)
+//! - **AVX2 SIMD**: Explicit row XOR vectorization for widths of at least eight words
 //! - **Scratch buffers**: Pre-allocated buffers to avoid allocation in hot paths
 //!
 //! # Example
@@ -98,91 +98,6 @@ fn set_sign(signs: &mut [u64], row: usize) {
 #[inline(always)]
 fn clear_sign(signs: &mut [u64], row: usize) {
     signs[row / 64] &= !(1u64 << (row % 64));
-}
-
-/// XOR column `col_a` into column `col_b`.
-/// Uses explicit SIMD for larger sizes where it provides benefit.
-#[inline(always)]
-fn xor_cols(data: &mut [u64], words_per_col: usize, col_a: usize, col_b: usize) {
-    let base_a = col_a * words_per_col;
-    let base_b = col_b * words_per_col;
-    debug_assert!(base_a + words_per_col <= data.len());
-    debug_assert!(base_b + words_per_col <= data.len());
-
-    // Manual unrolling for common small sizes to avoid loop overhead
-    // SAFETY: CX validates both qubits before calling this helper. Each column
-    // has words_per_col words, and all loads and stores stay within that width.
-    unsafe {
-        match words_per_col {
-            1 => {
-                let a = *data.get_unchecked(base_a);
-                *data.get_unchecked_mut(base_b) ^= a;
-            }
-            2 => {
-                let a0 = *data.get_unchecked(base_a);
-                let a1 = *data.get_unchecked(base_a + 1);
-                *data.get_unchecked_mut(base_b) ^= a0;
-                *data.get_unchecked_mut(base_b + 1) ^= a1;
-            }
-            3 => {
-                let a0 = *data.get_unchecked(base_a);
-                let a1 = *data.get_unchecked(base_a + 1);
-                let a2 = *data.get_unchecked(base_a + 2);
-                *data.get_unchecked_mut(base_b) ^= a0;
-                *data.get_unchecked_mut(base_b + 1) ^= a1;
-                *data.get_unchecked_mut(base_b + 2) ^= a2;
-            }
-            4 => {
-                let a0 = *data.get_unchecked(base_a);
-                let a1 = *data.get_unchecked(base_a + 1);
-                let a2 = *data.get_unchecked(base_a + 2);
-                let a3 = *data.get_unchecked(base_a + 3);
-                *data.get_unchecked_mut(base_b) ^= a0;
-                *data.get_unchecked_mut(base_b + 1) ^= a1;
-                *data.get_unchecked_mut(base_b + 2) ^= a2;
-                *data.get_unchecked_mut(base_b + 3) ^= a3;
-            }
-            _ => {
-                // Use SIMD for larger sizes
-                #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-                if words_per_col >= 8 {
-                    let chunks = words_per_col / 4;
-                    let remainder = words_per_col % 4;
-
-                    let [source, target] = data
-                        .get_disjoint_mut([
-                            base_a..base_a + words_per_col,
-                            base_b..base_b + words_per_col,
-                        ])
-                        .expect("XOR requires valid, disjoint col ranges");
-                    // Disjoint slices preserve both pointers. Use unaligned accesses because
-                    // u64 storage need not satisfy __m256i alignment.
-                    let ptr_a = source.as_ptr();
-                    let ptr_b = target.as_mut_ptr();
-
-                    for i in 0..chunks {
-                        let a = ptr_a.add(i * 4).cast::<__m256i>().read_unaligned();
-                        let b = ptr_b.add(i * 4).cast::<__m256i>().read_unaligned();
-                        let result = _mm256_xor_si256(a, b);
-                        ptr_b.add(i * 4).cast::<__m256i>().write_unaligned(result);
-                    }
-
-                    let start = chunks * 4;
-                    for w in 0..remainder {
-                        let a = *data.get_unchecked(base_a + start + w);
-                        *data.get_unchecked_mut(base_b + start + w) ^= a;
-                    }
-                    return;
-                }
-
-                // Scalar fallback
-                for w in 0..words_per_col {
-                    let a = *data.get_unchecked(base_a + w);
-                    *data.get_unchecked_mut(base_b + w) ^= a;
-                }
-            }
-        }
-    }
 }
 
 /// XOR row `row_a` into row `row_b`.
@@ -470,51 +385,20 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
         control: usize,
         target: usize,
     ) {
-        let target_word = target / 64;
-        let target_bit = target % 64;
-        let target_mask = 1u64 << target_bit;
-        let control_word = control / 64;
-        let control_bit = control % 64;
-        let control_mask = 1u64 << control_bit;
-
-        // For each generator with X on control, toggle X on target
-        let col_base = control * words_per_col;
-        debug_assert!(col_base + words_per_col <= col_x.len());
-        for w in 0..words_per_col {
-            // SAFETY: CX validated the control column and w is within it.
-            let selected = unsafe { *col_x.get_unchecked(col_base + w) };
-            // SAFETY: zero padding excludes unallocated rows and CX
-            // validated the destination qubit within each row.
-            unsafe {
-                cx::toggle_rows(row_x, words_per_row, target_word, target_mask, w, selected);
-            }
+        // SAFETY: CX supplies distinct, in-range qubits and both views
+        // have the same square shape. Padding in all columns is zero.
+        unsafe {
+            cx::apply(
+                row_x,
+                row_z,
+                col_x,
+                col_z,
+                words_per_row,
+                words_per_col,
+                control,
+                target,
+            );
         }
-
-        // XOR columns: col_x[target] ^= col_x[control]
-        xor_cols(col_x, words_per_col, control, target);
-
-        // For each generator with Z on target, toggle Z on control
-        let col_base = target * words_per_col;
-        debug_assert!(col_base + words_per_col <= col_z.len());
-        for w in 0..words_per_col {
-            // SAFETY: CX validated the target column and w is within it.
-            let selected = unsafe { *col_z.get_unchecked(col_base + w) };
-            // SAFETY: zero padding excludes unallocated rows and CX
-            // validated the destination qubit within each row.
-            unsafe {
-                cx::toggle_rows(
-                    row_z,
-                    words_per_row,
-                    control_word,
-                    control_mask,
-                    w,
-                    selected,
-                );
-            }
-        }
-
-        // XOR columns: col_z[control] ^= col_z[target]
-        xor_cols(col_z, words_per_col, target, control);
     }
 
     fn apply_h(&mut self, qubit: usize) {
@@ -1671,7 +1555,7 @@ mod tests {
 
     #[test]
     fn cx_preserves_dual_views() {
-        for n in [4, 63, 64, 65, 127, 128, 129, 193, 257, 449, 513] {
+        for n in [4, 63, 64, 65, 127, 128, 129, 193, 257, 449, 513, 641] {
             let mut sim = DenseStab::with_seed(n, 42);
             fill_plane(&mut sim.stab_row_x, &mut sim.stab_col_x, n, 0);
             fill_plane(&mut sim.stab_row_z, &mut sim.stab_col_z, n, 2);
@@ -1687,7 +1571,11 @@ mod tests {
                 set_sign(signs, g);
             }
             let pairs = [(QubitId(0), QubitId(n - 1)), (QubitId(n - 2), QubitId(1))];
-            for gates in [&pairs[..], &pairs[..1]] {
+            // Read both newly written columns as sources on the next call.
+            // Also exercise a batch in which the second gate depends on the first.
+            let reverse = [(QubitId(n - 1), QubitId(0))];
+            let chain = [(QubitId(0), QubitId(n - 1)), (QubitId(n - 1), QubitId(1))];
+            for gates in [&pairs[..], &reverse[..], &chain[..]] {
                 let before = sim.clone();
                 sim.cx(gates);
                 check_plane(
@@ -1732,10 +1620,10 @@ mod tests {
 
     #[test]
     fn test_disjoint_xor_ranges() {
-        // CI runs the scalar arms. The AVX2 arm runs only with
+        // The row helper has an explicit AVX2 arm. It runs only with
         // -C target-feature=+avx2 (or target-cpu=native on an AVX2 host), not in CI.
         // >= 8 words covers vector chunks and non-vector remainders.
-        for width in [1, 2, 3, 4, 8, 9, 11, 12] {
+        for width in 1..=19 {
             for (source, target) in [(0, 2), (2, 0), (1, 1)] {
                 let original: Vec<u64> = (0..3 * width).map(|i| (i as u64 + 1) * 17).collect();
                 let mut expected = original.clone();
@@ -1744,9 +1632,13 @@ mod tests {
                 }
                 // Gate preflight rejects equal columns; row XOR is a separate helper.
                 if source != target {
-                    let mut columns = original.clone();
-                    xor_cols(&mut columns, width, source, target);
-                    assert_eq!(columns, expected);
+                    // Exercise both dispatch choices on every host.
+                    for specialize in [false, true] {
+                        let mut columns = original.clone();
+                        // SAFETY: these are distinct columns in a three-column plane.
+                        unsafe { cx::xor_column(&mut columns, width, source, target, specialize) };
+                        assert_eq!(columns, expected);
+                    }
                 }
                 let mut rows = original;
                 xor_rows(&mut rows, width, source, target);

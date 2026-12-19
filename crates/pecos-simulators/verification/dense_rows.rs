@@ -1,20 +1,14 @@
 // Copyright 2026 The PECOS Developers
 //
 // Licensed under the Apache License, Version 2.0
-//! Check the production DenseStab CX row loop with `just verus`. The caller
-//! selects one source word and maintains zero column padding. check_block
-//! relates the row writes to the specified column XOR for any real lane.
-#![feature(proc_macro_hygiene)]
+//! Check the dual-layout CX update on the X and Z planes of either generator set.
+use super::{bit, changed, column_action, conjugated, spans, updated, valid, xor_bit};
 use vstd::prelude::*;
 
 #[path = "../src/dense_stab/cx.rs"]
 mod cx;
 
 verus! {
-
-spec fn bit(m: u64, k: u32) -> bool {
-    (m >> k) & 1 != 0
-}
 
 spec fn pos(stride: usize, word: usize, block: usize, k: u32) -> int {
     (block * 64 + k) * stride + word
@@ -32,7 +26,7 @@ spec fn valid_rows(
         k < 64 && #[trigger] bit(selected, k) ==> pos(stride, word, block, k) < rows.len()
 }
 
-spec fn changed(
+spec fn lane_changed(
     stride: usize,
     word: usize,
     block: usize,
@@ -59,7 +53,7 @@ spec fn toggled(
     &&& after.len() == before.len()
     &&& forall|k: u32| k < 64 && #[trigger] bit(left, k) ==> bit(selected, k)
     &&& forall|j: int|
-        0 <= j < before.len() ==> #[trigger] after[j] == if changed(
+        0 <= j < before.len() ==> #[trigger] after[j] == if lane_changed(
             stride,
             word,
             block,
@@ -186,16 +180,16 @@ proof fn step(
     ;
     unique(stride, word, block, i);
     assert(bit(selected, i));
-    assert(!changed(stride, word, block, selected, left, dst));
-    assert(changed(stride, word, block, selected, next, dst));
-    assert forall|j: int| j != dst implies #[trigger] changed(
+    assert(!lane_changed(stride, word, block, selected, left, dst));
+    assert(lane_changed(stride, word, block, selected, next, dst));
+    assert forall|j: int| j != dst implies #[trigger] lane_changed(
         stride,
         word,
         block,
         selected,
         next,
         j,
-    ) == changed(stride, word, block, selected, left, j) by {
+    ) == lane_changed(stride, word, block, selected, left, j) by {
         assert forall|k: u32| k < 64 && j == #[trigger] pos(stride, word, block, k) implies bit(
             next,
             k,
@@ -203,91 +197,369 @@ proof fn step(
     }
 }
 
-// A column block covers 64 generators. For an arbitrary real lane, if the
-// destination views agreed before, the updated row agrees with destination
-// XOR source. Other bits in the row word, including padding, are unchanged.
-fn check_block(
-    rows: &mut [u64],
-    n: usize,
-    stride: usize,
+spec fn ready(rows: Seq<u64>, cols: Seq<u64>, w: usize, src: usize, dst: usize) -> bool {
+    &&& valid(cols, w, src, dst)
+    &&& dst / 64 < w
+    &&& forall|i: usize|
+        i < w ==> #[trigger] valid_rows(rows, w, (dst / 64) as usize, i, cols[src * w + i])
+}
+
+// Each source block selects up to 64 row destinations. All other
+// row words, including those in blocks yet to be processed, are unchanged.
+spec fn progress(
+    before: Seq<u64>,
+    after: Seq<u64>,
+    cols: Seq<u64>,
+    w: usize,
+    src: usize,
     dst: usize,
-    block: usize,
-    src_col: u64,
-    dst_col: u64,
-    k: u32,
+    done: int,
+) -> bool {
+    &&& before.len() == after.len()
+    &&& forall|i: usize, k: u32, j: usize|
+        i < w && k < 64 && j < w && pos(w, j, i, k) < before.len() ==> #[trigger] after[pos(
+            w,
+            j,
+            i,
+            k,
+        )] == if i < done && j == dst / 64 && bit(cols[src * w + i], k) {
+            before[pos(w, j, i, k)] ^ (1u64 << (dst % 64))
+        } else {
+            before[pos(w, j, i, k)]
+        }
+}
+
+proof fn same_slot(g: int, h: int, w: usize, a: usize, b: usize)
+    requires
+        a < w,
+        b < w,
+        g * w + a == h * w + b,
+    ensures
+        g == h,
+        a == b,
+{
+    assert(g == h) by (nonlinear_arith)
+        requires
+            a < w,
+            b < w,
+            g * w + a == h * w + b,
+    ;
+}
+
+proof fn advance(
+    before: Seq<u64>,
+    rows: Seq<u64>,
+    cols: Seq<u64>,
+    w: usize,
+    src: usize,
+    dst: usize,
+    b: usize,
 )
     requires
-        stride == (n + 63) / 64,
-        old(rows)@.len() == n * stride,
-        dst < n,
-        block < stride,
-        forall|i: u32| i < 64 && #[trigger] bit(src_col, i) ==> block * 64 + i < n,
-        k < 64,
-        block * 64 + k < n,
-        bit(old(rows)@[pos(stride, (dst / 64) as usize, block, k)], (dst % 64) as u32) == bit(
-            dst_col,
-            k,
-        ),
+        ready(before, cols, w, src, dst),
+        b < w,
+        progress(before, rows, cols, w, src, dst, b as int),
     ensures
-        bit(final(rows)@[pos(stride, (dst / 64) as usize, block, k)], (dst % 64) as u32) == bit(
-            dst_col ^ src_col,
-            k,
-        ),
-        forall|b: u32|
-            b < 64 && b != dst % 64 ==> #[trigger] bit(
-                final(rows)@[pos(stride, (dst / 64) as usize, block, k)],
-                b,
-            ) == bit(old(rows)@[pos(stride, (dst / 64) as usize, block, k)], b),
+        valid_rows(rows, w, (dst / 64) as usize, b, cols[src * w + b]),
+        forall|a: Seq<u64>| #[trigger]
+            toggled(rows, a, w, (dst / 64) as usize, 1u64 << (dst % 64), b, cols[src * w + b], 0)
+                ==> progress(before, a, cols, w, src, dst, b + 1),
 {
-    let word = dst / 64;
-    let shift = (dst % 64) as u32;
-    let mask = 1u64 << shift;
-    proof {
-        assert forall|i: u32| block * 64 + i < n implies #[trigger] pos(stride, word, block, i)
-            < old(rows)@.len() by {
-            assert((block * 64 + i + 1) * stride <= n * stride) by (nonlinear_arith)
-                requires
-                    block * 64 + i < n,
-            ;
-            assert((block * 64 + i + 1) * stride == (block * 64 + i) * stride + stride)
-                by (nonlinear_arith);
+    let word = (dst / 64) as usize;
+    let mask = 1u64 << (dst % 64);
+    let selected = cols[src * w + b];
+    assert(valid_rows(before, w, word, b, selected));
+    assert forall|a: Seq<u64>| #[trigger]
+        toggled(rows, a, w, word, mask, b, selected, 0) implies progress(
+        before,
+        a,
+        cols,
+        w,
+        src,
+        dst,
+        b + 1,
+    ) by {
+        assert forall|i: usize, k: u32, j: usize|
+            i < w && k < 64 && j < w && pos(w, j, i, k) < before.len() implies #[trigger] a[pos(
+            w,
+            j,
+            i,
+            k,
+        )] == if i < b + 1 && j == word && bit(cols[src * w + i], k) {
+            before[pos(w, j, i, k)] ^ mask
+        } else {
+            before[pos(w, j, i, k)]
+        } by {
+            let idx = pos(w, j, i, k);
+            assert forall|l: u32| l < 64 && idx == #[trigger] pos(w, word, b, l) implies i == b && k
+                == l && j == word by {
+                same_slot(i * 64 + k, b * 64 + l, w, j, word);
+            }
+            assert((0u64 >> k) & 1 == 0) by (bit_vector);
+            assert(lane_changed(w, word, b, selected, 0, idx) == (i == b && j == word && bit(
+                selected,
+                k,
+            )));
         }
+    }
+}
+
+// A padded column may subsequently be used as the source of another CX.
+spec fn padded(c: Seq<u64>, n: usize, w: usize, q: usize) -> bool {
+    forall|i: usize, k: u32| i < w && k < 64 && #[trigger] bit(c[q * w + i], k) ==> i * 64 + k < n
+}
+
+// A live generator and an in-row word determine an allocated slot.
+proof fn slot(w: usize, block: usize, k: u32, n: usize, word: usize)
+    requires
+        block * 64 + k < n,
+        word < w,
+    ensures
+        pos(w, word, block, k) < n * w,
+{
+    assert((block * 64 + k + 1) * w <= n * w) by (nonlinear_arith)
+        requires
+            block * 64 + k < n,
+    ;
+    assert((block * 64 + k + 1) * w == (block * 64 + k) * w + w) by (nonlinear_arith);
+}
+
+proof fn allocated(rows: Seq<u64>, cols: Seq<u64>, n: usize, w: usize, src: usize, dst: usize)
+    requires
+        src < n,
+        dst < n,
+        src != dst,
+        w == (n + 63) / 64,
+        rows.len() == n * w,
+        cols.len() == n * w,
+        padded(cols, n, w, src),
+    ensures
+        ready(rows, cols, w, src, dst),
+{
+    spans(cols, n, w, src, dst);
+    let word = (dst / 64) as usize;
+    assert forall|i: usize| i < w implies #[trigger] valid_rows(
+        rows,
+        w,
+        word,
+        i,
+        cols[src * w + i],
+    ) by {
+        assert forall|k: u32| k < 64 && #[trigger] bit(cols[src * w + i], k) implies pos(
+            w,
+            word,
+            i,
+            k,
+        ) < rows.len() by {
+            slot(w, i, k, n, word);
+        }
+    }
+}
+
+proof fn preserve_padding(
+    before: Seq<u64>,
+    after: Seq<u64>,
+    n: usize,
+    w: usize,
+    src: usize,
+    dst: usize,
+)
+    requires
+        valid(before, w, src, dst),
+        changed(before, after, w, src, dst),
+        padded(before, n, w, src),
+        padded(before, n, w, dst),
+    ensures
+        padded(after, n, w, src),
+        padded(after, n, w, dst),
+{
+    assert forall|i: usize, k: u32|
+        i < w && k < 64 && #[trigger] bit(after[dst * w + i], k) implies i * 64 + k < n by {
+        xor_bit(before[dst * w + i], before[src * w + i], k);
+    }
+}
+
+// The two packed views agree at every live generator in a column.
+spec fn agrees(rows: Seq<u64>, cols: Seq<u64>, n: usize, w: usize, q: usize) -> bool {
+    forall|i: usize, k: u32|
+        i < w && k < 64 && i * 64 + k < n ==> bit(
+            rows[pos(w, (q / 64) as usize, i, k)],
+            (q % 64) as u32,
+        ) == #[trigger] bit(cols[q * w + i], k)
+}
+
+// XOR with a one-bit mask toggles only the addressed qubit.
+proof fn masked_bit(a: u64, shift: u32, b: u32)
+    requires
+        shift < 64,
+        b < 64,
+    ensures
+        bit(a ^ (1u64 << shift), b) == (bit(a, b) != (shift == b)),
+{
+    assert(((((a ^ (1u64 << shift)) >> b) & 1) != 0) == ((((a >> b) & 1) != 0) != (b == shift)))
+        by (bit_vector)
+        requires
+            b < 64,
+            shift < 64,
+    ;
+}
+
+// Even in the same packed word as dst, an unrelated qubit keeps its bit.
+proof fn other_column(
+    before: Seq<u64>,
+    after: Seq<u64>,
+    c: Seq<u64>,
+    d: Seq<u64>,
+    n: usize,
+    w: usize,
+    src: usize,
+    dst: usize,
+    q: usize,
+)
+    requires
+        q < n,
+        dst < n,
+        src < n,
+        q != dst,
+        w == (n + 63) / 64,
+        before.len() == n * w,
+        c.len() == n * w,
+        changed(c, d, w, src, dst),
+        progress(before, after, c, w, src, dst, w as int),
+    ensures
+        agrees(before, c, n, w, q) ==> agrees(after, d, n, w, q),
+        padded(c, n, w, q) ==> padded(d, n, w, q),
+{
+    assert(q * w + w <= n * w) by (nonlinear_arith)
+        requires
+            q < n,
+    ;
+    assert(q * w + w <= dst * w || dst * w + w <= q * w) by (nonlinear_arith)
+        requires
+            q != dst,
+    ;
+    let word = (q / 64) as usize;
+    let shift = (q % 64) as u32;
+    if agrees(before, c, n, w, q) {
+        assert forall|i: usize, k: u32| i < w && k < 64 && i * 64 + k < n implies bit(
+            after[pos(w, word, i, k)],
+            shift,
+        ) == #[trigger] bit(d[q * w + i], k) by {
+            slot(w, i, k, n, word);
+            let j = pos(w, word, i, k);
+            if word == dst / 64 {
+                masked_bit(before[j], (dst % 64) as u32, shift);
+            }
+        }
+    }
+}
+
+// The full row update and the exact column XOR must use the same operands.
+spec fn applied(
+    r: Seq<u64>,
+    rows: Seq<u64>,
+    c: Seq<u64>,
+    cols: Seq<u64>,
+    w: usize,
+    src: usize,
+    dst: usize,
+) -> bool {
+    &&& changed(c, cols, w, src, dst)
+    &&& progress(r, rows, c, w, src, dst, w as int)
+}
+
+spec fn consistent(rows: Seq<u64>, cols: Seq<u64>, n: usize, w: usize) -> bool {
+    &&& rows.len() == n * w
+    &&& cols.len() == n * w
+    &&& forall|q: usize| q < n ==> #[trigger] agrees(rows, cols, n, w, q)
+    &&& forall|q: usize| q < n ==> #[trigger] padded(cols, n, w, q)
+}
+
+// Show that a subsequent gate can read any column, including the one
+// just written. The destination uses XOR and all other columns retain
+// their bits even when they share a packed row word with the destination.
+proof fn finish(
+    r: Seq<u64>,
+    rows: Seq<u64>,
+    c: Seq<u64>,
+    cols: Seq<u64>,
+    n: usize,
+    w: usize,
+    src: usize,
+    dst: usize,
+)
+    requires
+        src < n,
+        dst < n,
+        src != dst,
+        w == (n + 63) / 64,
+        consistent(r, c, n, w),
+        applied(r, rows, c, cols, w, src, dst),
+    ensures
+        consistent(rows, cols, n, w),
+{
+    spans(c, n, w, src, dst);
+    assert(agrees(r, c, n, w, dst));
+    preserve_padding(c, cols, n, w, src, dst);
+    let word = (dst / 64) as usize;
+    let shift = (dst % 64) as u32;
+    assert forall|i: usize, k: u32| i < w && k < 64 && i * 64 + k < n implies bit(
+        rows[pos(w, word, i, k)],
+        shift,
+    ) == #[trigger] bit(cols[dst * w + i], k) by {
+        slot(w, i, k, n, word);
+        let j = pos(w, word, i, k);
+        masked_bit(r[j], shift, shift);
+        xor_bit(c[dst * w + i], c[src * w + i], k);
+    }
+    assert(agrees(rows, cols, n, w, dst));
+    assert forall|q: usize|
+        #![trigger agrees(rows,cols,n,w,q)]
+        #![trigger padded(cols,n,w,q)]
+        q < n implies agrees(rows, cols, n, w, q) && padded(cols, n, w, q) by {
+        if q != dst {
+            other_column(r, rows, c, cols, n, w, src, dst, q);
+        }
+    }
+}
+
+// Check the production two-plane kernel. A plane can be used for either
+// stabilizers or destabilizers, with no assumptions about their labels.
+fn check_cx(
+    rx: &mut [u64],
+    rz: &mut [u64],
+    x: &mut [u64],
+    z: &mut [u64],
+    n: usize,
+    w: usize,
+    c: usize,
+    t: usize,
+)
+    requires
+        c < n,
+        t < n,
+        c != t,
+        w == (n + 63) / 64,
+        consistent(old(rx)@, old(x)@, n, w),
+        consistent(old(rz)@, old(z)@, n, w),
+    ensures
+        applied(old(rx)@, final(rx)@, old(x)@, final(x)@, w, c, t),
+        applied(old(rz)@, final(rz)@, old(z)@, final(z)@, w, t, c),
+        conjugated(old(x)@, old(z)@, final(x)@, final(z)@, w, c, t),
+        consistent(final(rx)@, final(x)@, n, w),
+        consistent(final(rz)@, final(z)@, n, w),
+{
+    proof {
+        allocated(old(rx)@, old(x)@, n, w, c, t);
+        allocated(old(rz)@, old(z)@, n, w, t, c);
     }
     unsafe {
-        cx::toggle_rows(rows, stride, word, mask, block, src_col);
+        cx::apply(rx, rz, x, z, w, w, c, t);
     }
     proof {
-        let j = pos(stride, word, block, k);
-        unique(stride, word, block, k);
-        assert((0u64 >> k) & 1 == 0) by (bit_vector);
-        assert(changed(stride, word, block, src_col, 0, j) == bit(src_col, k));
-        let a = old(rows)@[j];
-        let z = rows@[j];
-        assert(z == if bit(src_col, k) {
-            a ^ mask
-        } else {
-            a
-        });
-        assert(((z >> shift) & 1 != 0) == (((dst_col ^ src_col) >> k) & 1 != 0)) by (bit_vector)
-            requires
-                k < 64,
-                shift < 64,
-                ((a >> shift) & 1 != 0) == ((dst_col >> k) & 1 != 0),
-                z == if (src_col >> k) & 1 != 0 {
-                    a ^ (1u64 << shift)
-                } else {
-                    a
-                },
-        ;
-        assert forall|b: u32| b < 64 && b != shift implies #[trigger] bit(z, b) == bit(a, b) by {
-            assert(((z >> b) & 1) == ((a >> b) & 1)) by (bit_vector)
-                requires
-                    b < 64,
-                    b != shift,
-                    shift < 64,
-                    z == a || z == (a ^ (1u64 << shift)),
-            ;
-        }
+        column_action(old(x)@, old(z)@, x@, z@, w, c, t);
+        finish(old(rx)@, rx@, old(x)@, x@, n, w, c, t);
+        finish(old(rz)@, rz@, old(z)@, z@, n, w, t, c);
     }
 }
 

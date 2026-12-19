@@ -90,31 +90,13 @@ Full measurement reports any local basis level. Computational measurement is
 strict: it returns an error when a site has population outside `|0>, |1>`, avoiding
 an implicit device-specific rule for assigning leakage to a detector outcome.
 
-## Verifying the dual-layout CX row update
-
-`DenseStab` stores each plane twice, by generator and by qubit. For each
-source column word, CX toggles the destination bit in the rows selected by
-that word. Both X and Z use [the same loop](src/dense_stab/cx.rs), with the
-source and destination reversed for Z.
-
-`just verus` runs the [row proof](verification/dense_rows.rs). Given the
-allocated shape, the destination word and bit mask for a valid qubit,
-and zero source padding, the loop terminates, stays in bounds and
-changes exactly the selected bits. When the destination views agree
-before the update, the new row bit agrees with the XOR of the two input
-column bits. A set padding bit could select an unallocated row.
-
-The proof covers one source word. The `cx_preserves_dual_views` test covers
-the outer loops, column updates, phases and public single and batch calls.
-It computes both expected layouts from the input rows alone and checks
-the full buffers, including padding. Measurement is outside these checks.
-
-## Verifying the column-only CX update
+## Verifying dense CX updates
 
 Run `just verus` from the repository root with the toolchain pinned in the
 [Verus workflow](../../.github/workflows/verus.yml). The
-[CX driver](verification/dense_cx.rs) imports the Rust kernel that
-`DenseStabColOnly` calls on its stabilizer and destabilizer planes.
+[CX driver](verification/dense_cx.rs) checks both production kernels
+against the same column XOR specification and relates the resulting
+Pauli labels to CX conjugation on computational basis states.
 
 For distinct control and target qubits in a register of size `n`, each plane
 has `n` columns of `ceil(n / 64)` words. CX adds the control X column into the
@@ -122,12 +104,37 @@ target X column and the target Z column into the control Z column by XOR.
 The stored phase applies to X factors followed by Z factors. In this
 convention CX leaves that phase unchanged, including when X and Z overlap.
 
-Verus checks index bounds, the exact update and every untouched word. It
-connects each bit to the action on computational basis states and checks that
-zero padding and the symplectic pairing are preserved. The proof assumes
-the allocated shape and valid operands. The constructor and gate checks
-establish those preconditions. The public wiring and sign storage are covered
-by the `col_only_cx_matches_row_tableaux` test.
+### Dual layout
+
+`DenseStab` stores each plane by generator and by qubit. For every set
+bit in a source column word, the [CX kernel](src/dense_stab/cx.rs) toggles
+the destination bit in the corresponding row. It also XORs the complete
+columns. A set padding bit could select an unallocated row.
+
+The [dual-layout proof](verification/dense_rows.rs) assumes correctly sized
+buffers, distinct in-range operands, agreement of both views and zero
+column padding. It checks termination, index bounds, both directions of
+the X and Z updates and the exact contents of every row and column word.
+The views still agree and column padding stays zero, so the next CX can
+use a just-written column as its source.
+
+For columns of 5–15 words, AVX2 builds give the compiler a constant loop
+length to help it vectorize the XOR. Verus checks both dispatch choices
+against the same contract on every host. This covers the Rust source and
+assumes correct code generation. The separate row XOR used in measurement,
+including its AVX2 implementation, is outside this proof.
+
+The `cx_preserves_dual_views` test checks public dispatch, both generator
+sets and phase storage. It derives both expected layouts from input rows
+alone, including for dependent pairs in one batch.
+
+### Column-only layout
+
+For `DenseStabColOnly`, Verus checks index bounds, the exact column updates
+and every untouched word. It connects each bit to the action on computational
+basis states and checks preservation of zero padding and the symplectic
+pairing. The proof assumes the allocated shape and valid operands.
+The `col_only_cx_matches_row_tableaux` test checks public dispatch and phases.
 
 To compare single-pair calls with batched dispatch, run both benchmarks
 from the repository root. Each iteration applies the same disjoint pairs

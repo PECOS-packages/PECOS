@@ -105,6 +105,8 @@ def test_exact_support(family, convenience):
     assert decoder.num_mechanisms == 4
     assert "mechanisms=4" in repr(decoder)
     assert list(decoder.decode_syndrome([1, 0, 1, 0]).observable_flips) == [1, 0, 1] + [0] * 62 + [1]
+    with pytest.raises(ValueError, match=r"1 dead detector fired\)"):
+        decoder.decode_syndrome([1, 1, 0, 0])
     with pytest.raises(ValueError, match="detector 1.*2 dead detectors"):
         decoder.decode_syndrome([1, 1, 0, 1])
     with pytest.raises(ValueError, match="expected 4, got 1"):

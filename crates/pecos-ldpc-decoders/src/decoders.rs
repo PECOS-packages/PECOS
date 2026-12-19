@@ -133,6 +133,7 @@ impl BpOsdDecoder {
         serial_schedule_order: Option<&[i32]>,
         random_schedule_seed: Option<i32>,
     ) -> Result<Self, LdpcError> {
+        let sparse_repr = pcm.to_ffi_repr()?;
         // Validate input type if OSD is enabled
         if osd_method != OsdMethod::Off && input_vector_type != InputVectorType::Syndrome {
             return Err(LdpcError::InvalidInput(
@@ -141,9 +142,6 @@ impl BpOsdDecoder {
         }
         // Prepare channel probabilities
         let channel_probs = prepare_channel_probs(pcm.cols, error_rate, error_channel)?;
-
-        // Create sparse matrix representation for FFI
-        let sparse_repr = pcm.to_ffi_repr();
 
         let (actual_max_iter, osd_order) = validate_bp_tuning(
             max_iter,
@@ -380,6 +378,7 @@ impl BpLsdDecoder {
         serial_schedule_order: Option<&[i32]>,
         random_schedule_seed: Option<i32>,
     ) -> Result<Self, LdpcError> {
+        let sparse_repr = pcm.to_ffi_repr()?;
         if lsd_method == OsdMethod::Off {
             return Err(LdpcError::InvalidInput(format!(
                 "lsd_method Off with lsd_order {lsd_order}: LSD cannot be disabled; use Osd0 with lsd_order 0 for LSD-0, or OsdCs/OsdE with a positive order for reprocessing"
@@ -413,9 +412,6 @@ impl BpLsdDecoder {
 
         // Prepare channel probabilities
         let channel_probs = prepare_channel_probs(pcm.cols, error_rate, error_channel)?;
-
-        // Create sparse matrix representation for FFI
-        let sparse_repr = pcm.to_ffi_repr();
 
         let (actual_max_iter, lsd_order) = validate_bp_tuning(
             max_iter,
@@ -682,9 +678,7 @@ impl SoftInfoBpDecoder {
         serial_schedule_order: Option<&[i32]>,
         random_schedule_seed: Option<i32>,
     ) -> Result<Self, LdpcError> {
-        // Create sparse matrix representation for FFI
-        let pcm_repr = pcm.to_ffi_repr();
-
+        let pcm_repr = pcm.to_ffi_repr()?;
         let channel_probs = prepare_channel_probs(pcm.cols, error_rate, error_channel)?;
 
         // Handle adaptive iterations (0 means use n as max_iter)
@@ -857,7 +851,7 @@ impl FlipDecoder {
         pfreq: usize,
         seed: i32,
     ) -> Result<Self, LdpcError> {
-        let pcm_repr = pcm.to_ffi_repr();
+        let pcm_repr = pcm.to_ffi_repr()?;
 
         // Handle adaptive iterations
         let actual_max_iter = if max_iter == 0 { pcm.cols } else { max_iter };
@@ -934,6 +928,7 @@ impl FlipDecoder {
 pub struct UnionFindDecoder {
     inner: UniquePtr<ffi::UnionFindDecoder>,
     uf_method: UfMethod,
+    unflippable: Vec<usize>,
 }
 
 /// Union Find method
@@ -964,16 +959,26 @@ impl UnionFindDecoder {
     ///
     /// # Errors
     ///
-    /// Returns `LdpcError::Ldpc` if the C++ decoder construction fails.
+    /// Returns `LdpcError::InvalidInput` for mismatched index lengths, an out-of-range
+    /// row/column, or rows plus columns plus entries above `i32::MAX`, or
+    /// `LdpcError::Ldpc` if the C++ decoder construction fails.
     pub fn new(pcm: &SparseMatrix, uf_method: UfMethod) -> Result<Self, LdpcError> {
-        let pcm_repr = pcm.to_ffi_repr();
-
+        let pcm_repr = pcm.to_ffi_repr()?;
+        let mut touched = vec![false; pcm.rows];
+        for &row in &pcm.row_indices {
+            touched[row as usize] = true;
+        }
         let decoder = ffi::create_union_find_decoder(&pcm_repr, uf_method.to_ffi())
             .map_err(|e| LdpcError::Ldpc(e.what().to_string()))?;
 
         Ok(Self {
             inner: decoder,
             uf_method,
+            unflippable: touched
+                .iter()
+                .enumerate()
+                .filter_map(|(d, &t)| (!t).then_some(d))
+                .collect(),
         })
     }
 
@@ -990,6 +995,8 @@ impl UnionFindDecoder {
     /// Returns `LdpcError::InvalidDimensions` if the syndrome length doesn't match the check
     /// count, `LdpcError::InvalidInput` if the LLR length doesn't match the bit count or an LLR
     /// is NaN (infinite LLRs are allowed),
+    /// `LdpcError::InvalidSyndrome` if a fired check has an all-zero PCM row (called a detector in the message),
+    /// or a syndrome byte is not binary,
     /// or `LdpcError::Ldpc` if the C++ decoder encounters an error.
     pub fn decode(
         &mut self,
@@ -1028,7 +1035,19 @@ impl UnionFindDecoder {
         } else {
             bits_per_step
         };
+        if let Some((index, &value)) = syndrome.iter().enumerate().find(|&(_, &v)| v > 1) {
+            return Err(LdpcError::InvalidSyndrome(format!(
+                "syndrome index {index} must be 0 or 1, got {value}"
+            )));
+        }
         let syndrome_vec: Vec<u8> = syndrome.to_vec();
+        if let Some(message) =
+            pecos_decoder_core::errors::unflippable_detector_message(&self.unflippable, |d| {
+                syndrome_vec[d] != 0
+            })
+        {
+            return Err(LdpcError::InvalidSyndrome(message));
+        }
         let result = ffi::decode_union_find(
             self.inner.pin_mut(),
             &syndrome_vec,
@@ -1095,6 +1114,11 @@ impl WeightedUnionFindDecoder {
 }
 
 impl pecos_decoder_core::ObservableDecoder for WeightedUnionFindDecoder {
+    /// # Errors
+    /// Returns `DecoderError::InvalidDimensions` for a wrong syndrome length.
+    /// Returns `DecoderError::InvalidSyndrome` for non-binary bytes or a fired
+    /// check with an all-zero PCM row
+    /// (called a detector in the message). Propagates native decode failures.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],
@@ -1194,6 +1218,7 @@ impl BeliefFindDecoder {
     /// # Errors
     ///
     /// Returns `LdpcError::InvalidDimensions` if the syndrome length doesn't match the check count,
+    /// `LdpcError::InvalidSyndrome` if the Union Find fallback rejects the syndrome,
     /// or `LdpcError::Ldpc` if BP produces a NaN log-probability ratio before
     /// Union Find fallback or either decoding stage fails.
     ///

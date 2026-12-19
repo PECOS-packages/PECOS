@@ -823,8 +823,8 @@ The default `irreducible="refuse"` rejects faults that cannot be decomposed and
 reports their count and input indices. To remove those faults from the decoder's
 model explicitly, use `pymatching(correlated=True, irreducible="drop")` or the
 string `"pymatching:irreducible=drop"`. Sampling still uses the original model.
-Shots that fire a dropped fault can make some graph decoders fail on detectors
-left without edges ([#1266](https://github.com/PECOS-packages/PECOS/issues/1266)).
+Graph decoders return an error naming the detector when a shot fires a detector
+whose mechanisms were all dropped ([#1266](https://github.com/PECOS-packages/PECOS/issues/1266)).
 Alternatively, use a hyperedge-capable decoder such as `bp_osd()` or `tesseract()`.
 Effects with more than 12 detectors or reducible only with overlapping components
 are refused under either policy; `irreducible="drop"` does not apply to them.

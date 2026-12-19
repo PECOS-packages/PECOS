@@ -3549,10 +3549,16 @@ pub(crate) fn decoder_parse_error_to_py(error: pecos_decoders::DecoderError) -> 
 
 /// Classify build and execution errors, keeping internal messages without a category prefix.
 fn decoder_build_error_to_py(error: pecos_decoders::DecoderError) -> PyErr {
-    let message = match &error {
-        pecos_decoders::DecoderError::InternalError(message) => message.clone(),
-        _ => error.to_string(),
-    };
+    fn message(error: &pecos_decoders::DecoderError) -> String {
+        match error {
+            pecos_decoders::DecoderError::InternalError(message) => message.clone(),
+            pecos_decoders::DecoderError::Shot { shot, source } => {
+                format!("shot {shot}: {}", message(source))
+            }
+            _ => error.to_string(),
+        }
+    }
+    let message = message(&error);
     crate::errors::decoder_error(&error, message)
 }
 
@@ -5834,7 +5840,8 @@ impl PyCssUfDecoder {
     /// Raises:
     ///     `ValueError`: If `x_num_detectors` differs from the decoder's X
     ///         width, if `syndromes` and `true_obs_masks` have different
-    ///         lengths, or if a shot has the wrong length.
+    ///         lengths, or if a shot has the wrong length or fires an unflippable
+    ///         detector. Shot errors name the shot and concatenated detector index.
     fn decode_count_batch(
         &mut self,
         syndromes: Vec<Vec<u8>>,
@@ -5856,11 +5863,10 @@ impl PyCssUfDecoder {
             )));
         }
         let mut errors = 0;
-        for (syn, &true_obs) in syndromes.iter().zip(true_obs_masks.iter()) {
-            let predicted = self
-                .inner
-                .decode_to_observables(syn)
-                .map_err(decoder_build_error_to_py)?;
+        for (shot, (syn, &true_obs)) in syndromes.iter().zip(true_obs_masks.iter()).enumerate() {
+            let predicted = self.inner.decode_to_observables(syn).map_err(|error| {
+                crate::errors::decoder_error(&error, format!("shot {shot}: {error}"))
+            })?;
             if predicted != true_obs {
                 errors += 1;
             }
@@ -6057,11 +6063,10 @@ impl PyLogicalSubgraphDecoder {
     ) -> PyResult<Vec<Py<pyo3::PyAny>>> {
         use pecos_decoder_core::ObservableDecoder;
         let mut results = Vec::with_capacity(syndromes.len());
-        for syn in &syndromes {
-            let mask = self
-                .inner
-                .decode_obs(syn)
-                .map_err(decoder_build_error_to_py)?;
+        for (shot, syn) in syndromes.iter().enumerate() {
+            let mask = self.inner.decode_obs(syn).map_err(|error| {
+                crate::errors::decoder_error(&error, format!("shot {shot}: {error}"))
+            })?;
             results.push(obsmask_to_py(py, &mask)?);
         }
         Ok(results)
@@ -6183,9 +6188,11 @@ impl PyLogicalSubgraphDecoder {
                         chunk.iter().map(|&i| events[i].clone()).collect();
                     let chunk_masks: Vec<pecos_decoder_core::obs_mask::ObsMask> =
                         chunk.iter().map(|&i| masks[i].clone()).collect();
-                    dec.decode_count_batched(&chunk_syns, &chunk_masks)
+                    dec.decode_count_batched_with_offset(&chunk_syns, &chunk_masks, chunk[0])
                 })
-                .try_reduce(|| 0, |a, b| Ok(a + b))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .sum()
         });
 
         errors.map_err(decoder_build_error_to_py)
@@ -8999,6 +9006,23 @@ mod map_record_tests {
 #[cfg(test)]
 mod subdem_build_tests {
     use super::*;
+
+    #[test]
+    fn wrapped_internal_message_keeps_shot_without_category() {
+        pyo3::Python::initialize();
+        pyo3::Python::attach(|_| {
+            let error = pecos_decoders::DecoderError::Shot {
+                shot: 51,
+                source: Box::new(pecos_decoders::DecoderError::InternalError(
+                    "original".into(),
+                )),
+            };
+            assert_eq!(
+                decoder_build_error_to_py(error).to_string(),
+                "RuntimeError: shot 51: original"
+            );
+        });
+    }
 
     // `LogicalSubgraphDecoder` and the windowed strategy derive each sub-DEM
     // from a caller DEM that already parsed, so no Python input reaches a

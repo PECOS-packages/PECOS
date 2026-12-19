@@ -206,6 +206,7 @@ pub struct TesseractDecoder {
     inner: UniquePtr<ffi::TesseractDecoderWrapper>,
     config: TesseractConfig,
     num_detectors: usize,
+    unflippable: Vec<usize>,
     num_errors: usize,
     num_observables: usize,
 }
@@ -269,6 +270,8 @@ impl TesseractDecoder {
         }
 
         Ok(Self {
+            unflippable: ffi::get_unflippable_detectors(&inner)
+                .map_err(|e| TesseractError::InitializationFailed(e.what().to_string()))?,
             inner,
             config,
             num_detectors,
@@ -501,11 +504,14 @@ pub(crate) fn fired_detectors<'a>(syndrome: impl IntoIterator<Item = &'a u8>) ->
 }
 
 impl pecos_decoder_core::ObservableDecoder for TesseractDecoder {
+    /// # Errors
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, pecos_decoder_core::DecoderError> {
         check_syndrome_length(self.num_detectors, syndrome.len())?;
+        pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
         let result = self
             .decode_detections(&fired_detectors(syndrome.iter()).view())
             .map_err(pecos_decoder_core::DecoderError::from)?;

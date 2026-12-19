@@ -232,6 +232,9 @@ pub trait ObservableDecoder {
     ///
     /// Default: loops over shots calling [`Self::decode_obs`].
     /// Override for decoders with native batch support (e.g. `PyMatching`).
+    ///
+    /// # Errors
+    /// Returns [`DecoderError::Shot`] with the first failing shot and its source error.
     fn decode_batch_to_observables(
         &mut self,
         shots: &[u8],
@@ -241,7 +244,10 @@ pub trait ObservableDecoder {
         let mut results = Vec::with_capacity(num_shots);
         for i in 0..num_shots {
             let syn = &shots[i * num_detectors..(i + 1) * num_detectors];
-            results.push(self.decode_obs(syn)?);
+            results.push(self.decode_obs(syn).map_err(|source| DecoderError::Shot {
+                shot: i,
+                source: Box::new(source),
+            })?);
         }
         Ok(results)
     }

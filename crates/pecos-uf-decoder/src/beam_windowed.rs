@@ -130,6 +130,7 @@ struct BeamWindow<D> {
 /// continuations across window boundaries.
 pub struct BeamSearchWindowedDecoder<D> {
     windows: Vec<BeamWindow<D>>,
+    unflippable: Vec<usize>,
     num_detectors: usize,
     beam_width: usize,
     commit_weight_max: f64,
@@ -183,6 +184,7 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
         let k = config.beam_width;
 
         let mut windows = Vec::new();
+        let mut unflippable = Vec::new();
         let mut t_start = 0.0f64;
 
         while t_start < total_t {
@@ -201,6 +203,20 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
 
             let (local_to_global, window_dem) = render_soft_window(dem, t_win_start, t_win_end)?;
 
+            let graph = pecos_decoder_core::DemMatchingGraph::from_dem_str(&window_dem)?;
+            let mut touched = vec![false; local_to_global.len()];
+            for edge in &graph.edges {
+                touched[edge.node1 as usize] = true;
+                if let Some(node) = edge.node2 {
+                    touched[node as usize] = true;
+                }
+            }
+            unflippable.extend(
+                touched
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(d, &t)| (!t).then_some(local_to_global[d] as usize)),
+            );
             let ext = config.window.core_extend as f64;
             let is_core: Vec<bool> = local_to_global
                 .iter()
@@ -250,7 +266,10 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
             None
         };
 
+        unflippable.sort_unstable();
+        unflippable.dedup();
         Ok(Self {
+            unflippable,
             windows,
             num_detectors,
             beam_width: k,
@@ -271,11 +290,14 @@ impl<D: EdgeTrackingDecoder> ObservableDecoder for BeamSearchWindowedDecoder<D> 
         Some(self.num_detectors)
     }
 
+    /// # Errors
+    /// Returns `InvalidSyndrome` naming a global unflippable detector before window dispatch.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, DecoderError> {
         check_syndrome_length(self.num_detectors, syndrome.len())?;
+        pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
         let k = self.beam_width;
         let commit_weight_max = self.commit_weight_max;
 

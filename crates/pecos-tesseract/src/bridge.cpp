@@ -20,6 +20,20 @@ using namespace tesseract_decoder;
 
 namespace {
 
+static rust::Vec<size_t> unflippable_detectors(size_t num_detectors, const std::vector<common::Error>& errors) {
+        std::vector<bool> touched(num_detectors, false);
+        for (const auto& error : errors) {
+            for (int detector : error.symptom.detectors) {
+                touched.at(detector) = true;
+            }
+        }
+        rust::Vec<size_t> result;
+        for (size_t detector = 0; detector < touched.size(); ++detector) {
+            if (!touched[detector]) result.push_back(detector);
+        }
+        return result;
+}
+
 stim::DetectorErrorModel parse_dem(const std::string& dem_string) {
     try {
         return stim::DetectorErrorModel(dem_string);
@@ -105,6 +119,10 @@ public:
         result.low_confidence = decoder_->low_confidence_flag;
 
         return result;
+    }
+
+    rust::Vec<size_t> get_unflippable_detectors() const {
+        return unflippable_detectors(get_num_detectors(), decoder_->errors);
     }
 
     size_t get_num_detectors() const {
@@ -329,6 +347,10 @@ public:
         return result;
     }
 
+    rust::Vec<size_t> get_unflippable_detectors() const {
+        return unflippable_detectors(get_num_detectors(), decoder_->errors);
+    }
+
     size_t get_num_detectors() const {
         return decoder_->num_detectors;
     }
@@ -507,4 +529,20 @@ size_t trellis_num_errors(const TesseractTrellisDecoderWrapper& decoder) {
 
 size_t trellis_num_observables(const TesseractTrellisDecoderWrapper& decoder) {
     return decoder.get_num_observables();
+}
+
+rust::Vec<size_t> get_unflippable_detectors(const TesseractDecoderWrapper& decoder) {
+    return decoder.get_unflippable_detectors();
+}
+
+rust::Vec<size_t> trellis_unflippable_detectors(const TesseractTrellisDecoderWrapper& decoder) {
+    return decoder.get_unflippable_detectors();
+}
+
+rust::Vec<size_t> TesseractDecoderWrapper::get_unflippable_detectors() const {
+    return pimpl_->get_unflippable_detectors();
+}
+
+rust::Vec<size_t> TesseractTrellisDecoderWrapper::get_unflippable_detectors() const {
+    return pimpl_->get_unflippable_detectors();
 }

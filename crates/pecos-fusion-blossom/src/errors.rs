@@ -75,6 +75,7 @@ impl From<pecos_decoder_core::DecoderError> for FusionBlossomError {
     fn from(error: pecos_decoder_core::DecoderError) -> Self {
         use pecos_decoder_core::DecoderError;
         match error {
+            DecoderError::Shot { source, .. } => Self::from(*source),
             DecoderError::InvalidDemSyntax(_) => Self::DemSyntax(error),
             // Keep the message as is: converting back adds the category prefix again.
             DecoderError::InvalidConfiguration(message) => Self::Configuration(message),

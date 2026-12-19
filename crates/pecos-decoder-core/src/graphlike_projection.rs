@@ -22,8 +22,8 @@ pub enum IrreduciblePolicy {
     #[default]
     Refuse,
     /// Omit irreducible lines and record their input indices.
-    /// Shots that fire a dropped fault can make some graph decoders fail on
-    /// detectors left without edges (#1266).
+    /// Graph decoders return an error naming a fired detector whose mechanisms
+    /// were all dropped (#1266).
     Drop,
 }
 

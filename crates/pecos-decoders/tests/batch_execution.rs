@@ -33,6 +33,7 @@ enum Behavior {
     FailShots,
     NativeFailure,
     Unreproducible,
+    LateUnreproducible,
     WrongCount,
 }
 #[derive(Default)]
@@ -147,6 +148,12 @@ impl ObservableDecoder for Decoder {
             Behavior::NativeFailure | Behavior::Unreproducible => {
                 self.native_failed = true;
                 Err(DecoderError::DecodingFailed("native failure".into()))
+            }
+            Behavior::LateUnreproducible if index(&syndromes[..WIDTH]) > 0 => {
+                Err(DecoderError::Shot {
+                    shot: 2,
+                    source: Box::new(DecoderError::DecodingFailed("native failure".into())),
+                })
             }
             Behavior::WrongCount => Ok(Vec::new()),
             _ => Ok(syndromes
@@ -863,4 +870,17 @@ fn shared_batch_scores_fallbacks_and_preserves_reported_holes() {
             }
         }
     }
+}
+
+#[test]
+fn unreproducible_sub_batch_names_global_shot() {
+    let factory = Factory {
+        native: true,
+        ..Factory::with(Behavior::LateUnreproducible)
+    };
+    let error = batch(1100)
+        .decode("test DEM", &factory)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("shot 1026:"), "{error}");
 }

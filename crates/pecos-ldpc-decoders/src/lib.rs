@@ -40,6 +40,9 @@ pub use builders::{
 /// Error type for LDPC decoder operations
 #[derive(Error, Debug)]
 pub enum LdpcError {
+    #[error("Invalid syndrome: {0}")]
+    InvalidSyndrome(String),
+
     #[error("Invalid input dimensions: expected {expected}, got {actual}")]
     InvalidDimensions { expected: usize, actual: usize },
 

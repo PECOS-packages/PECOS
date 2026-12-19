@@ -561,6 +561,7 @@ fn native_batch<F: DecoderFactory + ?Sized>(
         ) {
             Ok(decoded) => decoded,
             Err(batch_source) => {
+                let batch_source = batch_source.rebase_shot(range.start);
                 // A native backend reports one error for the sub-batch. Replay
                 // its bounded rows through a fresh instance only on failure to
                 // identify the lowest actual failing shot deterministically.

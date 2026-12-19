@@ -51,6 +51,7 @@ pub(crate) fn report_no_path(on_no_path: &str) -> PyResult<bool> {
 /// cannot depend on; keep the two variant lists in step.
 fn decoder_error_with_message(error: &DecoderError, message: String) -> PyErr {
     match error {
+        DecoderError::Shot { source, .. } => decoder_error_with_message(source, message),
         DecoderError::BackendUnavailable { .. }
         | DecoderError::InvalidDimensions { .. }
         | DecoderError::InvalidDemSyntax(_)

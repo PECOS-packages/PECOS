@@ -85,6 +85,8 @@ fn validate_bp_tuning(
 /// BP+OSD Decoder
 pub struct BpOsdDecoder {
     inner: UniquePtr<ffi::BpOsdDecoder>,
+    parity_rules: pecos_decoder_core::feasibility::ParityRules,
+    input_vector_type: InputVectorType,
 }
 
 impl BpOsdDecoder {
@@ -134,6 +136,7 @@ impl BpOsdDecoder {
         random_schedule_seed: Option<i32>,
     ) -> Result<Self, LdpcError> {
         let sparse_repr = pcm.to_ffi_repr()?;
+        let parity_rules = matrix_parity_rules(pcm);
         // Validate input type if OSD is enabled
         if osd_method != OsdMethod::Off && input_vector_type != InputVectorType::Syndrome {
             return Err(LdpcError::InvalidInput(
@@ -176,7 +179,11 @@ impl BpOsdDecoder {
         )
         .map_err(|e| LdpcError::Ldpc(e.what().to_string()))?;
 
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            parity_rules,
+            input_vector_type,
+        })
     }
 
     /// Decode an input vector (syndrome or received vector based on `input_vector_type`)
@@ -189,7 +196,11 @@ impl BpOsdDecoder {
     ///
     /// Panics if the input array is not contiguous in memory.
     pub fn decode(&mut self, input: &ArrayView1<u8>) -> Result<DecodingResult, LdpcError> {
-        // Input validation is done in the C++ code based on input_vector_type
+        if self.input_vector_type != InputVectorType::ReceivedVector
+            && !(self.input_vector_type == InputVectorType::Auto && input.len() == self.bit_count())
+        {
+            validate_parity_input(input, self.check_count(), &self.parity_rules)?;
+        }
         let input_slice = input.as_slice().expect("input array must be contiguous");
         let result = ffi::decode_bp_osd(self.inner.pin_mut(), input_slice)
             .map_err(|e| LdpcError::Ldpc(e.what().to_string()))?;
@@ -325,6 +336,7 @@ impl BpOsdDecoder {
 /// BP+LSD Decoder
 pub struct BpLsdDecoder {
     inner: UniquePtr<ffi::BpLsdDecoder>,
+    parity_rules: pecos_decoder_core::feasibility::ParityRules,
 }
 
 impl BpLsdDecoder {
@@ -379,6 +391,7 @@ impl BpLsdDecoder {
         random_schedule_seed: Option<i32>,
     ) -> Result<Self, LdpcError> {
         let sparse_repr = pcm.to_ffi_repr()?;
+        let parity_rules = matrix_parity_rules(pcm);
         if lsd_method == OsdMethod::Off {
             return Err(LdpcError::InvalidInput(format!(
                 "lsd_method Off with lsd_order {lsd_order}: LSD cannot be disabled; use Osd0 with lsd_order 0 for LSD-0, or OsdCs/OsdE with a positive order for reprocessing"
@@ -449,7 +462,10 @@ impl BpLsdDecoder {
         )
         .map_err(|e| LdpcError::Ldpc(e.what().to_string()))?;
 
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            parity_rules,
+        })
     }
 
     /// Decode an input vector (syndrome or received vector based on `input_vector_type`)
@@ -462,7 +478,7 @@ impl BpLsdDecoder {
     ///
     /// Panics if the input array is not contiguous in memory.
     pub fn decode(&mut self, input: &ArrayView1<u8>) -> Result<DecodingResult, LdpcError> {
-        // Input validation is done in the C++ code based on input_vector_type
+        validate_parity_input(input, self.check_count(), &self.parity_rules)?;
         let input_slice = input.as_slice().expect("input array must be contiguous");
         let result = ffi::decode_bp_lsd(self.inner.pin_mut(), input_slice)
             .map_err(|e| LdpcError::Ldpc(e.what().to_string()))?;
@@ -927,6 +943,7 @@ impl FlipDecoder {
 /// Union Find Decoder
 pub struct UnionFindDecoder {
     inner: UniquePtr<ffi::UnionFindDecoder>,
+    parity_rules: pecos_decoder_core::feasibility::ParityRules,
     uf_method: UfMethod,
     unflippable: Vec<usize>,
 }
@@ -973,6 +990,7 @@ impl UnionFindDecoder {
 
         Ok(Self {
             inner: decoder,
+            parity_rules: matrix_parity_rules(pcm),
             uf_method,
             unflippable: touched
                 .iter()
@@ -1047,6 +1065,9 @@ impl UnionFindDecoder {
             })
         {
             return Err(LdpcError::InvalidSyndrome(message));
+        }
+        if let Some(violation) = self.parity_rules.check(|d| syndrome_vec[d] != 0) {
+            return Err(LdpcError::InvalidSyndrome(violation.message()));
         }
         let result = ffi::decode_union_find(
             self.inner.pin_mut(),
@@ -1314,5 +1335,56 @@ impl BeliefFindDecoder {
     #[must_use]
     pub fn channel_probs(&self) -> Array1<f64> {
         self.bp_decoder.channel_probs()
+    }
+}
+
+// Called only after to_ffi_repr validates the caller-owned COO arrays.
+fn matrix_parity_rules(pcm: &SparseMatrix) -> pecos_decoder_core::feasibility::ParityRules {
+    let mut pcm = pcm.clone();
+    pcm.remove_duplicates();
+    let mut columns = vec![Vec::new(); pcm.cols];
+    for (&row, &col) in pcm.row_indices.iter().zip(&pcm.col_indices) {
+        columns[col as usize].push(row as usize);
+    }
+    pecos_decoder_core::feasibility::ParityRules::new(pcm.rows, columns)
+}
+
+fn validate_parity_input(
+    input: &ArrayView1<u8>,
+    checks: usize,
+    rules: &pecos_decoder_core::feasibility::ParityRules,
+) -> Result<(), LdpcError> {
+    if input.len() != checks {
+        return Err(LdpcError::InvalidDimensions {
+            expected: checks,
+            actual: input.len(),
+        });
+    }
+    if let Some((index, &value)) = input.iter().enumerate().find(|&(_, &v)| v > 1) {
+        return Err(LdpcError::InvalidSyndrome(format!(
+            "syndrome index {index} must be 0 or 1, got {value}"
+        )));
+    }
+    if let Some(message) =
+        pecos_decoder_core::errors::unflippable_detector_message(rules.untouched(), |d| {
+            input[d] != 0
+        })
+    {
+        return Err(LdpcError::InvalidSyndrome(message));
+    }
+    if let Some(violation) = rules.check(|d| input[d] != 0) {
+        return Err(LdpcError::InvalidSyndrome(violation.message()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod parity_list_tests {
+    use super::*;
+    #[test]
+    fn kept_list_equals_primitive() {
+        let pcm = SparseMatrix::from_coo(4, 1, vec![0, 0, 1], vec![0, 0, 0]).unwrap();
+        let decoder = UnionFindDecoder::new(&pcm, UfMethod::Inversion).unwrap();
+        assert_eq!(decoder.unflippable, decoder.parity_rules.untouched());
     }
 }

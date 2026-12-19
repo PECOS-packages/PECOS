@@ -277,3 +277,48 @@ fn logical_batch_offset_overflow_is_rejected() {
         "{error}"
     );
 }
+
+#[test]
+fn parity_direct_and_nonbinary() {
+    let dem = "error(0.1) D0 D1 L0\nerror(0.1) D2";
+    let decoders: Vec<Box<dyn ObservableDecoder>> = vec![
+        Box::new(UfDecoder::from_dem(dem, UfDecoderConfig::default()).unwrap()),
+        Box::new(AStarDecoder::from_dem(dem, AStarConfig::default()).unwrap()),
+        Box::new(AStarDecoder::from_dem_full(dem, AStarConfig::default()).unwrap()),
+        Box::new(BpUfDecoder::from_dem(dem, BpUfConfig::default()).unwrap()),
+    ];
+    for mut decoder in decoders {
+        for byte in [1, 2, 255] {
+            let error = decoder.decode_obs(&[byte, 0, 0]).unwrap_err();
+            assert!(matches!(error, DecoderError::InvalidSyndrome(_)));
+            assert!(error.to_string().contains("must have even parity"));
+        }
+    }
+}
+
+#[test]
+fn astar_parity_preserves_legacy_width_handling() {
+    let dem = "error(0.1) D0 D1 L0\nerror(0.1) D2";
+    for mut decoder in [
+        AStarDecoder::from_dem(dem, AStarConfig::default()).unwrap(),
+        AStarDecoder::from_dem_full(dem, AStarConfig::default()).unwrap(),
+    ] {
+        assert_eq!(decoder.decode_obs(&[]).unwrap().to_u64(), Some(0));
+        assert!(matches!(
+            decoder.decode_obs(&[1]),
+            Err(DecoderError::InvalidSyndrome(_))
+        ));
+        assert_eq!(decoder.decode_obs(&[1, 1, 0, 1]).unwrap().to_u64(), Some(1));
+    }
+}
+
+#[test]
+fn dual_dem_matching_width_does_not_index_past_bp_syndrome() {
+    let mut decoder =
+        BpUfDecoder::from_dual_dem("error(0.1) D0", "error(0.1) D0 D1", BpUfConfig::default())
+            .unwrap();
+    assert!(matches!(
+        decoder.decode_obs(&[1]),
+        Err(DecoderError::InvalidSyndrome(_))
+    ));
+}

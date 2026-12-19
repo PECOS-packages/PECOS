@@ -132,6 +132,7 @@ pub struct UfDecoder {
     /// CSR adjacency: offset[i]..offset[i+1] is the range in `adj_data` for node i.
     adj_offset: Vec<u32>,
     pub(crate) unflippable: Vec<usize>,
+    pub(crate) parity_rules: pecos_decoder_core::feasibility::ParityRules,
     /// Number of detectors.
     num_detectors: usize,
     /// Config. Crate-visible so wrappers (e.g. `BpUfDecoder`) honour the same
@@ -175,7 +176,14 @@ pub struct UfDecoder {
 
 impl UfDecoder {
     pub(crate) fn check_unflippable(&self, syndrome: &[u8]) -> Result<(), DecoderError> {
-        pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome)
+        pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
+        if let Some(violation) = self
+            .parity_rules
+            .check(|d| syndrome.get(d).is_some_and(|&v| v != 0))
+        {
+            return Err(DecoderError::InvalidSyndrome(violation.message()));
+        }
+        Ok(())
     }
 
     /// Build in the edge order established alongside commit-window provenance.
@@ -309,7 +317,15 @@ impl UfDecoder {
         }
         adj_offset.push(adj_data.len() as u32);
 
+        let parity_rules = pecos_decoder_core::feasibility::ParityRules::new(
+            num_detectors,
+            graph
+                .edges
+                .iter()
+                .map(|e| std::iter::once(e.node1 as usize).chain(e.node2.map(|d| d as usize))),
+        );
         Ok(Self {
+            parity_rules,
             edges,
             adj_data,
             unflippable: (0..num_detectors)
@@ -1313,6 +1329,21 @@ error(0.01) D3
             for syn in syndromes {
                 let _ = dec.decode_syndrome(syn);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod parity_list_tests {
+    use super::*;
+    #[test]
+    fn kept_list_equals_primitive() {
+        for dem in [
+            "error(0.1) D0 D1\ndetector D3",
+            "error(0.1) D1\ndetector D4",
+        ] {
+            let decoder = UfDecoder::from_dem(dem, UfDecoderConfig::default()).unwrap();
+            assert_eq!(decoder.unflippable, decoder.parity_rules.untouched());
         }
     }
 }

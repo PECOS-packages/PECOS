@@ -20,18 +20,14 @@ using namespace tesseract_decoder;
 
 namespace {
 
-static rust::Vec<size_t> unflippable_detectors(size_t num_detectors, const std::vector<common::Error>& errors) {
-        std::vector<bool> touched(num_detectors, false);
-        for (const auto& error : errors) {
-            for (int detector : error.symptom.detectors) {
-                touched.at(detector) = true;
-            }
-        }
-        rust::Vec<size_t> result;
-        for (size_t detector = 0; detector < touched.size(); ++detector) {
-            if (!touched[detector]) result.push_back(detector);
-        }
-        return result;
+static rust::Vec<DetectorColumn> detector_columns(const std::vector<common::Error>& errors) {
+    rust::Vec<DetectorColumn> result;
+    for (const auto& error : errors) {
+        DetectorColumn column;
+        for (int detector : error.symptom.detectors) column.detectors.push_back(detector);
+        result.push_back(std::move(column));
+    }
+    return result;
 }
 
 stim::DetectorErrorModel parse_dem(const std::string& dem_string) {
@@ -121,8 +117,8 @@ public:
         return result;
     }
 
-    rust::Vec<size_t> get_unflippable_detectors() const {
-        return unflippable_detectors(get_num_detectors(), decoder_->errors);
+    rust::Vec<DetectorColumn> get_detector_columns() const {
+        return detector_columns(decoder_->errors);
     }
 
     size_t get_num_detectors() const {
@@ -347,8 +343,8 @@ public:
         return result;
     }
 
-    rust::Vec<size_t> get_unflippable_detectors() const {
-        return unflippable_detectors(get_num_detectors(), decoder_->errors);
+    rust::Vec<DetectorColumn> get_detector_columns() const {
+        return detector_columns(decoder_->errors);
     }
 
     size_t get_num_detectors() const {
@@ -531,18 +527,18 @@ size_t trellis_num_observables(const TesseractTrellisDecoderWrapper& decoder) {
     return decoder.get_num_observables();
 }
 
-rust::Vec<size_t> get_unflippable_detectors(const TesseractDecoderWrapper& decoder) {
-    return decoder.get_unflippable_detectors();
+rust::Vec<DetectorColumn> get_detector_columns(const TesseractDecoderWrapper& decoder) {
+    return decoder.get_detector_columns();
 }
 
-rust::Vec<size_t> trellis_unflippable_detectors(const TesseractTrellisDecoderWrapper& decoder) {
-    return decoder.get_unflippable_detectors();
+rust::Vec<DetectorColumn> trellis_detector_columns(const TesseractTrellisDecoderWrapper& decoder) {
+    return decoder.get_detector_columns();
 }
 
-rust::Vec<size_t> TesseractDecoderWrapper::get_unflippable_detectors() const {
-    return pimpl_->get_unflippable_detectors();
+rust::Vec<DetectorColumn> TesseractDecoderWrapper::get_detector_columns() const {
+    return pimpl_->get_detector_columns();
 }
 
-rust::Vec<size_t> TesseractTrellisDecoderWrapper::get_unflippable_detectors() const {
-    return pimpl_->get_unflippable_detectors();
+rust::Vec<DetectorColumn> TesseractTrellisDecoderWrapper::get_detector_columns() const {
+    return pimpl_->get_detector_columns();
 }

@@ -310,3 +310,75 @@ fn mbp_combined_matrix_fits_signed_ffi() {
         );
     }
 }
+
+#[test]
+fn parity_guards_direct_ldpc_decoders() {
+    with_timeout(|| {
+        use pecos_ldpc_decoders::{BeliefFindDecoder, BpLsdDecoder, BpOsdDecoder};
+        for pcm in [
+            SparseMatrix::from_dense(&ndarray::arr2(&[[1], [1]]).view()),
+            SparseMatrix::from_coo(2, 1, vec![0, 0, 1], vec![0, 0, 0]).unwrap(),
+        ] {
+            let mut lsd = BpLsdDecoder::builder(&pcm).error_rate(0.1).build().unwrap();
+            let mut osd = BpOsdDecoder::builder(&pcm).error_rate(0.1).build().unwrap();
+            let mut belief = BeliefFindDecoder::builder(&pcm)
+                .error_rate(0.1)
+                .build()
+                .unwrap();
+            let mut uf = UnionFindDecoder::new(&pcm, UfMethod::Inversion).unwrap();
+            for syndrome in [[0, 1], [2, 1]] {
+                for result in [
+                    lsd.decode(&arr1(&syndrome).view()),
+                    osd.decode(&arr1(&syndrome).view()),
+                    belief.decode(&arr1(&syndrome).view()),
+                    uf.decode(&arr1(&syndrome).view(), &[], 0),
+                ] {
+                    let error = result.unwrap_err();
+                    assert!(matches!(error, LdpcError::InvalidSyndrome(_)));
+                    assert!(
+                        error.to_string().contains(if syndrome[0] == 2 {
+                            "must be 0 or 1"
+                        } else {
+                            "must have even parity"
+                        }),
+                        "{error}"
+                    );
+                }
+            }
+            for result in [
+                lsd.decode(&arr1(&[1, 1]).view()),
+                osd.decode(&arr1(&[1, 1]).view()),
+                belief.decode(&arr1(&[1, 1]).view()),
+                uf.decode(&arr1(&[1, 1]).view(), &[], 0),
+            ] {
+                assert_eq!(result.unwrap().decoding, arr1(&[1]));
+            }
+        }
+        let pcm = SparseMatrix::from_dense(&ndarray::arr2(&[[1], [0]]).view());
+        let mut decoder = BpLsdDecoder::builder(&pcm).error_rate(0.1).build().unwrap();
+        let error = decoder.decode(&arr1(&[0, 1]).view()).unwrap_err();
+        assert!(matches!(error, LdpcError::InvalidSyndrome(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("detector 1 fired but no error mechanism")
+        );
+    });
+}
+
+#[test]
+fn osd_received_vectors_skip_detector_checks() {
+    with_timeout(|| {
+        use pecos_ldpc_decoders::{BpOsdDecoder, InputVectorType, OsdMethod};
+        let pcm = SparseMatrix::from_dense(&ndarray::arr2(&[[1, 1], [1, 1], [0, 0]]).view());
+        for kind in [InputVectorType::ReceivedVector, InputVectorType::Auto] {
+            let mut decoder = BpOsdDecoder::builder(&pcm)
+                .error_rate(0.1)
+                .osd_method(OsdMethod::Off)
+                .input_vector_type(kind)
+                .build()
+                .unwrap();
+            decoder.decode(&arr1(&[1, 0]).view()).unwrap();
+        }
+    });
+}

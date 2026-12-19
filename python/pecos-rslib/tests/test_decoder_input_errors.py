@@ -926,3 +926,70 @@ def test_logical_parallel_inner_error_names_global_shot():
     batch = SampleBatch([[0, 0, 0]] * 3 + [[0, 1, 0]], [0] * 4)
     with pytest.raises(ValueError, match="shot 3:.*odd number"):
         decoder.decode_count_parallel(batch, dem, coords, num_workers=2)
+
+
+@pytest.mark.timeout(15, method="thread")
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "astar",
+        "astar_full",
+        "pecos_uf",
+        "pecos_uf:balanced",
+        "pecos_uf:accurate",
+        "pecos_uf:bp",
+        "pecos_uf:bp_serial",
+        "pecos_uf_correlated",
+        "tesseract",
+        "tesseract_trellis",
+        "union_find",
+        "bp_lsd",
+        "bp_osd",
+        "belief_find",
+        "relay_bp",
+        "min_sum_bp",
+        "mwpf",
+        "pymatching",
+        "pymatching_uncorrelated",
+        "perturbed",
+        "beamsearch",
+        "belief_matching",
+        "belief_matching_correlated",
+        "belief_matching_mgbp",
+        "k_mwpm",
+        "fusion_blossom",
+        "fusion_blossom_serial",
+        "fusion_blossom_parallel",
+        "fusion_blossom_correlated",
+        "perturbed_fb_corr",
+        "belief_matching_hybrid:error(0.1) D0 D1 L0\nerror(0.1) D2",
+    ],
+)
+def test_parity_issue_received_syndrome(spec):
+    dem = "error(0.1) D0 D1 L0\nerror(0.1) D2"
+    with pytest.raises(ValueError):
+        SampleBatch([[1, 0, 0]], [0]).decode(dem, spec, workers=1)
+
+
+@pytest.mark.timeout(15, method="thread")
+def test_direct_lsd_parity_and_untouched():
+    from pecos_rslib.decoders import BpLsdBuilder, SparseMatrix
+
+    for matrix, syndrome, message in [
+        ([[1], [1]], [1, 0], "must have even parity"),
+        ([[1], [1]], [2, 1], "must be 0 or 1"),
+        ([[1], [0]], [0, 1], "detector 1 fired"),
+    ]:
+        decoder = BpLsdBuilder(SparseMatrix(matrix), error_rate=0.1).build()
+        with pytest.raises(ValueError, match=message):
+            decoder.decode(syndrome)
+
+
+@pytest.mark.timeout(15, method="thread")
+@pytest.mark.parametrize(
+    "family", ["bp_lsd", "bp_osd", "union_find", "relay_bp", "min_sum_bp"]
+)
+def test_dem_aware_parity(family):
+    decoder = DemAwareDecoder.from_dem("error(0.1) D0 D1 L0\nerror(0.1) D2", family)
+    with pytest.raises(ValueError, match="must have even parity"):
+        decoder.decode_syndrome([1, 0, 0])

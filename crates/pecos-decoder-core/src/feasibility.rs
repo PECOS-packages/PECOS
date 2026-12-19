@@ -184,3 +184,208 @@ impl DemFeasibility {
         }))
     }
 }
+
+/// A violated parity rule, retaining indices for callers that rename detectors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParityViolation {
+    /// Every fired detector in the first violated rule.
+    pub set_detectors: Vec<usize>,
+    /// Total number of detectors in that rule.
+    pub rule_size: usize,
+}
+
+impl ParityViolation {
+    /// Describe this violation in the decoder's received syndrome coordinates.
+    #[must_use]
+    pub fn message(&self) -> String {
+        crate::errors::parity_rule_message(&self.set_detectors, self.rule_size)
+    }
+}
+
+/// Prepared left-null-space rules over the decoder's actual mechanism columns.
+#[derive(Clone, Debug, Default)]
+pub struct ParityRules {
+    untouched: Vec<usize>,
+    members: Vec<(usize, usize)>,
+    component_rules: Vec<Vec<usize>>,
+    rule_sizes: Vec<usize>,
+}
+
+fn component_root(parent: &mut [usize], mut node: usize) -> usize {
+    while parent[node] != node {
+        parent[node] = parent[parent[node]];
+        node = parent[node];
+    }
+    node
+}
+
+impl ParityRules {
+    /// Build rules after the caller has validated all detector indices.
+    /// Repeated detectors within a column cancel in pairs.
+    #[must_use]
+    pub fn new(
+        num_detectors: usize,
+        columns: impl IntoIterator<Item = impl IntoIterator<Item = usize>>,
+    ) -> Self {
+        let mut parent: Vec<_> = (0..num_detectors).collect();
+        let mut size = vec![1; num_detectors];
+        let mut touched = vec![false; num_detectors];
+        let mut boundary = vec![false; num_detectors];
+        let mut hyperedges = Vec::new();
+        for column in columns {
+            let mut column: Vec<_> = column.into_iter().collect();
+            column.sort_unstable();
+            let mut resolved = Vec::new();
+            for d in column {
+                if resolved.last() == Some(&d) {
+                    resolved.pop();
+                } else {
+                    resolved.push(d);
+                }
+            }
+            for &d in &resolved {
+                touched[d] = true;
+            }
+            match resolved.as_slice() {
+                [] => (),
+                &[a] => boundary[a] = true,
+                &[a, b] => {
+                    let mut a = component_root(&mut parent, a);
+                    let mut b = component_root(&mut parent, b);
+                    if a != b {
+                        if size[a] < size[b] {
+                            std::mem::swap(&mut a, &mut b);
+                        }
+                        parent[b] = a;
+                        size[a] += size[b];
+                    }
+                }
+                _ => hyperedges.push(resolved),
+            }
+        }
+        for d in 0..num_detectors {
+            let root = component_root(&mut parent, d);
+            if boundary[d] {
+                boundary[root] = true;
+            }
+        }
+        let mut components = vec![None; num_detectors];
+        let mut k = 0;
+        let mut untouched = Vec::new();
+        for d in 0..num_detectors {
+            if !touched[d] {
+                untouched.push(d);
+            } else if !boundary[parent[d]] && components[parent[d]].is_none() {
+                components[parent[d]] = Some(k);
+                k += 1;
+            }
+        }
+        let mut basis: Vec<Option<Vec<u64>>> = vec![None; k];
+        let mut rank = 0;
+        for column in hyperedges {
+            if rank == k {
+                break;
+            }
+            let mut words = vec![0; k.div_ceil(64)];
+            for d in column {
+                if let Some(c) = components[parent[d]] {
+                    toggle(&mut words, c);
+                }
+            }
+            while let Some(p) = pivot(&words) {
+                if let Some(row) = &basis[p] {
+                    xor(&mut words, row);
+                } else {
+                    basis[p] = Some(words);
+                    rank += 1;
+                    break;
+                }
+            }
+        }
+        // Ascending pivots ensure each row is fully reduced before using it
+        // to remove its pivot from higher rows.
+        for p in 0..k {
+            let (lower, higher) = basis.split_at_mut(p + 1);
+            if let Some(row) = &lower[p] {
+                for other in higher.iter_mut().flatten() {
+                    if other[p / 64] & (1 << (p % 64)) != 0 {
+                        xor(other, row);
+                    }
+                }
+            }
+        }
+        let mut component_rules = vec![Vec::new(); k];
+        let mut rule_sizes = Vec::new();
+        for f in 0..k {
+            if basis[f].is_some() {
+                continue;
+            }
+            let rule = rule_sizes.len();
+            rule_sizes.push(0);
+            component_rules[f].push(rule);
+            for (p, row) in basis.iter().enumerate() {
+                if row
+                    .as_ref()
+                    .is_some_and(|row| row[f / 64] & (1 << (f % 64)) != 0)
+                {
+                    component_rules[p].push(rule);
+                }
+            }
+        }
+        let mut members = Vec::new();
+        for d in 0..num_detectors {
+            if let Some(c) = components[parent[d]]
+                && !component_rules[c].is_empty()
+            {
+                members.push((d, c));
+                for &rule in &component_rules[c] {
+                    rule_sizes[rule] += 1;
+                }
+            }
+        }
+        Self {
+            untouched,
+            members,
+            component_rules,
+            rule_sizes,
+        }
+    }
+
+    /// Sorted detectors touched by no column after repeated targets cancel.
+    #[must_use]
+    pub fn untouched(&self) -> &[usize] {
+        &self.untouched
+    }
+
+    /// Whether any touched-detector parity rules need checking.
+    #[must_use]
+    pub fn has_rules(&self) -> bool {
+        !self.rule_sizes.is_empty()
+    }
+
+    /// Check only multi-detector rules; callers check untouched detectors first.
+    #[must_use]
+    pub fn check(&self, is_fired: impl Fn(usize) -> bool) -> Option<ParityViolation> {
+        if self.rule_sizes.is_empty() {
+            return None;
+        }
+        let mut odd = vec![false; self.rule_sizes.len()];
+        let mut fired = Vec::new();
+        for &(d, c) in &self.members {
+            if is_fired(d) {
+                fired.push((d, c));
+                for &rule in &self.component_rules[c] {
+                    odd[rule] ^= true;
+                }
+            }
+        }
+        let rule = odd.iter().position(|&odd| odd)?;
+        Some(ParityViolation {
+            set_detectors: fired
+                .into_iter()
+                .filter_map(|(d, c)| self.component_rules[c].contains(&rule).then_some(d))
+                .collect(),
+            rule_size: self.rule_sizes[rule],
+        })
+    }
+}

@@ -479,6 +479,13 @@ impl pecos_decoder_core::ObservableDecoder for BpUfDecoder {
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, DecoderError> {
         check_syndrome_length(self.bp_graph.check_count(), syndrome.len())?;
         pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
+        if let Some(violation) = self
+            .uf
+            .parity_rules
+            .check(|d| syndrome.get(d).is_some_and(|&v| v != 0))
+        {
+            return Err(DecoderError::InvalidSyndrome(violation.message()));
+        }
         // Fast path: cluster predecoder handles isolated cases without BP.
         // This catches 0 defects, single defects, and isolated pairs. Gated on
         // the UF config like the plain `UfDecoder` paths. It deliberately runs
@@ -766,5 +773,28 @@ error(0.1) D1
             let syn: Vec<u8> = (0..24).map(|_| u8::from(rng.f64() < 0.05)).collect();
             let _ = dec.decode_to_observables(&syn).unwrap();
         }
+    }
+}
+
+#[cfg(test)]
+mod parity_order_tests {
+    use super::*;
+    use pecos_decoder_core::ObservableDecoder;
+    #[test]
+    fn parity_rejection_precedes_bp_work() {
+        let mut decoder =
+            BpUfDecoder::from_dem("error(0.1) D0 D1 L0\nerror(0.1) D2", BpUfConfig::default())
+                .unwrap();
+        decoder.bp_posterior.fill(12345.0);
+        let before: Vec<_> = decoder.bp_posterior.iter().map(|v| v.to_bits()).collect();
+        assert!(matches!(
+            decoder.decode_obs(&[1, 0, 0]),
+            Err(DecoderError::InvalidSyndrome(_))
+        ));
+        let after: Vec<_> = decoder.bp_posterior.iter().map(|v| v.to_bits()).collect();
+        assert_eq!(
+            before, after,
+            "invalid shots must be rejected before BP updates its posterior"
+        );
     }
 }

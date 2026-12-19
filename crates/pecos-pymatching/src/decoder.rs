@@ -453,6 +453,7 @@ fn split_rows<T: Copy>(
 pub struct PyMatchingDecoder {
     graph: UniquePtr<ffi::PyMatchingGraph>,
     unflippable: Vec<usize>,
+    parity_rules: pecos_decoder_core::feasibility::ParityRules,
     support_dirty: bool,
     num_detectors: usize,
     num_nodes: usize,
@@ -471,10 +472,16 @@ impl PyMatchingDecoder {
             return;
         }
         let mut touched = vec![false; self.num_nodes];
+        let mut columns = Vec::new();
         for edge in self.get_all_edges() {
             if edge.node2 == Some(edge.node1) {
                 continue;
             }
+            columns.push(
+                std::iter::once(edge.node1)
+                    .chain(edge.node2)
+                    .collect::<Vec<_>>(),
+            );
             touched[edge.node1] = true;
             if let Some(node) = edge.node2 {
                 touched[node] = true;
@@ -483,6 +490,13 @@ impl PyMatchingDecoder {
         self.unflippable = (0..self.num_nodes)
             .filter(|&d| !touched[d] && !self.is_boundary_node(d))
             .collect();
+        columns.extend(
+            (0..self.num_nodes)
+                .filter(|&d| self.is_boundary_node(d))
+                .map(|d| vec![d]),
+        );
+        self.parity_rules =
+            pecos_decoder_core::feasibility::ParityRules::new(self.num_nodes, columns);
         self.support_dirty = false;
     }
 
@@ -704,6 +718,7 @@ impl PyMatchingDecoder {
         let num_nodes = ffi::pymatching_get_num_nodes(&graph);
         let decoder = Self {
             unflippable: Vec::new(),
+            parity_rules: pecos_decoder_core::feasibility::ParityRules::default(),
             support_dirty: true,
             graph,
             num_detectors,
@@ -740,6 +755,7 @@ impl PyMatchingDecoder {
         let num_detectors = ffi::pymatching_get_num_detectors(&graph);
         let decoder = Self {
             unflippable: Vec::new(),
+            parity_rules: pecos_decoder_core::feasibility::ParityRules::default(),
             support_dirty: true,
             graph,
             num_detectors,
@@ -826,6 +842,7 @@ impl PyMatchingDecoder {
         let num_detectors = ffi::pymatching_get_num_detectors(&graph);
         let mut decoder = Self {
             unflippable: Vec::new(),
+            parity_rules: pecos_decoder_core::feasibility::ParityRules::default(),
             support_dirty: true,
             graph,
             num_detectors,
@@ -1343,6 +1360,14 @@ impl PyMatchingDecoder {
         self.validate_syndrome_width(syndrome.len())?;
         self.refresh_support();
         pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
+        if let Some(violation) = self
+            .parity_rules
+            .check(|d| syndrome.get(d).is_some_and(|&v| v != 0))
+        {
+            return Err(PyMatchingError::Dem(
+                pecos_decoder_core::DecoderError::InvalidSyndrome(violation.message()),
+            ));
+        }
         Ok(())
     }
 
@@ -1524,21 +1549,23 @@ impl PyMatchingDecoder {
         }
 
         self.refresh_support();
-        if !self.unflippable.is_empty() {
+        if !self.unflippable.is_empty() || self.parity_rules.has_rules() {
             for shot in 0..num_shots {
                 let row = &shots[shot * stride..][..stride];
+                let is_fired = |d: usize| {
+                    if d >= num_detectors {
+                        false
+                    } else if config.bit_packed_input {
+                        row[d / 8] & (1 << (d % 8)) != 0
+                    } else {
+                        row[d] != 0
+                    }
+                };
                 let message = pecos_decoder_core::errors::unflippable_detector_message(
                     &self.unflippable,
-                    |d| {
-                        if d >= num_detectors {
-                            false
-                        } else if config.bit_packed_input {
-                            row[d / 8] & (1 << (d % 8)) != 0
-                        } else {
-                            row[d] != 0
-                        }
-                    },
-                );
+                    is_fired,
+                )
+                .or_else(|| self.parity_rules.check(is_fired).map(|v| v.message()));
                 if let Some(message) = message {
                     return Err(PyMatchingError::Dem(
                         pecos_decoder_core::DecoderError::Shot {
@@ -2749,5 +2776,17 @@ mod config_tests {
         let decoder3 =
             PyMatchingDecoder::from_check_matrix_with_config(&matrix_with_weights, config).unwrap();
         assert!(decoder3.num_nodes() >= 4); // 2 checks * 2 repetitions
+    }
+}
+
+#[cfg(test)]
+mod parity_list_tests {
+    use super::*;
+    #[test]
+    fn kept_list_equals_primitive() {
+        let mut decoder = PyMatchingDecoder::from_dem("error(0.1) D0 D1\ndetector D3").unwrap();
+        decoder.set_boundary(&[3]).unwrap();
+        decoder.refresh_support();
+        assert_eq!(decoder.unflippable, decoder.parity_rules.untouched());
     }
 }

@@ -157,7 +157,7 @@ pub struct TesseractTrellisDecoder {
     inner: UniquePtr<ffi::TesseractTrellisDecoderWrapper>,
     config: TesseractTrellisConfig,
     num_detectors: usize,
-    unflippable: Vec<usize>,
+    parity_rules: pecos_decoder_core::feasibility::ParityRules,
     num_errors: usize,
     num_observables: usize,
 }
@@ -182,8 +182,13 @@ impl TesseractTrellisDecoder {
         let num_errors = ffi::trellis_num_errors(&inner);
         let num_observables = ffi::trellis_num_observables(&inner);
         Ok(Self {
-            unflippable: ffi::trellis_unflippable_detectors(&inner)
-                .map_err(|e| TesseractError::InitializationFailed(e.what().to_string()))?,
+            parity_rules: pecos_decoder_core::feasibility::ParityRules::new(
+                num_detectors,
+                ffi::trellis_detector_columns(&inner)
+                    .map_err(|e| TesseractError::InitializationFailed(e.what().to_string()))?
+                    .into_iter()
+                    .map(|c| c.detectors),
+            ),
             inner,
             config,
             num_detectors,
@@ -257,7 +262,15 @@ impl pecos_decoder_core::ObservableDecoder for TesseractTrellisDecoder {
         syndrome: &[u8],
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, pecos_decoder_core::DecoderError> {
         check_syndrome_length(self.num_detectors, syndrome.len())?;
-        pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
+        pecos_decoder_core::errors::check_unflippable_detectors(
+            self.parity_rules.untouched(),
+            syndrome,
+        )?;
+        if let Some(violation) = self.parity_rules.check(|d| syndrome[d] != 0) {
+            return Err(pecos_decoder_core::DecoderError::InvalidSyndrome(
+                violation.message(),
+            ));
+        }
         let result = self
             .decode_detections(&fired_detectors(syndrome.iter()).view())
             .map_err(pecos_decoder_core::DecoderError::from)?;

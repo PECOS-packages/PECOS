@@ -3460,6 +3460,7 @@ mod projection_tests {
 #[cfg(all(test, feature = "uf", feature = "tesseract", feature = "ldpc"))]
 mod unflippable_tests {
     use super::*;
+    use crate::batch::DecoderFactory;
     fn with_timeout(test: impl FnOnce() + Send + 'static) {
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -3469,6 +3470,114 @@ mod unflippable_tests {
         receive
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("decoder failed or timed out");
+    }
+
+    #[cfg(all(feature = "pymatching", feature = "fusion-blossom"))]
+    #[test]
+    fn parity_issue_composites() {
+        for name in [
+            "perturbed",
+            "beamsearch",
+            "pecos_uf_correlated",
+            "belief_matching",
+            "belief_matching_correlated",
+            "belief_matching_mgbp",
+            "k_mwpm",
+            "fusion_blossom",
+            "fusion_blossom_serial",
+            "fusion_blossom_parallel",
+            "fusion_blossom_correlated",
+            "perturbed_fb_corr",
+            "belief_matching_hybrid:error(0.1) D0 D1 L0\nerror(0.1) D2",
+        ] {
+            with_timeout(move || {
+                let dem = "error(0.1) D0 D1 L0\nerror(0.1) D2";
+                let spec = DecoderSpec::parse(name).unwrap();
+                let prepared = spec.decode_model(dem).unwrap();
+                let mut decoder = spec.build(&prepared.model).unwrap();
+                let result = decoder.decode_obs(&[1, 0, 0]);
+                assert!(
+                    matches!(result, Err(DecoderError::InvalidSyndrome(_))),
+                    "{name}: {result:?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn parity_issue_and_biased_support() {
+        for name in [
+            "astar",
+            "astar_full",
+            "pecos_uf",
+            "pecos_uf:balanced",
+            "pecos_uf:accurate",
+            "pecos_uf:bp",
+            "pecos_uf:bp_serial",
+            "tesseract",
+            "tesseract_trellis",
+            "union_find",
+            "bp_lsd",
+            "bp_osd",
+            "belief_find",
+            #[cfg(feature = "relay-bp")]
+            "relay_bp",
+            #[cfg(feature = "relay-bp")]
+            "min_sum_bp",
+            #[cfg(feature = "mwpf")]
+            "mwpf",
+            #[cfg(feature = "pymatching")]
+            "pymatching",
+            #[cfg(feature = "pymatching")]
+            "pymatching_uncorrelated",
+        ] {
+            with_timeout(move || {
+                let dem = "error(0.1) D0 D1 L0\nerror(0.1) D2\ndetector D3";
+                let mut decoder = DecoderSpec::parse(name)
+                    .unwrap()
+                    .build(&DecodeModel::SingleDem(dem.into()))
+                    .unwrap();
+                let error = decoder.decode_obs(&[1, 0, 0, 0]).unwrap_err();
+                assert!(
+                    matches!(error, DecoderError::InvalidSyndrome(_)),
+                    "{name}: {error}"
+                );
+                assert!(error.to_string().contains("detector 0 is set in the syndrome the decoder received, inside a set of 2 detectors"), "{name}: {error}");
+                assert_eq!(
+                    decoder.decode_obs(&[1, 1, 0, 0]).unwrap().to_u64(),
+                    Some(1),
+                    "{name}"
+                );
+            });
+        }
+        for name in [
+            "bp_osd",
+            "bp_lsd",
+            "belief_find",
+            #[cfg(feature = "relay-bp")]
+            "relay_bp",
+            #[cfg(feature = "relay-bp")]
+            "min_sum_bp",
+        ] {
+            with_timeout(move || {
+                let mut decoder = DecoderSpec::parse(name)
+                    .unwrap()
+                    .build(&DecodeModel::SingleDem(
+                        "error(1) D0\nerror(0.1) D0 D1".into(),
+                    ))
+                    .unwrap();
+                decoder.decode_obs(&[1, 0]).unwrap();
+                let error = decoder.decode_obs(&[0, 0]).unwrap_err();
+                assert!(
+                    matches!(error, DecoderError::InvalidSyndrome(_)),
+                    "{name}: {error}"
+                );
+                assert!(
+                    error.to_string().contains("must have even parity"),
+                    "{name}: {error}"
+                );
+            });
+        }
     }
 
     #[test]

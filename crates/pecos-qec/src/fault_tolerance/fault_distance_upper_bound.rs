@@ -343,7 +343,8 @@ fn randomized_distance_upper_bound(
             Ok(decoded) => decoded,
             // This syndrome is built here with the right length and binary entries, so a
             // rejection means `[H; l_S] e = [0; 1]` has no solution: no fault flips this
-            // observable subset without a detector, and the sample has no witness.
+            // observable subset without a detector, so there is no witness for this sample's
+            // subset.
             Err(pecos_ldpc_decoders::LdpcError::InvalidSyndrome(_)) => continue,
             Err(error) => return Err(error.into()),
         };

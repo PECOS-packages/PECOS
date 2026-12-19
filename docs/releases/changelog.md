@@ -11,12 +11,13 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   BP+OSD, BeliefFind, native Relay BP and Min-Sum BP, mwpf, and PyMatching now
   reject syndromes outside their own model's span before decoding (#1868).
   They return `InvalidSyndrome` (`ValueError` in Python), naming the fired
-  detectors in a violated even-parity rule. BP+LSD, BP+OSD, Relay BP and Min-Sum
-  BP also reject a fired check that no column touches, with the unflippable-detector
-  wording above. BP+LSD and BP+OSD syndrome inputs also check length
-  (`InvalidDimensions`) and reject non-binary bytes; BP+OSD received vectors retain
-  their existing interpretation. Composite decoders report these errors with the
-  inner decoder's detector indices. The randomized fault-distance upper bound
+  detectors in a violated even-parity rule. BP+LSD, BP+OSD, BeliefFind, Relay BP
+  and Min-Sum BP also reject a fired check that no column touches, with the
+  unflippable-detector wording of the #1266 entry below. BP+LSD, BP+OSD and
+  BeliefFind syndrome inputs also check length (`InvalidDimensions`) and reject
+  non-binary bytes; BP+OSD received vectors retain their existing interpretation.
+  Composite decoders report parity-rule errors with the inner decoder's detector
+  indices. The randomized fault-distance upper bound
   treats a rejected sample as having no witness.
 
 - **Changed:** PyMatching's no-perfect-matching syndromes are now rejected as

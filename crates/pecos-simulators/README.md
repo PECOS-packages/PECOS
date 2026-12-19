@@ -136,15 +136,22 @@ basis states and checks preservation of zero padding and the symplectic
 pairing. The proof assumes the allocated shape and valid operands.
 The `col_only_cx_matches_row_tableaux` test checks public dispatch and phases.
 
-To compare single-pair calls with batched dispatch, run both benchmarks
-from the repository root. Each iteration applies the same disjoint pairs
-in the same order. Allocation and reset are outside the timed loop.
+### Benchmarking dense CX updates
+
+Run either command from the repository root to compare single-pair calls
+with batched dispatch on the same backend.
 
 ```sh
+cargo bench -p benchmarks --bench benchmarks -- 'DenseStab CX'
 cargo bench -p benchmarks --bench benchmarks -- 'DenseStabColOnly CX'
 ```
 
-Repeat with `RUSTFLAGS="-C target-cpu=native"` to check the code generated
-for the host CPU. Each benchmark reports throughput in qubit pairs per second.
-The 704-, 768- and 1,216-qubit cases exercise 11-, 12- and 19-word columns.
-Append ` single` or ` batch` inside the quoted filter to select one path.
+Each iteration applies the same ordered layer of disjoint pairs, matching
+each qubit in the first half of the register with its partner in the second
+half. Repeating the layer alternates between two sparse tableaux. Setup
+stays outside the timed loop. Throughput counts qubit pairs per second.
+
+Repeat with `RUSTFLAGS="-C target-cpu=native"` to check host-specific code
+generation. The 256/320 and 960/1,024 cases straddle the 4/5 and 15/16
+word boundaries. Use a filter such as `'DenseStab CX batch/2048$'` to
+isolate a single size and call pattern.

@@ -33,29 +33,28 @@ use pecos::simulators::{
     DenseStab, DenseStabColOnly, DenseStabRowOnly, GpuStab, GpuStabOpt, GpuStabParallel,
     SparseColOnly, SparseRowOnly, SparseStab,
 };
+use pecos_simulators::StabilizerSimulator;
 use std::hint::black_box;
 
 pub fn benchmarks<M: Measurement>(c: &mut Criterion<M>) {
     bench_cpu_stabilizer_surface_code(c);
-    bench_col_only_cx(c);
+    bench_dense_cx::<DenseStabColOnly, _>(c, "DenseStabColOnly");
+    bench_dense_cx::<DenseStab, _>(c, "DenseStab");
 }
 
 /// Time the same disjoint layer as one batch and as individual CX calls.
 /// Repeating a layer alternates between two tableaux without a reset.
-fn bench_col_only_cx<M: Measurement>(c: &mut Criterion<M>) {
-    for (name, single) in [
-        ("DenseStabColOnly CX batch", false),
-        ("DenseStabColOnly CX single", true),
-    ] {
-        let mut group = c.benchmark_group(name);
-        // Include both short paths, the 15/16-word dispatch boundary and
-        // the 704-, 768- and 1,216-qubit cases from the CX performance review.
-        for words in [1, 2, 4, 8, 9, 11, 12, 15, 16, 19, 32] {
+fn bench_dense_cx<S: StabilizerSimulator, M: Measurement>(c: &mut Criterion<M>, backend: &str) {
+    for (mode, single) in [("batch", false), ("single", true)] {
+        let mut group = c.benchmark_group(format!("{backend} CX {mode}"));
+        // Cover each short width, both sides of the 4/5 and 15/16 boundaries
+        // and the longer columns used in the CX performance comparisons.
+        for words in [1, 2, 3, 4, 5, 8, 9, 11, 12, 15, 16, 19, 32] {
             let n = 64 * words;
             let pairs: Vec<_> = (0..n / 2)
                 .map(|q| (QubitId(q), QubitId(q + n / 2)))
                 .collect();
-            let mut sim = DenseStabColOnly::with_seed(n, 42);
+            let mut sim = S::with_seed(n, 42);
             group.throughput(Throughput::Elements(pairs.len() as u64));
             group.bench_function(BenchmarkId::from_parameter(n), |b| {
                 if single {

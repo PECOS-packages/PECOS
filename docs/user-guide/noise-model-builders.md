@@ -617,13 +617,17 @@ and a lost readout is modelled as a random bit. The approximations used are list
 
 One of those approximations, `LosslessBackground`, propagates ordinary Pauli faults on the
 lossless circuit, including through two-qubit gates the engine suppresses because an operand
-is lost. It matters only when a suppressed gate's surviving atom stays present: with
-`lost_partner.loss_probability` below 1, or with a `before_two_qubit` events label that loses
-one leg (that gate does not spread). In rotated surface-code memory circuits up to distance 5,
-with partner loss probability 1, the background a decoder sees matched per-path propagation to
-rounding error. With partner loss probability 0, it differed by a median of 0.5 to 1.4 percent
-of its probability, and up to 11 percent. Replacing it did not measurably change BP-OSD
-logical failure rates in those runs.
+is lost. The difference can reach detectors when a suppressed gate's partner is not lost:
+with `lost_partner.loss_probability` below 1, or when the pair's own `before_two_qubit` events
+label loses exactly one leg (that pair does not spread at that gate). This was measured by
+comparing the Pauli background, without recovery false-alarm terms, against propagation on each
+loss path's own circuit, in rotated surface-code memory circuits at distances 3 and 5. With
+partner loss probability 1, the part a decoder can see matched to rounding error. With partner
+loss probability 0, the summed absolute difference over decoder-visible signatures, divided by
+the total background probability, had a per-path median of 0.7 to 1.4 percent at distance 3
+(maximum 11 percent) and 0.46 percent at distance 5 (maximum 2.4 percent). Replacing the
+background did not measurably change BP-OSD logical failure rates in those runs. The one-leg
+`before_two_qubit` case was not measured.
 
 #### Published-model recipes
 

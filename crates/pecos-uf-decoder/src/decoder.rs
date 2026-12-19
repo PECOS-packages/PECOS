@@ -242,6 +242,9 @@ impl UfDecoder {
     /// Returns [`DecoderError`] if the matching graph carries more than 64
     /// observables: this decoder packs observable flips into a `u64`, so wider
     /// observable sets are rejected rather than silently truncated.
+    /// Returns `DecoderError::InvalidGraph` if a node exceeds `num_detectors`,
+    /// or the detector count leaves no room for a boundary node in u32 indices.
+    /// Node `num_detectors` is the boundary at either endpoint, as is `node2: None`.
     ///
     /// # Panics
     ///
@@ -259,8 +262,28 @@ impl UfDecoder {
         graph.ensure_observables_fit_u64()?;
 
         let num_detectors = graph.num_detectors;
-        let num_nodes = num_detectors + 1;
-        let boundary_node = num_detectors as u32;
+        let boundary_node = u32::try_from(num_detectors).map_err(|_| {
+            DecoderError::InvalidGraph("UF detector count must fit in a u32 node index".into())
+        })?;
+        let num_nodes = num_detectors
+            .checked_add(1)
+            .filter(|&n| u32::try_from(n).is_ok())
+            .ok_or_else(|| {
+                DecoderError::InvalidGraph(
+                    "UF detector count must leave room for one boundary node in u32 indices".into(),
+                )
+            })?;
+        for (index, edge) in graph.edges.iter().enumerate() {
+            for (endpoint, node) in [("node1", Some(edge.node1)), ("node2", edge.node2)] {
+                if let Some(node) = node
+                    && node > boundary_node
+                {
+                    return Err(DecoderError::InvalidGraph(format!(
+                        "edge {index} {endpoint} {node} is out of range: detector indices must be below {num_detectors}; use {num_detectors} or node2: None for the boundary"
+                    )));
+                }
+            }
+        }
 
         let mut edges = Vec::with_capacity(graph.edges.len());
         // Build temporary adjacency for sorting, then flatten to CSR.
@@ -319,10 +342,11 @@ impl UfDecoder {
 
         let parity_rules = pecos_decoder_core::feasibility::ParityRules::new(
             num_detectors,
-            graph
-                .edges
-                .iter()
-                .map(|e| std::iter::once(e.node1 as usize).chain(e.node2.map(|d| d as usize))),
+            graph.edges.iter().map(|e| {
+                std::iter::once(e.node1 as usize)
+                    .chain(e.node2.map(|d| d as usize))
+                    .filter(|&d| d < num_detectors)
+            }),
         );
         Ok(Self {
             parity_rules,
@@ -985,7 +1009,8 @@ impl UfDecoder {
     ///
     /// # Errors
     ///
-    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires
+    /// or the received syndrome violates a parity rule of the decoder's model.
     pub fn decode_full_matching(
         &mut self,
         syndrome: &[u8],
@@ -1066,7 +1091,8 @@ impl UfDecoder {
 
 impl pecos_decoder_core::EdgeDecoder for UfDecoder {
     /// # Errors
-    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires
+    /// or the received syndrome violates a parity rule of the decoder's model.
     fn decode_to_edges(&mut self, syndrome: &[u8]) -> Result<Vec<usize>, DecoderError> {
         self.decode_full_matching(syndrome).map(|(_, edges)| edges)
     }
@@ -1076,7 +1102,8 @@ impl pecos_decoder_core::EdgeDecoder for UfDecoder {
 
 impl pecos_decoder_core::ObservableDecoder for UfDecoder {
     /// # Errors
-    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires
+    /// or the received syndrome violates a parity rule of the decoder's model.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],
@@ -1090,7 +1117,8 @@ impl pecos_decoder_core::ObservableDecoder for UfDecoder {
 
 impl pecos_decoder_core::correlated_decoder::MatchingDecoder for UfDecoder {
     /// # Errors
-    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires
+    /// or the received syndrome violates a parity rule of the decoder's model.
     fn decode_with_matching(&mut self, syndrome: &[u8]) -> Result<(u64, Vec<usize>), DecoderError> {
         self.check_unflippable(syndrome)?;
         // Count defects for predecoder.
@@ -1125,7 +1153,8 @@ impl pecos_decoder_core::correlated_decoder::MatchingDecoder for UfDecoder {
     }
 
     /// # Errors
-    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires
+    /// or the received syndrome violates a parity rule of the decoder's model.
     fn decode_with_weights(
         &mut self,
         syndrome: &[u8],
@@ -1181,7 +1210,8 @@ impl pecos_decoder_core::correlated_decoder::EdgeTrackingDecoder for UfDecoder {
 
 impl pecos_decoder_core::erasure::ObservableErasureDecoder for UfDecoder {
     /// # Errors
-    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires
+    /// or the received syndrome violates a parity rule of the decoder's model.
     fn decode_with_erasures(
         &mut self,
         syndrome: &[u8],
@@ -1212,6 +1242,33 @@ impl pecos_decoder_core::erasure::ObservableErasureDecoder for UfDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn caller_graph_boundary_and_invalid_endpoints() {
+        use pecos_decoder_core::ObservableDecoder;
+        let base = DemMatchingGraph::from_dem_str("error(0.1) D0 L0").unwrap();
+        for (node1, node2) in [(0, None), (0, Some(1)), (1, Some(0))] {
+            let mut graph = base.clone();
+            graph.edges[0].node1 = node1;
+            graph.edges[0].node2 = node2;
+            let mut decoder =
+                UfDecoder::from_matching_graph(&graph, UfDecoderConfig::default()).unwrap();
+            assert_eq!(decoder.decode_obs(&[1]).unwrap().to_u64(), Some(1));
+            assert_eq!(decoder.unflippable, decoder.parity_rules.untouched());
+        }
+        for (node1, node2, endpoint) in [(2, None, "node1"), (0, Some(2), "node2")] {
+            let mut graph = base.clone();
+            graph.edges[0].node1 = node1;
+            graph.edges[0].node2 = node2;
+            let result = UfDecoder::from_matching_graph(&graph, UfDecoderConfig::default());
+            assert!(
+                matches!(result, Err(DecoderError::InvalidGraph(ref message))
+                if message.contains("edge 0") && message.contains(endpoint)
+                && message.contains("boundary")),
+                "expected actionable endpoint error"
+            );
+        }
+    }
 
     const SIMPLE_DEM: &str = "\
 error(0.1) D0 D1 L0

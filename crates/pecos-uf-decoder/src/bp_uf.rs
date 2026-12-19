@@ -472,7 +472,8 @@ impl pecos_decoder_core::bp_matching::BpWeightProvider for BpUfDecoder {
 
 impl pecos_decoder_core::ObservableDecoder for BpUfDecoder {
     /// # Errors
-    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires
+    /// or the received syndrome violates a parity rule of the decoder's model.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],

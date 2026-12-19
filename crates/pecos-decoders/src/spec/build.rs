@@ -3505,6 +3505,49 @@ mod unflippable_tests {
     }
 
     #[test]
+    fn deep_component_column_decodes_on_every_spec() {
+        for name in [
+            "astar",
+            "astar_full",
+            "pecos_uf",
+            "pecos_uf:balanced",
+            "pecos_uf:accurate",
+            "pecos_uf:bp",
+            "pecos_uf:bp_serial",
+            "pecos_uf_correlated",
+            "tesseract",
+            "tesseract_trellis",
+            "union_find",
+            "bp_lsd",
+            "bp_osd",
+            "belief_find",
+            #[cfg(feature = "relay-bp")]
+            "relay_bp",
+            #[cfg(feature = "relay-bp")]
+            "min_sum_bp",
+            #[cfg(feature = "mwpf")]
+            "mwpf",
+            #[cfg(feature = "pymatching")]
+            "pymatching",
+            #[cfg(feature = "pymatching")]
+            "pymatching_uncorrelated",
+        ] {
+            with_timeout(move || {
+                let dem = "error(0.1) D0 D14 L0\nerror(0.1) D1 D9\nerror(0.1) D2 D16\nerror(0.1) D3 D8\nerror(0.1) D4 D16\nerror(0.1) D5 D9\nerror(0.1) D6 D13\nerror(0.1) D7 D10\nerror(0.1) D7 D16\nerror(0.1) D8 D14\nerror(0.1) D9 D12\nerror(0.1) D10 D15\nerror(0.1) D11 D15\nerror(0.1) D12 D14\nerror(0.1) D13 D15\nerror(0.1) D14 D16";
+                let mut decoder = DecoderSpec::parse(name)
+                    .unwrap()
+                    .build(&DecodeModel::SingleDem(dem.into()))
+                    .unwrap();
+                let mut syndrome = [0; 17];
+                syndrome[0] = 1;
+                syndrome[14] = 1;
+                let result = decoder.decode_obs(&syndrome);
+                assert!(result.is_ok(), "{name}: {result:?}");
+            });
+        }
+    }
+
+    #[test]
     fn parity_issue_and_biased_support() {
         for name in [
             "astar",

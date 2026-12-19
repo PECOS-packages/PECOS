@@ -6,6 +6,20 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- **Fixed:** A*, PECOS UF (including correlated and BP modes), the Tesseract and
+  Tesseract Trellis spec / `ObservableDecoder` routes, LDPC Union Find, BP+LSD,
+  BP+OSD, BeliefFind, native Relay BP and Min-Sum BP, mwpf, and PyMatching now
+  reject syndromes outside their own model's span before decoding (#1868).
+  They return `InvalidSyndrome` (`ValueError` in Python), naming the fired
+  detectors in a violated even-parity rule. BP+LSD and BP+OSD syndrome inputs
+  also check length (`InvalidDimensions`) and reject non-binary bytes; BP+OSD
+  received vectors retain their existing interpretation. Composites still
+  propagate parity errors with inner detector indices; slice 2 will revise this.
+
+- **Changed:** PyMatching's no-perfect-matching syndromes are now rejected as
+  `PyMatchingError::Dem(DecoderError::InvalidSyndrome(..))` / Python `ValueError`
+  before FFI, instead of a decode-phase FFI error / Python `RuntimeError` (#1868).
+
 - **Fixed:** Fusion Blossom no longer panics on static p = 0.5 (or nearly 0.5)
   edges: all static weights below 0.002, including explicit zeros in add_edge,
   add_boundary_edge and check-matrix constructors, are floored at 2 milliunits.

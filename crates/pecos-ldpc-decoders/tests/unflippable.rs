@@ -382,3 +382,30 @@ fn osd_received_vectors_skip_detector_checks() {
         }
     });
 }
+
+#[test]
+fn osd_square_auto_input_is_a_received_vector() {
+    with_timeout(|| {
+        use pecos_ldpc_decoders::{BpOsdDecoder, InputVectorType, OsdMethod};
+        let pcm = SparseMatrix::from_dense(&ndarray::arr2(&[[1, 1], [1, 1]]).view());
+        let build = |kind| {
+            BpOsdDecoder::builder(&pcm)
+                .error_rate(0.1)
+                .osd_method(OsdMethod::Off)
+                .input_vector_type(kind)
+                .build()
+                .unwrap()
+        };
+        let input = arr1(&[1, 0]);
+        let error = build(InputVectorType::Syndrome)
+            .decode(&input.view())
+            .unwrap_err();
+        assert!(error.to_string().contains("must have even parity"));
+        let received = build(InputVectorType::ReceivedVector)
+            .decode(&input.view())
+            .unwrap();
+        let auto = build(InputVectorType::Auto).decode(&input.view()).unwrap();
+        assert_eq!(auto.decoding, received.decoding);
+        assert_eq!(auto.converged, received.converged);
+    });
+}

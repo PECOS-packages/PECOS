@@ -256,7 +256,10 @@ impl TesseractTrellisDecoder {
 
 impl pecos_decoder_core::ObservableDecoder for TesseractTrellisDecoder {
     /// # Errors
-    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires
+    /// or the received syndrome violates a parity rule of the decoder's model.
+    /// Returns `DecoderError::InvalidDimensions` for a wrong syndrome length,
+    /// or the converted Tesseract error if native decoding fails.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],

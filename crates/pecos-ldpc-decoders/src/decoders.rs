@@ -190,6 +190,11 @@ impl BpOsdDecoder {
     ///
     /// # Errors
     ///
+    /// For syndrome input, returns `LdpcError::InvalidDimensions` if the length
+    /// differs from the check count, or `LdpcError::InvalidSyndrome` if a byte is
+    /// non-binary, an untouched check fires, or a model parity rule is violated.
+    /// Received vectors skip these detector checks (`Auto` selects a received
+    /// vector when the input length equals the bit count).
     /// Returns `LdpcError::Ldpc` if the C++ decoder encounters an error during decoding.
     ///
     /// # Panics
@@ -468,10 +473,13 @@ impl BpLsdDecoder {
         })
     }
 
-    /// Decode an input vector (syndrome or received vector based on `input_vector_type`)
+    /// Decode a syndrome vector
     ///
     /// # Errors
     ///
+    /// Returns `LdpcError::InvalidDimensions` if the length differs from the
+    /// check count, or `LdpcError::InvalidSyndrome` if a byte is non-binary,
+    /// an untouched check fires, or a model parity rule is violated.
     /// Returns `LdpcError::Ldpc` if the C++ decoder encounters an error during decoding.
     ///
     /// # Panics
@@ -1014,7 +1022,7 @@ impl UnionFindDecoder {
     /// count, `LdpcError::InvalidInput` if the LLR length doesn't match the bit count or an LLR
     /// is NaN (infinite LLRs are allowed),
     /// `LdpcError::InvalidSyndrome` if a fired check has an all-zero PCM row (called a detector in the message),
-    /// or a syndrome byte is not binary,
+    /// a syndrome byte is not binary, or a model parity rule is violated,
     /// or `LdpcError::Ldpc` if the C++ decoder encounters an error.
     pub fn decode(
         &mut self,
@@ -1239,7 +1247,8 @@ impl BeliefFindDecoder {
     /// # Errors
     ///
     /// Returns `LdpcError::InvalidDimensions` if the syndrome length doesn't match the check count,
-    /// `LdpcError::InvalidSyndrome` if the Union Find fallback rejects the syndrome,
+    /// `LdpcError::InvalidSyndrome` if a byte is non-binary, an untouched check
+    /// fires, or a model parity rule is violated (checked before BP runs),
     /// or `LdpcError::Ldpc` if BP produces a NaN log-probability ratio before
     /// Union Find fallback or either decoding stage fails.
     ///
@@ -1340,11 +1349,15 @@ impl BeliefFindDecoder {
 
 // Called only after to_ffi_repr validates the caller-owned COO arrays.
 fn matrix_parity_rules(pcm: &SparseMatrix) -> pecos_decoder_core::feasibility::ParityRules {
-    let mut pcm = pcm.clone();
-    pcm.remove_duplicates();
     let mut columns = vec![Vec::new(); pcm.cols];
     for (&row, &col) in pcm.row_indices.iter().zip(&pcm.col_indices) {
         columns[col as usize].push(row as usize);
+    }
+    // The engine inserts coordinates idempotently; repeated COO entries are
+    // set membership, unlike the primitive's repeated-target XOR semantics.
+    for column in &mut columns {
+        column.sort_unstable();
+        column.dedup();
     }
     pecos_decoder_core::feasibility::ParityRules::new(pcm.rows, columns)
 }

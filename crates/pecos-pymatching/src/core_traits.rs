@@ -452,14 +452,20 @@ mod tests {
     }
 
     #[test]
-    fn decode_phase_failure_stays_an_ffi_error() {
-        // An odd-parity syndrome with no boundary has no perfect matching.
+    fn no_perfect_matching_is_rejected_as_invalid_syndrome() {
+        // Exact graph parity rejects a no-perfect-matching syndrome before FFI.
         let mut decoder =
             crate::PyMatchingDecoder::from_dem("error(0.1) D0 D1").expect("the graph builds");
         let error = decoder
             .decode(&[1, 0])
             .expect_err("no perfect matching exists");
-        assert!(matches!(error, crate::PyMatchingError::Ffi(_)), "{error:?}");
+        assert!(
+            matches!(&error,
+            crate::PyMatchingError::Dem(DecoderError::InvalidSyndrome(message))
+                if message.contains("detector 0 is set in the syndrome the decoder received")
+                    && message.contains("set of 2 detectors that must have even parity")),
+            "{error:?}"
+        );
     }
 
     #[test]

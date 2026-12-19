@@ -264,7 +264,10 @@ impl ParityRules {
             }
         }
         for d in 0..num_detectors {
-            let root = component_root(&mut parent, d);
+            // Path halving resolves this node but need not flatten its entire
+            // path. Store the returned root for every later component lookup.
+            parent[d] = component_root(&mut parent, d);
+            let root = parent[d];
             if boundary[d] {
                 boundary[root] = true;
             }
@@ -369,11 +372,12 @@ impl ParityRules {
         if self.rule_sizes.is_empty() {
             return None;
         }
-        let mut odd = vec![false; self.rule_sizes.len()];
-        let mut fired = Vec::new();
+        // Most models have only a few rules. Spill only for larger nullity;
+        // gather the diagnostic's detector list only on the failing path.
+        let mut odd: smallvec::SmallVec<[bool; 64]> =
+            smallvec::smallvec![false; self.rule_sizes.len()];
         for &(d, c) in &self.members {
             if is_fired(d) {
-                fired.push((d, c));
                 for &rule in &self.component_rules[c] {
                     odd[rule] ^= true;
                 }
@@ -381,9 +385,12 @@ impl ParityRules {
         }
         let rule = odd.iter().position(|&odd| odd)?;
         Some(ParityViolation {
-            set_detectors: fired
-                .into_iter()
-                .filter_map(|(d, c)| self.component_rules[c].contains(&rule).then_some(d))
+            set_detectors: self
+                .members
+                .iter()
+                .filter_map(|&(d, c)| {
+                    (self.component_rules[c].contains(&rule) && is_fired(d)).then_some(d)
+                })
                 .collect(),
             rule_size: self.rule_sizes[rule],
         })

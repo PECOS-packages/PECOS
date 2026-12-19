@@ -376,8 +376,8 @@ pub(crate) mod ffi {
 /// Missing noise probabilities are graph content, rejected in Rust before allocation.
 ///
 /// Decode-phase failures (the decode calls and noise sampling) are not marked and
-/// stay [`PyMatchingError::Ffi`](crate::PyMatchingError::Ffi), including an
-/// odd-parity syndrome with no perfect matching.
+/// stay [`PyMatchingError::Ffi`](crate::PyMatchingError::Ffi). The Rust parity
+/// check rejects no-perfect-matching syndromes before they reach this phase.
 pub(crate) const INPUT_ERROR_PREFIX: &str = "pecos-pymatching input error: ";
 
 fn pymatching_input_error_prefix() -> &'static str {

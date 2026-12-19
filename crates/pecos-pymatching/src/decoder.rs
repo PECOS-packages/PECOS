@@ -1377,7 +1377,8 @@ impl PyMatchingDecoder {
     ///
     /// # Errors
     ///
-    /// Returns an invalid-syndrome error if an unflippable detector fires, or unless `detection_events` has between
+    /// Returns an invalid-syndrome error if an unflippable detector fires, a model
+    /// parity rule is violated, or unless `detection_events` has between
     /// [`Self::num_detectors`] and [`Self::num_nodes`] entries.
     /// Entry `i` is node `i`, so with a boundary node below the highest
     /// detector, the entries past `num_detectors` address the top detectors.
@@ -1441,7 +1442,8 @@ impl PyMatchingDecoder {
     /// A value of -1 in detector2 indicates matching to boundary
     ///
     /// # Errors
-    /// Returns an invalid-syndrome error if an unflippable detector fires, or unless `detection_events` has a length
+    /// Returns an invalid-syndrome error if an unflippable detector fires, a model
+    /// parity rule is violated, or unless `detection_events` has a length
     /// [`Self::decode`] accepts, or an error if matching fails.
     #[must_use = "The matched pairs should be used"]
     pub fn decode_to_matched_pairs(&mut self, detection_events: &[u8]) -> Result<Vec<MatchedPair>> {
@@ -1457,7 +1459,8 @@ impl PyMatchingDecoder {
     /// This is similar to `PyMatching`'s `decode_to_matched_dets_dict` method
     ///
     /// # Errors
-    /// Returns an error if detection events are invalid or matching fails.
+    /// Performs the length, untouched-detector and model parity validation of
+    /// [`Self::decode`], or returns an error if matching fails.
     #[must_use = "The matched pairs dictionary should be used"]
     pub fn decode_to_matched_pairs_dict(
         &mut self,
@@ -1481,7 +1484,8 @@ impl PyMatchingDecoder {
     /// This provides additional convenience methods for working with the matches
     ///
     /// # Errors
-    /// Returns an error if detection events are invalid or matching fails.
+    /// Performs the length, untouched-detector and model parity validation of
+    /// [`Self::decode`], or returns an error if matching fails.
     pub fn decode_to_matched_dict(&mut self, detection_events: &[u8]) -> Result<MatchedPairsDict> {
         let matches = self.decode_to_matched_pairs_dict(detection_events)?;
         Ok(MatchedPairsDict { matches })
@@ -1492,7 +1496,8 @@ impl PyMatchingDecoder {
     /// These are detector pairs that form edges, not detection event pairs
     ///
     /// # Errors
-    /// Returns an invalid-syndrome error if an unflippable detector fires, or unless `detection_events` has a length
+    /// Returns an invalid-syndrome error if an unflippable detector fires, a model
+    /// parity rule is violated, or unless `detection_events` has a length
     /// [`Self::decode`] accepts, or an error if edge extraction fails.
     pub fn decode_to_edges(&mut self, detection_events: &[u8]) -> Result<Vec<MatchedPair>> {
         self.validate_syndrome(detection_events)?;
@@ -1510,7 +1515,8 @@ impl PyMatchingDecoder {
     ///
     /// # Errors
     /// Returns an error if shot data is invalid, parameters are inconsistent, or batch decoding fails.
-    /// An unflippable firing names the shot and the detector index.
+    /// An untouched-detector or parity-rule violation returns
+    /// `PyMatchingError::Dem(DecoderError::InvalidSyndrome(..))` with shot context.
     /// Returns [`PyMatchingError::InvalidGraph`] if one shot's predictions, sized
     /// by the graph's observable count, cannot be allocated, and
     /// [`PyMatchingError::Configuration`] if only `num_shots` makes the output too

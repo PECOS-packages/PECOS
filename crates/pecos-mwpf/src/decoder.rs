@@ -344,7 +344,8 @@ impl MwpfDecoder {
     ///
     /// Returns `MwpfError::InvalidDimensions` if the syndrome length differs from
     /// `num_detectors`, or `MwpfError::InvalidSyndrome` if a detector that no error
-    /// mechanism can flip fired.
+    /// mechanism can flip fired or the syndrome violates a parity rule of the
+    /// retained hyperedge model.
     ///
     /// # Panics
     ///

@@ -77,7 +77,7 @@ impl RelayBpDecoder {
     ///
     /// Returns [`RelayBpError::InvalidDimensions`] if the syndrome length doesn't
     /// match the number of checks, or [`RelayBpError::InvalidSyndrome`] if an entry
-    /// is not binary.
+    /// is not binary, an untouched check fires, or a model parity rule is violated.
     pub fn decode(&mut self, syndrome: &ArrayView1<u8>) -> Result<DecodingResult> {
         copy_syndrome(syndrome, self.num_checks, &mut self.syndrome)?;
         if let Some(message) = pecos_decoder_core::errors::unflippable_detector_message(
@@ -176,7 +176,7 @@ impl MinSumBpDecoder {
     ///
     /// Returns [`RelayBpError::InvalidDimensions`] if the syndrome length doesn't
     /// match the number of checks, or [`RelayBpError::InvalidSyndrome`] if an entry
-    /// is not binary.
+    /// is not binary, an untouched check fires, or a model parity rule is violated.
     pub fn decode(&mut self, syndrome: &ArrayView1<u8>) -> Result<DecodingResult> {
         copy_syndrome(syndrome, self.num_checks, &mut self.syndrome)?;
         if let Some(message) = pecos_decoder_core::errors::unflippable_detector_message(

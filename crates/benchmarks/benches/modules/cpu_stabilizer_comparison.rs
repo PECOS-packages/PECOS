@@ -37,6 +37,29 @@ use std::hint::black_box;
 
 pub fn benchmarks<M: Measurement>(c: &mut Criterion<M>) {
     bench_cpu_stabilizer_surface_code(c);
+    bench_col_only_cx(c);
+}
+
+/// Measure disjoint CX batches separately from reset, lookup and measurement.
+/// At 64 qubits per word, 11 and 12 words cover the 704/768-qubit regression.
+fn bench_col_only_cx<M: Measurement>(c: &mut Criterion<M>) {
+    let mut group = c.benchmark_group("DenseStabColOnly CX batch");
+    for words in [1, 4, 8, 9, 11, 12, 15, 16, 19, 32] {
+        let n = 64 * words;
+        let pairs: Vec<_> = (0..n / 2)
+            .map(|q| (QubitId(q), QubitId(q + n / 2)))
+            .collect();
+        let mut sim = DenseStabColOnly::with_seed(n, 42);
+        group.throughput(Throughput::Elements(pairs.len() as u64));
+        group.bench_function(BenchmarkId::from_parameter(n), |b| {
+            b.iter(|| {
+                // CX is self-inverse, so alternate between two tableaux.
+                sim.cx(black_box(&pairs));
+                black_box(&sim);
+            });
+        });
+    }
+    group.finish();
 }
 
 /// Surface code parameters for a given distance.

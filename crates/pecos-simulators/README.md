@@ -110,3 +110,14 @@ the allocated shape and valid operands. The constructor and gate checks
 establish those preconditions. The public wiring and sign storage are covered
 by the `col_only_cx_matches_row_tableaux` test. The dual-layout `DenseStab`
 and measurement routines are outside this proof.
+
+To time disjoint CX batches without allocating or resetting a simulator
+inside the timed loop, run the following from the repository root.
+
+```sh
+cargo bench -p benchmarks --bench benchmarks -- 'DenseStabColOnly CX batch'
+```
+
+Repeat with `RUSTFLAGS="-C target-cpu=native"` to check the code generated
+for the host CPU. The benchmark reports throughput in qubit pairs per second.
+The 704- and 768-qubit cases exercise 11- and 12-word columns, respectively.

@@ -40,26 +40,41 @@ pub fn benchmarks<M: Measurement>(c: &mut Criterion<M>) {
     bench_col_only_cx(c);
 }
 
-/// Measure disjoint CX batches separately from reset, lookup and measurement.
-/// At 64 qubits per word, 11 and 12 words cover the 704/768-qubit regression.
+/// Time the same disjoint layer as one batch and as individual CX calls.
+/// Repeating a layer alternates between two tableaux without a reset.
 fn bench_col_only_cx<M: Measurement>(c: &mut Criterion<M>) {
-    let mut group = c.benchmark_group("DenseStabColOnly CX batch");
-    for words in [1, 4, 8, 9, 11, 12, 15, 16, 19, 32] {
-        let n = 64 * words;
-        let pairs: Vec<_> = (0..n / 2)
-            .map(|q| (QubitId(q), QubitId(q + n / 2)))
-            .collect();
-        let mut sim = DenseStabColOnly::with_seed(n, 42);
-        group.throughput(Throughput::Elements(pairs.len() as u64));
-        group.bench_function(BenchmarkId::from_parameter(n), |b| {
-            b.iter(|| {
-                // CX is self-inverse, so alternate between two tableaux.
-                sim.cx(black_box(&pairs));
-                black_box(&sim);
+    for (name, single) in [
+        ("DenseStabColOnly CX batch", false),
+        ("DenseStabColOnly CX single", true),
+    ] {
+        let mut group = c.benchmark_group(name);
+        // Include both short paths, the 15/16-word dispatch boundary and
+        // the 704-, 768- and 1,216-qubit cases from the CX performance review.
+        for words in [1, 2, 4, 8, 9, 11, 12, 15, 16, 19, 32] {
+            let n = 64 * words;
+            let pairs: Vec<_> = (0..n / 2)
+                .map(|q| (QubitId(q), QubitId(q + n / 2)))
+                .collect();
+            let mut sim = DenseStabColOnly::with_seed(n, 42);
+            group.throughput(Throughput::Elements(pairs.len() as u64));
+            group.bench_function(BenchmarkId::from_parameter(n), |b| {
+                if single {
+                    b.iter(|| {
+                        for pair in black_box(&pairs) {
+                            sim.cx(std::slice::from_ref(pair));
+                        }
+                        black_box(&sim);
+                    });
+                } else {
+                    b.iter(|| {
+                        sim.cx(black_box(&pairs));
+                        black_box(&sim);
+                    });
+                }
             });
-        });
+        }
+        group.finish();
     }
-    group.finish();
 }
 
 /// Surface code parameters for a given distance.

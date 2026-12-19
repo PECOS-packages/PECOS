@@ -111,13 +111,15 @@ establish those preconditions. The public wiring and sign storage are covered
 by the `col_only_cx_matches_row_tableaux` test. The dual-layout `DenseStab`
 and measurement routines are outside this proof.
 
-To time disjoint CX batches without allocating or resetting a simulator
-inside the timed loop, run the following from the repository root.
+To compare single-pair calls with batched dispatch, run both benchmarks
+from the repository root. Each iteration applies the same disjoint pairs
+in the same order. Allocation and reset are outside the timed loop.
 
 ```sh
-cargo bench -p benchmarks --bench benchmarks -- 'DenseStabColOnly CX batch'
+cargo bench -p benchmarks --bench benchmarks -- 'DenseStabColOnly CX'
 ```
 
 Repeat with `RUSTFLAGS="-C target-cpu=native"` to check the code generated
-for the host CPU. The benchmark reports throughput in qubit pairs per second.
-The 704- and 768-qubit cases exercise 11- and 12-word columns, respectively.
+for the host CPU. Each benchmark reports throughput in qubit pairs per second.
+The 704-, 768- and 1,216-qubit cases exercise 11-, 12- and 19-word columns.
+Append ` single` or ` batch` inside the quoted filter to select one path.

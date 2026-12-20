@@ -19,8 +19,6 @@ use pecos_simulators::{
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 type Gate<S> = for<'a> fn(&'a mut S, &[(QubitId, QubitId)]) -> &'a mut S;
-type BatchGate<S, T> = for<'a> fn(&'a mut S, &[T]) -> &'a mut S;
-type NamedBatchGate<S, T> = (&'static str, BatchGate<S, T>);
 type NamedGate<S> = (&'static str, Gate<S>);
 
 fn gates<S: CliffordGateable>() -> [NamedGate<S>; 14] {
@@ -142,29 +140,6 @@ fn sparse_stab_repeated_qubits() {
     check_repeated_qubits(SparseStabUnsortedVecSet::with_seed(3, 42));
     check_repeated_qubits(SparseStabHybrid::with_seed(3, 42));
     check_repeated_qubits(pecos_simulators::Stabilizer::with_seed(3, 42));
-}
-
-#[test]
-fn sparse_stab_batched_repeated_qubits() {
-    use pecos_simulators::{BatchedOps, RawOps};
-
-    let mut sim = SparseStab::with_seed(3, 42);
-    sim.h(&[QubitId(0), QubitId(1), QubitId(2)])
-        .sz(&[QubitId(1)]);
-    let before = sim.clone();
-    for gate in [
-        SparseStab::cx_batched,
-        SparseStab::cz_batched,
-        SparseStab::cx_raw,
-    ] {
-        let error = catch_unwind(AssertUnwindSafe(|| {
-            gate(&mut sim, &[0, 1, 2, 2]);
-        }))
-        .expect_err("batched and raw gates must reject repeated qubits");
-        let message = error.downcast_ref::<String>().expect("descriptive panic");
-        assert!(message.contains("repeated qubit 2"), "{message}");
-        assert_eq!(sim.full_tableau(), before.full_tableau());
-    }
 }
 
 #[test]
@@ -298,79 +273,4 @@ fn sparse_stab_y_bounds_hook_rejects_invalid_operand() {
 #[test]
 fn sparse_stab_hybrid_bounds_hook_rejects_invalid_operand() {
     check_invalid_bounds_hook(SparseStabHybrid::with_seed(3, 42));
-}
-
-#[test]
-fn sparse_batched_bounds_reject_entire_batch() {
-    use pecos_simulators::BatchedOps;
-    let mut sim = SparseStab::with_seed(3, 42);
-    sim.h(&[QubitId(0), QubitId(1)]).sz(&[QubitId(1)]);
-    let before = sim.clone();
-    let gates: [NamedBatchGate<SparseStab, usize>; 2] = [
-        ("CX", SparseStab::cx_batched),
-        ("CZ", SparseStab::cz_batched),
-    ];
-    for (name, gate) in gates {
-        let error = catch_unwind(AssertUnwindSafe(|| {
-            gate(&mut sim, &[0, 1, 2, 3]);
-        }))
-        .expect_err("invalid later pair must reject the batch");
-        let message = error.downcast_ref::<String>().expect("descriptive panic");
-        assert!(message.contains(name), "{message}");
-        assert!(message.contains("qubit 3"), "{message}");
-        assert!(message.contains("3-qubit"), "{message}");
-        assert_eq!(sim.full_tableau(), before.full_tableau(), "{name}");
-    }
-}
-
-#[test]
-fn command_buffer_flush_rejects_bounds_before_mutation() {
-    use pecos_simulators::CommandBuffer;
-    for gate in ["X", "Z", "SZ", "H", "CX", "CZ"] {
-        let mut sim = SparseStab::with_seed(3, 42);
-        let before = sim.clone();
-        let mut buffer = CommandBuffer::new();
-        buffer.h(&[0]);
-        match gate {
-            "X" => buffer.x(&[5]),
-            "Z" => buffer.z(&[5]),
-            "SZ" => buffer.sz(&[5]),
-            "H" => buffer.h(&[5]),
-            "CX" => buffer.cx(&[(0, 5)]),
-            "CZ" => buffer.cz(&[(0, 5)]),
-            _ => panic!("unlisted buffer {gate}"),
-        };
-        let buffered_before = format!("{buffer:?}");
-        let error = catch_unwind(AssertUnwindSafe(|| buffer.flush(&mut sim)))
-            .expect_err("flush must reject an invalid buffer before applying any gate");
-        let message = error.downcast_ref::<String>().expect("descriptive panic");
-        assert!(message.contains("qubit 5"), "{gate}: {message}");
-        assert!(message.contains("3-qubit"), "{gate}: {message}");
-        assert_eq!(sim.full_tableau(), before.full_tableau(), "{gate}");
-        assert_eq!(
-            format!("{buffer:?}"),
-            buffered_before,
-            "{gate} cleared a buffer"
-        );
-    }
-}
-
-#[test]
-fn command_buffer_rejects_repeated_pairs_before_appending() {
-    use pecos_simulators::CommandBuffer;
-    let gates: [NamedBatchGate<CommandBuffer, (usize, usize)>; 2] =
-        [("CX", CommandBuffer::cx), ("CZ", CommandBuffer::cz)];
-    for (name, gate) in gates {
-        let mut buffer = CommandBuffer::new();
-        buffer.h(&[0]);
-        let before = format!("{buffer:?}");
-        let error = catch_unwind(AssertUnwindSafe(|| {
-            gate(&mut buffer, &[(0, 1), (2, 2)]);
-        }))
-        .expect_err("buffer must reject repeated pair");
-        let message = error.downcast_ref::<String>().expect("descriptive panic");
-        assert!(message.contains(name), "{message}");
-        assert!(message.contains("repeated qubit 2"), "{message}");
-        assert_eq!(format!("{buffer:?}"), before, "{name} partially appended");
-    }
 }

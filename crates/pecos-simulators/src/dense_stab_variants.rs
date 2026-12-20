@@ -2612,6 +2612,67 @@ mod tests {
         }
     }
 
+    fn check_fixed_mz(mut sim: DenseStabColOnly, q: usize, expected: bool) {
+        let mut before = sim.clone();
+        let measured = sim.mz(&[QubitId(q)]);
+        assert!(measured[0].is_deterministic);
+        assert_eq!(measured[0].outcome, expected);
+        let forced = sim.mz_forced(q, !expected);
+        assert!(forced.is_deterministic);
+        assert_eq!(forced.outcome, expected);
+        assert_eq!(sim.stab_tableau(), before.stab_tableau());
+        assert_eq!(sim.destab_tableau(), before.destab_tableau());
+        assert_eq!(sim.rng.random::<u64>(), before.rng.random::<u64>());
+    }
+
+    #[test]
+    fn col_only_mz_uses_the_paired_stabilizer_sign() {
+        // SWAP moves the physical qubit without renumbering generators.
+        // Opposite signs distinguish the row index from the qubit index.
+        for g in [1, 63, 64, 65, 127, 128] {
+            for outcome in [false, true] {
+                let mut sim = DenseStabColOnly::with_seed(g + 1, 42);
+                sim.x(&[QubitId(if outcome { g } else { 0 })]);
+                sim.swap(&[(QubitId(0), QubitId(g))]);
+                check_fixed_mz(sim, 0, outcome);
+            }
+        }
+    }
+
+    #[test]
+    fn col_only_mz_combines_phases_across_words() {
+        // The controls are zero during CX. Later rotations on them cannot
+        // affect the target. For one control the selected factors are
+        // -Y_c and -/+Y_c Z_t. Their two i phases cancel the X/Z crossing.
+        for controls in [&[1][..], &[64], &[1, 64, 128]] {
+            for outcome in [false, true] {
+                let mut sim = DenseStabColOnly::with_seed(129, 42);
+                if outcome {
+                    sim.x(&[QubitId(0)]);
+                }
+                for &c in controls {
+                    let q = QubitId(c);
+                    sim.cx(&[(q, QubitId(0))]).h(&[q]).sz(&[q]).z(&[q]);
+                }
+                check_fixed_mz(sim, 0, outcome);
+            }
+        }
+    }
+
+    #[test]
+    fn col_only_mz_single_destabilizer_can_still_be_random() {
+        // SZ then H prepares |+> with an X component in BOTH generators.
+        for outcome in [false, true] {
+            let mut sim = DenseStabColOnly::with_seed(65, 42);
+            let q = QubitId(64);
+            sim.sz(&[q]).h(&[q]);
+            let forced = sim.mz_forced(64, outcome);
+            assert!(!forced.is_deterministic);
+            assert_eq!(forced.outcome, outcome);
+            check_fixed_mz(sim, 64, outcome);
+        }
+    }
+
     #[test]
     fn test_col_only_deterministic_z() {
         let mut sim: DenseStabColOnly = DenseStabColOnly::new(3);

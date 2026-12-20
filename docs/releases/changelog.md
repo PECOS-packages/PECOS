@@ -18,7 +18,10 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   `CliffordGateable` and `CliffordRotation` point to `try_apply_gate` for a
   checked call. `pecos_simulators::try_apply_any_gate` is the same checked call
   for simulators that implement `ArbitraryRotationGateable`, and accepts any
-  rotation angle; that trait now points to it. `CircuitExecutor::run` reports
+  rotation angle; that trait now points to it. `ArbitraryRotationGateable` has
+  new default methods `ch`, `cs`, `csdg`, `ccx` and `ccz`, exact including
+  global phase when their primitives are exact, shared by `try_apply_any_gate`
+  and both engine dispatchers. `CircuitExecutor::run` reports
   an unsupported gate with a remedy, for example "Gate type T is not Clifford;
   use try_apply_any_gate ...", instead of "Unsupported gate type in circuit
   executor: T".

@@ -209,6 +209,34 @@ fn test_foreign_simulator_rejects_phase_inexact_tdg() {
 }
 
 #[test]
+#[should_panic(expected = "cannot apply exact CS:")]
+fn test_foreign_simulator_rejects_phase_inexact_cs() {
+    let mut sim = make_toy_sim(2);
+    sim.cs(&[(QubitId(0), QubitId(1))]);
+}
+
+#[test]
+#[should_panic(expected = "cannot apply exact CSdg:")]
+fn test_foreign_simulator_rejects_phase_inexact_csdg() {
+    let mut sim = make_toy_sim(2);
+    sim.csdg(&[(QubitId(0), QubitId(1))]);
+}
+
+#[test]
+#[should_panic(expected = "cannot apply exact CCX:")]
+fn test_foreign_simulator_rejects_phase_inexact_ccx() {
+    let mut sim = make_toy_sim(3);
+    sim.ccx(&[(QubitId(0), QubitId(1), QubitId(2))]);
+}
+
+#[test]
+#[should_panic(expected = "cannot apply exact CCZ:")]
+fn test_foreign_simulator_rejects_phase_inexact_ccz() {
+    let mut sim = make_toy_sim(3);
+    sim.ccz(&[(QubitId(0), QubitId(1), QubitId(2))]);
+}
+
+#[test]
 fn test_foreign_simulator_batch_gates() {
     let mut sim = make_toy_sim(4);
 

@@ -41,6 +41,7 @@ use smallvec::SmallVec;
 use std::arch::x86_64::{__m256i, _mm256_xor_si256};
 
 mod cx;
+mod mz;
 
 // ========== Helper functions ==========
 
@@ -387,93 +388,40 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
             }
         }
 
-        // Deterministic measurement: compute product of all destabilizers with X on this qubit
-        // The outcome is determined by the phase of this product.
-        //
-        // We need to count:
-        // 1. Individual minus signs from each destabilizer's sign
-        // 2. Individual i phases from each destabilizer's i-sign
-        // 3. Phase contributions from multiplying Paulis (Z*X = -i*Y, X*Z = i*Y)
-
-        // Get mask of all destabilizers with X on the measured qubit
-        let mut destab_mask = vec![0u64; words_per_col];
-        let mut has_destab = false;
-        for (w, dm) in destab_mask.iter_mut().enumerate() {
-            *dm = self.destab_col_x[col_base + w];
-            if *dm != 0 {
-                has_destab = true;
-            }
-        }
-
-        if !has_destab {
-            // No destabilizer has X on this qubit - return default |0>
+        // The destabilizer X column selects the stabilizers whose product
+        // is signed Z on this qubit. A single factor already has that form.
+        let destab_mask = &self.destab_col_x[col_base..col_base + words_per_col];
+        if let Some(outcome) = mz::single_sign(destab_mask, &self.stab_signs_minus) {
             return Some(MeasurementResult {
-                outcome: false,
+                outcome,
                 is_deterministic: true,
             });
         }
 
-        // Count minus signs from destabilizers
-        let mut num_minuses: usize = 0;
+        // Multiply each selected stabilizer on the left. In X-before-Z
+        // order, crossing its Z with each accumulated X contributes a minus.
+        let mut cumulative_x = vec![false; n];
+        let mut minus = false;
         let mut num_is: usize = 0;
-        for (w, &dm) in destab_mask.iter().enumerate() {
-            num_minuses += (dm & self.stab_signs_minus[w]).count_ones() as usize;
-            num_is += (dm & self.stab_signs_i[w]).count_ones() as usize;
-        }
-
-        // Collect destabilizer IDs with X on this qubit
-        let mut destab_ids = Vec::new();
-        for (w, &dm) in destab_mask.iter().enumerate() {
-            let mut mask = dm;
+        for (w, &selected) in destab_mask.iter().enumerate() {
+            minus ^= (selected & self.stab_signs_minus[w]).count_ones() & 1 != 0;
+            num_is += (selected & self.stab_signs_i[w]).count_ones() as usize;
+            let mut mask = selected;
             while mask != 0 {
-                let bit = mask.trailing_zeros() as usize;
-                destab_ids.push(w * 64 + bit);
+                let bit = 1u64 << mask.trailing_zeros();
+                for (q, x) in cumulative_x.iter_mut().enumerate() {
+                    let index = q * words_per_col + w;
+                    minus ^= *x && self.stab_col_z[index] & bit != 0;
+                    *x ^= self.stab_col_x[index] & bit != 0;
+                }
                 mask &= mask - 1;
             }
         }
 
-        // Compute phase contributions from Pauli multiplication
-        // For each destabilizer with X on the measured qubit, we use the STABILIZER
-        // at that index to compute the product phase.
-        //
-        // We maintain a cumulative X row (XOR of stabilizer X rows seen so far)
-        // For each new stabilizer, count overlap of its Z with cumulative X
-
-        // Cumulative X row: cumulative_x[q] = 1 if odd number of cumulative stabilizers have X on q
-        let mut cumulative_x = vec![false; n];
-
-        for &stab_id in &destab_ids {
-            let stab_word = stab_id / 64;
-            let stab_bit = 1u64 << (stab_id % 64);
-
-            // Count overlap: positions where this stabilizer has Z and cumulative has X
-            // This gives phase contribution from X*Z = iY (previous X, current Z)
-            for (q, cx) in cumulative_x.iter().enumerate() {
-                let q_base = q * words_per_col;
-                // Check if this stabilizer has Z on qubit q
-                let has_z = self.stab_col_z[q_base + stab_word] & stab_bit != 0;
-                if has_z && *cx {
-                    num_minuses += 1; // XZ = iY contributes +i phase
-                }
-            }
-
-            // XOR this stabilizer's X pattern into cumulative X
-            for (q, cx) in cumulative_x.iter_mut().enumerate() {
-                let q_base = q * words_per_col;
-                let has_x = self.stab_col_x[q_base + stab_word] & stab_bit != 0;
-                if has_x {
-                    *cx = !*cx;
-                }
-            }
-        }
-
-        // Add i phase contribution
-        if num_is & 3 != 0 {
-            num_minuses += 1;
-        }
-
+        // The product is Hermitian with no X support, so the number
+        // of i factors is even. Each pair contributes another minus.
         Some(MeasurementResult {
-            outcome: num_minuses & 1 != 0,
+            outcome: minus ^ (num_is & 2 != 0),
             is_deterministic: true,
         })
     }

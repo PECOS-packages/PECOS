@@ -189,10 +189,10 @@ pub enum Approximation {
     /// which bypasses partner spreading at that gate. Measured on rotated surface-code
     /// memory circuits at distances 3 and 5, the decoder-visible Pauli background matched
     /// per-path propagation to rounding error with partner loss probability one. With
-    /// partner loss probability zero it differed, with no measurable change in BP-OSD
-    /// logical failure rate. The one-leg before-site case and false-alarm terms were not
-    /// measured. The match is measured, not proven, so the flag stays on every flagged
-    /// shot.
+    /// partner loss probability zero it differed; without a partner Pauli model, BP-OSD
+    /// logical failure rate showed no measurable change. The one-leg before-site case,
+    /// false-alarm terms, and decoding with a partner Pauli model were not measured. The
+    /// match is measured, not proven, so the flag stays on every flagged shot.
     LosslessBackground,
     /// Catalog grouping and joint refinement examine surviving paths only.
     /// Pruned paths can interact across the retained groups; their omitted

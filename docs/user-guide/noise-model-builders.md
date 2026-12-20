@@ -624,10 +624,11 @@ comparing the Pauli background, without recovery false-alarm terms, against prop
 loss path's own circuit, in rotated surface-code memory circuits at distances 3 and 5. With
 partner loss probability 1, the part a decoder can see matched to rounding error. With partner
 loss probability 0, the summed absolute difference over decoder-visible signatures, divided by
-the total background probability, had a per-path median of 0.7 to 1.4 percent at distance 3
-(maximum 11 percent) and 0.46 percent at distance 5 (maximum 2.4 percent). Replacing the
-background did not measurably change BP-OSD logical failure rates in those runs. The one-leg
-`before_two_qubit` case was not measured.
+the summed probability of all lossless background fault mechanisms, had a median over sampled
+loss paths of 0.7 to 1.4 percent at distance 3 (maximum 11 percent) and 0.46 percent at
+distance 5 (maximum 2.4 percent). Without a partner Pauli model, replacing the background did
+not measurably change BP-OSD logical failure rates; runs with a partner Pauli model were not
+decoded. The one-leg `before_two_qubit` case was not measured.
 
 #### Published-model recipes
 

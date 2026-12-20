@@ -155,3 +155,49 @@ Repeat with `RUSTFLAGS="-C target-cpu=native"` to check host-specific code
 generation. The 256/320 and 960/1,024 cases straddle the 4/5 and 15/16
 word boundaries. Use a filter such as `'DenseStab CX batch/2048$'` to
 isolate a single size and call pattern.
+
+## Z measurement on the column-only layout
+
+For a valid pure stabilizer tableau and a qubit in the register,
+`DenseStabColOnly` first checks the stabilizer X column. A set bit means
+that a stabilizer anticommutes with Z on this qubit. Both outcomes are
+possible, even if exactly one destabilizer has X there. The forced API
+then takes the requested branch and a repeat measurement gives that
+outcome deterministically.
+
+Otherwise, the outcome is fixed. The destabilizer X column selects
+**stabilizers** by index. Each bit gives the commutation of the measured
+Z with one destabilizer and therefore the coefficient of its paired
+stabilizer. Their product is Z on the measured qubit, up to a sign.
+Return `true` for the negative sign and `false` for the positive sign.
+Both `mz` and `mz_forced` report a deterministic result, preserve the
+tableau and consume no randomness. A conflicting forced outcome has
+no effect.
+
+With a single selected generator, that generator is already signed Z.
+Its minus bit suffices, even when its index differs from the qubit.
+With several, use the full product. In the X-before-Z convention, two
+stored factors of i give a minus, as does each crossing of Z with X.
+For example, the product of Y on a control and Y on that control times
+Z on the target is positive Z on the target. Dropping just one of these
+phase contributions reverses the result.
+
+Run `just verus` to check the [single-generator shortcut](src/dense_stab_variants/mz.rs).
+For equal-length slices, the [proof](verification/dense_mz.rs) checks
+that the helper returns a sign exactly when the mask has one set bit,
+and that the sign is the corresponding bit in the minus plane. The
+caller supplies the right column and establishes determinism. The
+`col_only_mz_` tests exercise those choices, the full phase calculation
+and forced outcomes. The proof does not cover tableau validity or
+measurement collapse.
+
+### Benchmarking deterministic Z measurement
+
+```sh
+cargo bench -p benchmarks --bench benchmarks -- 'DenseStabColOnly fixed MZ'
+```
+
+The `one`, `two` and `all` cases vary the number of selected generators.
+Each times a single `mz_forced` call on a fixed target in state |1⟩.
+The forced value is false to check that the deterministic result wins.
+Setup and the initial result check run outside the timed loop.

@@ -41,8 +41,8 @@ type QubitBuf = SmallVec<[QubitId; 8]>;
 /// of repeated qubits: a batch must not repeat a qubit, including across all
 /// pairs of a two-qubit batch.
 /// The result of a batch that breaks this rule is not defined. Callers that
-/// need the check can run [`pecos_core::Gate::validate`] on the command before
-/// dispatching its qubits.
+/// need the check can use [`try_apply_any_gate`](crate::try_apply_any_gate), which
+/// validates the command and checks simulator capacity before dispatch.
 pub trait ArbitraryRotationGateable: CliffordGateable {
     /// Applies a rotation around the X-axis by an angle `theta`.
     ///

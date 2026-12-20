@@ -41,7 +41,7 @@
 //! ```
 
 use crate::clifford_rotation::CliffordRotation;
-use crate::{CliffordGateable, MeasurementResult};
+use crate::{ArbitraryRotationGateable, CliffordGateable, MeasurementResult};
 use pecos_core::gate_type::GateType;
 use pecos_core::{Gate, QubitId};
 use pecos_quantum::TickCircuit;
@@ -123,8 +123,9 @@ impl<'a> CircuitExecutor<'a> {
 /// function checks every operand against [`QuantumSimulator::qubit_capacity`]
 /// and runs [`Gate::validate`], which rejects repeated qubits, before it
 /// dispatches the gate. It covers the gate types that [`GateType`] names and
-/// Clifford dispatch supports. Measurement outcomes are appended to
-/// `measurements` in operand order.
+/// Clifford dispatch supports. For non-Clifford angles on a simulator that
+/// implements [`ArbitraryRotationGateable`], use [`try_apply_any_gate`].
+/// Measurement outcomes are appended to `measurements` in operand order.
 ///
 /// [`QuantumSimulator::qubit_capacity`]: crate::QuantumSimulator::qubit_capacity
 ///
@@ -134,8 +135,9 @@ impl<'a> CircuitExecutor<'a> {
 /// - an operand exceeds simulator capacity;
 /// - [`Gate::validate`] rejects the gate, for example for a repeated qubit, the
 ///   wrong angle count, or a qubit count that is not a multiple of its arity;
-/// - the gate type is not supported by Clifford dispatch, such as `T` or
-///   `QFree`;
+/// - the gate type is not supported by Clifford dispatch: `T` and `Tdg`
+///   (use [`try_apply_any_gate`]), the composites `CH`, `CS`, `CSdg`, `CCX`
+///   and `CCZ`, `Channel`, and engine bookkeeping types such as `QFree`;
 /// - a rotation is not recognized as Clifford. Each angle must lie on the
 ///   Clifford grid (a multiple of pi/2, within the snapping tolerance) on its
 ///   own, so some parameterizations that are Clifford as a whole, such as
@@ -167,6 +169,106 @@ pub fn try_apply_gate<S: CliffordGateable>(
     execute_gate_command(sim, gate, measurements)
 }
 
+/// Applies one gate command to a simulator supporting arbitrary rotations after checking it.
+///
+/// Checks every operand against [`QuantumSimulator::qubit_capacity`] and runs
+/// [`Gate::validate`] exactly once before dispatch, rejecting repeated qubits.
+/// Angles need not be Clifford. Measurements are appended in operand order.
+///
+/// [`QuantumSimulator::qubit_capacity`]: crate::QuantumSimulator::qubit_capacity
+///
+/// # Errors
+///
+/// Returns an error before applying anything when:
+/// - an operand exceeds simulator capacity;
+/// - [`Gate::validate`] rejects repeated qubits, incorrect angle counts, invalid
+///   qubit counts, or other malformed payloads;
+/// - the gate type is not supported by this dispatch: the composites `CH`,
+///   `CS`, `CSdg`, `CCX` and `CCZ` (not decomposed here; build them from
+///   supported gates), `Channel`, and engine bookkeeping types such as `QFree`.
+///
+/// # Examples
+///
+/// ```rust
+/// use pecos_core::{Gate, QubitId, radians};
+/// use pecos_simulators::{StateVec, try_apply_any_gate};
+/// let mut sim = StateVec::new(3);
+/// let mut measurements = Vec::new();
+/// try_apply_any_gate(&mut sim, &Gate::rz(radians!(0.3), &[QubitId(0)]),
+///     &mut measurements).unwrap();
+/// let overlapping = Gate::rzz(radians!(0.3),
+///     &[(QubitId(1), QubitId(2)), (QubitId(0), QubitId(1))]);
+/// assert!(try_apply_any_gate(&mut sim, &overlapping, &mut measurements).is_err());
+/// ```
+pub fn try_apply_any_gate<S: ArbitraryRotationGateable>(
+    sim: &mut S,
+    gate: &Gate,
+    measurements: &mut Vec<MeasurementResult>,
+) -> Result<(), String> {
+    if let Some(capacity) = sim.qubit_capacity() {
+        check_gate_capacity(gate, capacity)?;
+    }
+    gate.validate()?;
+    let qubits = gate.qubits.as_slice();
+    match gate.gate_type {
+        GateType::RZ => {
+            sim.rz(gate.angles[0], qubits);
+        }
+        GateType::RX => {
+            sim.rx(gate.angles[0], qubits);
+        }
+        GateType::RY => {
+            sim.ry(gate.angles[0], qubits);
+        }
+        GateType::RZZ => {
+            sim.rzz(gate.angles[0], &flat_to_pairs(qubits));
+        }
+        GateType::RXX => {
+            sim.rxx(gate.angles[0], &flat_to_pairs(qubits));
+        }
+        GateType::RYY => {
+            sim.ryy(gate.angles[0], &flat_to_pairs(qubits));
+        }
+        GateType::RXYXY2Q => {
+            sim.rxyxy2q(gate.angles[0], gate.angles[1], &flat_to_pairs(qubits));
+        }
+        GateType::RXY1Q => {
+            sim.rxy1q(gate.angles[0], gate.angles[1], qubits);
+        }
+        GateType::U => {
+            sim.u(gate.angles[0], gate.angles[1], gate.angles[2], qubits);
+        }
+        GateType::RXXRYYRZZ => {
+            sim.rxxryyrzz(
+                gate.angles[0],
+                gate.angles[1],
+                gate.angles[2],
+                &flat_to_pairs(qubits),
+            );
+        }
+        GateType::U2q => {
+            let before = [
+                [gate.angles[0], gate.angles[1], gate.angles[2]],
+                [gate.angles[3], gate.angles[4], gate.angles[5]],
+            ];
+            let interaction = [gate.angles[6], gate.angles[7], gate.angles[8]];
+            let after = [
+                [gate.angles[9], gate.angles[10], gate.angles[11]],
+                [gate.angles[12], gate.angles[13], gate.angles[14]],
+            ];
+            sim.u2q(before, interaction, after, &flat_to_pairs(qubits));
+        }
+        GateType::T => {
+            sim.t(qubits);
+        }
+        GateType::Tdg => {
+            sim.tdg(qubits);
+        }
+        _ => return dispatch_gate_command(sim, gate, measurements),
+    }
+    Ok(())
+}
+
 /// Rejects a gate whose operands do not fit a simulator holding `capacity` qubits.
 fn check_gate_capacity(gate: &Gate, capacity: usize) -> Result<(), String> {
     for qubit in &gate.qubits {
@@ -190,6 +292,15 @@ fn execute_gate_command<S: CliffordGateable>(
     measurements: &mut Vec<MeasurementResult>,
 ) -> Result<(), String> {
     gate.validate()?;
+    dispatch_gate_command(sim, gate, measurements)
+}
+
+/// Dispatches an already validated command.
+fn dispatch_gate_command<S: CliffordGateable>(
+    sim: &mut S,
+    gate: &Gate,
+    measurements: &mut Vec<MeasurementResult>,
+) -> Result<(), String> {
     let qubits = gate.qubits.as_slice();
 
     match gate.gate_type {
@@ -336,9 +447,16 @@ fn execute_gate_command<S: CliffordGateable>(
             ];
             sim.try_u2q(before, interaction, after, &flat_to_pairs(qubits))?;
         }
+        // `try_apply_any_gate` applies T and Tdg itself, so only Clifford
+        // dispatch reaches this arm with them.
+        other @ (GateType::T | GateType::Tdg) => {
+            return Err(format!(
+                "Gate type {other:?} is not Clifford; use try_apply_any_gate with a simulator that implements ArbitraryRotationGateable"
+            ));
+        }
         other => {
             return Err(format!(
-                "Gate type {other:?} is not supported by Clifford gate dispatch; call the simulator's own method for it instead (non-Clifford rotations are on ArbitraryRotationGateable)"
+                "Gate type {other:?} is not supported by gate dispatch; decompose it into supported gates, or run it through an engine whose simulator supports it"
             ));
         }
     }
@@ -407,6 +525,108 @@ mod tests {
     use crate::{SparseStab, StabilizerTableauSimulator};
     use pecos_core::Angle64;
     use pecos_quantum::TickCircuit;
+
+    /// An entangled state with non-Clifford phases, so a swapped angle slot or
+    /// pair order gives a different state.
+    fn prepared_state() -> crate::StateVec {
+        let mut sim = crate::StateVec::new(3);
+        sim.h(&[QubitId(0), QubitId(1), QubitId(2)]);
+        sim.rz(pecos_core::radians!(0.27), &[QubitId(0)]);
+        sim.ry(pecos_core::radians!(0.41), &[QubitId(1)]);
+        sim.cx(&[(QubitId(0), QubitId(1))]);
+        sim
+    }
+
+    #[test]
+    fn try_apply_any_gate_rotations_match_direct_calls() {
+        let a = pecos_core::radians!(0.3);
+        let b = pecos_core::radians!(0.7);
+        let c = pecos_core::radians!(-0.2);
+        let qubits = &[QubitId(0), QubitId(2)];
+        let pairs = &[(QubitId(1), QubitId(0))];
+        let before = [[a, b, c], [c, a, b]];
+        let interaction = [b, c, a];
+        let after = [[c, b, a], [a, c, b]];
+        macro_rules! check {
+            ($gate:expr, $method:ident($($arg:expr),*)) => {{
+                let mut actual = prepared_state();
+                let mut expected = prepared_state();
+                expected.$method($($arg),*);
+                try_apply_any_gate(&mut actual, &$gate, &mut Vec::new()).unwrap();
+                crate::state_vector_test_utils::assert_phase_exact_state_matches(
+                    &actual.state(), &expected.state(), 1e-10, stringify!($method));
+            }};
+        }
+        check!(Gate::rx(a, qubits), rx(a, qubits));
+        check!(Gate::ry(a, qubits), ry(a, qubits));
+        check!(Gate::rz(a, qubits), rz(a, qubits));
+        check!(Gate::rxx(a, pairs), rxx(a, pairs));
+        check!(Gate::ryy(a, pairs), ryy(a, pairs));
+        check!(Gate::rzz(a, pairs), rzz(a, pairs));
+        check!(Gate::rxyxy2q(a, b, pairs), rxyxy2q(a, b, pairs));
+        check!(Gate::rxy1q(a, b, qubits), rxy1q(a, b, qubits));
+        check!(Gate::u(a, b, c, qubits), u(a, b, c, qubits));
+        check!(Gate::rxxryyrzz(a, b, c, pairs), rxxryyrzz(a, b, c, pairs));
+        check!(
+            Gate::u2q(before, interaction, after, pairs),
+            u2q(before, interaction, after, pairs)
+        );
+        check!(Gate::t(qubits), t(qubits));
+        check!(Gate::tdg(qubits), tdg(qubits));
+    }
+
+    #[test]
+    fn try_apply_any_gate_rejects_before_applying() {
+        let a = pecos_core::radians!(0.3);
+        let pairs = &[(QubitId(1), QubitId(2)), (QubitId(0), QubitId(1))];
+        let mut malformed = Gate::rz(a, &[QubitId(0)]);
+        malformed.angles.clear();
+        for (gate, message) in [
+            (Gate::rzz(a, pairs), "duplicated qubits"),
+            (
+                Gate::u2q([[a; 3]; 2], [a; 3], [[a; 3]; 2], pairs),
+                "duplicated qubits",
+            ),
+            (Gate::rx(a, &[QubitId(0), QubitId(3)]), "targets qubit 3"),
+            (malformed, "expected 1 angle"),
+            (
+                Gate::qfree(&[QubitId(0)]),
+                "Gate type QFree is not supported by gate dispatch",
+            ),
+            (
+                Gate::ccx(&[(QubitId(0), QubitId(1), QubitId(2))]),
+                "Gate type CCX is not supported by gate dispatch",
+            ),
+        ] {
+            let mut sim = prepared_state();
+            let before = sim.state();
+            let mut measurements = Vec::new();
+            let error = try_apply_any_gate(&mut sim, &gate, &mut measurements).unwrap_err();
+            assert!(error.contains(message), "{error}");
+            assert!(!error.contains("try_apply_any_gate"));
+            crate::state_vector_test_utils::assert_phase_exact_state_matches(
+                &sim.state(),
+                &before,
+                0.0,
+                "rejected gate",
+            );
+            assert!(measurements.is_empty());
+        }
+    }
+
+    #[test]
+    fn try_apply_any_gate_records_measurements_in_operand_order() {
+        let mut sim = crate::StateVec::new(2);
+        let mut measurements = Vec::new();
+        try_apply_any_gate(&mut sim, &Gate::x(&[QubitId(1)]), &mut measurements).unwrap();
+        for qubits in [[QubitId(1), QubitId(0)], [QubitId(0), QubitId(1)]] {
+            try_apply_any_gate(&mut sim, &Gate::mz(&qubits), &mut measurements).unwrap();
+        }
+        assert_eq!(
+            measurements.iter().map(|m| m.outcome).collect::<Vec<_>>(),
+            [true, false, false, true]
+        );
+    }
 
     #[test]
     fn test_circuit_executor_basic() {
@@ -569,7 +789,11 @@ mod tests {
         let rejected = [
             (
                 Gate::t(&[QubitId(0)]),
-                "Gate type T is not supported by Clifford gate dispatch; call the simulator's own method for it instead (non-Clifford rotations are on ArbitraryRotationGateable)",
+                "Gate type T is not Clifford; use try_apply_any_gate with a simulator that implements ArbitraryRotationGateable",
+            ),
+            (
+                Gate::tdg(&[QubitId(0)]),
+                "Gate type Tdg is not Clifford; use try_apply_any_gate with a simulator that implements ArbitraryRotationGateable",
             ),
             (late_non_clifford, "U2q is not a Clifford rotation"),
         ];

@@ -11,6 +11,8 @@ use vstd::prelude::*;
 #[path = "../src/dense_stab_variants/cx.rs"]
 mod cx;
 mod dense_rows;
+mod set_bits;
+use set_bits::bit;
 
 verus! {
 
@@ -73,10 +75,6 @@ proof fn pairing(a: Row, b: Row)
     ensures
         sign(a, b.xc, b.xt) == sign(conjugate(a), conjugate(b).xc, conjugate(b).xt),
 {
-}
-
-spec fn bit(word: u64, k: u32) -> bool {
-    (word >> k) & 1 != 0
 }
 
 proof fn xor_bit(a: u64, b: u64, k: u32)

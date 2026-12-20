@@ -381,16 +381,16 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
         let col_base = qubit * words_per_col;
         let n = self.num_qubits;
 
-        // Check if any stabilizer has X on this qubit
-        for w in 0..words_per_col {
-            if self.stab_col_x[col_base + w] != 0 {
-                return None;
-            }
+        // Any stabilizer with X on this qubit makes the outcome random.
+        let column = col_base..col_base + words_per_col;
+        let stab_mask = &self.stab_col_x[column.clone()];
+        if stab_mask.iter().any(|&word| word != 0) {
+            return None;
         }
 
         // The destabilizer X column selects the stabilizers whose product
         // is signed Z on this qubit. A single factor already has that form.
-        let destab_mask = &self.destab_col_x[col_base..col_base + words_per_col];
+        let destab_mask = &self.destab_col_x[column];
         if let Some(outcome) = mz::single_sign(destab_mask, &self.stab_signs_minus) {
             return Some(MeasurementResult {
                 outcome,
@@ -398,30 +398,15 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
             });
         }
 
-        // Multiply each selected stabilizer on the left. In X-before-Z
-        // order, crossing its Z with each accumulated X contributes a minus.
-        let mut cumulative_x = vec![false; n];
-        let mut minus = false;
-        let mut num_is: usize = 0;
-        for (w, &selected) in destab_mask.iter().enumerate() {
-            minus ^= (selected & self.stab_signs_minus[w]).count_ones() & 1 != 0;
-            num_is += (selected & self.stab_signs_i[w]).count_ones() as usize;
-            let mut mask = selected;
-            while mask != 0 {
-                let bit = 1u64 << mask.trailing_zeros();
-                for (q, x) in cumulative_x.iter_mut().enumerate() {
-                    let index = q * words_per_col + w;
-                    minus ^= *x && self.stab_col_z[index] & bit != 0;
-                    *x ^= self.stab_col_x[index] & bit != 0;
-                }
-                mask &= mask - 1;
-            }
-        }
-
-        // The product is Hermitian with no X support, so the number
-        // of i factors is even. Each pair contributes another minus.
         Some(MeasurementResult {
-            outcome: minus ^ (num_is & 2 != 0),
+            outcome: mz::product_sign(
+                n,
+                destab_mask,
+                &self.stab_signs_minus,
+                &self.stab_signs_i,
+                &self.stab_col_x,
+                &self.stab_col_z,
+            ),
             is_deterministic: true,
         })
     }

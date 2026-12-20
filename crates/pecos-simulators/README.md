@@ -190,3 +190,14 @@ caller supplies the right column and establishes determinism. The
 `col_only_mz_` tests exercise those choices, the full phase calculation
 and forced outcomes. The proof does not cover tableau validity or
 measurement collapse.
+
+### Benchmarking deterministic Z measurement
+
+```sh
+cargo bench -p benchmarks --bench benchmarks -- 'DenseStabColOnly fixed MZ'
+```
+
+The `one`, `two` and `all` cases vary the number of selected generators.
+Each times a single `mz_forced` call on a fixed target in state |1⟩.
+The forced value is false to check that the deterministic result wins.
+Setup and the initial result check run outside the timed loop.

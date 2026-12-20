@@ -38,8 +38,34 @@ use std::hint::black_box;
 
 pub fn benchmarks<M: Measurement>(c: &mut Criterion<M>) {
     bench_cpu_stabilizer_surface_code(c);
+    bench_col_only_fixed_mz(c);
     bench_dense_cx::<DenseStabColOnly, _>(c, "DenseStabColOnly");
     bench_dense_cx::<DenseStab, _>(c, "DenseStab");
+}
+
+/// Compare the single selected generator with sparse and dense products.
+/// A deterministic measurement leaves the state unchanged between iterations.
+fn bench_col_only_fixed_mz<M: Measurement>(c: &mut Criterion<M>) {
+    let mut group = c.benchmark_group("DenseStabColOnly fixed MZ");
+    for n in [64, 129, 320, 1024] {
+        for (case, controls) in [("one", 0), ("two", 1), ("all", n - 1)] {
+            let mut sim = DenseStabColOnly::with_seed(n, 42);
+            let target = QubitId(n - 1);
+            sim.x(&[target]);
+            for i in 0..controls {
+                // CX adds one factor without flipping the target. Rotate
+                // the control afterwards to exercise the product phases.
+                let q = QubitId(i);
+                sim.cx(&[(q, target)]).h(&[q]).sz(&[q]).z(&[q]);
+            }
+            let check = sim.mz_forced(target.index(), false);
+            assert!(check.is_deterministic && check.outcome);
+            group.bench_function(BenchmarkId::new(case, n), |b| {
+                b.iter(|| sim.mz_forced(black_box(target.index()), false));
+            });
+        }
+    }
+    group.finish();
 }
 
 /// Time the same disjoint layer as one batch and as individual CX calls.

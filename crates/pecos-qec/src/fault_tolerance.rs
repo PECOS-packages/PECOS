@@ -23,6 +23,7 @@ pub mod correlation;
 pub mod decoder_integration;
 pub mod dem_builder;
 pub mod detector_discovery;
+pub mod detector_sector;
 pub mod fault_distance;
 pub mod fault_distance_upper_bound;
 pub mod fault_sampler;
@@ -52,6 +53,7 @@ pub use decoder_integration::{
     ErrorCorrectionResult, LookupTableDecoder, apply_recovery, extract_syndrome,
     run_correction_cycle,
 };
+pub use detector_sector::{DetectorSectorReduction, DetectorSectorReductionError};
 pub use fault_distance::{
     FaultDistanceError, FaultDistanceResult, connected_cluster_fault_distance,
     exhaustive_fault_distance, graphlike_fault_distance, per_observable_fault_distances,

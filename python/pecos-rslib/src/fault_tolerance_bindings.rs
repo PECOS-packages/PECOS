@@ -1512,6 +1512,40 @@ impl PyFaultDistanceResult {
     }
 }
 
+/// Checked detector projection for distance and witness lifting.
+#[pyclass(
+    name = "DetectorSectorReduction",
+    module = "pecos_rslib.qec",
+    skip_from_py_object
+)]
+pub struct PyDetectorSectorReduction {
+    inner: pecos_qec::DetectorSectorReduction,
+    dem: Py<PyDetectorErrorModel>,
+}
+
+#[pymethods]
+impl PyDetectorSectorReduction {
+    #[getter]
+    fn dem(&self, py: Python<'_>) -> Py<PyDetectorErrorModel> {
+        self.dem.clone_ref(py)
+    }
+
+    #[getter]
+    fn kept_detectors(&self) -> Vec<u32> {
+        self.inner.kept_detectors().to_vec()
+    }
+
+    fn lift(&self, result: &PyFaultDistanceResult) -> PyResult<PyFaultDistanceResult> {
+        self.inner
+            .lift(&RustFaultDistanceResult {
+                distance: result.distance,
+                mechanism_indices: result.mechanism_indices.clone(),
+            })
+            .map(PyFaultDistanceResult::from)
+            .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))
+    }
+}
+
 /// Fully explicit randomized fault-distance upper-bound configuration.
 #[pyclass(
     frozen,
@@ -2775,6 +2809,38 @@ impl PyDetectorErrorModel {
             buffer_rounds,
             forward_boundary,
         )
+    }
+
+    /// Check a detector-sector projection, preserving unit-weight fault distance.
+    /// Exactly one of keep_detectors and fault_sector must be provided.
+    #[pyo3(signature = (*, keep_detectors=None, fault_sector=None))]
+    fn detector_sector_reduction(
+        &self,
+        py: Python<'_>,
+        keep_detectors: Option<Vec<u32>>,
+        fault_sector: Option<&str>,
+    ) -> PyResult<PyDetectorSectorReduction> {
+        let inner = match (keep_detectors, fault_sector) {
+            (Some(keep), None) => {
+                pecos_qec::DetectorSectorReduction::with_detectors(&self.inner, &keep)
+            }
+            (None, Some(sector)) => {
+                pecos_qec::DetectorSectorReduction::with_fault_sector(&self.inner, sector)
+            }
+            _ => {
+                return Err(pyo3::exceptions::PyValueError::new_err(
+                    "provide exactly one of keep_detectors and fault_sector (not None)",
+                ));
+            }
+        }
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+        let dem = Py::new(
+            py,
+            PyDetectorErrorModel {
+                inner: inner.reduced_dem().clone(),
+            },
+        )?;
+        Ok(PyDetectorSectorReduction { inner, dem })
     }
 
     /// Compute exact fault distance when every mechanism is graphlike.
@@ -8764,6 +8830,7 @@ pub fn register_qec_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     qec.add_class::<PyInfluenceBuilder>()?;
     qec.add_class::<PyPauliFrameLookup>()?;
     qec.add_class::<PyFaultDistanceResult>()?;
+    qec.add_class::<PyDetectorSectorReduction>()?;
     qec.add_class::<PyFaultDistanceUpperBoundConfig>()?;
     qec.add_class::<PyFaultDistanceUpperBoundResult>()?;
     qec.add_class::<PyDetectorErrorModel>()?;

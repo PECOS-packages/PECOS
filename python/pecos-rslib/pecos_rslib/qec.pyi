@@ -97,6 +97,15 @@ def coloration_memory_circuit(
 ) -> TickCircuit: ...
 def transform_two_patch_pauli(pauli: int, gate: str) -> int: ...
 
+class DetectorSectorReduction:
+    """Checked reduction for distance only; not a physical noise model."""
+
+    @property
+    def dem(self) -> DetectorErrorModel: ...
+    @property
+    def kept_detectors(self) -> list[int]: ...
+    def lift(self, result: FaultDistanceResult) -> FaultDistanceResult: ...
+
 class FaultDistanceResult:
     """A unit-weight mechanism distance and one witnessing index set."""
 
@@ -266,6 +275,14 @@ class DetectorErrorModel:
         buffer_rounds: int | None = ...,
         forward_boundary: str = ...,
     ) -> DetectorErrorModel: ...
+    def detector_sector_reduction(
+        self, *, keep_detectors: list[int] | None = None, fault_sector: str | None = None
+    ) -> DetectorSectorReduction:
+        """Reduce for distance only; the result is not a physical noise model.
+
+        Exactly one of keep_detectors and fault_sector must be given (not None).
+        """
+
     def graphlike_fault_distance(self) -> FaultDistanceResult | None: ...
     def connected_cluster_fault_distance(self, max_weight: int) -> FaultDistanceResult | None: ...
     def per_observable_fault_distances(self, max_weight: int) -> list[FaultDistanceResult | None]: ...

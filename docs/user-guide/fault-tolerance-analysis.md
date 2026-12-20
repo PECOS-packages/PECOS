@@ -23,6 +23,7 @@ from pecos.qec import (
     DistanceProblem,
     certified_distance,
 )
+from pecos.qec.surface import build_memory_circuit
 from pecos.quantum import ParityCheckMatrix, TickCircuit
 
 
@@ -175,6 +176,46 @@ assert "found 1 hyperedge mechanism(s)" in message
 
 Use the exhaustive method or the SAT formulation below when hyperedges are
 part of the intended model.
+
+### Detector-sector reduction
+
+A checked detector-sector reduction keeps selected detectors and all observables:
+every parity-normalised mechanism must project either to zero or to an identical
+full mechanism supported entirely on the kept detectors. This opt-in operation
+checks every mechanism and refuses invalid sets. For CSS circuits, the label `"Z"` keeps Z-check
+detectors, which see X-type faults. Only circuit-built DEMs carry these labels;
+use `keep_detectors` for DEM text or an explicit selection.
+
+```python
+surface_dem = DetectorErrorModel.from_circuit(
+    build_memory_circuit(distance=3, rounds=3, basis="Z"),
+    p1=0.001,
+    p2=0.001,
+    p_meas=0.001,
+    p_prep=0.001,
+)
+reduction = surface_dem.detector_sector_reduction(fault_sector="Z")
+witness = reduction.dem.graphlike_fault_distance()
+assert witness is not None and witness.distance == 3
+full_witness = reduction.lift(witness)
+assert full_witness.distance == 3
+```
+
+Reduction preserves unit-weight fault distance, including absence of a witness
+at any weight cap, but does not preserve probabilities: the reduced DEM is not
+a physical noise model. A minimum reduced witness lifts to a minimum witness
+of the full DEM with the same observable flips. Its indices refer to the full
+DEM at construction time; it need not be the witness a full search would select.
+Tracked-Pauli effects are not carried.
+
+```python
+try:
+    repetition_triad_dem().detector_sector_reduction(keep_detectors=[0])
+except ValueError as error:
+    assert "is not an exact reduction" in str(error)
+else:
+    raise AssertionError("this detector set must be refused")
+```
 
 ## Circuit Fault Analysis
 

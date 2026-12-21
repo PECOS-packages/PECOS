@@ -1,17 +1,101 @@
 // Copyright 2026 The PECOS Developers
 //
 // Licensed under the Apache License, Version 2.0
-//! Generator selection and product phase for deterministic Z measurement.
+//! Generator selection, product phase and pivot phase transfer for Z measurement.
 #![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
 #[path = "../src/dense_stab_variants/mz.rs"]
 mod mz;
 mod mz_selection;
+#[path = "../src/dense_stab/pivot.rs"]
+mod pivot;
 mod set_bits;
 use set_bits::{bit, clear_lowest};
 
 verus! {
+
+// Transfer exactly one lane. Quantify over the entire allocated word,
+// including any padding above the last generator.
+spec fn transferred(
+    s: Seq<u64>,
+    next_s: Seq<u64>,
+    d: Seq<u64>,
+    next_d: Seq<u64>,
+    w: int,
+    lane: u32,
+    value: bool,
+) -> bool {
+    &&& 0 <= w < s.len() == d.len()
+    &&& lane < 64
+    &&& next_s == s.update(w, next_s[w])
+    &&& next_d == d.update(w, next_d[w])
+    &&& replaced(s[w], next_s[w], lane, value)
+    &&& replaced(d[w], next_d[w], lane, bit(s[w], lane))
+}
+
+spec fn replaced(before: u64, after: u64, lane: u32, value: bool) -> bool {
+    forall|k: u32|
+        k < 64 ==> #[trigger] bit(after, k) == (if k == lane {
+            value
+        } else {
+            bit(before, k)
+        })
+}
+
+proof fn transfer_bits(s: u64, d: u64, lane: u32, value: bool, a: u64, b: u64)
+    requires
+        lane < 64,
+        a == (s & !(1u64 << lane)) | (if value {
+            1u64 << lane
+        } else {
+            0u64
+        }),
+        b == (d & !(1u64 << lane)) | (s & (1u64 << lane)),
+    ensures
+        replaced(s, a, lane, value),
+        replaced(d, b, lane, bit(s, lane)),
+{
+    let mask = 1u64 << lane;
+    assert forall|k: u32| k < 64 implies #[trigger] bit(a, k) == (if k == lane {
+        value
+    } else {
+        bit(s, k)
+    }) by {
+        assert(((a >> k) & 1 != 0) == (if k == lane {
+            value
+        } else {
+            (s >> k) & 1 != 0
+        })) by (bit_vector)
+            requires
+                k < 64,
+                lane < 64,
+                mask == 1u64 << lane,
+                a == (s & !mask) | if value {
+                    mask
+                } else {
+                    0u64
+                },
+        ;
+    }
+    assert forall|k: u32| k < 64 implies #[trigger] bit(b, k) == (if k == lane {
+        bit(s, lane)
+    } else {
+        bit(d, k)
+    }) by {
+        assert(((b >> k) & 1 != 0) == (if k == lane {
+            (s >> lane) & 1 != 0
+        } else {
+            (d >> k) & 1 != 0
+        })) by (bit_vector)
+            requires
+                k < 64,
+                lane < 64,
+                mask == 1u64 << lane,
+                b == (d & !mask) | (s & mask),
+        ;
+    }
+}
 
 spec fn weight(m: Seq<u64>, n: int) -> nat
     decreases n,

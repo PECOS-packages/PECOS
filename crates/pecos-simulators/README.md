@@ -219,9 +219,23 @@ kani crates/pecos-simulators/verification/dense_mz_scan.rs --output-format terse
 ```
 
 The `col_only_mz_` tests exercise column slicing and dispatch, including
-how the scan result determines which path runs. Preservation of tableau
-validity, measurement probabilities and random collapse remain outside
-these proofs.
+how the scan result determines which path runs.
+
+### Random Z measurement
+
+An anticommuting stabilizer serves as the pivot. Its old row becomes the
+paired destabilizer, and signed Z on the measured qubit replaces it. In
+X-before-Z storage, +Y has an explicit factor of i. The copied row must
+keep that bit even though the new Z row has none.
+
+`just verus` checks the [phase transfer](src/dense_stab/pivot.rs) shared
+by `DenseStab` and the four single-layout variants. For an in-bounds pivot
+it copies both old phase bits, sets the new minus bit to the outcome,
+clears the new i bit and preserves every other bit, including padding.
+The `random_mz_` tests exercise the callers and the exported Y phase.
+The proof assumes the old pivot phase is intact on entry. Pivot choice,
+support updates, preservation of tableau validity and outcome probabilities
+remain outside this proof.
 
 ### Benchmarking deterministic Z measurement
 

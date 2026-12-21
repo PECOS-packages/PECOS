@@ -194,10 +194,20 @@ phase. With correctly sized planes, the helper returns the high bit
 of the phase exponent modulo four. For a product equal to ±Z, this
 is the exact sign.
 
-The caller must establish determinism and supply the right selection
-and planes from a valid tableau. The `col_only_mz_` tests exercise
-these choices, phase cancellation and forced outcomes. Tableau validity
-and random measurement collapse remain outside the proof.
+The [selection proof](verification/mz_selection.rs) connects these helpers
+to the tableau. It assumes that the stabilizers commute, each stabilizer
+anticommutes with exactly its paired destabilizer, and the commutation
+pattern against all rows distinguishes Pauli labels up to sign. Under
+these assumptions, a padded mask produces the label of Z on the target
+**if and only if** the stabilizer X column is zero and the mask equals
+the destabilizer X column.
+
+For Hermitian stabilizers the proof also derives that the selected
+product has real phase and that the shortcut, when applicable, gives
+the same sign as the full product. The caller supplies a valid qubit,
+the correct column slices and zero padding. The `col_only_mz_` tests
+exercise the Rust scan and dispatch. Preservation of tableau validity,
+measurement probabilities and random collapse are outside this proof.
 
 ### Benchmarking deterministic Z measurement
 

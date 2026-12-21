@@ -7,6 +7,7 @@ use vstd::prelude::*;
 
 #[path = "../src/dense_stab_variants/mz.rs"]
 mod mz;
+mod mz_selection;
 mod set_bits;
 use set_bits::{bit, clear_lowest};
 

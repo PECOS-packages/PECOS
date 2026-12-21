@@ -919,7 +919,7 @@ fn build_union_find(dem: &str) -> Result<Box<dyn ObservableDecoder>, DecoderErro
     Ok(Box::new(
         crate::WeightedUnionFindDecoder::new(decoder, matrix, llrs)
             .map_err(internal)?
-            .with_support(support),
+            .with_support(support)?,
     ))
 }
 
@@ -3778,7 +3778,7 @@ mod unflippable_tests {
     }
 
     #[test]
-    fn union_find_certain_columns_do_not_add_hangs() {
+    fn union_find_rejects_biased_out_of_span_shots() {
         with_timeout(|| {
             let mut decoder = build_union_find("error(1) D0\nerror(0.1) D0 D1 L0").unwrap();
             for syndrome in [[0, 0], [1, 1]] {

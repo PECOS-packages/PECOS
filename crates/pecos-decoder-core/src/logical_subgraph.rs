@@ -365,8 +365,8 @@ pub fn coordinate_membership_from_dem(
 /// # Errors
 ///
 /// Returns [`DecoderError::InvalidConfiguration`] if a membership id is out of
-/// range, or if any mechanism with a positive prior and at least one detector
-/// has a prior above 0.5. Every such mechanism of `sdem` is checked once, before
+/// range or repeated within a membership, or if any mechanism with a positive
+/// prior and at least one detector has a prior above 0.5. Every such mechanism of `sdem` is checked once, before
 /// projection and before parallel mechanisms are merged, so the result does not
 /// depend on `membership`.
 pub fn subgraphs_from_membership(
@@ -412,6 +412,14 @@ pub fn subgraphs_from_membership(
                 sdem.num_detectors,
                 sdem.num_detectors.saturating_sub(1),
             )));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for &detector in &detector_map {
+            if !seen.insert(detector) {
+                return Err(DecoderError::InvalidConfiguration(format!(
+                    "observable {obs_idx} membership repeats detector {detector}"
+                )));
+            }
         }
         let mut inverse_map = vec![None; sdem.num_detectors];
         for (sub_idx, &full_idx) in detector_map.iter().enumerate() {
@@ -508,20 +516,41 @@ fn unflippable_global(
     result
 }
 
-fn check_subgraph_parity(
-    subgraphs: &[LogicalSubgraph],
-    rules: &[crate::feasibility::ParityRules],
-    syndrome: &[u8],
-) -> Result<(), DecoderError> {
-    for (sg, rules) in subgraphs.iter().zip(rules) {
-        if let Some(mut violation) = rules.check(|d| syndrome[sg.detector_map[d]] != 0) {
-            for d in &mut violation.set_detectors {
-                *d = sg.detector_map[*d];
-            }
-            return Err(DecoderError::InvalidSyndrome(violation.message()));
+/// Shared global-detector untouched and parity checks for logical projections.
+#[derive(Clone)]
+pub struct SubgraphFeasibility {
+    unflippable: Vec<usize>,
+    rules: Vec<crate::feasibility::ParityRules>,
+    maps: Vec<Vec<usize>>,
+}
+
+impl SubgraphFeasibility {
+    pub(crate) fn new(subgraphs: &[LogicalSubgraph]) -> Self {
+        let rules = subgraph_rules(subgraphs);
+        Self {
+            unflippable: unflippable_global(subgraphs, &rules),
+            rules,
+            maps: subgraphs.iter().map(|sg| sg.detector_map.clone()).collect(),
         }
     }
-    Ok(())
+
+    /// Check untouched detectors first, then parity rules, naming global indices.
+    ///
+    /// # Errors
+    /// Returns `InvalidSyndrome` for a fired untouched detector or violated rule.
+    /// The caller must validate the full syndrome length before calling.
+    pub(crate) fn check(&self, syndrome: &[u8]) -> Result<(), DecoderError> {
+        crate::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
+        for (map, rules) in self.maps.iter().zip(&self.rules) {
+            if let Some(mut violation) = rules.check(|d| syndrome[map[d]] != 0) {
+                for d in &mut violation.set_detectors {
+                    *d = map[*d];
+                }
+                return Err(DecoderError::InvalidSyndrome(violation.message()));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Per-logical-operator subgraph decoder.
@@ -531,8 +560,7 @@ fn check_subgraph_parity(
 /// perturbed ensemble, etc.).
 pub struct LogicalSubgraphDecoder {
     subgraphs: Vec<LogicalSubgraph>,
-    unflippable: Vec<usize>,
-    parity_rules: Vec<crate::feasibility::ParityRules>,
+    feasibility: SubgraphFeasibility,
     decoders: Vec<Option<Box<dyn ObservableDecoder + Send + Sync>>>,
     num_observables: usize,
     /// Full-DEM detector count; every syndrome must have exactly this length.
@@ -602,10 +630,9 @@ impl LogicalSubgraphDecoder {
             sub_syndromes.push(vec![0u8; sg.detector_map.len()]);
         }
 
-        let parity_rules = subgraph_rules(&subgraphs);
+        let feasibility = SubgraphFeasibility::new(&subgraphs);
         Ok(Self {
-            unflippable: unflippable_global(&subgraphs, &parity_rules),
-            parity_rules,
+            feasibility,
             subgraphs,
             decoders,
             num_observables,
@@ -623,13 +650,14 @@ impl LogicalSubgraphDecoder {
     /// observing-region constructions (e.g. the paper's back-propagation region
     /// vs the coordinate group-fill) on the same DEM and decoders.
     ///
-    /// # Errors
-    ///
     /// Edgeless subgraphs skip the factory and predict zero, so their inner
     /// backend/configuration errors are not evaluated.
-    /// Returns an error if the DEM is malformed, a membership id is out of range,
-    /// a mechanism with a positive prior and at least one detector has a prior
-    /// above 0.5 (whatever the membership), or the factory fails.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the DEM is malformed, a membership id is out of range
+    /// or repeated, a mechanism with a positive prior and at least one detector
+    /// has a prior above 0.5 (whatever the membership), or the factory fails.
     pub fn from_membership<F>(
         dem: &str,
         membership: &[Vec<usize>],
@@ -655,10 +683,9 @@ impl LogicalSubgraphDecoder {
             sub_syndromes.push(vec![0u8; sg.detector_map.len()]);
         }
 
-        let parity_rules = subgraph_rules(&subgraphs);
+        let feasibility = SubgraphFeasibility::new(&subgraphs);
         Ok(Self {
-            unflippable: unflippable_global(&subgraphs, &parity_rules),
-            parity_rules,
+            feasibility,
             subgraphs,
             decoders,
             num_observables,
@@ -690,15 +717,13 @@ impl LogicalSubgraphDecoder {
     ///
     /// Subgraph matching graphs drop detector coordinates, so the windowed
     /// decoders need the full-DEM coords re-injected to time-window correctly.
+    /// Uses [`SubgraphFeasibility`] for global checks; edgeless entries are skipped.
     /// The plan also reports whether real windowing would happen or it
     /// degenerates to a single-window full decode (see
     /// [`window_plan::LogicalSubgraphWindowPlan`]).
     #[must_use]
-    pub fn window_plan(
-        &self,
-        full_coords: &[Option<Vec<f64>>],
-    ) -> window_plan::LogicalSubgraphWindowPlan {
-        window_plan::LogicalSubgraphWindowPlan::new(&self.subgraphs, full_coords)
+    pub fn window_plan(&self, full_coords: &[Option<Vec<f64>>]) -> window_plan::CheckedWindowPlan {
+        window_plan::CheckedWindowPlan::new(&self.subgraphs, full_coords)
     }
 
     /// Per-observable observing regions: entry `k` is the sorted full-DEM
@@ -762,16 +787,7 @@ impl LogicalSubgraphDecoder {
                 }
                 .rebase_shot(first_shot)
             })?;
-            if let Some(message) =
-                crate::errors::unflippable_detector_message(&self.unflippable, |d| syn[d] != 0)
-            {
-                return Err(DecoderError::Shot {
-                    shot: index,
-                    source: Box::new(DecoderError::InvalidSyndrome(message)),
-                }
-                .rebase_shot(first_shot));
-            }
-            check_subgraph_parity(&self.subgraphs, &self.parity_rules, syn).map_err(|source| {
+            self.feasibility.check(syn).map_err(|source| {
                 DecoderError::Shot {
                     shot: index,
                     source: Box::new(source),
@@ -847,8 +863,7 @@ impl ObservableDecoder for LogicalSubgraphDecoder {
     /// index. Supports more than 64 observables with no truncation.
     fn decode_obs(&mut self, syndrome: &[u8]) -> Result<ObsMask, DecoderError> {
         check_syndrome_length(self.num_detectors, syndrome.len())?;
-        crate::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
-        check_subgraph_parity(&self.subgraphs, &self.parity_rules, syndrome)?;
+        self.feasibility.check(syndrome)?;
         let mut obs_mask = ObsMask::new();
 
         for (i, (sg, dec)) in self
@@ -881,8 +896,7 @@ impl ObservableDecoder for LogicalSubgraphDecoder {
 /// Parallel per-logical-operator subgraph decoder using rayon.
 pub struct ParallelLogicalSubgraphDecoder {
     subgraphs: Vec<LogicalSubgraph>,
-    unflippable: Vec<usize>,
-    parity_rules: Vec<crate::feasibility::ParityRules>,
+    feasibility: SubgraphFeasibility,
     decoders: Vec<std::sync::Mutex<Option<Box<dyn ObservableDecoder + Send>>>>,
     /// Full-DEM detector count; every syndrome must have exactly this length.
     num_detectors: usize,
@@ -920,10 +934,9 @@ impl ParallelLogicalSubgraphDecoder {
             }));
         }
 
-        let parity_rules = subgraph_rules(&subgraphs);
+        let feasibility = SubgraphFeasibility::new(&subgraphs);
         Ok(Self {
-            unflippable: unflippable_global(&subgraphs, &parity_rules),
-            parity_rules,
+            feasibility,
             subgraphs,
             decoders,
             num_detectors: sdem.num_detectors,
@@ -941,8 +954,7 @@ impl ParallelLogicalSubgraphDecoder {
         use rayon::prelude::*;
 
         check_syndrome_length(self.num_detectors, syndrome.len())?;
-        crate::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
-        check_subgraph_parity(&self.subgraphs, &self.parity_rules, syndrome)?;
+        self.feasibility.check(syndrome)?;
 
         let results: Vec<Result<bool, DecoderError>> = self
             .subgraphs
@@ -1402,8 +1414,7 @@ mod global_error_tests {
         for membership in [vec![vec![3, 4]], vec![vec![0], vec![3, 4]]] {
             let subgraphs = subgraphs_from_membership(&dem, &membership).unwrap();
             let decoder = ParallelLogicalSubgraphDecoder {
-                unflippable: unflippable_global(&subgraphs, &subgraph_rules(&subgraphs)),
-                parity_rules: subgraph_rules(&subgraphs),
+                feasibility: SubgraphFeasibility::new(&subgraphs),
                 decoders: subgraphs
                     .iter()
                     .map(|_| {

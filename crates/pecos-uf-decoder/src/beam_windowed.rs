@@ -142,6 +142,7 @@ pub struct BeamSearchWindowedDecoder<D> {
     beam_width: usize,
     commit_weight_max: f64,
     residual_decoder: Option<Box<dyn ObservableDecoder>>,
+    normalized_syndrome: Vec<u8>,
 }
 
 impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
@@ -290,6 +291,7 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
             beam_width: k,
             commit_weight_max: config.window.commit_weight_max,
             residual_decoder,
+            normalized_syndrome: vec![0; num_detectors],
         })
     }
 
@@ -322,7 +324,10 @@ impl<D: EdgeTrackingDecoder> ObservableDecoder for BeamSearchWindowedDecoder<D> 
         if self.residual_decoder.is_none() {
             pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
         }
-        let syndrome: Vec<_> = syndrome.iter().map(|&v| u8::from(v != 0)).collect();
+        for (dst, &src) in self.normalized_syndrome.iter_mut().zip(syndrome) {
+            *dst = u8::from(src != 0);
+        }
+        let syndrome = &self.normalized_syndrome;
         for window in &self.windows {
             if let Some(mut violation) = window
                 .parity_rules

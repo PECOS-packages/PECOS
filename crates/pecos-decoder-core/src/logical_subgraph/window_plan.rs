@@ -62,7 +62,11 @@ impl EffectiveWindowing {
 }
 
 /// One per-observable subgraph with detector coordinates preserved.
+/// Checked strategies use [`super::SubgraphFeasibility`] before dispatch,
+/// and skip edgeless entries, predicting zero for them.
 pub struct PlanEntry {
+    /// Edgeless entries are skipped by checked strategies and predict zero.
+    pub edgeless: bool,
     /// Global observable (logical) index this subgraph decodes.
     pub observable_idx: usize,
     /// Subgraph-local detector index -> full-DEM detector index.
@@ -117,6 +121,7 @@ impl LogicalSubgraphWindowPlan {
                 let _ = writeln!(sub_dem, "logical_observable L{last}");
             }
             entries.push(PlanEntry {
+                edgeless: sg.graph.edges.is_empty(),
                 observable_idx: sg.observable_idx,
                 detector_map: sg.detector_map.clone(),
                 sub_dem,
@@ -219,6 +224,34 @@ fn window_count_for_times(times: &[f64], step: NonZeroUsize) -> usize {
         t_start += step;
     }
     count
+}
+
+/// A plan paired by construction with its [`super::SubgraphFeasibility`].
+/// Checked strategies skip edgeless entries and predict zero for them.
+pub struct CheckedWindowPlan {
+    plan: LogicalSubgraphWindowPlan,
+    feasibility: super::SubgraphFeasibility,
+}
+
+impl CheckedWindowPlan {
+    pub(crate) fn new(subgraphs: &[LogicalSubgraph], coords: &[Option<Vec<f64>>]) -> Self {
+        Self {
+            plan: LogicalSubgraphWindowPlan::new(subgraphs, coords),
+            feasibility: super::SubgraphFeasibility::new(subgraphs),
+        }
+    }
+
+    /// Coordinate-preserving plan, including edgeless entry flags.
+    #[must_use]
+    pub fn plan(&self) -> &LogicalSubgraphWindowPlan {
+        &self.plan
+    }
+
+    /// Global-detector feasibility check for exactly these subgraphs.
+    #[must_use]
+    pub(crate) fn feasibility(&self) -> &super::SubgraphFeasibility {
+        &self.feasibility
+    }
 }
 
 #[cfg(test)]

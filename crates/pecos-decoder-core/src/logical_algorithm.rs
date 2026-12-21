@@ -589,6 +589,7 @@ impl StreamingLogicalDecoder {
     ///
     /// Returns the observable correction mask. This is the final
     /// correction to apply to raw measurement outcomes.
+    /// A prefix may violate an inner parity rule even when the full shot is in span.
     pub fn flush(&mut self) -> Result<u64, DecoderError> {
         self.flush_obs()?.to_u64().ok_or_else(|| {
             DecoderError::InvalidConfiguration(
@@ -951,12 +952,15 @@ impl DecodeStrategy for FullCircuitStrategy {
 /// Route each observable's syndrome into its own subgraph decoder.
 ///
 /// The factory determines whether the subgraph decoder uses windows or a full
-/// graph. The budget-selected strategy currently supplies full-subgraph decoders
+/// graph. [`crate::logical_subgraph::SubgraphFeasibility`] checks global detector
+/// indices before dispatch; edgeless entries skip the factory and predict zero.
+/// The budget-selected strategy currently supplies full-subgraph decoders
 /// and exposes its fallback through the shared window plan. Whole-component
 /// window commits live in `pecos-uf-decoder` and keep their own local residuals.
 pub struct WindowedLogicalSubgraphStrategy {
     /// Per-subgraph decoders (windowed or plain).
-    subgraph_decoders: Vec<Box<dyn ObservableDecoder + Send + Sync>>,
+    subgraph_decoders: Vec<Option<Box<dyn ObservableDecoder + Send + Sync>>>,
+    feasibility: crate::logical_subgraph::SubgraphFeasibility,
     /// Per-subgraph detector maps: `subgraph_detector_maps`[i][local] = global.
     detector_maps: Vec<Vec<usize>>,
     /// Global observable (logical) index each subgraph decodes. Required because
@@ -970,42 +974,28 @@ pub struct WindowedLogicalSubgraphStrategy {
 }
 
 impl WindowedLogicalSubgraphStrategy {
-    /// Build from pre-extracted subgraph DEMs, detector maps, and the global
-    /// observable index each subgraph decodes.
-    ///
-    /// `subgraph_dems`: per-subgraph DEM strings (graphlike).
-    /// `detector_maps`: per-subgraph local→global detector index maps.
-    /// `observable_indices`: the global observable bit each subgraph flips
-    ///   (each subgraph reports its observable as local bit 0). MUST line up
-    ///   with `subgraph_dems` — when empty-region observables are filtered out,
-    ///   pass the surviving observables' true indices, not `0..n`.
-    /// `num_detectors`: the full-DEM detector count every syndrome must match.
-    /// `factory`: creates the inner decoder for each subgraph DEM.
+    /// Build from a checked plan. [`crate::logical_subgraph::SubgraphFeasibility`]
+    /// checks global detectors before dispatch. Edgeless entries predict zero
+    /// without calling the factory.
     ///
     /// # Errors
-    ///
-    /// Returns `DecoderError` if the factory fails, if the three input vectors
-    /// disagree in length, or if a detector map names a detector at or beyond
-    /// `num_detectors`.
+    /// Returns an error for an out-of-range detector map or factory failure.
     pub fn new<F>(
-        subgraph_dems: Vec<String>,
-        detector_maps: Vec<Vec<usize>>,
-        observable_indices: Vec<usize>,
+        plan: crate::logical_subgraph::window_plan::CheckedWindowPlan,
         num_detectors: usize,
         mut factory: F,
     ) -> Result<Self, DecoderError>
     where
         F: FnMut(&str) -> Result<Box<dyn ObservableDecoder + Send + Sync>, DecoderError>,
     {
-        let num = subgraph_dems.len();
-        if detector_maps.len() != num || observable_indices.len() != num {
-            return Err(DecoderError::InvalidConfiguration(format!(
-                "WindowedLogicalSubgraphStrategy: mismatched inputs (dems={num}, \
-                 maps={}, obs={})",
-                detector_maps.len(),
-                observable_indices.len(),
-            )));
-        }
+        let detector_maps = plan.plan().detector_maps();
+        let observable_indices = plan
+            .plan()
+            .entries()
+            .iter()
+            .map(|e| e.observable_idx)
+            .collect();
+        let num = detector_maps.len();
         if let Some(&global) = detector_maps
             .iter()
             .flatten()
@@ -1018,8 +1008,12 @@ impl WindowedLogicalSubgraphStrategy {
         }
         let mut decoders = Vec::with_capacity(num);
         let mut sub_syndromes = Vec::with_capacity(num);
-        for (i, dem_str) in subgraph_dems.iter().enumerate() {
-            let dec = factory(dem_str)?;
+        for (i, entry) in plan.plan().entries().iter().enumerate() {
+            let dec = if entry.edgeless {
+                None
+            } else {
+                Some(factory(&entry.sub_dem)?)
+            };
             let n = detector_maps[i].len();
             sub_syndromes.push(vec![0u8; n]);
             decoders.push(dec);
@@ -1027,6 +1021,7 @@ impl WindowedLogicalSubgraphStrategy {
 
         Ok(Self {
             subgraph_decoders: decoders,
+            feasibility: plan.feasibility().clone(),
             detector_maps,
             observable_indices,
             sub_syndromes,
@@ -1051,6 +1046,7 @@ impl DecodeStrategy for WindowedLogicalSubgraphStrategy {
 
     fn decode_obs(&mut self, syndrome: &[u8]) -> Result<ObsMask, DecoderError> {
         check_syndrome_length(self.num_detectors, syndrome.len())?;
+        self.feasibility.check(syndrome)?;
         let mut obs_mask = ObsMask::new();
 
         for (i, (dec, dmap)) in self
@@ -1060,9 +1056,9 @@ impl DecodeStrategy for WindowedLogicalSubgraphStrategy {
             .enumerate()
         {
             let n = dmap.len();
-            if n == 0 {
+            let Some(dec) = dec.as_mut() else {
                 continue;
-            }
+            };
 
             // Route global syndrome to subgraph-local syndrome
             let buf = &mut self.sub_syndromes[i];
@@ -1311,23 +1307,60 @@ mod tests {
     }
 
     #[test]
+    fn checked_strategy_skips_edgeless_and_names_global_detectors() {
+        let dem =
+            crate::dem::SparseDem::from_dem_str("error(0.1) D3 D4 L1\nerror(0) D0 L0").unwrap();
+        let subgraphs =
+            crate::logical_subgraph::subgraphs_from_membership(&dem, &[vec![0], vec![3, 4]])
+                .unwrap();
+        let plan = crate::logical_subgraph::window_plan::CheckedWindowPlan::new(&subgraphs, &[]);
+        let mut strategy = WindowedLogicalSubgraphStrategy::new(plan, 5, |dem| {
+            assert!(dem.contains("error("));
+            Ok(Box::new(FixedDecoder(1)))
+        })
+        .unwrap();
+        assert_eq!(strategy.decode(&[0, 0, 0, 1, 1]).unwrap(), 2);
+        assert!(
+            strategy
+                .decode(&[0, 0, 0, 1, 0])
+                .unwrap_err()
+                .to_string()
+                .contains("detector 3 is set")
+        );
+        let error = crate::logical_subgraph::subgraphs_from_membership(&dem, &[vec![3, 3, 4]])
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains("observable 0"));
+        assert!(error.to_string().contains("detector 3"));
+    }
+
+    fn checked_test_plan(
+        entries: &[(usize, usize)],
+    ) -> crate::logical_subgraph::window_plan::CheckedWindowPlan {
+        let subgraphs: Vec<_> = entries
+            .iter()
+            .map(|&(d, o)| crate::logical_subgraph::LogicalSubgraph {
+                observable_idx: o,
+                detector_map: vec![d],
+                inverse_map: vec![],
+                graph: crate::DemMatchingGraph::from_dem_str("error(0.1) D0 L0").unwrap(),
+            })
+            .collect();
+        crate::logical_subgraph::window_plan::CheckedWindowPlan::new(&subgraphs, &[])
+    }
+
+    #[test]
     fn windowed_strategy_maps_to_global_observable_index() {
         // Two surviving subgraphs whose true (global) observable indices are
         // NON-contiguous -- as happens when earlier observables had empty
         // regions and were filtered out. Each reports its observable as local
         // bit 0; the strategy must flip the GLOBAL bit, not the list position.
         // (The pre-fix `1 << i` would have produced bits {0,1} = 0b0011.)
-        let mut strategy = WindowedLogicalSubgraphStrategy::new(
-            vec![
-                "error(0.1) D0 L0".to_string(),
-                "error(0.1) D0 L0".to_string(),
-            ],
-            vec![vec![0usize], vec![1usize]],
-            vec![1usize, 3usize],
-            2,
-            |_dem| Ok(Box::new(FixedDecoder(1)) as Box<dyn ObservableDecoder + Send + Sync>),
-        )
-        .unwrap();
+        let mut strategy =
+            WindowedLogicalSubgraphStrategy::new(checked_test_plan(&[(0, 1), (1, 3)]), 2, |_dem| {
+                Ok(Box::new(FixedDecoder(1)) as Box<dyn ObservableDecoder + Send + Sync>)
+            })
+            .unwrap();
         let obs = strategy.decode(&[1, 1]).unwrap();
         assert_eq!(obs, (1u64 << 1) | (1u64 << 3));
     }
@@ -1337,14 +1370,11 @@ mod tests {
         use crate::decode_budget::DecodeStrategy;
         // Observable index 64 was previously rejected; it now constructs and the
         // wide `decode_obs` represents bit 64 with no truncation.
-        let mut s = WindowedLogicalSubgraphStrategy::new(
-            vec!["error(0.1) D0 L0".to_string()],
-            vec![vec![0usize]],
-            vec![64usize],
-            1,
-            |_dem| Ok(Box::new(FixedDecoder(1)) as Box<dyn ObservableDecoder + Send + Sync>),
-        )
-        .unwrap();
+        let mut s =
+            WindowedLogicalSubgraphStrategy::new(checked_test_plan(&[(0, 64)]), 1, |_dem| {
+                Ok(Box::new(FixedDecoder(1)) as Box<dyn ObservableDecoder + Send + Sync>)
+            })
+            .unwrap();
         let wide = s.decode_obs(&[1]).unwrap();
         assert!(wide.get(64));
         assert_eq!(wide.to_u64(), None);
@@ -1353,29 +1383,11 @@ mod tests {
     }
 
     #[test]
-    fn windowed_strategy_rejects_mismatched_input_lengths() {
-        let r = WindowedLogicalSubgraphStrategy::new(
-            vec!["error(0.1) D0 L0".to_string()],
-            vec![vec![0usize], vec![1usize]], // 2 maps for 1 dem
-            vec![0usize],
-            2,
-            |_dem| Ok(Box::new(FixedDecoder(1)) as Box<dyn ObservableDecoder + Send + Sync>),
-        );
-        assert!(r.is_err());
-    }
-
-    #[test]
     fn windowed_strategy_rejects_wrong_lengths_and_out_of_range_maps() {
         let factory =
             |_dem: &str| Ok(Box::new(FixedDecoder(1)) as Box<dyn ObservableDecoder + Send + Sync>);
-        let mut strategy = WindowedLogicalSubgraphStrategy::new(
-            vec!["error(0.1) D0 L0".to_string()],
-            vec![vec![0usize]],
-            vec![0usize],
-            2,
-            factory,
-        )
-        .unwrap();
+        let mut strategy =
+            WindowedLogicalSubgraphStrategy::new(checked_test_plan(&[(0, 0)]), 2, factory).unwrap();
         for length in [0, 1, 3] {
             assert!(
                 matches!(
@@ -1387,15 +1399,9 @@ mod tests {
         }
         assert_eq!(strategy.decode(&[0, 0]).unwrap(), 1);
 
-        let error = WindowedLogicalSubgraphStrategy::new(
-            vec!["error(0.1) D0 L0".to_string()],
-            vec![vec![2usize]],
-            vec![0usize],
-            2,
-            factory,
-        )
-        .err()
-        .expect("a detector map beyond the full DEM must be rejected");
+        let error = WindowedLogicalSubgraphStrategy::new(checked_test_plan(&[(2, 0)]), 2, factory)
+            .err()
+            .expect("a detector map beyond the full DEM must be rejected");
         assert!(matches!(error, DecoderError::InvalidConfiguration(_)));
         assert!(error.to_string().contains("detector 2"));
     }
@@ -1428,15 +1434,9 @@ mod tests {
         };
         let windowed = |width| -> Box<dyn DecodeStrategy + Send + Sync> {
             Box::new(
-                WindowedLogicalSubgraphStrategy::new(
-                    vec!["error(0.1) D0 L0".to_string()],
-                    vec![vec![0usize]],
-                    vec![0usize],
-                    width,
-                    |_dem| {
-                        Ok(Box::new(FixedDecoder(0)) as Box<dyn ObservableDecoder + Send + Sync>)
-                    },
-                )
+                WindowedLogicalSubgraphStrategy::new(checked_test_plan(&[(0, 0)]), width, |_dem| {
+                    Ok(Box::new(FixedDecoder(0)) as Box<dyn ObservableDecoder + Send + Sync>)
+                })
                 .unwrap(),
             )
         };

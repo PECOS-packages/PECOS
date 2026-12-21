@@ -1119,10 +1119,16 @@ pub struct WeightedUnionFindDecoder {
 
 impl WeightedUnionFindDecoder {
     /// Attach the deterministic bias and untouched rows from support reduction.
-    #[must_use]
-    pub fn with_support(mut self, support: pecos_decoder_core::dem::DemSupport) -> Self {
+    ///
+    /// # Errors
+    /// Returns `InvalidConfiguration` for inconsistent support dimensions.
+    pub fn with_support(
+        mut self,
+        support: pecos_decoder_core::dem::DemSupport,
+    ) -> Result<Self, pecos_decoder_core::DecoderError> {
+        support.validate_dimensions(self.dem.num_detectors)?;
         self.support = support;
-        self
+        Ok(self)
     }
 
     /// Wrap a Union-Find decoder with DEM priors and observable mappings.
@@ -1418,5 +1424,30 @@ mod parity_list_tests {
         let pcm = SparseMatrix::from_coo(4, 1, vec![0, 0, 1], vec![0, 0, 0]).unwrap();
         let decoder = UnionFindDecoder::new(&pcm, UfMethod::Inversion).unwrap();
         assert_eq!(decoder.unflippable, decoder.parity_rules.untouched());
+    }
+}
+
+#[cfg(test)]
+mod support_attachment_tests {
+    use super::*;
+    #[test]
+    fn weighted_union_find_rejects_wrong_support_at_construction() {
+        let (_, support) =
+            pecos_decoder_core::DemCheckMatrix::from_dem_str("error(1) D0 D1 D2\nerror(0.1) D0")
+                .unwrap()
+                .reduce_support();
+        let dem = pecos_decoder_core::DemCheckMatrix::from_dem_str("error(0.1) D0 D1").unwrap();
+        let h = SparseMatrix::from_dense(&dem.check_matrix.view());
+        let inner = UnionFindDecoder::new(&h, UfMethod::Inversion).unwrap();
+        let error = WeightedUnionFindDecoder::new(inner, dem, vec![])
+            .unwrap()
+            .with_support(support)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            error,
+            pecos_decoder_core::DecoderError::InvalidConfiguration(_)
+        ));
+        assert!(error.to_string().contains("length 3"));
     }
 }

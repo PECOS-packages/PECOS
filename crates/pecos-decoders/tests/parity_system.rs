@@ -72,15 +72,20 @@ struct Line {
 fn full(line: &Line) -> u8 {
     line.parts.iter().fold(0, |a, c| a ^ c)
 }
-#[allow(clippy::float_cmp)] // Exact endpoint probabilities define deterministic columns.
-fn model(lines: &[Line], family: &str) -> (Vec<u8>, u8) {
+fn model(lines: &[Line], family: &str) -> (Vec<(u8, u8)>, u8, u8) {
     if matches!(family, "graph" | "pymatching_graph") {
         return (
             lines
                 .iter()
                 .filter(|l| l.probability > 0.0 && (family == "pymatching_graph" || full(l) != 0))
-                .flat_map(|l| l.parts.clone())
+                .flat_map(|l| {
+                    l.parts
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &d)| (d, if i + 1 == l.parts.len() { l.obs } else { 0 }))
+                })
                 .collect(),
+            0,
             0,
         );
     }
@@ -110,29 +115,46 @@ fn model(lines: &[Line], family: &str) -> (Vec<u8>, u8) {
             .into_iter()
             .map(|((d, o), w)| (d, o, 1.0 / (1.0 + w.exp())))
             .collect();
+    } else if family == "mwpf" {
+        // pecos-mwpf/src/decoder.rs:136-170 keeps the highest-prior observable
+        // (first on ties) while XOR-merging probabilities by detector set.
+        let mut merged = BTreeMap::<u8, (f64, f64, u8)>::new();
+        for (d, o, p) in mechanisms {
+            if p <= 0.0 || d == 0 {
+                continue;
+            }
+            let entry = merged.entry(d).or_insert((0.0, p, o));
+            entry.0 = p * (1.0 - entry.0) + entry.0 * (1.0 - p);
+            if p > entry.1 {
+                entry.1 = p;
+                entry.2 = o;
+            }
+        }
+        mechanisms = merged.into_iter().map(|(d, (p, _, o))| (d, o, p)).collect();
     } else if merge {
+        // Reduced BP engines merge by detector and observable support.
         let mut merged = BTreeMap::<(u8, u8), f64>::new();
         for (det, obs, p) in mechanisms {
-            let q = merged
-                .entry((det, if family == "mwpf" { 0 } else { obs }))
-                .or_default();
+            let q = merged.entry((det, obs)).or_default();
             *q = p * (1.0 - *q) + *q * (1.0 - p);
         }
         mechanisms = merged.into_iter().map(|((d, o), p)| (d, o, p)).collect();
     }
     let mut bias = 0;
+    let mut obs_bias = 0;
     let columns = mechanisms
         .into_iter()
-        .filter_map(|(d, _, p)| {
-            if reduced && p == 1.0 {
+        .filter_map(|(d, o, p)| {
+            if reduced && p >= 1.0 {
                 bias ^= d;
+                obs_bias ^= o;
                 None
             } else {
-                (p > 0.0).then_some(d)
+                (p > 0.0).then_some((d, o))
             }
         })
         .collect();
-    (columns, bias)
+    (columns, bias, obs_bias)
 }
 fn render(n: usize, lines: &[Line]) -> String {
     let mut dem = String::new();
@@ -197,12 +219,17 @@ fn randomized_decoder_span_differential() {
         ("min_sum_bp", "merged_reduce"),
         ("mwpf", "mwpf"),
     ];
+    // belief_matching_hybrid requires HybridDem; windowed requires explicit window/inner configuration.
     let mut findings = Vec::new();
+    let mut prediction_failures = BTreeMap::<String, usize>::new();
+    let mut coverage = BTreeMap::<String, (usize, usize)>::new();
+    let mut dem_count = 0;
+    let mut case_count = 0;
     let mut rng = pecos_random::PecosRng::seed_from_u64(1868);
     let mut next =
         |limit: usize| usize::try_from(rng.next_u64() % u64::try_from(limit).unwrap()).unwrap();
-    for n in 3..=8 {
-        for trial in 0..3 {
+    for n in 6..=8 {
+        for trial in 0..5 {
             for matrix in [false, true] {
                 let mut lines = vec![Line {
                     probability: 0.1,
@@ -212,11 +239,11 @@ fn randomized_decoder_span_differential() {
                 for index in 0..5 {
                     let mut column = 0u8;
                     for _ in 0..=next(if matrix { 4 } else { 2 }) {
-                        column |= 1 << next(n - 1);
+                        column |= 1 << (2 + next(n - 3));
                     }
                     let mut parts = vec![column];
                     if index == 2 {
-                        let other = 1 << next(n - 1);
+                        let other = 1 << (2 + next(n - 3));
                         if other != column {
                             parts.push(other);
                         }
@@ -230,7 +257,11 @@ fn randomized_decoder_span_differential() {
                             0.1
                         },
                         parts,
-                        obs: u8::try_from(next(4)).unwrap(),
+                        obs: if trial == 0 {
+                            if index == 1 { 2 } else { 0 }
+                        } else {
+                            u8::try_from(next(4)).unwrap()
+                        },
                     });
                 }
                 lines.push(lines[3].clone());
@@ -243,10 +274,11 @@ fn randomized_decoder_span_differential() {
                     // Distinct graphlike components whose full XOR is empty.
                     lines.push(Line {
                         probability: 0.1,
-                        parts: vec![3, 6, 5],
+                        parts: vec![12, 24, 20],
                         obs: 2,
                     });
                 }
+                dem_count += 1;
                 let specs: Vec<_> = if matrix {
                     matrix_specs.to_vec()
                 } else {
@@ -276,16 +308,46 @@ fn randomized_decoder_span_differential() {
                         }
                     }
                     let dem = render(n, &family_lines);
-                    let (columns, bias) = model(&family_lines, family);
+                    case_count += 1;
+                    let (columns, bias, obs_bias) = model(&family_lines, family);
+                    let touched = columns.iter().fold(0u8, |mask, (d, _)| mask | d);
+                    let mut joint = vec![false; 1 << (n + 2)];
+                    joint[0] = true;
+                    for &(d, o) in &columns {
+                        let col = usize::from(d) | (usize::from(o) << n);
+                        for mask in 0..joint.len() {
+                            if joint[mask] {
+                                joint[mask ^ col] = true;
+                            }
+                        }
+                    }
                     let mut span = vec![false; 1 << n];
                     span[0] = true;
-                    for col in columns {
+                    for (col, _) in columns {
                         for s in 0..1 << n {
                             if span[s] {
                                 span[s ^ usize::from(col)] = true;
                             }
                         }
                     }
+                    let parity_only = (0..1 << n)
+                        .filter(|&mask| {
+                            let shifted = mask ^ usize::from(bias);
+                            !span[shifted] && shifted & !usize::from(touched) == 0
+                        })
+                        .count();
+                    let category = if family == "graph" || family == "pymatching_graph" {
+                        family
+                    } else {
+                        "matrix"
+                    };
+                    // Count DEMs once per family, not once per spec.
+                    if matches!(name, "astar" | "pymatching" | "astar_full") {
+                        let count = coverage.entry(category.into()).or_default();
+                        count.0 += usize::from(parity_only > 0);
+                        count.1 += parity_only;
+                    }
+                    let (send_prediction, receive_prediction) = std::sync::mpsc::channel();
                     let dem = dem.clone();
                     let case = format!("{name} n={n} trial={trial}: {dem}");
                     let outcome = std::panic::catch_unwind(|| {
@@ -296,17 +358,11 @@ fn randomized_decoder_span_differential() {
                                 .build(&DecodeModel::SingleDem(dem.clone()));
                             let mut decoder = match built {
                                 Ok(decoder) => decoder,
-                                Err(error)
-                                    if matches!(name, "union_find" | "belief_find")
-                                        && error.to_string().contains("Column weight is zero") =>
-                                {
-                                    eprintln!("documented engine build exclusion {name}: {error}");
-                                    return;
-                                }
                                 Err(error) => {
                                     panic!("build {name} n={n} trial={trial}: {error}; {dem}")
                                 }
                             };
+                            let mut bad_predictions = 0;
                             for mask in 0..1 << n {
                                 let syndrome: Vec<_> =
                                     (0..n).map(|d| u8::from(mask & (1 << d) != 0)).collect();
@@ -316,6 +372,33 @@ fn randomized_decoder_span_differential() {
                                         result.is_ok(),
                                         "in-span {name} n={n} trial={trial} mask={mask}: {result:?}; {dem}"
                                     );
+                                    let predicted = result.unwrap().to_u64().unwrap();
+                                    let index = (mask ^ usize::from(bias))
+                                        | ((usize::try_from(predicted).unwrap()
+                                            ^ usize::from(obs_bias))
+                                            << n);
+                                    if !joint[index] {
+                                        bad_predictions += 1;
+                                        // Measured prediction exclusions (span checks still apply):
+                                        // astar_full may exhaust its bounded search without a solution;
+                                        // beamsearch votes independently on each observable bit;
+                                        // min_sum_bp can return a nonconverged correction;
+                                        // trellis returns its mask even when low_confidence is set;
+                                        // mwpf returned infeasible masks even with its merged model.
+                                        // Keep counting these findings, including the unexplained
+                                        // MWPF cases, instead of claiming correction consistency.
+                                        assert!(
+                                            matches!(
+                                                name,
+                                                "astar_full"
+                                                    | "beamsearch"
+                                                    | "min_sum_bp"
+                                                    | "mwpf"
+                                                    | "tesseract_trellis"
+                                            ),
+                                            "infeasible prediction {name} mask={mask} prediction={predicted}; {dem}"
+                                        );
+                                    }
                                 } else {
                                     assert!(
                                         matches!(result, Err(DecoderError::InvalidSyndrome(_))),
@@ -323,8 +406,14 @@ fn randomized_decoder_span_differential() {
                                     );
                                 }
                             }
+                            send_prediction.send(bad_predictions).unwrap();
                         });
                     });
+                    if let Ok(count) = receive_prediction.try_recv()
+                        && count > 0
+                    {
+                        *prediction_failures.entry(name.into()).or_default() += count;
+                    }
                     if outcome.is_err() {
                         findings.push(case);
                     }
@@ -333,9 +422,129 @@ fn randomized_decoder_span_differential() {
         }
     }
     eprintln!(
-        "36 DEMs, 29 specs; differential elapsed={:?}",
+        "{dem_count} DEMs, {} specs, {case_count} cases; elapsed={:?}; coverage={coverage:?}; prediction failures={prediction_failures:?}",
+        graph_specs.len() + matrix_specs.len(),
+        start.elapsed()
+    );
+    for family in ["graph", "pymatching_graph", "matrix"] {
+        let (dems, shots) = coverage
+            .get(family)
+            .expect("every oracle family is covered");
+        assert!(*dems >= 10);
+        assert!(*shots >= 100);
+    }
+    assert!(start.elapsed().as_secs() < 60);
+    assert!(findings.is_empty(), "differential findings: {findings:#?}");
+}
+
+#[test]
+fn composite_nonbinary_global_parity() {
+    use pecos_decoder_core::{ObservableDecoder, obs_mask::ObsMask};
+    struct One;
+    impl ObservableDecoder for One {
+        fn decode_obs(&mut self, _: &[u8]) -> Result<ObsMask, DecoderError> {
+            Ok(ObsMask::from_u64(1))
+        }
+    }
+    let mut decoder = pecos_decoders::LogicalSubgraphDecoder::from_membership(
+        "error(0.1) D3 D4 L1\nerror(0) D0 L0",
+        &[vec![0], vec![3, 4]],
+        |_| Ok(Box::new(One)),
+    )
+    .unwrap();
+    assert!(
+        decoder
+            .decode_obs(&[0, 0, 0, 2, 0])
+            .unwrap_err()
+            .to_string()
+            .contains("detector 3 is set")
+    );
+    let error = decoder
+        .decode_count_batched_with_offset(&[vec![0, 0, 0, 2, 0]], &[ObsMask::new()], 19)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("shot 19:"));
+    assert!(error.contains("detector 3 is set"));
+}
+
+#[test]
+fn randomized_multiwindow_beam_span() {
+    let start = std::time::Instant::now();
+    let mut rng = pecos_random::PecosRng::seed_from_u64(1868);
+    let mut cases = 0;
+    let mut shots = 0;
+    for rounds in 2..=5 {
+        for step in [1, 2] {
+            for buffer in [1, 2] {
+                for _ in 0..3 {
+                    let n = rounds * 2;
+                    let mut columns = Vec::new();
+                    let mut times = Vec::new();
+                    for round in 0..rounds {
+                        columns.push((1usize << (2 * round)) | (1 << (2 * round + 1)));
+                        times.extend([round, round]);
+                        if round > 0 && rng.next_u64().is_multiple_of(2) {
+                            columns.push((1 << (2 * round)) | (1 << (2 * (round - 1))));
+                        }
+                    }
+                    let mut dem = String::new();
+                    for &column in &columns {
+                        dem.push_str("error(0.1)");
+                        for d in 0..n {
+                            if column & (1 << d) != 0 {
+                                write!(dem, " D{d}").unwrap();
+                            }
+                        }
+                        dem.push_str(" L0\n");
+                    }
+                    for (d, t) in times.iter().enumerate() {
+                        writeln!(dem, "detector({d},0,{t}) D{d}").unwrap();
+                    }
+                    assert!(columns.iter().any(|&c| {
+                        let ts: Vec<_> = (0..n)
+                            .filter(|&d| c & (1 << d) != 0)
+                            .map(|d| times[d])
+                            .collect();
+                        ts.iter().all(|t| t / step == ts[0] / step) && (0.9_f64 / 0.1).ln() <= 2.5
+                    }));
+                    let mut span = vec![false; 1 << n];
+                    span[0] = true;
+                    for c in columns {
+                        for m in 0..1 << n {
+                            if span[m] {
+                                span[m ^ c] = true;
+                            }
+                        }
+                    }
+                    cases += 1;
+                    shots += 1 << n;
+                    with_timeout(move || {
+                        let mut decoder =
+                            DecoderSpec::parse(&format!("beamsearch:step={step},buffer={buffer}"))
+                                .unwrap()
+                                .build(&DecodeModel::SingleDem(dem))
+                                .unwrap();
+                        for (m, valid) in span.into_iter().enumerate() {
+                            let shot: Vec<_> =
+                                (0..n).map(|d| u8::from(m & (1 << d) != 0)).collect();
+                            let result = decoder.decode_obs(&shot);
+                            if valid {
+                                assert!(
+                                    result.is_ok(),
+                                    "rounds={rounds} step={step} buffer={buffer} mask={m}: {result:?}"
+                                );
+                            } else {
+                                assert!(matches!(result, Err(DecoderError::InvalidSyndrome(_))));
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    }
+    eprintln!(
+        "beam cases={cases} shots={shots} elapsed={:?}",
         start.elapsed()
     );
     assert!(start.elapsed().as_secs() < 60);
-    assert!(findings.is_empty(), "differential findings: {findings:#?}");
 }

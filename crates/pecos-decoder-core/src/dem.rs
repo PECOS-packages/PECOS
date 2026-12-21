@@ -371,7 +371,11 @@ impl DemSupport {
         &self.dead_detectors
     }
 
-    fn validate_dimensions(&self, num_detectors: usize) -> Result<(), DecoderError> {
+    /// Validate bias length and dead-detector indices against the matrix width.
+    ///
+    /// # Errors
+    /// Returns `InvalidConfiguration` for inconsistent dimensions.
+    pub fn validate_dimensions(&self, num_detectors: usize) -> Result<(), DecoderError> {
         if !self.syndrome_bias.is_empty() && self.syndrome_bias.len() != num_detectors {
             return Err(DecoderError::InvalidConfiguration(format!(
                 "support bias length {} does not match matrix detector count {num_detectors}; attach the support returned by `reduce_support` for this matrix",

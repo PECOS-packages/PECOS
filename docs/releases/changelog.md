@@ -16,12 +16,22 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   unflippable-detector wording of the #1266 entry below. BP+LSD, BP+OSD and
   BeliefFind syndrome inputs also check length (`InvalidDimensions`) and reject
   non-binary bytes; BP+OSD received vectors retain their existing interpretation.
-  Logical-subgraph and beam-search composites report parity violations with
-  global detector indices; CSS UF checks each sector and names sector or
-  concatenated indices as appropriate. Other inner errors retain their indices.
-  The `union_find` spec folds certain mechanisms into deterministic syndrome and
-  observable biases before checking and decoding. Logical subgraphs with no edges
-  predict zero without constructing an inner decoder. This also fixes construction
+  `LogicalSubgraphDecoder`, its parallel variant, `LogicalCircuitDecoder` with
+  any budget, and beam-search composites report parity violations with global
+  detector indices. CSS UF checks each sector and names sector or concatenated
+  indices as appropriate. Other inner errors retain their indices.
+  `WindowedLogicalSubgraphDecoder` retains its window-solvability check: edgeless
+  and boundaryless-pair observing regions can fail construction with a local row
+  index, before a shot can be decoded. It has no global composite parity check.
+  The `union_find` spec, Python `DemAwareDecoder` with `union_find`, and
+  `pecos_rslib.decoders.UnionFindDecoder.from_dem` fold certain mechanisms into
+  deterministic syndrome and observable biases before checking and decoding.
+  As for the other five support-reducing families, construction fails if no
+  uncertain mechanism remains, and a biased shot firing a detector untouched by
+  uncertain mechanisms raises the `DemSupport` input error (`InvalidSyndrome`,
+  Python `ValueError`). In `LogicalSubgraphDecoder`, its parallel variant, and
+  `LogicalCircuitDecoder` (including bounded budgets), edgeless projections
+  predict zero without constructing an inner decoder. This fixes construction
   failures when an observable's region has no edges and the inner spec is
   `bp_osd`, `bp_lsd`, `belief_find`, `relay_bp`, or `min_sum_bp`.
   The randomized

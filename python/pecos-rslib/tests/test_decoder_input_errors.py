@@ -222,6 +222,15 @@ def test_css_count_erasures_wrong_lengths(x_length, z_length):
     assert decoder.count_erasures(bytes(1), bytes(2)) == 0
 
 
+_EDGELESS_DEM = "error(0.1) D3 L1\ndetector(3,0,0) D3\nerror(0) D0 L0\ndetector(1,0,0) D0"
+_EDGELESS_COORDS = [{"X": [(1.0, 0.0)], "Z": []}, {"X": [(3.0, 0.0)], "Z": []}]
+# The impossible D1 boundary mechanism establishes the observing region.
+_PARITY_DEM = (
+    "error(0.1) D0 L0\nerror(0.1) D1 D2 L1\ndetector(1,0,0) D0\n"
+    "detector(2,0,0) D1\ndetector(2,0,0) D2\nerror(0) D1 L1"
+)
+_PARITY_COORDS = [{"X": [(1.0, 0.0)], "Z": []}, {"X": [(2.0, 0.0)], "Z": []}]
+
 # A two-detector model whose logical subgraph holds only D0, so a zero-padded short
 # syndrome or a truncated long one would decode without error.
 _LOGICAL_DEM = """error(0.1) D0 L0
@@ -233,12 +242,12 @@ detector(1, 0, 1) D1
 _LOGICAL_STAB_COORDS = [{"X": [(1.0, 0.0)], "Z": []}]
 
 
-def _logical_descriptor():
-    segment = {"num_detectors": 2, "dem": _LOGICAL_DEM, "stab_coords": _LOGICAL_STAB_COORDS}
+def _logical_descriptor(dem=_LOGICAL_DEM, coords=_LOGICAL_STAB_COORDS, detectors=2, observables=1):
+    segment = {"num_detectors": detectors, "dem": dem, "stab_coords": coords}
     return {
-        "full_dem": _LOGICAL_DEM,
+        "full_dem": dem,
         "segments": [segment],
-        "num_observables": 1,
+        "num_observables": observables,
         "num_frame_slots": 2,
         "boundary_gates": [],
     }
@@ -919,10 +928,7 @@ def test_logical_parallel_names_first_failing_chunk_shot():
 
 
 def test_logical_parallel_parity_error_names_global_shot():
-    dem = "error(0.1) D0 L0\nerror(0.1) D1 D2 L1\ndetector(1,0,0) D0\ndetector(2,0,0) D1\ndetector(2,0,0) D2"
-    coords = [{"X": [(1.0, 0.0)], "Z": []}, {"X": [(2.0, 0.0)], "Z": []}]
-    # A D1 boundary mechanism establishes the observing region but is impossible.
-    dem += "\nerror(0) D1 L1"
+    dem, coords = _PARITY_DEM, _PARITY_COORDS
     decoder = LogicalSubgraphDecoder(dem, coords, "fusion_blossom")
     batch = SampleBatch([[0, 0, 0]] * 3 + [[0, 1, 0]], [0] * 4)
     with pytest.raises(ValueError, match="shot 3:.*detector 1 is set.*must have even parity"):
@@ -1003,8 +1009,37 @@ def test_dem_aware_parity(family):
 @pytest.mark.timeout(15, method="thread")
 @pytest.mark.parametrize("inner", ["union_find", "bp_osd"])
 def test_edgeless_first_logical_subgraph_keeps_observable_slots(inner):
-    dem = "error(0.1) D3 L1\ndetector(3,0,0) D3\nerror(0) D0 L0\ndetector(1,0,0) D0"
-    coords = [{"X": [(1.0, 0.0)], "Z": []}, {"X": [(3.0, 0.0)], "Z": []}]
+    dem, coords = _EDGELESS_DEM, _EDGELESS_COORDS
     decoder = LogicalSubgraphDecoder(dem, coords, inner)
     batch = SampleBatch([[0, 0, 0, 1]], [2])
     assert decoder.decode_count(batch) == 0
+
+
+@pytest.mark.timeout(15, method="thread")
+@pytest.mark.parametrize("inner", ["union_find", "bp_osd"])
+def test_bounded_logical_checked_plan(inner):
+    decoder = LogicalCircuitDecoder(
+        _logical_descriptor(_EDGELESS_DEM, _EDGELESS_COORDS, 4, 2),
+        budget="windowed",
+        inner_decoder=inner,
+    )
+    assert decoder.actual_num_windows == [0, 1]
+    assert decoder.decode([0, 0, 0, 1]) == 2
+    dem, coords = _PARITY_DEM, _PARITY_COORDS
+    decoder = LogicalCircuitDecoder(_logical_descriptor(dem, coords, 3, 2), budget="windowed", inner_decoder=inner)
+    with pytest.raises(ValueError, match="detector 1 is set"):
+        decoder.decode([0, 1, 0])
+
+
+@pytest.mark.timeout(15, method="thread")
+def test_dem_aware_union_find_reduced_support():
+    decoder = DemAwareDecoder.from_dem("error(1) D0 L0\nerror(0.1) D0 L1", "union_find")
+    assert list(decoder.decode_syndrome([0]).observable_flips) == [True, True]
+    decoder = DemAwareDecoder.from_dem("error(1) D0\nerror(0.1) D0 D1 L0", "union_find")
+    for shot in ([0, 0], [1, 1]):
+        with pytest.raises(ValueError, match="even parity"):
+            decoder.decode_syndrome(shot)
+    with pytest.raises(ValueError, match="no uncertain"):
+        DemAwareDecoder.from_dem("error(1) D0\nerror(0) D1", "union_find")
+    with pytest.raises(ValueError, match="0 or 1"):
+        decoder.decode_syndrome([2, 0])

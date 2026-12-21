@@ -6962,7 +6962,8 @@ impl PyLogicalCircuitDecoder {
                     std::num::NonZeroUsize::new(decode_budget.code_distance).ok_or_else(|| {
                         pyo3::exceptions::PyValueError::new_err("step must be at least 1")
                     })?;
-                can_window = plan.effective_windowing(step) == EffectiveWindowing::RealWindowed;
+                can_window =
+                    plan.plan().effective_windowing(step) == EffectiveWindowing::RealWindowed;
 
                 // `strict` rejects only when genuine windowing was POSSIBLE (the
                 // circuit is deep enough) but is being skipped. When `!can_window`
@@ -6981,29 +6982,25 @@ impl PyLogicalCircuitDecoder {
                     ));
                 }
 
-                let sub_dems = plan.sub_dems();
-                let det_maps = plan.detector_maps();
-                let obs_indices: Vec<usize> =
-                    plan.entries().iter().map(|e| e.observable_idx).collect();
                 // The fallback runs a full (non-windowed) inner per observable, so
-                // the actual window count is 1 each by construction. (The Layer C
-                // real-windowed path must instead derive these from the windowed
-                // inners.) The label is single-sourced from the plan's enum.
+                // each entry with edges uses exactly one window and an edgeless
+                // entry uses none. (The Layer C real-windowed path must instead
+                // derive these from the windowed inners.) The label is
+                // single-sourced from the plan's enum.
                 effective_windowing = EffectiveWindowing::FullFallback.as_str().to_string();
-                actual_num_windows = vec![1usize; sub_dems.len()];
+                actual_num_windows = plan
+                    .plan()
+                    .entries()
+                    .iter()
+                    .map(|e| usize::from(!e.edgeless))
+                    .collect();
 
                 let num_detectors = full_osd.num_detectors();
-                let wosd = WindowedLogicalSubgraphStrategy::new(
-                    sub_dems,
-                    det_maps,
-                    obs_indices,
-                    num_detectors,
-                    |dem_str| {
-                        let dec = build_subdem_decoder(dem_str, &inner_spec)?;
-                        Ok(Box::new(SendWrapper(dec))
-                            as Box<dyn pecos_decoders::ObservableDecoder + Send + Sync>)
-                    },
-                )
+                let wosd = WindowedLogicalSubgraphStrategy::new(plan, num_detectors, |dem_str| {
+                    let dec = build_subdem_decoder(dem_str, &inner_spec)?;
+                    Ok(Box::new(SendWrapper(dec))
+                        as Box<dyn pecos_decoders::ObservableDecoder + Send + Sync>)
+                })
                 .map_err(decoder_build_error_to_py)?;
 
                 Box::new(wosd)
@@ -7033,7 +7030,8 @@ impl PyLogicalCircuitDecoder {
     /// Window count actually used, one entry per *non-empty* subgraph in
     /// surviving-subgraph order (empty-region observables are dropped, so this
     /// is not indexed by global observable id). ``1`` == full decode. All ``1``
-    /// in the current full-fallback path; empty for the unlimited budget.
+    /// for non-edgeless entries in the full-fallback path; edgeless entries use 0
+    /// and predict zero. Empty for the unlimited budget.
     #[getter]
     fn actual_num_windows(&self) -> Vec<usize> {
         self.actual_num_windows.clone()

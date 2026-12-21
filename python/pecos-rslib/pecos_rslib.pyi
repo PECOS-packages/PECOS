@@ -4349,7 +4349,8 @@ class decoders:
         in num_mechanisms and repr. Empty reduced support raises ValueError.
         decode_syndrome validates length and binary values, applies both biases,
         and raises ValueError naming the lowest fired dead detector and count.
-        Declared-but-unused detectors are included. Union-find does not reduce.
+        Declared-but-unused detectors are included. Union-find reduces support
+        without merging duplicates.
         """
 
         @staticmethod

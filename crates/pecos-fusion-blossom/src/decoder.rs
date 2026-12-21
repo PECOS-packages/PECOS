@@ -316,6 +316,8 @@ pub struct FusionBlossomDecoder {
     initializer: Option<SolverInitializer>,
     /// Component structure for the cached initializer, built on first nonempty decode
     component_parity: Option<ComponentParity>,
+    /// Cached exclusion weight, or graph validation failure.
+    constrained_weight: Option<std::result::Result<Weight, (bool, String)>>,
     /// Partition config for parallel solver (None for serial)
     partition_config: Option<PartitionConfig>,
     /// Reusable buffer for defect vertices
@@ -422,6 +424,100 @@ impl FusionBlossomDecoder {
         Ok(())
     }
 
+    fn compute_exclusion_weight(&self) -> std::result::Result<Weight, (bool, String)> {
+        let mut pairs = std::collections::BTreeSet::new();
+        let mut sum: Weight = 0;
+        let bound = self.max_safe_weight();
+        for &(a, b, weight) in &self.weighted_edges {
+            let pair = (a.min(b), a.max(b));
+            if !pairs.insert(pair) {
+                return Err((
+                    true,
+                    format!(
+                        "duplicate endpoint pair {pair:?}; merge parallel edges as from_dem does"
+                    ),
+                ));
+            }
+            sum = sum.checked_add(weight).ok_or_else(|| {
+                        (false, format!(
+                            "exclusion H sum overflow; bound {bound}, edge count {}; reduce edge weights or edge count",
+                            self.weighted_edges.len()
+                        ))
+                    })?;
+        }
+        let h = sum.checked_add(2).ok_or_else(|| {
+                    (false, format!(
+                        "exclusion H overflow; bound {bound}, edge count {}; reduce edge weights or edge count",
+                        self.weighted_edges.len()
+                    ))
+                })?;
+        if h > bound {
+            return Err((
+                false,
+                format!(
+                    "exclusion H {h} exceeds bound {bound}, edge count {}; reduce edge weights or edge count",
+                    self.weighted_edges.len()
+                ),
+            ));
+        }
+        Ok(h)
+    }
+
+    fn constrained_graph_error((graph, message): (bool, String)) -> FusionBlossomError {
+        if graph {
+            FusionBlossomError::InvalidGraph(message)
+        } else {
+            FusionBlossomError::Configuration(message)
+        }
+    }
+
+    fn exclusion_weight(&mut self) -> Result<Weight> {
+        if self.constrained_weight.is_none() {
+            let result = self.compute_exclusion_weight();
+            self.constrained_weight = Some(result);
+        }
+        self.constrained_weight
+            .as_ref()
+            .expect("exclusion weight cached above")
+            .clone()
+            .map_err(Self::constrained_graph_error)
+    }
+
+    /// Solve using full-width library weights, without narrowing to public i32 overrides.
+    pub(crate) fn decode_with_exact_weights(
+        &mut self,
+        defects: Vec<usize>,
+        weights: Vec<(EdgeIndex, Weight)>,
+    ) -> Result<Vec<usize>> {
+        use fusion_blossom::mwpm_solver::PrimalDualSolver;
+
+        // Caller has validated the original syndrome and flipped commitments.
+        // Flipping graph edges preserves component parity.
+        let bound = self.max_safe_weight();
+        for &(index, weight) in &weights {
+            if index >= self.weighted_edges.len() || weight < 0 || weight % 2 != 0 || weight > bound
+            {
+                return Err(FusionBlossomError::InvalidSyndrome(format!(
+                    "dynamic weight {weight} at edge index {index} must be even, non-negative, <= {bound}, and index < num_edges {}",
+                    self.weighted_edges.len()
+                )));
+            }
+        }
+        if defects.is_empty() {
+            return Ok(vec![]);
+        }
+        let pattern = SyndromePattern::new_dynamic_weights(defects, vec![], weights);
+        let Solver::Serial(solver) = self.get_or_create_solver()? else {
+            return Err(FusionBlossomError::Configuration(
+                "exact weights require Serial solver".to_string(),
+            ));
+        };
+        solver.solve(&pattern);
+        let edges = solver.subgraph();
+        solver.clear();
+        Ok(edges)
+    }
+
     pub(crate) fn max_safe_weight(&self) -> Weight {
         // Constructors check num_nodes + 1. Reserve a boundary vertex even
         // before one is added, so later boundary edges cannot invalidate weights.
@@ -448,8 +544,19 @@ impl FusionBlossomDecoder {
         Ok(((scaled as Weight) / 2) * 2)
     }
 
+    // Static solver weights must be positive: zero edges violate the library's
+    // shrink invariants. Floor even milliunits at 2 (p=0.5 costs 0.002).
+    // This protects static weights only. Dynamic overrides below 0.002 and erasures
+    // retain their semantics and can still trigger the library panic.
     fn static_weight(&self, weight: Option<f64>) -> Result<Weight> {
-        self.checked_weight(weight.unwrap_or(1.0), self.max_safe_weight())
+        let bound = self.max_safe_weight();
+        if bound < 2 {
+            return Err(FusionBlossomError::InvalidGraph(format!(
+                "minimum static weight 2 exceeds safe bound {bound}; reduce num_nodes"
+            )));
+        }
+        self.checked_weight(weight.unwrap_or(1.0), bound)
+            .map(|weight| weight.max(2))
             .map_err(FusionBlossomError::InvalidGraph)
     }
 
@@ -510,6 +617,7 @@ impl FusionBlossomDecoder {
             solver: None,
             initializer: None,
             component_parity: None,
+            constrained_weight: None,
             defect_buf: Vec::new(),
         })
     }
@@ -1070,6 +1178,7 @@ impl FusionBlossomDecoder {
             solver: None,
             initializer: Some(initializer),
             component_parity: None,
+            constrained_weight: None,
             partition_config: None,
             defect_buf: Vec::new(),
         };
@@ -1098,12 +1207,18 @@ impl FusionBlossomDecoder {
 
     /// Add an edge to the graph
     ///
+    /// Static weights below 0.002, including explicit zero, are floored to 0.002.
+    /// Reported costs and edge metadata reflect this floor. Dynamic weights below
+    /// 0.002 (which round down to zero) and erasures can still trigger the
+    /// underlying library panic.
+    ///
     /// # Errors
     ///
     /// Returns [`FusionBlossomError::InvalidGraph`] if:
     /// - Either node index is out of bounds, or both endpoints are the same
     /// - The weight is negative, non-finite or scales above `Weight::MAX / (num_nodes + 1)`
     /// - Any observable index is `>= 64`
+    /// - The safe bound is below the minimum static library weight 2; reduce `num_nodes`
     pub fn add_edge(
         &mut self,
         node1: usize,
@@ -1141,12 +1256,18 @@ impl FusionBlossomDecoder {
 
     /// Add a boundary edge (connects a node to the boundary)
     ///
+    /// Static weights below 0.002, including explicit zero, are floored to 0.002.
+    /// Reported costs and edge metadata reflect this floor. Dynamic weights below
+    /// 0.002 (which round down to zero) and erasures can still trigger the
+    /// underlying library panic.
+    ///
     /// # Errors
     ///
     /// Returns [`FusionBlossomError::InvalidGraph`] if:
     /// - The node index is out of bounds
     /// - The weight is negative, non-finite or scales above `Weight::MAX / (num_nodes + 1)`
     /// - Any observable index is `>= 64`
+    /// - The safe bound is below the minimum static library weight 2; reduce `num_nodes`
     pub fn add_boundary_edge(
         &mut self,
         node: usize,
@@ -1506,6 +1627,7 @@ impl FusionBlossomDecoder {
         self.solver = None;
         self.initializer = None;
         self.component_parity = None;
+        self.constrained_weight = None;
     }
 
     /// Get the boundary node index, if one exists.
@@ -1656,6 +1778,98 @@ fn check_prior_weight(probability: f64) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+impl pecos_decoder_core::correlated_decoder::ConstrainedMatchingDecoder for FusionBlossomDecoder {
+    fn check_constrained_support(
+        &self,
+    ) -> std::result::Result<(), pecos_decoder_core::DecoderError> {
+        use pecos_decoder_core::DecoderError;
+        if self.config.solver_type != SolverType::Serial || self.config.max_tree_size.is_some() {
+            return Err(DecoderError::InvalidConfiguration(format!(
+                "constrained matching requires exact Serial: solver {:?}, max_tree_size {:?}",
+                self.config.solver_type, self.config.max_tree_size
+            )));
+        }
+        self.constrained_weight
+            .clone()
+            .unwrap_or_else(|| self.compute_exclusion_weight())
+            .map_err(Self::constrained_graph_error)
+            .map_err(DecoderError::from)?;
+        Ok(())
+    }
+
+    /// # Panics
+    /// Panics if the edge index is out of range.
+    fn edge_cost(&self, edge_idx: usize) -> u64 {
+        u64::try_from(
+            self.weighted_edges
+                .get(edge_idx)
+                .expect("edge indices come from this decoder's own corrections")
+                .2,
+        )
+        .expect("static weights are non-negative")
+    }
+
+    /// Milliunit likelihood scale for DEM graphs; standard-code graphs use the
+    /// library's own scaling, so these scores are not probability ratios.
+    fn cost_unit(&self) -> f64 {
+        0.001
+    }
+
+    fn decode_constrained(
+        &mut self,
+        syndrome: &[u8],
+        committed: &[usize],
+        excluded: &[usize],
+    ) -> std::result::Result<Option<Vec<usize>>, pecos_decoder_core::DecoderError> {
+        use pecos_decoder_core::DecoderError;
+        self.check_constrained_support()?;
+        self.validate_syndrome_length(syndrome.len())?;
+        let h = self.exclusion_weight()?;
+        let mut removed = std::collections::BTreeSet::new();
+        for &edge in committed.iter().chain(excluded) {
+            if edge >= self.weighted_edges.len() {
+                return Err(DecoderError::InvalidEdge(format!(
+                    "edge index {edge} >= num_edges {}",
+                    self.weighted_edges.len()
+                )));
+            }
+            if !removed.insert(edge) {
+                return Err(DecoderError::InvalidEdge(format!(
+                    "repeated or overlapping edge {edge}"
+                )));
+            }
+        }
+        self.defect_buf.clear();
+        for (index, &value) in syndrome.iter().enumerate() {
+            if value != 0 {
+                self.defect_buf.push(index);
+            }
+        }
+        self.validate_component_parity()?;
+        let mut residual = std::mem::take(&mut self.defect_buf);
+        for &edge in committed {
+            let (a, b, _) = self.weighted_edges[edge];
+            for vertex in [a, b] {
+                if !self.virtual_vertices.contains(&vertex) {
+                    match residual.binary_search(&vertex) {
+                        Ok(index) => {
+                            residual.remove(index);
+                        }
+                        Err(index) => residual.insert(index, vertex),
+                    }
+                }
+            }
+        }
+        let defects = residual;
+        let weights = removed.iter().map(|&edge| (edge, h)).collect();
+        let edges = self.decode_with_exact_weights(defects, weights)?;
+        if edges.iter().any(|edge| removed.contains(edge)) {
+            return Ok(None);
+        }
+        Ok(Some(edges))
+    }
 }
 
 #[cfg(test)]

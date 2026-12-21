@@ -246,8 +246,18 @@ of the crossing parity. It XORs the **old** destination X columns at
 the supplied pivot Z sites. A positive X-only pivot needs no phase
 update. The other layouts compute the parity in their own row loops.
 The `random_mz_` tests exercise that wiring and the exported Y phase.
-Pivot choice, support updates, preservation of tableau validity and
-outcome probabilities remain outside these proofs.
+
+For `DenseStabColOnly`, Verus also checks the
+[pivot selector](src/dense_stab_variants/mz_pivot.rs) against its
+[selection rule](verification/mz_pivot.rs). Given a valid site, correctly
+sized planes and a nonempty, zero-padded stabilizer X column at that site,
+the chosen row anticommutes with Z. To preserve generator order, the
+selector minimizes the number of X positions plus the number of Z
+positions, counting Y twice. The lowest row index wins a tie. A lone
+candidate needs no score, and a score of one is already minimal.
+
+Pivot choice in the other layouts, support updates, preservation of
+tableau validity and outcome probabilities remain outside these proofs.
 
 ### Benchmarking deterministic Z measurement
 
@@ -259,3 +269,16 @@ The `one`, `two` and `all` cases vary the number of selected generators.
 Each times a single `mz_forced` call on a fixed target in state |1⟩.
 The forced value is false to check that the deterministic result wins.
 Setup and the initial result check run outside the timed loop.
+
+### Benchmarking random Z measurement
+
+```sh
+cargo bench -p benchmarks --bench benchmarks -- 'DenseStabColOnly random MZ'
+```
+
+Each iteration forces one random outcome per independent pair of qubits.
+The `one` case prepares |+⟩ on the target. The `two` case also prepares |+⟩
+on the control and applies CX, giving the target two candidate rows.
+The second row has the lower score. Setup and an initial check of every
+outcome run outside the timed loop. Throughput counts measurements,
+including the full collapse.

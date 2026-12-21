@@ -43,6 +43,7 @@ use std::arch::x86_64::{__m256i, _mm256_xor_si256};
 
 mod cx;
 mod mz;
+mod mz_pivot;
 mod mz_scan;
 
 // ========== Helper functions ==========
@@ -408,43 +409,13 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
         let words_per_col = self.words_per_col;
         let col_base = qubit * words_per_col;
 
-        // Find minimum weight anti-commuting stabilizer
-        // Weight is computed by counting X and Z positions
-        let mut min_weight = usize::MAX;
-        let mut pivot_id = 0;
-
-        for w in 0..words_per_col {
-            let mut mask = self.stab_col_x[col_base + w];
-            while mask != 0 {
-                let g = w * 64 + mask.trailing_zeros() as usize;
-                let g_word = g / 64;
-                let g_mask = 1u64 << (g % 64);
-
-                // Count weight by scanning columns
-                let mut weight = 0;
-                for q in 0..self.num_qubits {
-                    let base = q * words_per_col + g_word;
-                    if self.stab_col_x[base] & g_mask != 0 {
-                        weight += 1;
-                    }
-                    if self.stab_col_z[base] & g_mask != 0 {
-                        weight += 1;
-                    }
-                }
-
-                if weight < min_weight {
-                    min_weight = weight;
-                    pivot_id = g;
-                    if weight == 1 {
-                        break;
-                    }
-                }
-                mask &= mask - 1;
-            }
-            if min_weight == 1 {
-                break;
-            }
-        }
+        let pivot_id = mz_pivot::select(
+            self.num_qubits,
+            words_per_col,
+            qubit,
+            &self.stab_col_x,
+            &self.stab_col_z,
+        );
 
         // Extract pivot's X and Z positions for sparse iteration
         self.extract_pivot_positions(pivot_id);
@@ -2747,6 +2718,31 @@ mod tests {
                     sim.cx(&[(q, QubitId(0))]).h(&[q]).sz(&[q]).z(&[q]);
                 }
                 check_fixed_mz(sim, 0, outcome);
+            }
+        }
+    }
+
+    #[test]
+    fn col_only_mz_pivot_counts_x_and_z_and_breaks_ties_by_row() {
+        // The two candidates are Xa Xb and Xb Xc. A local SZ on a
+        // changes the first to Ya Xb, which costs three positions.
+        for (a, b) in [(0, 1), (63, 64), (1, 128)] {
+            let c = b + 1;
+            for rotate in [false, true] {
+                let mut sim = DenseStabColOnly::with_seed(c + 1, 7);
+                sim.h(&[QubitId(a), QubitId(b)]);
+                sim.cx(&[(QubitId(b), QubitId(c)), (QubitId(a), QubitId(b))]);
+                if rotate {
+                    sim.sz(&[QubitId(a)]);
+                }
+                let expected = if rotate { b } else { a };
+                let before = sim.stab_tableau();
+                let result = sim.mz_forced(b, true);
+                assert!(!result.is_deterministic && result.outcome);
+                let after = sim.destab_tableau();
+                let pivot = before.lines().nth(expected).unwrap();
+                assert_eq!(after.lines().nth(expected), Some(pivot));
+                check_fixed_mz(sim, b, true);
             }
         }
     }

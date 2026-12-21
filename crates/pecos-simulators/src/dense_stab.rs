@@ -50,6 +50,7 @@
 //! ```
 
 mod cx;
+pub(crate) mod pivot;
 
 use crate::{CliffordGateable, MeasurementResult, QuantumSimulator, StabilizerTableauSimulator};
 use core::fmt::Debug;
@@ -90,14 +91,9 @@ fn get_sign(signs: &[u64], row: usize) -> bool {
     (signs[row / 64] >> (row % 64)) & 1 != 0
 }
 
-#[inline(always)]
+#[cfg(test)]
 fn set_sign(signs: &mut [u64], row: usize) {
     signs[row / 64] |= 1u64 << (row % 64);
-}
-
-#[inline(always)]
-fn clear_sign(signs: &mut [u64], row: usize) {
-    signs[row / 64] &= !(1u64 << (row % 64));
 }
 
 /// XOR row `row_a` into row `row_b`.
@@ -661,7 +657,6 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
         //   If target g doesn't have i: 1*i = i, so set g's i
         //   Net effect: toggle minus for anticom stabs WITH i, then toggle i for all anticom stabs
         if pivot_sign_i {
-            clear_sign(&mut self.stab_signs_i, pivot_id);
             for w in 0..words_per_col {
                 let mut anticom = self.stab_col_x[col_base + w];
                 if w == pivot_id / 64 {
@@ -887,14 +882,6 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
             set_bit_col(&mut self.destab_col_z, words_per_col, q, pivot_id);
         }
 
-        // Copy stabilizer sign to destabilizer
-        if get_sign(&self.stab_signs_minus, pivot_id) {
-            set_sign(&mut self.destab_signs_minus, pivot_id);
-        } else {
-            clear_sign(&mut self.destab_signs_minus, pivot_id);
-        }
-        clear_sign(&mut self.destab_signs_i, pivot_id);
-
         // NOW replace pivot stabilizer with Z_qubit
         // First, clear old column entries for qubits where pivot had X
         self.scratch_qubits.clear();
@@ -932,12 +919,14 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
         set_bit_row(&mut self.stab_row_z, words_per_row, pivot_id, qubit);
         set_bit_col(&mut self.stab_col_z, words_per_col, qubit, pivot_id);
 
-        if outcome {
-            set_sign(&mut self.stab_signs_minus, pivot_id);
-        } else {
-            clear_sign(&mut self.stab_signs_minus, pivot_id);
-        }
-        clear_sign(&mut self.stab_signs_i, pivot_id);
+        pivot::replace_phase(
+            &mut self.stab_signs_minus,
+            &mut self.stab_signs_i,
+            &mut self.destab_signs_minus,
+            &mut self.destab_signs_i,
+            pivot_id,
+            outcome,
+        );
 
         MeasurementResult {
             outcome,

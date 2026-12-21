@@ -31,6 +31,7 @@
 //! For balanced workloads like surface code syndrome extraction, the dual representation
 //! in [`super::DenseStab`] is usually fastest.
 
+use crate::dense_stab::pivot;
 use crate::{CliffordGateable, MeasurementResult, QuantumSimulator, StabilizerTableauSimulator};
 use core::fmt::Debug;
 use pecos_core::{QubitId, RngManageable};
@@ -66,16 +67,6 @@ fn toggle_sign(signs: &mut [u64], row: usize) {
 #[inline(always)]
 fn get_sign(signs: &[u64], row: usize) -> bool {
     (signs[row / 64] >> (row % 64)) & 1 != 0
-}
-
-#[inline(always)]
-fn set_sign(signs: &mut [u64], row: usize) {
-    signs[row / 64] |= 1u64 << (row % 64);
-}
-
-#[inline(always)]
-fn clear_sign(signs: &mut [u64], row: usize) {
-    signs[row / 64] &= !(1u64 << (row % 64));
 }
 
 #[inline(always)]
@@ -466,7 +457,6 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
 
         // Handle pivot's i-phase contribution (bulk operation before per-generator loop)
         if pivot_sign_i {
-            clear_sign(&mut self.stab_signs_i, pivot_id);
             for w in 0..words_per_col {
                 let mut anticom = self.stab_col_x[col_base + w];
                 if w == pivot_word {
@@ -565,14 +555,6 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
             }
         }
 
-        // Copy stabilizer sign to destabilizer
-        if get_sign(&self.stab_signs_minus, pivot_id) {
-            set_sign(&mut self.destab_signs_minus, pivot_id);
-        } else {
-            clear_sign(&mut self.destab_signs_minus, pivot_id);
-        }
-        clear_sign(&mut self.destab_signs_i, pivot_id);
-
         // Replace pivot stabilizer with Z_qubit (sparse clear using scratch)
         for &q in &self.scratch_pivot_x {
             let base = q * words_per_col + pivot_word;
@@ -584,12 +566,14 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
         }
         set_bit_col(&mut self.stab_col_z, words_per_col, qubit, pivot_id);
 
-        if outcome {
-            set_sign(&mut self.stab_signs_minus, pivot_id);
-        } else {
-            clear_sign(&mut self.stab_signs_minus, pivot_id);
-        }
-        clear_sign(&mut self.stab_signs_i, pivot_id);
+        pivot::replace_phase(
+            &mut self.stab_signs_minus,
+            &mut self.stab_signs_i,
+            &mut self.destab_signs_minus,
+            &mut self.destab_signs_i,
+            pivot_id,
+            outcome,
+        );
 
         MeasurementResult {
             outcome,
@@ -1045,7 +1029,6 @@ impl<R: SeedableRng + Rng + Debug> DenseStabRowOnly<R> {
 
         // Handle pivot's i-phase contribution
         if pivot_sign_i {
-            clear_sign(&mut self.stab_signs_i, pivot_id);
             for &g in &self.scratch_gens {
                 if g == pivot_id {
                     continue;
@@ -1107,13 +1090,6 @@ impl<R: SeedableRng + Rng + Debug> DenseStabRowOnly<R> {
             self.destab_row_x[pivot_base + w] = self.stab_row_x[pivot_base + w];
             self.destab_row_z[pivot_base + w] = self.stab_row_z[pivot_base + w];
         }
-        // Copy stabilizer sign to destabilizer
-        if get_sign(&self.stab_signs_minus, pivot_id) {
-            set_sign(&mut self.destab_signs_minus, pivot_id);
-        } else {
-            clear_sign(&mut self.destab_signs_minus, pivot_id);
-        }
-        clear_sign(&mut self.destab_signs_i, pivot_id);
 
         // Replace pivot stabilizer with Z_qubit
         for w in 0..words_per_row {
@@ -1122,12 +1098,14 @@ impl<R: SeedableRng + Rng + Debug> DenseStabRowOnly<R> {
         }
         set_bit_row(&mut self.stab_row_z, words_per_row, pivot_id, qubit);
 
-        if outcome {
-            set_sign(&mut self.stab_signs_minus, pivot_id);
-        } else {
-            clear_sign(&mut self.stab_signs_minus, pivot_id);
-        }
-        clear_sign(&mut self.stab_signs_i, pivot_id);
+        pivot::replace_phase(
+            &mut self.stab_signs_minus,
+            &mut self.stab_signs_i,
+            &mut self.destab_signs_minus,
+            &mut self.destab_signs_i,
+            pivot_id,
+            outcome,
+        );
 
         MeasurementResult {
             outcome,
@@ -1476,7 +1454,6 @@ impl SparseColOnly {
 
         // Handle pivot's i-phase contribution
         if pivot_sign_i {
-            clear_sign(&mut self.stab_signs_i, pivot_id);
             let gens_with_x: SmallVec<[u16; 8]> = self.stab_col_x[qubit].clone();
             for &g in &gens_with_x {
                 if g == pivot {
@@ -1550,13 +1527,6 @@ impl SparseColOnly {
                 Self::toggle_in_col(&mut self.destab_col_z[q], pivot);
             }
         }
-        // Copy sign and clear i
-        if get_sign(&self.stab_signs_minus, pivot_id) {
-            set_sign(&mut self.destab_signs_minus, pivot_id);
-        } else {
-            clear_sign(&mut self.destab_signs_minus, pivot_id);
-        }
-        clear_sign(&mut self.destab_signs_i, pivot_id);
 
         // Clear pivot stabilizer
         for q in 0..self.num_qubits {
@@ -1571,13 +1541,14 @@ impl SparseColOnly {
         // Set pivot stabilizer to Z_qubit
         Self::toggle_in_col(&mut self.stab_col_z[qubit], pivot);
 
-        // Set outcome and clear i
-        if outcome {
-            set_sign(&mut self.stab_signs_minus, pivot_id);
-        } else {
-            clear_sign(&mut self.stab_signs_minus, pivot_id);
-        }
-        clear_sign(&mut self.stab_signs_i, pivot_id);
+        pivot::replace_phase(
+            &mut self.stab_signs_minus,
+            &mut self.stab_signs_i,
+            &mut self.destab_signs_minus,
+            &mut self.destab_signs_i,
+            pivot_id,
+            outcome,
+        );
 
         MeasurementResult {
             outcome,
@@ -1951,7 +1922,6 @@ impl SparseRowOnly {
 
         // Handle pivot's i-phase contribution
         if pivot_sign_i {
-            clear_sign(&mut self.stab_signs_i, pivot_id);
             for &g in &anticom_stabs {
                 if g == pivot_id {
                     continue;
@@ -2014,24 +1984,20 @@ impl SparseRowOnly {
         // Copy old pivot stabilizer to destabilizer before replacing
         self.destab_row_x[pivot_id].clone_from(&self.stab_row_x[pivot_id]);
         self.destab_row_z[pivot_id].clone_from(&self.stab_row_z[pivot_id]);
-        if get_sign(&self.stab_signs_minus, pivot_id) {
-            set_sign(&mut self.destab_signs_minus, pivot_id);
-        } else {
-            clear_sign(&mut self.destab_signs_minus, pivot_id);
-        }
-        clear_sign(&mut self.destab_signs_i, pivot_id);
 
         // Replace pivot stabilizer with Z_qubit
         self.stab_row_x[pivot_id].clear();
         self.stab_row_z[pivot_id].clear();
         self.stab_row_z[pivot_id].push(q);
 
-        if outcome {
-            set_sign(&mut self.stab_signs_minus, pivot_id);
-        } else {
-            clear_sign(&mut self.stab_signs_minus, pivot_id);
-        }
-        clear_sign(&mut self.stab_signs_i, pivot_id);
+        pivot::replace_phase(
+            &mut self.stab_signs_minus,
+            &mut self.stab_signs_i,
+            &mut self.destab_signs_minus,
+            &mut self.destab_signs_i,
+            pivot_id,
+            outcome,
+        );
 
         MeasurementResult {
             outcome,
@@ -2557,6 +2523,66 @@ mod tests {
         assert_eq!(sim.stab_tableau(), before.stab_tableau());
         assert_eq!(sim.destab_tableau(), before.destab_tableau());
         assert_eq!(sim.rng.random::<u64>(), before.rng.random::<u64>());
+    }
+
+    // In X-before-Z storage the row for +Y is +iXZ. Moving that row
+    // to the destabilizers must retain both phase bits for either branch.
+    fn check_pivot_phase<S: StabilizerTableauSimulator + CliffordGateable + ForcedMeasurement>(
+        mut sim: S,
+        row: usize,
+        negative: bool,
+        outcome: bool,
+    ) {
+        // SWAP changes the measured site without renumbering the row.
+        let target = [QubitId(0)];
+        if row != 0 {
+            sim.swap(&[(QubitId(row), target[0])]);
+        }
+        sim.h(&target).sz(&target);
+        if negative {
+            sim.z(&target);
+        }
+        let before = sim.stab_tableau();
+        let pivot = before.lines().nth(row).unwrap();
+        assert!(pivot.starts_with(if negative { "-i" } else { "+i" }));
+        let result = sim.mz_forced(0, outcome);
+        assert!(!result.is_deterministic);
+        assert_eq!(result.outcome, outcome);
+        let after = sim.destab_tableau();
+        assert_eq!(after.lines().nth(row), Some(pivot));
+        let repeat = sim.mz_forced(0, !outcome);
+        assert!(repeat.is_deterministic);
+        assert_eq!(repeat.outcome, outcome);
+    }
+
+    #[test]
+    fn random_mz_copies_signed_pivot_across_layouts() {
+        for q in [0, 63, 64] {
+            for negative in [false, true] {
+                for outcome in [false, true] {
+                    let n = q + 1;
+                    check_pivot_phase(crate::DenseStab::with_seed(n, 7), q, negative, outcome);
+                    check_pivot_phase(DenseStabColOnly::with_seed(n, 7), q, negative, outcome);
+                    check_pivot_phase(DenseStabRowOnly::with_seed(n, 7), q, negative, outcome);
+                    check_pivot_phase(SparseColOnly::with_seed(n, 7), q, negative, outcome);
+                    check_pivot_phase(SparseRowOnly::with_seed(n, 7), q, negative, outcome);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn random_mz_exports_hermitian_y_pivot() {
+        use pecos_core::{Pauli, QuarterPhase};
+
+        let mut sim = crate::DenseStab::with_seed(1, 7);
+        let q = QubitId(0);
+        sim.h(&[q]).sz(&[q]);
+        assert!(!sim.mz_forced(0, false).is_deterministic);
+        let destabs = sim.to_destabilizer_sequence();
+        let pivot = &destabs.paulis()[0];
+        assert_eq!(pivot.paulis(), &[(Pauli::Y, q)]);
+        assert_eq!(pivot.phase(), QuarterPhase::PlusOne);
     }
 
     #[test]

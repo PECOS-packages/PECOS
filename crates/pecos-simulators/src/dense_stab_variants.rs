@@ -384,7 +384,10 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
         // Any stabilizer with X on this qubit makes the outcome random.
         let column = col_base..col_base + words_per_col;
         let stab_mask = &self.stab_col_x[column.clone()];
-        if stab_mask.iter().any(|&word| word != 0) {
+        // Scan four words per comparison while retaining an early exit
+        // for random measurements. The last group can be incomplete.
+        let (groups, tail) = stab_mask.as_chunks::<4>();
+        if tail.iter().any(|&word| word != 0) || groups.iter().any(|group| *group != [0; 4]) {
             return None;
         }
 
@@ -2595,14 +2598,20 @@ mod tests {
     #[test]
     fn col_only_mz_single_destabilizer_can_still_be_random() {
         // SZ then H prepares |+> with an X component in BOTH generators.
-        for outcome in [false, true] {
-            let mut sim = DenseStabColOnly::with_seed(65, 42);
-            let q = QubitId(64);
-            sim.sz(&[q]).h(&[q]);
-            let forced = sim.mz_forced(64, outcome);
-            assert!(!forced.is_deterministic);
-            assert_eq!(forced.outcome, outcome);
-            check_fixed_mz(sim, 64, outcome);
+        // Place the only nonzero word in each position in turn, including
+        // a second full group and the three trailing words.
+        for n in [65, 641] {
+            for target in (0..n).step_by(64) {
+                for outcome in [false, true] {
+                    let mut sim = DenseStabColOnly::with_seed(n, 42);
+                    let q = QubitId(target);
+                    sim.sz(&[q]).h(&[q]);
+                    let forced = sim.mz_forced(target, outcome);
+                    assert!(!forced.is_deterministic);
+                    assert_eq!(forced.outcome, outcome);
+                    check_fixed_mz(sim, target, outcome);
+                }
+            }
         }
     }
 

@@ -38,7 +38,8 @@ pub(super) fn single_sign(selected: &[u64], minus: &[u64]) -> Option<bool> {
 
 /// Apply one selected generator. The incoming X bit determines the sign
 /// before that site is flipped.
-#[inline(always)]
+// Keep the full product's inner loop out of the measurement dispatcher.
+#[inline(never)]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires
         w < width, lane < 64,

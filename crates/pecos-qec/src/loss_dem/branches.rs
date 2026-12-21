@@ -180,6 +180,19 @@ pub enum Approximation {
     /// Pauli background and false-alarm terms are propagated on the lossless
     /// circuit, including faults at operations the engine skips because an
     /// operand is lost. Set on catalog-built shots with nonempty flags.
+    ///
+    /// The lossless circuit carries a fault through a skipped gate; the engine does
+    /// not. When the gate's other operand is lost too, the measured difference stayed on
+    /// qubits whose reads are random bits. A surviving partner can make the difference
+    /// visible to a decoder. The partner can survive when `lost_partner.loss_probability`
+    /// is below one, or when the pair's own before-site loss event loses exactly one leg,
+    /// which bypasses partner spreading at that gate. Measured on rotated surface-code
+    /// memory circuits at distances 3 and 5, the decoder-visible Pauli background matched
+    /// per-path propagation to rounding error with partner loss probability one. With
+    /// partner loss probability zero it differed; without a partner Pauli model, BP-OSD
+    /// logical failure rate showed no measurable change. The one-leg before-site case,
+    /// false-alarm terms, and decoding with a partner Pauli model were not measured. The
+    /// match is measured, not proven, so the flag stays on every flagged shot.
     LosslessBackground,
     /// Catalog grouping and joint refinement examine surviving paths only.
     /// Pruned paths can interact across the retained groups; their omitted

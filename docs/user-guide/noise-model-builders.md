@@ -615,6 +615,21 @@ decodes with any `DecoderSpec`, alongside a loss-blind baseline. Flags are treat
 and a lost readout is modelled as a random bit. The approximations used are listed in each
 `ShotDem`. Python bindings are not available yet.
 
+One of those approximations, `LosslessBackground`, propagates ordinary Pauli faults on the
+lossless circuit, including through two-qubit gates the engine suppresses because an operand
+is lost. The difference can reach detectors when a suppressed gate's partner is not lost:
+with `lost_partner.loss_probability` below 1, or when the pair's own `before_two_qubit` events
+label loses exactly one leg (that pair does not spread at that gate). This was measured by
+comparing the Pauli background, without recovery false-alarm terms, against propagation on each
+loss path's own circuit, in rotated surface-code memory circuits at distances 3 and 5. With
+partner loss probability 1, the part a decoder can see matched to rounding error. With partner
+loss probability 0, the summed absolute difference over decoder-visible signatures, divided by
+the summed probability of all lossless background fault mechanisms, had a median over sampled
+loss paths of 0.7 to 1.4 percent at distance 3 (maximum 11 percent) and 0.46 percent at
+distance 5 (maximum 2.4 percent). Without a partner Pauli model, replacing the background did
+not measurably change BP-OSD logical failure rates; runs with a partner Pauli model were not
+decoded. The one-leg `before_two_qubit` case was not measured.
+
 #### Published-model recipes
 
 The following recipes implement models from the papers listed below, checked on

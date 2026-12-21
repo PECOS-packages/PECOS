@@ -297,7 +297,9 @@ on the control and applies CX, giving the target two candidate rows.
 Before timing, the benchmark checks that each target has its own X row
 with score one. In the `two` case the control also supplies an XX row
 with score two. It verifies the exact candidate list and each forced
-outcome outside the timed loop. Throughput counts full measurements,
+outcome outside the timed loop. After the batch, it requests the opposite
+outcome on every target and checks that each repeat deterministically
+returns the original value. Throughput counts full measurements,
 including collapse.
 
 ### Benchmarking Z measurement on mixed circuits
@@ -318,4 +320,6 @@ At least a quarter of the rows must be candidates and each candidate
 must score at least n/2 X-plus-Z positions. Each 64-row word must have
 at least two candidates so it still needs work after pivot exclusion.
 The check also verifies that each measurement takes the random branch
-and returns its forced outcome.
+and returns its forced outcome. After all 32 measurements, the same
+untimed repeat check as in the random benchmark verifies that every
+target retained its measured value.

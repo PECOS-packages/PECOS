@@ -110,6 +110,23 @@ fn check_random_mz_candidates(sim: &DenseStabColOnly, targets: &[usize], paired:
     }
 }
 
+/// After the whole batch, each target must retain its measured value even
+/// when the caller requests the opposite outcome.
+fn check_mz_repeats(
+    sim: &mut DenseStabColOnly,
+    seed: u64,
+    measurements: impl IntoIterator<Item = (usize, bool)>,
+) {
+    for (q, outcome) in measurements {
+        let repeat = sim.mz_forced(q, !outcome);
+        assert!(
+            repeat.is_deterministic && repeat.outcome == outcome,
+            "MZ did not retain {outcome} at {q} of {}, seed {seed}",
+            sim.num_qubits()
+        );
+    }
+}
+
 /// Independent targets stay random as earlier pairs collapse. The optional
 /// CX adds a second candidate with a higher score and a lower row index.
 fn bench_col_only_random_mz<M: Measurement>(c: &mut Criterion<M>) {
@@ -118,9 +135,10 @@ fn bench_col_only_random_mz<M: Measurement>(c: &mut Criterion<M>) {
         // Include the final qubit even when the last word has one valid bit.
         let targets: Vec<_> = (1 + n % 2..n).step_by(2).collect();
         group.throughput(Throughput::Elements(targets.len() as u64));
+        let seed = 42;
         for (case, paired) in [("one", false), ("two", true)] {
             let setup = || {
-                let mut sim = DenseStabColOnly::with_seed(n, 42);
+                let mut sim = DenseStabColOnly::with_seed(n, seed);
                 for &q in &targets {
                     let target = QubitId(q);
                     sim.h(&[target]);
@@ -137,6 +155,7 @@ fn bench_col_only_random_mz<M: Measurement>(c: &mut Criterion<M>) {
                 let result = check.mz_forced(q, true);
                 assert!(!result.is_deterministic && result.outcome);
             }
+            check_mz_repeats(&mut check, seed, targets.iter().map(|&q| (q, true)));
             group.bench_function(BenchmarkId::new(case, n), |b| {
                 b.iter_batched_ref(
                     setup,
@@ -196,6 +215,7 @@ fn check_mixed_mz(mut sim: DenseStabColOnly, seed: u64, measurements: &[(usize, 
             "unexpected MZ at {q} of {n}, seed {seed}"
         );
     }
+    check_mz_repeats(&mut sim, seed, measurements.iter().copied());
 }
 
 fn bench_col_only_mixed_mz<M: Measurement>(c: &mut Criterion<M>) {
@@ -204,7 +224,7 @@ fn bench_col_only_mixed_mz<M: Measurement>(c: &mut Criterion<M>) {
     group.throughput(Throughput::Elements(measurements.len() as u64));
     for n in [128, 256, 512, 1024] {
         for seed in [55, 77, 99] {
-            // Skipped cases pay no setup cost. Validate only once, before warmup.
+            // Prepare and validate once per selected case, outside the timed loop.
             let prepared = LazyCell::new(|| {
                 let sim = mixed_mz_input(n, seed);
                 check_mixed_mz(sim.clone(), seed, &measurements);

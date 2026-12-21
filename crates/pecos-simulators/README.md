@@ -232,10 +232,22 @@ keep that bit even though the new Z row has none.
 by `DenseStab` and the four single-layout variants. For an in-bounds pivot
 it copies both old phase bits, sets the new minus bit to the outcome,
 clears the new i bit and preserves every other bit, including padding.
-The `random_mz_` tests exercise the callers and the exported Y phase.
-The proof assumes the old pivot phase is intact on entry. Pivot choice,
-support updates, preservation of tableau validity and outcome probabilities
-remain outside this proof.
+
+Other destabilizers with X on the measured site are multiplied by the
+old pivot. For example, (+YZ)(+XX) = +ZY. In the X-before-Z convention
+the result still needs a factor of i. Verus checks the packed phase
+update against addition of phase exponents modulo four. A selected row
+adds the pivot phase and two quarter turns for odd crossing parity.
+Unselected rows retain their phases.
+
+The callers supply the original pivot phase and the affected rows.
+`DenseStab` and `DenseStabColOnly` also share a verified calculation
+of the crossing parity. It XORs the **old** destination X columns at
+the supplied pivot Z sites. A positive X-only pivot needs no phase
+update. The other layouts compute the parity in their own row loops.
+The `random_mz_` tests exercise that wiring and the exported Y phase.
+Pivot choice, support updates, preservation of tableau validity and
+outcome probabilities remain outside these proofs.
 
 ### Benchmarking deterministic Z measurement
 

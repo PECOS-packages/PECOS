@@ -761,6 +761,15 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
         // Exclude pivot from the anticom mask
         self.scratch_row[pivot_id / 64] &= !(1u64 << (pivot_id % 64));
 
+        // scratch_qubits still holds the old pivot's Z support.
+        pivot::multiply_columns(
+            &mut self.destab_signs_minus,
+            &mut self.destab_signs_i,
+            &self.scratch_row,
+            &self.destab_col_x,
+            &self.scratch_qubits,
+            (pivot_sign_minus, pivot_sign_i),
+        );
         // XOR pivot's stab rows into anti-commuting destabilizer rows
         let pivot_row_base = pivot_id * words_per_row;
         for w in 0..words_per_col {

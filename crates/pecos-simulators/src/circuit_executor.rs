@@ -583,49 +583,60 @@ mod tests {
     #[test]
     fn arbitrary_rotation_composites_reject_before_mutation() {
         use std::panic::{AssertUnwindSafe, catch_unwind};
+        // Each invalid element repeats a different pair of operand slots.
+        // Pair gates use only the first one's (control, target) slots.
+        let invalid = [(3, 3, 4), (3, 4, 3), (4, 3, 3)];
         for name in ["ch", "cs", "csdg", "ccx", "ccz"] {
-            let mut sim = crate::StateVec::new(5);
-            // No qubit is in an eigenstate of the first element's gate, so
-            // applying that element before validating the second one shows.
-            sim.h(&[QubitId(0)]);
-            sim.ry(pecos_core::radians!(0.31), &[QubitId(1)]);
-            sim.ry(pecos_core::radians!(0.4), &[QubitId(2)]);
-            let before = sim.clone().state();
-            let pairs = [(QubitId(0), QubitId(1)), (QubitId(3), QubitId(3))];
-            let triples = [
-                (QubitId(0), QubitId(1), QubitId(2)),
-                (QubitId(3), QubitId(3), QubitId(4)),
-            ];
-            let error = catch_unwind(AssertUnwindSafe(|| match name {
-                "ch" => {
-                    sim.ch(&pairs);
-                }
-                "cs" => {
-                    sim.cs(&pairs);
-                }
-                "csdg" => {
-                    sim.csdg(&pairs);
-                }
-                "ccx" => {
-                    sim.ccx(&triples);
-                }
-                _ => {
-                    sim.ccz(&triples);
-                }
-            }))
-            .expect_err("invalid second element must panic before applying the first");
-            crate::state_vector_test_utils::assert_phase_exact_state_matches(
-                &sim.state(),
-                &before,
-                0.0,
-                name,
-            );
-            let message = error.downcast_ref::<String>().unwrap();
-            assert!(message.contains(if name.starts_with("cc") {
-                "triple"
+            let is_triple = name.starts_with("cc");
+            let invalid = if is_triple {
+                &invalid[..]
             } else {
-                "pair"
-            }));
+                &invalid[..1]
+            };
+            for &(x, y, z) in invalid {
+                let label = format!("{name} with invalid element ({x}, {y}, {z})");
+                let mut sim = crate::StateVec::new(5);
+                // No qubit is in an eigenstate of the first element's gate, so
+                // applying that element before validating the second one shows.
+                sim.h(&[QubitId(0)]);
+                sim.ry(pecos_core::radians!(0.31), &[QubitId(1)]);
+                sim.ry(pecos_core::radians!(0.4), &[QubitId(2)]);
+                let before = sim.clone().state();
+                let pairs = [(QubitId(0), QubitId(1)), (QubitId(x), QubitId(y))];
+                let triples = [
+                    (QubitId(0), QubitId(1), QubitId(2)),
+                    (QubitId(x), QubitId(y), QubitId(z)),
+                ];
+                let error = catch_unwind(AssertUnwindSafe(|| match name {
+                    "ch" => {
+                        sim.ch(&pairs);
+                    }
+                    "cs" => {
+                        sim.cs(&pairs);
+                    }
+                    "csdg" => {
+                        sim.csdg(&pairs);
+                    }
+                    "ccx" => {
+                        sim.ccx(&triples);
+                    }
+                    _ => {
+                        sim.ccz(&triples);
+                    }
+                }))
+                .expect_err("invalid second element must panic before applying the first");
+                crate::state_vector_test_utils::assert_phase_exact_state_matches(
+                    &sim.state(),
+                    &before,
+                    0.0,
+                    &label,
+                );
+                let message = error.downcast_ref::<String>().unwrap();
+                assert!(
+                    message.contains(if is_triple { "triple" } else { "pair" }),
+                    "{label}: {message}"
+                );
+            }
         }
     }
 
@@ -634,7 +645,7 @@ mod tests {
         tolerance: f64,
     ) {
         use crate::state_vector_test_utils::assert_phase_exact_state_matches;
-        for name in ["ch", "cs", "csdg", "ccx", "ccz"] {
+        let prepare = || {
             let mut sim = make();
             for q in 0..6 {
                 sim.h(&[QubitId(q)]);
@@ -652,61 +663,80 @@ mod tests {
             // frame-aware rotation paths are exercised.
             sim.x(&[QubitId(1)]);
             sim.z(&[QubitId(3)]);
-            // Basis index bit q is qubit q; see verify_single_qubit_locality.
-            let mut expected = sim.state_vector().unwrap();
-            let triples = [
-                (QubitId(2), QubitId(0), QubitId(1)),
-                (QubitId(5), QubitId(3), QubitId(4)),
-            ];
-            let pairs = [(QubitId(2), QubitId(0)), (QubitId(5), QubitId(3))];
-            for (a, b, c) in [(2, 0, 1), (5, 3, 4)] {
-                let before = expected.clone();
-                for i in 0..before.len() {
-                    if i & (1 << a) == 0 {
-                        continue;
-                    }
-                    match name {
-                        "ch" => {
-                            let low = i & !(1 << b);
-                            expected[i] = (before[low]
-                                + before[low | (1 << b)] * if i == low { 1.0 } else { -1.0 })
-                                * FRAC_1_SQRT_2;
+            sim
+        };
+        let all_roles = [(2, 0, 1), (5, 3, 4)];
+        for name in ["ch", "cs", "csdg", "ccx", "ccz"] {
+            // A single element catches a per-element global sign that the
+            // two-element batch would cancel.
+            for count in 1..=all_roles.len() {
+                let roles = &all_roles[..count];
+                let label = format!("{name} on {count} element(s)");
+                // Read the input state from an identically prepared twin:
+                // reading flushes the sparse Pauli frame, which must still be
+                // live in `sim` when the composite runs.
+                // Basis index bit q is qubit q; see verify_single_qubit_locality.
+                let mut expected = prepare().state_vector().unwrap();
+                for &(a, b, c) in roles {
+                    let before = expected.clone();
+                    for i in 0..before.len() {
+                        if i & (1 << a) == 0 {
+                            continue;
                         }
-                        "cs" | "csdg" if i & (1 << b) != 0 => {
-                            let z = before[i];
-                            let sign = if name == "cs" { 1.0 } else { -1.0 };
-                            expected[i].re = -sign * z.im;
-                            expected[i].im = sign * z.re;
+                        match name {
+                            "ch" => {
+                                let low = i & !(1 << b);
+                                expected[i] = (before[low]
+                                    + before[low | (1 << b)] * if i == low { 1.0 } else { -1.0 })
+                                    * FRAC_1_SQRT_2;
+                            }
+                            "cs" | "csdg" if i & (1 << b) != 0 => {
+                                let z = before[i];
+                                let sign = if name == "cs" { 1.0 } else { -1.0 };
+                                expected[i].re = -sign * z.im;
+                                expected[i].im = sign * z.re;
+                            }
+                            "ccx" if i & (1 << b) != 0 => expected[i] = before[i ^ (1 << c)],
+                            "ccz" if i & (1 << b) != 0 && i & (1 << c) != 0 => {
+                                expected[i] = -before[i];
+                            }
+                            _ => {}
                         }
-                        "ccx" if i & (1 << b) != 0 => expected[i] = before[i ^ (1 << c)],
-                        "ccz" if i & (1 << b) != 0 && i & (1 << c) != 0 => expected[i] = -before[i],
-                        _ => {}
                     }
                 }
+                let pairs: Vec<_> = roles
+                    .iter()
+                    .map(|&(a, b, _)| (QubitId(a), QubitId(b)))
+                    .collect();
+                let triples: Vec<_> = roles
+                    .iter()
+                    .map(|&(a, b, c)| (QubitId(a), QubitId(b), QubitId(c)))
+                    .collect();
+                let mut sim = prepare();
+                match name {
+                    "ch" => {
+                        sim.ch(&pairs);
+                    }
+                    "cs" => {
+                        sim.cs(&pairs);
+                    }
+                    "csdg" => {
+                        sim.csdg(&pairs);
+                    }
+                    "ccx" => {
+                        sim.ccx(&triples);
+                    }
+                    _ => {
+                        sim.ccz(&triples);
+                    }
+                }
+                assert_phase_exact_state_matches(
+                    &sim.state_vector().unwrap(),
+                    &expected,
+                    tolerance,
+                    &label,
+                );
             }
-            match name {
-                "ch" => {
-                    sim.ch(&pairs);
-                }
-                "cs" => {
-                    sim.cs(&pairs);
-                }
-                "csdg" => {
-                    sim.csdg(&pairs);
-                }
-                "ccx" => {
-                    sim.ccx(&triples);
-                }
-                _ => {
-                    sim.ccz(&triples);
-                }
-            }
-            assert_phase_exact_state_matches(
-                &sim.state_vector().unwrap(),
-                &expected,
-                tolerance,
-                name,
-            );
         }
     }
 

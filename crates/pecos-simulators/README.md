@@ -187,9 +187,12 @@ The [proof](verification/dense_mz.rs) checks that the shortcut returns
 a sign exactly when the mask has one set bit and reads the corresponding
 minus bit. For the general product, it models applying the selected
 generators to |0…0⟩ in increasing index order. Each Z contributes a
-sign from the incoming basis bit before X flips it. With correctly
-sized planes, the helper returns the high bit of the phase exponent
-modulo four. For a product equal to ±Z, this is the exact sign.
+sign from the incoming basis bit before X flips it. The reference
+adds the phase of each selected generator separately. Verus checks
+that counting the selected minus and i bits by word gives the same
+phase. With correctly sized planes, the helper returns the high bit
+of the phase exponent modulo four. For a product equal to ±Z, this
+is the exact sign.
 
 The caller must establish determinism and supply the right selection
 and planes from a valid tableau. The `col_only_mz_` tests exercise

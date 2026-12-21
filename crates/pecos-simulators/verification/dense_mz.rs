@@ -48,17 +48,28 @@ proof fn monotone(m: Seq<u64>, i: int, j: int)
     }
 }
 
+// Show that the mathematical count fits before using the u32 count.
+proof fn count_step(word: u64)
+    ensures
+        vstd::bits::nat_count_ones(word as nat) == word.count_ones(),
+        (word != 0) == (word.count_ones() > 0),
+        word.count_ones() == (word / 2).count_ones() + word % 2,
+    decreases word,
+{
+    reveal_with_fuel(vstd::bits::nat_count_ones, 2);
+    if word >= 2 {
+        count_step(word / 2);
+        assert((word / 2).count_ones() <= 64);
+    }
+}
+
 proof fn nonempty(bits: u64, sign: u64)
     ensures
         (bits != 0) == (bits.count_ones() > 0),
         bits == 0 ==> (bits & sign) == 0,
-    decreases bits,
 {
+    count_step(bits);
     assert(0u64 & sign == 0) by (bit_vector);
-    reveal_with_fuel(vstd::bits::nat_count_ones, 2);
-    if bits > 1 {
-        nonempty(bits / 2, sign);
-    }
 }
 
 fn check_single(m: &[u64], signs: &[u64]) -> (result: Option<bool>)
@@ -124,10 +135,50 @@ proof fn block_progress(x: Seq<u64>, z: Seq<u64>, width: int, w: int, mask: u64,
     }
 }
 
-// Scalar phases commute with every factor. Count each selected minus
-// as two quarter turns and each selected i as one.
-spec fn scalar(m: u64, signs: u64, imag: u64) -> int {
-    2 * (m & signs).count_ones() + (m & imag).count_ones() as int
+// Scalar phases commute with every factor. Read one generator at a time,
+// from the low lane up. A selected -1 adds two quarter turns and i adds one.
+spec fn scalar(m: u64, signs: u64, imag: u64) -> int
+    decreases m,
+{
+    if m == 0 {
+        0
+    } else {
+        let turns = if bit(m, 0) {
+            2 * (bit(signs, 0) as int) + (bit(imag, 0) as int)
+        } else {
+            0int
+        };
+        turns + scalar(m / 2, signs / 2, imag / 2)
+    }
+}
+
+// Split a masked population count into the low lane and the remaining lanes.
+proof fn count_lane(m: u64, plane: u64)
+    ensures
+        ({
+            let low = bit(m, 0) && bit(plane, 0);
+            (m & plane).count_ones() == ((m / 2) & (plane / 2)).count_ones() + low as int
+        }),
+{
+    assert((m & plane) / 2 == ((m / 2) & (plane / 2))) by (bit_vector);
+    assert(((m & plane) % 2 == 1) == (((m >> 0) & 1 != 0) && ((plane >> 0) & 1 != 0)))
+        by (bit_vector);
+    count_step(m & plane);
+}
+
+proof fn scalar_counts(m: u64, signs: u64, imag: u64)
+    ensures
+        scalar(m, signs, imag) == 2 * (m & signs).count_ones() + (m & imag).count_ones() as int,
+    decreases m,
+{
+    if m == 0 {
+        assert(0u64 & signs == 0 && 0u64 & imag == 0) by (bit_vector);
+        count_step(0);
+    } else {
+        count_lane(m, signs);
+        count_lane(m, imag);
+        scalar_counts(m / 2, signs / 2, imag / 2);
+    }
 }
 
 spec fn product(
@@ -217,6 +268,7 @@ proof fn add_signs(m: u64, signs: u64, imag: u64, minus: bool, count: usize)
         phase(minus != ((m & signs).count_ones() & 1 != 0), count + (m & imag).count_ones()) == (
         phase(minus, count as int) + scalar(m, signs, imag)) % 4,
 {
+    scalar_counts(m, signs, imag);
     let k = (m & signs).count_ones();
     assert((k & 1 != 0) == (k % 2 == 1)) by (bit_vector);
 }

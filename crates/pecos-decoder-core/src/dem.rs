@@ -536,7 +536,7 @@ impl DemCheckMatrix {
         (self, support)
     }
 
-    /// Require at least one mechanism before constructing a reduced BP kernel.
+    /// Require at least one mechanism before constructing a reduced decoder kernel.
     ///
     /// # Errors
     /// Returns `InvalidConfiguration` when support reduction removed every column
@@ -544,7 +544,7 @@ impl DemCheckMatrix {
     pub fn ensure_nonempty_support(&self) -> Result<(), DecoderError> {
         if self.num_mechanisms == 0 {
             return Err(DecoderError::InvalidConfiguration(
-                "no uncertain error mechanism remains after support reduction, for example because of error_rate=0".into()
+                "no uncertain error mechanism remains after support reduction, every mechanism has probability 0 or 1 (possibly after an error_rate override)".into()
             ));
         }
         Ok(())

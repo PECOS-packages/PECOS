@@ -6816,8 +6816,8 @@ pub struct PyLogicalCircuitDecoder {
     /// "full_fallback" (per-observable full decode behind a windowed budget),
     /// or "real_windowed" (genuine sliding-window; not yet enabled).
     effective_windowing: String,
-    /// Window count actually used, one entry per non-empty subgraph (1 == full
-    /// decode); not indexed by global observable id.
+    /// Window count actually used, one entry per subgraph with detectors (0 == edgeless,
+    /// 1 == full decode); not indexed by global observable id.
     actual_num_windows: Vec<usize>,
     /// Whether genuine time-windowing is *possible* for this circuit (deep
     /// enough), independent of whether it is enabled. False for "unlimited".
@@ -7029,7 +7029,7 @@ impl PyLogicalCircuitDecoder {
 
     /// Window count actually used, one entry per *non-empty* subgraph in
     /// surviving-subgraph order (empty-region observables are dropped, so this
-    /// is not indexed by global observable id). ``1`` == full decode. All ``1``
+    /// is not indexed by global observable id). ``1`` == full decode
     /// for non-edgeless entries in the full-fallback path; edgeless entries use 0
     /// and predict zero. Empty for the unlimited budget.
     #[getter]

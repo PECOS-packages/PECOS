@@ -1043,3 +1043,8 @@ def test_dem_aware_union_find_reduced_support():
         DemAwareDecoder.from_dem("error(1) D0\nerror(0) D1", "union_find")
     with pytest.raises(ValueError, match="0 or 1"):
         decoder.decode_syndrome([2, 0])
+
+
+def test_logical_membership_rejects_repeated_detector():
+    with pytest.raises(ValueError, match="observable 0.*detector 3"):
+        LogicalSubgraphDecoder.from_membership("error(0.1) D3 D4 L0", [[3, 3, 4]], "pecos_uf")

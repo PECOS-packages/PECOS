@@ -3558,16 +3558,11 @@ impl PyDemAwareDecoder {
         if merges_duplicates {
             dcm = dcm.merge_duplicate_symptoms();
         }
-        let support = if merges_duplicates || matches!(config, DemDecoderConfig::UnionFind(_)) {
-            let (reduced, support) = dcm.reduce_support();
-            reduced
-                .ensure_nonempty_support()
-                .map_err(decoder_runtime_error_to_py)?;
-            dcm = reduced;
-            support
-        } else {
-            pecos_decoder_core::DemSupport::default()
-        };
+        let (reduced, support) = dcm.reduce_support();
+        reduced
+            .ensure_nonempty_support()
+            .map_err(decoder_runtime_error_to_py)?;
+        dcm = reduced;
 
         // The check matrix shape and observable map are structural properties of
         // the DEM and are deliberately never accepted as caller overrides.

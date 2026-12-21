@@ -219,6 +219,7 @@ fn randomized_decoder_span_differential() {
         ("min_sum_bp", "merged_reduce"),
         ("mwpf", "mwpf"),
     ];
+    // ensemble requires an explicit member list rather than a default SingleDem spec.
     // belief_matching_hybrid requires HybridDem; windowed requires explicit window/inner configuration.
     let mut findings = Vec::new();
     let mut prediction_failures = BTreeMap::<String, usize>::new();
@@ -229,7 +230,7 @@ fn randomized_decoder_span_differential() {
     let mut next =
         |limit: usize| usize::try_from(rng.next_u64() % u64::try_from(limit).unwrap()).unwrap();
     for n in 6..=8 {
-        for trial in 0..5 {
+        for trial in 0..20 {
             for matrix in [false, true] {
                 let mut lines = vec![Line {
                     probability: 0.1,
@@ -247,6 +248,17 @@ fn randomized_decoder_span_differential() {
                         if other != column {
                             parts.push(other);
                         }
+                    }
+                    // In half the population, generate random pair columns without
+                    // singleton components. Random-sector parity must then carry
+                    // coverage; replacing these columns by boundaries destroys it.
+                    if trial % 2 == 0 {
+                        let a = 2 + next(n - 3);
+                        let mut b = 2 + next(n - 4);
+                        if b >= a {
+                            b += 1;
+                        }
+                        parts = vec![(1 << a) | (1 << b)];
                     }
                     lines.push(Line {
                         probability: if index == 0 {
@@ -285,10 +297,14 @@ fn randomized_decoder_span_differential() {
                     graph_specs
                         .iter()
                         .map(|&s| {
-                            // Default perturbed members are correlated PyMatching.
+                            // Default perturbed members and beam phase 2 are correlated PyMatching
+                            // (spec/config.rs:390,447). Use the same model for span and predictions.
                             let family = if matches!(
                                 s,
-                                "pymatching" | "pymatching_uncorrelated" | "perturbed"
+                                "pymatching"
+                                    | "pymatching_uncorrelated"
+                                    | "perturbed"
+                                    | "beamsearch"
                             ) {
                                 "pymatching_graph"
                             } else {
@@ -333,7 +349,9 @@ fn randomized_decoder_span_differential() {
                     let parity_only = (0..1 << n)
                         .filter(|&mask| {
                             let shifted = mask ^ usize::from(bias);
-                            !span[shifted] && shifted & !usize::from(touched) == 0
+                            mask.trailing_zeros() >= 2
+                                && !span[shifted]
+                                && shifted & !usize::from(touched) == 0
                         })
                         .count();
                     let category = if family == "graph" || family == "pymatching_graph" {
@@ -363,15 +381,19 @@ fn randomized_decoder_span_differential() {
                                 }
                             };
                             let mut bad_predictions = 0;
+                            let mut span_errors = 0;
                             for mask in 0..1 << n {
                                 let syndrome: Vec<_> =
                                     (0..n).map(|d| u8::from(mask & (1 << d) != 0)).collect();
                                 let result = decoder.decode_obs(&syndrome);
                                 if span[mask ^ usize::from(bias)] {
-                                    assert!(
-                                        result.is_ok(),
-                                        "in-span {name} n={n} trial={trial} mask={mask}: {result:?}; {dem}"
-                                    );
+                                    if let Err(error) = &result {
+                                        eprintln!(
+                                            "in-span finding {name} n={n} trial={trial} mask={mask}: {error}; {dem}"
+                                        );
+                                        span_errors += 1;
+                                        continue;
+                                    }
                                     let predicted = result.unwrap().to_u64().unwrap();
                                     let index = (mask ^ usize::from(bias))
                                         | ((usize::try_from(predicted).unwrap()
@@ -379,23 +401,23 @@ fn randomized_decoder_span_differential() {
                                             << n);
                                     if !joint[index] {
                                         bad_predictions += 1;
-                                        // Measured prediction exclusions (span checks still apply):
-                                        // astar_full may exhaust its bounded search without a solution;
-                                        // beamsearch votes independently on each observable bit;
-                                        // min_sum_bp can return a nonconverged correction;
-                                        // trellis returns its mask even when low_confidence is set;
-                                        // mwpf returned infeasible masks even with its merged model.
-                                        // Keep counting these findings, including the unexplained
-                                        // MWPF cases, instead of claiming correction consistency.
+                                        // union_find guarantee: spec/build.rs selects
+                                        // Inversion; bridge.cpp:809 calls matrix_decode. Pinned LDPC
+                                        // d3429964cd4f/src_cpp/union_find.hpp:365-385 solves and checks
+                                        // H*c=s; :503-528 grows until every active cluster is valid.
+                                        // bp_osd: bridge.cpp:178-198 uses converged BP or OSD;
+                                        // pinned bp.hpp:305 checks H*c=s, osd.hpp:116-125 solves it.
+                                        // bp_lsd: bridge.cpp:329-350 uses converged BP or LSD;
+                                        // pinned lsd.hpp:717-762 grows valid clusters then solves.
+                                        // Syndrome input: spec/build.rs:793-809,843-855; order-zero defaults: spec/config.rs:170,205.
+                                        // Other predictions are observations, not guarantees. Known
+                                        // counterexamples include MWPF negative weights above p=.5,
+                                        // A* pruning, and PECOS UF parallel boundary edges carrying
+                                        // different observables (round-4 packet). Trellis may guess
+                                        // at low_confidence; min-sum BP may not converge. No further
+                                        // root cause is inferred from these tallies.
                                         assert!(
-                                            matches!(
-                                                name,
-                                                "astar_full"
-                                                    | "beamsearch"
-                                                    | "min_sum_bp"
-                                                    | "mwpf"
-                                                    | "tesseract_trellis"
-                                            ),
+                                            !matches!(name, "union_find" | "bp_osd" | "bp_lsd"),
                                             "infeasible prediction {name} mask={mask} prediction={predicted}; {dem}"
                                         );
                                     }
@@ -406,12 +428,15 @@ fn randomized_decoder_span_differential() {
                                     );
                                 }
                             }
-                            send_prediction.send(bad_predictions).unwrap();
+                            send_prediction
+                                .send((bad_predictions, span_errors))
+                                .unwrap();
                         });
                     });
-                    if let Ok(count) = receive_prediction.try_recv()
-                        && count > 0
-                    {
+                    if let Ok((count, errors)) = receive_prediction.try_recv() {
+                        if errors > 0 {
+                            findings.push(format!("{case}: {errors} in-span errors"));
+                        }
                         *prediction_failures.entry(name.into()).or_default() += count;
                     }
                     if outcome.is_err() {
@@ -476,20 +501,27 @@ fn randomized_multiwindow_beam_span() {
     for rounds in 2..=5 {
         for step in [1, 2] {
             for buffer in [1, 2] {
-                for _ in 0..3 {
+                // The final short core is merged into the preceding window.
+                if rounds < 2 * step {
+                    continue;
+                }
+                for trial in 0..3 {
                     let n = rounds * 2;
                     let mut columns = Vec::new();
                     let mut times = Vec::new();
                     for round in 0..rounds {
-                        columns.push((1usize << (2 * round)) | (1 << (2 * round + 1)));
+                        columns.push(((1usize << (2 * round)) | (1 << (2 * round + 1)), 0.1_f64));
+                        if trial == 1 {
+                            columns.push((1usize << (2 * round), 0.2));
+                        }
                         times.extend([round, round]);
                         if round > 0 && rng.next_u64().is_multiple_of(2) {
-                            columns.push((1 << (2 * round)) | (1 << (2 * (round - 1))));
+                            columns.push(((1 << (2 * round)) | (1 << (2 * (round - 1))), 0.15));
                         }
                     }
                     let mut dem = String::new();
-                    for &column in &columns {
-                        dem.push_str("error(0.1)");
+                    for &(column, prior) in &columns {
+                        write!(dem, "error({prior})").unwrap();
                         for d in 0..n {
                             if column & (1 << d) != 0 {
                                 write!(dem, " D{d}").unwrap();
@@ -500,16 +532,17 @@ fn randomized_multiwindow_beam_span() {
                     for (d, t) in times.iter().enumerate() {
                         writeln!(dem, "detector({d},0,{t}) D{d}").unwrap();
                     }
-                    assert!(columns.iter().any(|&c| {
+                    assert!(columns.iter().any(|&(c, prior)| {
                         let ts: Vec<_> = (0..n)
                             .filter(|&d| c & (1 << d) != 0)
                             .map(|d| times[d])
                             .collect();
-                        ts.iter().all(|t| t / step == ts[0] / step) && (0.9_f64 / 0.1).ln() <= 2.5
+                        ts.iter().all(|t| t / step == ts[0] / step)
+                            && ((1.0 - prior) / prior).ln() <= 2.5
                     }));
                     let mut span = vec![false; 1 << n];
                     span[0] = true;
-                    for c in columns {
+                    for (c, _) in columns {
                         for m in 0..1 << n {
                             if span[m] {
                                 span[m ^ c] = true;
@@ -534,7 +567,17 @@ fn randomized_multiwindow_beam_span() {
                                     "rounds={rounds} step={step} buffer={buffer} mask={m}: {result:?}"
                                 );
                             } else {
-                                assert!(matches!(result, Err(DecoderError::InvalidSyndrome(_))));
+                                // Phase 2 also names global detectors. This population checks
+                                // feasibility end to end; the handcrafted five-detector test
+                                // separately pins the per-window precheck.
+                                match result {
+                                    Err(DecoderError::InvalidSyndrome(message)) => assert!(
+                                        message.contains("must have even parity")
+                                            || message.contains("unflippable"),
+                                        "{message}"
+                                    ),
+                                    other => panic!("expected feasibility rejection: {other:?}"),
+                                }
                             }
                         }
                     });

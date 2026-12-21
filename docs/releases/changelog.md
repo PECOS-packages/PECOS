@@ -37,6 +37,11 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   The randomized
   fault-distance upper bound treats a rejected sample as having no witness.
 
+- **Changed:** `WindowedLogicalSubgraphStrategy::new` takes a `CheckedWindowPlan`,
+  returned by `LogicalSubgraphDecoder::window_plan`; `PlanEntry` gains `edgeless`.
+  Rust and Python `from_membership` reject repeated detector IDs within a membership.
+  `LogicalCircuitDecoder.actual_num_windows` reports 0 for edgeless entries (#1868).
+
 - **Changed:** PyMatching's no-perfect-matching syndromes are now rejected as
   `PyMatchingError::Dem(DecoderError::InvalidSyndrome(..))` / Python `ValueError`
   before FFI, instead of a decode-phase FFI error / Python `RuntimeError` (#1868).

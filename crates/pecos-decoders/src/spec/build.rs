@@ -919,7 +919,8 @@ fn build_union_find(dem: &str) -> Result<Box<dyn ObservableDecoder>, DecoderErro
     Ok(Box::new(
         crate::WeightedUnionFindDecoder::new(decoder, matrix, llrs)
             .map_err(internal)?
-            .with_support(support)?,
+            .with_support(support)
+            .map_err(internal)?,
     ))
 }
 

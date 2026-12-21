@@ -38,7 +38,7 @@ def assert_outcome(
         or (
             consumer in {"DemAwareDecoder", "bp_osd"}
             and message == "invalid configuration: no uncertain error mechanism "
-            "remains after support reduction, for example because of error_rate=0"
+            "remains after support reduction, every mechanism has probability 0 or 1 (possibly after an error_rate override)"
         )
         or (
             # PyMatching rejects the infinite weight when the matcher is first built.

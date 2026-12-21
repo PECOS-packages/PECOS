@@ -30,6 +30,10 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   for every K, graphs with duplicate endpoint pairs and graphs whose exclusion
   weight (sum of static weights plus 2) exceeds the Fusion Blossom safe bound,
   even though plain Fusion Blossom accepts these graphs.
+  Static Fusion Blossom weights below 0.002 (including explicit zeros) now count
+  as 0.002 per edge in `edge_endpoints`, `edge_weight` and `DecodingResult.weight`,
+  and `add_edge` and `add_boundary_edge` return `InvalidGraph` when the safe bound
+  is below 2.
 
 - **Added:** Checked, opt-in detector-sector reduction for DEM fault distance in
   Rust and Python, with exhaustive closure validation and witness lifting to

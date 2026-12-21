@@ -28,8 +28,9 @@
 //! For K <= 2 the root wins without child solves: its term is 1, the only
 //! alternative contributes at most 1, and ties favour the root. For larger K,
 //! enumeration stops when the leader exceeds the runner-up by strictly more
-//! than (K-r) times the last term, an upper bound on all remaining likelihood. A rounding allowance makes the
-//! stop conservative so it never changes the full-list decision.
+//! than (K-r) times the last term, an upper bound on all remaining likelihood.
+//! A rounding allowance makes the stop conservative so it never changes the
+//! full-list decision.
 //!
 //! The minimum-weight-cycle child is omitted: a correction is never reached if
 //! an optimum on its path is a strict subset of it, differing by a disjoint set
@@ -100,7 +101,7 @@ impl<D: ConstrainedMatchingDecoder> KMwpmDecoder<D> {
         let mut mask = 0;
         for &edge in committed.iter().chain(&residual) {
             cost = cost
-                .checked_add(self.decoder.edge_cost(edge))
+                .checked_add(self.decoder.edge_cost(edge)?)
                 .ok_or_else(|| {
                     DecoderError::DecodingFailed("k-MWPM correction cost overflows u64".to_string())
                 })?;
@@ -120,13 +121,13 @@ impl<D: ConstrainedMatchingDecoder> KMwpmDecoder<D> {
         &mut self,
         syndrome: &[u8],
     ) -> Result<Vec<RecordedCorrection>, DecoderError> {
-        self.enumerate(syndrome, |_, _| Ok(false))
+        self.enumerate(syndrome, |_, _| false)
     }
 
     fn enumerate(
         &mut self,
         syndrome: &[u8],
-        mut stop: impl FnMut(&[RecordedCorrection], usize) -> Result<bool, DecoderError>,
+        mut stop: impl FnMut(&[RecordedCorrection], usize) -> bool,
     ) -> Result<Vec<RecordedCorrection>, DecoderError> {
         let (mask, residual) = self.decoder.decode_with_matching(syndrome)?;
         if residual.is_empty() {
@@ -152,7 +153,7 @@ impl<D: ConstrainedMatchingDecoder> KMwpmDecoder<D> {
             edges.extend(&node.residual);
             edges.sort_unstable();
             recorded.push((node.cost, node.mask, edges));
-            if recorded.len() >= self.config.k.max(1) || stop(&recorded, self.config.k)? {
+            if stop(&recorded, self.config.k) || recorded.len() >= self.config.k.max(1) {
                 break;
             }
             let mut committed = node.committed;
@@ -188,11 +189,8 @@ impl<D: ConstrainedMatchingDecoder> ObservableDecoder for KMwpmDecoder<D> {
         let mut scores = BTreeMap::new();
         let recorded = self.enumerate(syndrome, |recorded, k| {
             let (cost, mask, _) = recorded.last().expect("a correction was just recorded");
-            let delta = cost.checked_sub(recorded[0].0).ok_or_else(|| {
-                DecoderError::DecodingFailed(
-                    "child correction cheaper than the root: inner decoder is not exact".into(),
-                )
-            })?;
+            // enumerate rejects decreasing costs before recording each pop.
+            let delta = cost - recorded[0].0;
             let term = (-(delta as f64) * unit).exp();
             let entry = scores.entry(*mask).or_insert((0.0, recorded.len() - 1));
             entry.0 += term;
@@ -206,19 +204,8 @@ impl<D: ConstrainedMatchingDecoder> ObservableDecoder for KMwpmDecoder<D> {
                     runner = runner.max(score);
                 }
             }
-            Ok(can_stop(leader, runner, k - recorded.len(), term, k))
+            can_stop(leader, runner, k - recorded.len(), term, k)
         })?;
-        // The final record may terminate at K before the stop predicate runs.
-        let (cost, mask, _) = recorded.last().expect("the root is always recorded");
-        if recorded.len() == self.config.k || recorded[0].2.is_empty() {
-            let delta = cost.checked_sub(recorded[0].0).ok_or_else(|| {
-                DecoderError::DecodingFailed(
-                    "child correction cheaper than the root: inner decoder is not exact".into(),
-                )
-            })?;
-            scores.entry(*mask).or_insert((0.0, recorded.len() - 1)).0 +=
-                (-(delta as f64) * unit).exp();
-        }
         let mut best = (recorded[0].1, 0.0, usize::MAX);
         for (mask, (score, first)) in scores {
             if score
@@ -290,8 +277,10 @@ mod tests {
         fn check_constrained_support(&self) -> Result<(), DecoderError> {
             Ok(())
         }
-        fn edge_cost(&self, _: usize) -> u64 {
-            1000
+        fn edge_cost(&self, e: usize) -> Result<u64, DecoderError> {
+            (e < self.num_edges).then_some(1000).ok_or_else(|| {
+                DecoderError::InvalidEdge(format!("edge index {e} >= num_edges {}", self.num_edges))
+            })
         }
 
         fn cost_unit(&self) -> f64 {
@@ -330,6 +319,7 @@ mod tests {
         unit: f64,
         calls: usize,
         fail_after: Option<usize>,
+        suboptimal_root: bool,
         suboptimal_child: bool,
     }
 
@@ -347,6 +337,7 @@ mod tests {
                 unit: 0.03,
                 calls: 0,
                 fail_after: None,
+                suboptimal_root: false,
                 suboptimal_child: false,
             }
         }
@@ -388,7 +379,7 @@ mod tests {
         ) -> Result<(u64, Vec<usize>), DecoderError> {
             let (_, mask, edges) = self
                 .corrections(syndrome)
-                .remove(usize::from(self.fail_after == Some(usize::MAX)));
+                .remove(usize::from(self.suboptimal_root));
             Ok((mask, edges))
         }
 
@@ -433,8 +424,13 @@ mod tests {
         fn check_constrained_support(&self) -> Result<(), DecoderError> {
             Ok(())
         }
-        fn edge_cost(&self, e: usize) -> u64 {
-            self.edges[e].2
+        fn edge_cost(&self, e: usize) -> Result<u64, DecoderError> {
+            self.edges.get(e).map(|edge| edge.2).ok_or_else(|| {
+                DecoderError::InvalidEdge(format!(
+                    "edge index {e} >= num_edges {}",
+                    self.edges.len()
+                ))
+            })
         }
 
         fn cost_unit(&self) -> f64 {
@@ -606,6 +602,7 @@ mod tests {
             unit: 0.1,
             calls: 0,
             fail_after: None,
+            suboptimal_root: false,
             suboptimal_child: false,
         };
         let mut decoder = KMwpmDecoder::new(graph, KMwpmConfig { k: 2 }).unwrap();
@@ -698,6 +695,7 @@ mod tests {
             unit,
             calls: 0,
             fail_after: None,
+            suboptimal_root: false,
             suboptimal_child: false,
         }
     }
@@ -759,7 +757,7 @@ mod tests {
     #[test]
     fn inexact_inner_returns_error() {
         let mut graph = tied_graph(&[10, 11, 12], &[0, 1, 1], 0.1);
-        graph.fail_after = Some(usize::MAX);
+        graph.suboptimal_root = true;
         for k in [3, 4] {
             let mut decoder = KMwpmDecoder::new(graph.clone(), KMwpmConfig { k }).unwrap();
             let result = decoder.decode_obs(&[1, 0, 0]);

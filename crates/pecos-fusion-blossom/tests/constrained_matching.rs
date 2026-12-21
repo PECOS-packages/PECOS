@@ -68,7 +68,7 @@ fn full_width_exclusion_weight() {
     decoder.add_boundary_edge(0, &[], Some(1.0e6)).unwrap();
     decoder.add_edge(0, 1, &[], Some(1.0e6)).unwrap();
     decoder.add_boundary_edge(1, &[], Some(1.0e6)).unwrap();
-    assert!(decoder.edge_cost(0) * 3 > u64::try_from(i32::MAX).unwrap());
+    assert!(decoder.edge_cost(0).unwrap() * 3 > u64::try_from(i32::MAX).unwrap());
     assert_eq!(
         decoder.decode_constrained(&[1, 0], &[], &[0]).unwrap(),
         Some(vec![1, 2])
@@ -208,7 +208,7 @@ fn floored_cost_edges_and_empty_syndrome() {
     })
     .unwrap();
     decoder.add_boundary_edge(0, &[0], Some(0.0)).unwrap();
-    assert_eq!(decoder.edge_cost(0), 2);
+    assert_eq!(decoder.edge_cost(0).unwrap(), 2);
     assert_eq!(decoder.cost_unit().to_bits(), 0.001f64.to_bits());
     assert_eq!(
         decoder.decode_constrained(&[0], &[], &[0]).unwrap(),
@@ -229,7 +229,7 @@ fn floored_cost_exclusion_selects_feasible_alternative() {
     decoder.add_boundary_edge(0, &[0], Some(0.0)).unwrap();
     decoder.add_edge(0, 1, &[], Some(0.0)).unwrap();
     decoder.add_boundary_edge(1, &[], Some(0.0)).unwrap();
-    assert_eq!(decoder.edge_cost(2), 2);
+    assert_eq!(decoder.edge_cost(2).unwrap(), 2);
     assert_eq!(
         decoder.decode_constrained(&[1, 0], &[], &[0]).unwrap(),
         Some(vec![1, 2])
@@ -355,7 +355,7 @@ fn randomized_exact_cross_check() {
                         boundary[v] ^= 1;
                     }
                 }
-                cost += decoder.edge_cost(e);
+                cost += decoder.edge_cost(e).unwrap();
                 mask ^= decoder.edge_obs_mask(e);
             }
             if boundary == syndrome {
@@ -461,8 +461,10 @@ impl ConstrainedMatchingDecoder for Brute {
     fn check_constrained_support(&self) -> Result<(), DecoderError> {
         Ok(())
     }
-    fn edge_cost(&self, e: usize) -> u64 {
-        self.edges[e].2
+    fn edge_cost(&self, e: usize) -> Result<u64, DecoderError> {
+        self.edges.get(e).map(|edge| edge.2).ok_or_else(|| {
+            DecoderError::InvalidEdge(format!("edge index {e} >= num_edges {}", self.edges.len()))
+        })
     }
     fn cost_unit(&self) -> f64 {
         0.001
@@ -534,7 +536,7 @@ fn randomized_backend_predictions() {
                 }
             }
             for (e, edge) in brute.edges.iter().enumerate() {
-                assert_eq!(fb.edge_cost(e), edge.2);
+                assert_eq!(fb.edge_cost(e).unwrap(), edge.2);
             }
             let mut fb = KMwpmDecoder::new(fb, KMwpmConfig { k }).unwrap();
             let mut exact = KMwpmDecoder::new(brute.clone(), KMwpmConfig { k }).unwrap();
@@ -611,4 +613,13 @@ fn float_dynamic_weights_are_not_floored() {
     )
     .unwrap();
     assert_eq!(result.result.observable, vec![0]);
+}
+
+#[test]
+fn invalid_edge_cost_reports_index_and_count() {
+    let decoder = FusionBlossomDecoder::from_dem("error(0.1) D0").unwrap();
+    assert!(
+        matches!(decoder.edge_cost(7), Err(DecoderError::InvalidEdge(message))
+        if message.contains("index 7") && message.contains("num_edges 1"))
+    );
 }

@@ -101,9 +101,10 @@ pub trait ConstrainedMatchingDecoder: EdgeTrackingDecoder {
 
     /// Exact cost the solver minimises for this edge, in units of `cost_unit()`.
     ///
-    /// # Panics
-    /// Panics if `edge_idx` is outside this decoder's edge range.
-    fn edge_cost(&self, edge_idx: usize) -> u64;
+    /// # Errors
+    /// An out-of-range index returns an error naming the index and edge count.
+    fn edge_cost(&self, edge_idx: usize) -> Result<u64, DecoderError>;
+
     /// Log-likelihood weight of one cost unit (0.001 for Fusion Blossom milliunits).
     fn cost_unit(&self) -> f64;
     /// Solve the residual syndrome obtained by flipping the detector endpoints of

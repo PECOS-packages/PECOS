@@ -3680,6 +3680,84 @@ pub(crate) fn circuit_influence_map(
     Ok(influence_map)
 }
 
+/// Derive candidate detector sectors from single-location X and Z fault effects.
+///
+/// These candidates require the detector-sector reduction's exact closure check.
+/// Noiseless locations are excluded; untouched detectors form singleton sectors.
+///
+/// # Errors
+/// Returns circuit definition or propagation errors, or a configuration error for inline noise.
+pub fn derive_detector_sectors(
+    circuit: &pecos_quantum::DagCircuit,
+) -> Result<Vec<Vec<u32>>, DemBuilderError> {
+    if super::inline::uses_inline_noise(circuit) {
+        return Err(inline_sector_error());
+    }
+    let definitions = definitions_from_dag_circuit(circuit)?;
+    let influence_map = circuit_influence_map(circuit)?;
+    let builder = DemBuilder::new(&influence_map).with_circuit_definitions(definitions)?;
+    let (meas_to_detectors, meas_to_observables) = builder.build_measurement_mappings();
+    let detector_indices: BTreeMap<_, _> = builder
+        .detectors
+        .iter()
+        .map(|det| det.id)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .enumerate()
+        .map(|(index, id)| (id, index))
+        .collect();
+    let mut components =
+        pecos_num::graph::petgraph::unionfind::UnionFind::<usize>::new(detector_indices.len());
+    for (loc_idx, location) in influence_map.locations.iter().enumerate() {
+        if location.noiseless {
+            continue;
+        }
+        for pauli in [Pauli::X, Pauli::Z] {
+            let effect =
+                builder.compute_mechanism(loc_idx, pauli, &meas_to_detectors, &meas_to_observables);
+            if let Some((&first, rest)) = effect.detectors.split_first() {
+                for &id in rest {
+                    components.union(detector_indices[&first], detector_indices[&id]);
+                }
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+    for (id, index) in detector_indices {
+        groups.entry(components.find(index)).or_default().push(id);
+    }
+    let mut sectors: Vec<_> = groups.into_values().collect();
+    sectors.sort_by_key(|sector| sector[0]);
+    Ok(sectors)
+}
+
+/// Derive candidate detector sectors from a tick circuit's X and Z fault effects.
+///
+/// # Errors
+/// Returns circuit validation, conversion, definition or propagation errors.
+/// Inline-noise circuits are not supported.
+pub fn derive_detector_sectors_from_tick_circuit(
+    circuit: &pecos_quantum::TickCircuit,
+) -> Result<Vec<Vec<u32>>, DemBuilderError> {
+    if super::inline::tick_uses_inline_noise(circuit) {
+        return Err(inline_sector_error());
+    }
+    crate::fault_tolerance::noise_attributes::validate_tick_noise_attributes(circuit)
+        .map_err(DemBuilderError::ConfigurationError)?;
+    if let Some(error) = crate::fault_tolerance::propagator::first_unsupported_tick_gate(circuit) {
+        return Err(DemBuilderError::UnsupportedGate(error));
+    }
+    let dag = pecos_quantum::DagCircuit::try_from(circuit)
+        .map_err(|err| DemBuilderError::ConfigurationError(err.to_string()))?;
+    derive_detector_sectors(&dag)
+}
+
+fn inline_sector_error() -> DemBuilderError {
+    DemBuilderError::ConfigurationError(
+        "detector-sector derivation does not support inline-noise circuits; use with_detectors (keep_detectors in Python) instead".to_owned(),
+    )
+}
+
 /// Build a `DetectorErrorModel` from a `DagCircuit` and noise parameters.
 ///
 /// Reads detector/DEM output definitions from circuit metadata attributes.

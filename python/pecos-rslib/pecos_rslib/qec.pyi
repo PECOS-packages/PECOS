@@ -276,11 +276,18 @@ class DetectorErrorModel:
         forward_boundary: str = ...,
     ) -> DetectorErrorModel: ...
     def detector_sector_reduction(
-        self, *, keep_detectors: list[int] | None = None, fault_sector: str | None = None
+        self,
+        *,
+        keep_detectors: list[int] | None = None,
+        fault_sector: str | None = None,
+        circuit: DagCircuit | TickCircuit | None = None,
     ) -> DetectorSectorReduction:
         """Reduce for distance only; the result is not a physical noise model.
 
-        Exactly one of keep_detectors and fault_sector must be given (not None).
+        Exactly one of keep_detectors, fault_sector and circuit must be given (not None).
+        For CSS circuits, circuit derives sectors from single-qubit X and Z faults
+        and keeps the smallest individually exact sector. Unions are not tried.
+        Inline-noise circuits are not supported; pass keep_detectors instead.
         """
 
     def graphlike_fault_distance(self) -> FaultDistanceResult | None: ...

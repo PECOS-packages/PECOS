@@ -9,6 +9,8 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 - **Added:** Checked, opt-in detector-sector reduction for DEM fault distance in
   Rust and Python, with exhaustive closure validation and witness lifting to
   the full model (#1885).
+- **Added:** Circuit-derived detector sectors with selection of the smallest exact
+  sector for CSS fault-distance searches (#1899).
 
 - **Added:** `pecos_simulators::try_apply_gate` applies one `pecos_core::Gate` to
   a Clifford simulator after checking it (#1605). It rejects repeated qubits, a

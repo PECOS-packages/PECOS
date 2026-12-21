@@ -91,8 +91,9 @@ mod types;
 
 pub(crate) use builder::validate_idle_noise_targets;
 pub use builder::{
-    DemBuilder, DemBuilderError, ParsedDetector, ParsedObservable, parse_detectors_json,
-    parse_observables_json, resolve_result_tags,
+    DemBuilder, DemBuilderError, ParsedDetector, ParsedObservable, derive_detector_sectors,
+    derive_detector_sectors_from_tick_circuit, parse_detectors_json, parse_observables_json,
+    resolve_result_tags,
 };
 pub use dem_sampler::{SamplingEngine, SamplingStatistics};
 pub use equivalence::{

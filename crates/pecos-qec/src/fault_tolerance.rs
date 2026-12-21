@@ -53,6 +53,7 @@ pub use decoder_integration::{
     ErrorCorrectionResult, LookupTableDecoder, apply_recovery, extract_syndrome,
     run_correction_cycle,
 };
+pub use dem_builder::{derive_detector_sectors, derive_detector_sectors_from_tick_circuit};
 pub use detector_sector::{DetectorSectorReduction, DetectorSectorReductionError};
 pub use fault_distance::{
     FaultDistanceError, FaultDistanceResult, connected_cluster_fault_distance,

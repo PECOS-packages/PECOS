@@ -2812,24 +2812,56 @@ impl PyDetectorErrorModel {
     }
 
     /// Check a detector-sector projection, preserving unit-weight fault distance.
-    /// Exactly one of keep_detectors and fault_sector must be provided.
-    #[pyo3(signature = (*, keep_detectors=None, fault_sector=None))]
+    /// Exactly one of keep_detectors, fault_sector and circuit must be provided.
+    #[pyo3(signature = (*, keep_detectors=None, fault_sector=None, circuit=None))]
     fn detector_sector_reduction(
         &self,
         py: Python<'_>,
         keep_detectors: Option<Vec<u32>>,
         fault_sector: Option<&str>,
+        circuit: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<PyDetectorSectorReduction> {
-        let inner = match (keep_detectors, fault_sector) {
-            (Some(keep), None) => {
+        let inner = match (keep_detectors, fault_sector, circuit) {
+            (Some(keep), None, None) => {
                 pecos_qec::DetectorSectorReduction::with_detectors(&self.inner, &keep)
             }
-            (None, Some(sector)) => {
+            (None, Some(sector), None) => {
                 pecos_qec::DetectorSectorReduction::with_fault_sector(&self.inner, sector)
+            }
+            (None, None, Some(circuit)) => {
+                let sectors = if let Ok(dag) = circuit.extract::<PyRef<'_, PyDagCircuit>>() {
+                    pecos_qec::derive_detector_sectors(&dag.inner)
+                } else if let Ok(tick) = circuit.extract::<PyRef<'_, PyTickCircuit>>() {
+                    pecos_qec::derive_detector_sectors_from_tick_circuit(&tick.inner)
+                } else {
+                    return Err(pyo3::exceptions::PyTypeError::new_err(
+                        "circuit expects a DagCircuit or TickCircuit",
+                    ));
+                }
+                .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+                let derived: BTreeSet<_> = sectors.iter().flatten().copied().collect();
+                let declared: BTreeSet<_> = self
+                    .inner
+                    .detectors
+                    .iter()
+                    .map(|detector| detector.id)
+                    .collect();
+                if let Some(id) = derived.symmetric_difference(&declared).next() {
+                    let (circuit_ids, dem_ids) = (derived.len(), declared.len());
+                    return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                        "the circuit's detector ids do not match this DEM's: circuit has \
+                         {circuit_ids} ids, DEM has {dem_ids} ids; lowest differing id is {id}. \
+                         circuit must be the circuit the DEM was built from"
+                    )));
+                }
+                pecos_qec::DetectorSectorReduction::with_smallest_exact_sector(
+                    &self.inner,
+                    &sectors,
+                )
             }
             _ => {
                 return Err(pyo3::exceptions::PyValueError::new_err(
-                    "provide exactly one of keep_detectors and fault_sector (not None)",
+                    "provide exactly one of keep_detectors, fault_sector and circuit (not None)",
                 ));
             }
         }

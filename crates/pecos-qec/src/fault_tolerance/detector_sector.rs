@@ -45,6 +45,13 @@ pub enum DetectorSectorReductionError {
         /// Total number of failing full mechanisms.
         failing_mechanisms: usize,
     },
+    /// No individual candidate passes the exact closure check.
+    NoExactSector {
+        /// Number of candidate sectors tried.
+        candidates: usize,
+        /// Size and closure failure of the largest candidate (earliest on ties).
+        largest: Option<(usize, Box<DetectorSectorReductionError>)>,
+    },
     /// The supplied result is not a logical witness on the reduced model.
     NotAWitness {
         /// Failed validation check.
@@ -73,6 +80,35 @@ impl fmt::Display for DetectorSectorReductionError {
                 f,
                 "detector set is not an exact reduction: mechanism {mechanism_index} with detectors {detectors:?} and observables {observables:?} projects to detectors {projected_detectors:?} without a full representative ({failing_mechanisms} failing mechanisms); a different detector set (for example the other sector) may work"
             ),
+            Self::NoExactSector {
+                candidates,
+                largest,
+            } => {
+                write!(
+                    f,
+                    "no exact detector sector among {candidates} candidate sectors"
+                )?;
+                if let Some((size, error)) = largest {
+                    write!(f, "; largest candidate ({size} distinct detectors)")?;
+                    if let Self::NotClosed {
+                        mechanism_index,
+                        detectors,
+                        observables,
+                        projected_detectors,
+                        failing_mechanisms,
+                    } = error.as_ref()
+                    {
+                        write!(
+                            f,
+                            ": mechanism {mechanism_index} with detectors {detectors:?} and observables {observables:?} projects to detectors {projected_detectors:?} without a full representative ({failing_mechanisms} failing mechanisms)"
+                        )?;
+                    }
+                }
+                write!(
+                    f,
+                    "; each sector is tried on its own (unions are not tried). Mixed-sector observables or a non-CSS circuit have no exact sector; use with_detectors (keep_detectors in Python) or use the full model"
+                )
+            }
             Self::NotAWitness { reason } => write!(
                 f,
                 "not a witness on the reduced DEM: {reason}; the result probably came from a different DEM (for example the full DEM, or a code-distance search); run a fault-distance search on reduced_dem()"
@@ -104,20 +140,59 @@ impl DetectorSectorReduction {
         keep: &[u32],
     ) -> Result<Self, DetectorSectorReductionError> {
         let kept: BTreeSet<_> = keep.iter().copied().collect();
+        let known = Self::known_detectors(dem);
+        if let Some(&id) = kept.difference(&known).next() {
+            return Err(DetectorSectorReductionError::UnknownDetector { id });
+        }
+        Self::reduce(dem, &kept)
+    }
+
+    fn known_detectors(dem: &DetectorErrorModel) -> BTreeSet<u32> {
         let raw = dem.to_mechanisms().0;
-        let known: BTreeSet<_> = dem
-            .detectors
+        dem.detectors
             .iter()
             .map(|d| d.id)
             .chain(
                 raw.iter()
                     .flat_map(|(_, detectors, _)| detectors.iter().copied()),
             )
-            .collect();
-        if let Some(&id) = kept.difference(&known).next() {
-            return Err(DetectorSectorReductionError::UnknownDetector { id });
+            .collect()
+    }
+
+    /// Keep the smallest individually exact candidate, breaking ties by input order.
+    ///
+    /// # Errors
+    /// Validates all ids first, returning `UnknownDetector` for caller errors.
+    /// Returns `NoExactSector` if no individual candidate passes closure.
+    pub fn with_smallest_exact_sector(
+        dem: &DetectorErrorModel,
+        candidates: &[Vec<u32>],
+    ) -> Result<Self, DetectorSectorReductionError> {
+        let known = Self::known_detectors(dem);
+        let mut ordered = Vec::with_capacity(candidates.len());
+        for (position, candidate) in candidates.iter().enumerate() {
+            let kept: BTreeSet<_> = candidate.iter().copied().collect();
+            if let Some(&id) = kept.difference(&known).next() {
+                return Err(DetectorSectorReductionError::UnknownDetector { id });
+            }
+            ordered.push((position, kept));
         }
-        Self::reduce(dem, &kept)
+        ordered.sort_by_key(|(position, kept)| (kept.len(), *position));
+        let mut largest = None;
+        for (_, kept) in ordered {
+            match Self::reduce(dem, &kept) {
+                Ok(reduction) => return Ok(reduction),
+                Err(error) => {
+                    if largest.as_ref().is_none_or(|(size, _)| kept.len() > *size) {
+                        largest = Some((kept.len(), Box::new(error)));
+                    }
+                }
+            }
+        }
+        Err(DetectorSectorReductionError::NoExactSector {
+            candidates: candidates.len(),
+            largest,
+        })
     }
 
     /// Keep every detector whose `fault_sector` equals `sector` exactly (case-sensitive).
@@ -650,6 +725,229 @@ mod tests {
         assert_eq!(lifted.distance, full_result.distance);
         assert_logical(&full, &lifted);
         assert!(r.reduced_dem().to_mechanisms().0.len() < full.to_mechanisms().0.len());
+    }
+
+    #[test]
+    fn smallest_exact_sector_selection() {
+        let full = dem(&[(&[5], &[0]), (&[5], &[]), (&[9], &[])]);
+        let choose = |candidates: &[Vec<u32>]| {
+            DetectorSectorReduction::with_smallest_exact_sector(&full, candidates)
+        };
+        assert_eq!(
+            choose(&[vec![5, 9], vec![5, 5]]).unwrap().kept_detectors(),
+            &[5]
+        );
+        assert_eq!(
+            choose(&[vec![5], vec![5, 101, 99], vec![98]]).unwrap_err(),
+            DetectorSectorReductionError::UnknownDetector { id: 99 }
+        );
+        assert_eq!(choose(&[vec![5, 9]]).unwrap().kept_detectors(), &[5, 9]);
+        let neutral = dem(&[(&[5], &[]), (&[9], &[])]);
+        assert_eq!(
+            DetectorSectorReduction::with_smallest_exact_sector(&neutral, &[vec![9, 9], vec![5]],)
+                .unwrap()
+                .kept_detectors(),
+            &[9]
+        );
+        assert_eq!(
+            DetectorSectorReduction::with_smallest_exact_sector(&neutral, &[vec![9], vec![]])
+                .unwrap()
+                .kept_detectors(),
+            [0_u32; 0]
+        );
+    }
+
+    #[test]
+    fn no_exact_sector_diagnostics() {
+        let full = dem(&[(&[0, 1, 2], &[0])]);
+        let candidates = vec![vec![], vec![1, 2, 1], vec![0, 1], vec![0]];
+        let error =
+            DetectorSectorReduction::with_smallest_exact_sector(&full, &candidates).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .starts_with("no exact detector sector among 4 candidate sectors")
+        );
+        let message = error.to_string();
+        assert!(!message.contains("the other sector"));
+        assert!(message.contains(
+            "largest candidate (2 distinct detectors): mechanism 0 with detectors [0, 1, 2] and observables [0] projects to detectors [1, 2]"
+        ));
+        assert!(message.contains("each sector is tried on its own"));
+        assert!(message.contains("with_detectors (keep_detectors in Python)"));
+        let expected = DetectorSectorReduction::with_detectors(&full, &[1, 2]).unwrap_err();
+        assert!(matches!(
+            expected,
+            DetectorSectorReductionError::NotClosed { .. }
+        ));
+        assert_eq!(
+            error,
+            DetectorSectorReductionError::NoExactSector {
+                candidates: 4,
+                largest: Some((2, Box::new(expected))),
+            }
+        );
+        assert_eq!(
+            DetectorSectorReduction::with_smallest_exact_sector(&full, &[]).unwrap_err(),
+            DetectorSectorReductionError::NoExactSector {
+                candidates: 0,
+                largest: None
+            }
+        );
+    }
+
+    #[test]
+    fn derived_detector_sectors_coloration() {
+        let rep3 = ParityCheckMatrix::from_dense(vec![vec![1, 1, 0], vec![0, 1, 1]]).unwrap();
+        let code = HypergraphProductCode::new(&rep3, &rep3).unwrap();
+        let circuit = coloration_memory_circuit(code.hx(), code.hz(), 3, MemoryBasis::Z).unwrap();
+        let sectors = crate::derive_detector_sectors_from_tick_circuit(&circuit).unwrap();
+        let dag = pecos_quantum::DagCircuit::try_from(&circuit).unwrap();
+        assert_eq!(sectors, crate::derive_detector_sectors(&dag).unwrap());
+        let full = DemBuilder::try_from_tick_circuit(&circuit, 0.001, 0.001, 0.001, 0.001).unwrap();
+        let mut ids: Vec<_> = sectors.iter().flatten().copied().collect();
+        ids.sort_unstable();
+        let mut expected: Vec<_> = full.detectors.iter().map(|d| d.id).collect();
+        expected.sort_unstable();
+        assert_eq!(ids, expected);
+        assert!(
+            sectors
+                .iter()
+                .all(|s| !s.is_empty() && s.windows(2).all(|w| w[0] < w[1]))
+        );
+        assert!(sectors.windows(2).all(|w| w[0][0] < w[1][0]));
+        assert!(sectors.iter().filter(|s| s.len() > 1).count() >= 2);
+        let reduction =
+            DetectorSectorReduction::with_smallest_exact_sector(&full, &sectors).unwrap();
+        assert!(reduction.reduced_dem().to_mechanisms().0.len() < full.to_mechanisms().0.len());
+        let witness = connected_cluster_fault_distance(reduction.reduced_dem(), 4).unwrap();
+        assert_eq!(witness.distance, 3);
+        assert_eq!(
+            connected_cluster_fault_distance(&full, 4).unwrap().distance,
+            witness.distance
+        );
+        for model in [&full, reduction.reduced_dem()] {
+            assert_eq!(
+                connected_cluster_fault_distance(model, witness.distance - 1),
+                None
+            );
+        }
+        assert_logical(&full, &reduction.lift(&witness).unwrap());
+        let labels: BTreeSet<_> = full
+            .detectors
+            .iter()
+            .filter(|d| reduction.kept_detectors().contains(&d.id))
+            .map(|d| d.fault_sector.as_deref())
+            .collect();
+        assert_eq!(labels.len(), 1);
+        assert!(!labels.contains(&None));
+    }
+
+    #[test]
+    fn derived_detector_sectors_skip_noiseless() {
+        use pecos_core::Gate;
+        use pecos_num::graph::Attribute;
+        let mut dag = pecos_quantum::DagCircuit::new();
+        let preparation = dag.add_gate_auto_wire(Gate::pz(&[0]));
+        dag.pz(&[1]);
+        dag.pz(&[2]);
+        dag.cx(&[(0, 1)]);
+        dag.cx(&[(0, 2)]);
+        dag.mz(&[1]);
+        dag.mz(&[2]);
+        dag.set_attr("num_measurements", Attribute::String("2".into()));
+        dag.set_attr(
+            "detectors",
+            Attribute::String(r#"[{"id":0,"meas_ids":[0]},{"id":1,"meas_ids":[1]}]"#.into()),
+        );
+        dag.set_attr("observables", Attribute::String("[]".into()));
+        assert_eq!(
+            crate::derive_detector_sectors(&dag).unwrap(),
+            vec![vec![0, 1]]
+        );
+        dag.set_gate_attr(preparation, "noiseless", Attribute::Bool(true));
+        assert_eq!(
+            crate::derive_detector_sectors(&dag).unwrap(),
+            vec![vec![0], vec![1]]
+        );
+    }
+
+    #[test]
+    fn derived_detector_sectors_sparse_ids_and_reader_errors_propagate() {
+        use pecos_num::graph::Attribute;
+        let mut dag = pecos_quantum::DagCircuit::new();
+        dag.pz(&[0]);
+        dag.mz(&[0]);
+        dag.set_attr("num_measurements", Attribute::String("1".into()));
+        dag.set_attr(
+            "detectors",
+            Attribute::String(r#"[{"id":9,"meas_ids":[0,0]},{"id":5,"meas_ids":[0]}]"#.into()),
+        );
+        dag.set_attr("observables", Attribute::String("[]".into()));
+        assert_eq!(
+            crate::derive_detector_sectors(&dag).unwrap(),
+            vec![vec![5], vec![9]]
+        );
+        dag.set_attr("num_measurements", Attribute::String("2".into()));
+        assert!(matches!(
+            crate::derive_detector_sectors(&dag),
+            Err(crate::DemBuilderError::Definition(_))
+        ));
+        dag.set_attr("num_measurements", Attribute::String("1".into()));
+        dag.set_attr(
+            "detectors",
+            Attribute::String(r#"[{"id":5,"meas_ids":[2]}]"#.into()),
+        );
+        assert!(matches!(
+            crate::derive_detector_sectors(&dag),
+            Err(crate::DemBuilderError::Definition(_))
+        ));
+    }
+
+    #[test]
+    fn derived_detector_sectors_upfront_checks() {
+        use pecos_num::graph::Attribute;
+        let mut tick = pecos_quantum::TickCircuit::new();
+        tick.tick().pz(&[0]);
+        tick.get_tick_mut(0)
+            .unwrap()
+            .set_gate_attr(0, "noiseless", Attribute::Int(1));
+        assert!(matches!(
+            crate::derive_detector_sectors_from_tick_circuit(&tick),
+            Err(crate::DemBuilderError::ConfigurationError(message)) if message.contains("tick 0")
+        ));
+        tick.tick().channel(pecos_core::channel::BitFlip(0.1, 0));
+        let dag = pecos_quantum::DagCircuit::try_from(&tick).unwrap();
+        for result in [
+            crate::derive_detector_sectors(&dag),
+            crate::derive_detector_sectors_from_tick_circuit(&tick),
+        ] {
+            let Err(crate::DemBuilderError::ConfigurationError(message)) = result else {
+                panic!("expected inline-noise configuration error");
+            };
+            assert!(message.contains("does not support inline-noise circuits"));
+            assert!(message.contains("keep_detectors"));
+        }
+    }
+
+    #[test]
+    fn derived_detector_sectors_unsupported_tick_gate() {
+        let mut tick = pecos_quantum::TickCircuit::new();
+        tick.tick().t(&[0]);
+        let Err(crate::DemBuilderError::UnsupportedGate(error)) =
+            crate::derive_detector_sectors_from_tick_circuit(&tick)
+        else {
+            panic!("expected an unsupported-gate error");
+        };
+        assert_eq!(error.gate_type, pecos_core::gate_type::GateType::T);
+        // A tick location shows the tick entry's own check fired, not the DAG path's.
+        assert!(matches!(
+            error.location,
+            crate::fault_tolerance::propagator::UnsupportedGateLocation::Tick {
+                tick: 0,
+                gate_in_tick: 0
+            }
+        ));
     }
 
     #[test]

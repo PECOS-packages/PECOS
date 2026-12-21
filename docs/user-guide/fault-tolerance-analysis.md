@@ -187,8 +187,9 @@ detectors, which see X-type faults. Only circuit-built DEMs carry these labels;
 use `keep_detectors` for DEM text or an explicit selection.
 
 ```python
+circuit = build_memory_circuit(distance=3, rounds=3, basis="Z")
 surface_dem = DetectorErrorModel.from_circuit(
-    build_memory_circuit(distance=3, rounds=3, basis="Z"),
+    circuit,
     p1=0.001,
     p2=0.001,
     p_meas=0.001,
@@ -199,6 +200,26 @@ witness = reduction.dem.graphlike_fault_distance()
 assert witness is not None and witness.distance == 3
 full_witness = reduction.lift(witness)
 assert full_witness.distance == 3
+```
+
+For CSS circuits without labels, sectors can be derived from single-qubit X and Z
+faults: each derived sector is tried on its own, and the smallest passing the
+existing exact check is used. Inline-noise circuits are not supported; pass
+`keep_detectors` instead.
+
+```python
+circuit = build_memory_circuit(distance=3, rounds=3, basis="Z")
+surface_dem = DetectorErrorModel.from_circuit(
+    circuit,
+    p1=0.001,
+    p2=0.001,
+    p_meas=0.001,
+    p_prep=0.001,
+)
+reduction = surface_dem.detector_sector_reduction(circuit=circuit)
+assert len(reduction.kept_detectors) < len(surface_dem.detector_coordinates())
+witness = reduction.dem.connected_cluster_fault_distance(4)
+assert witness is not None and witness.distance == 3
 ```
 
 Reduction preserves unit-weight fault distance, including absence of a witness

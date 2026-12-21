@@ -1,7 +1,7 @@
 // Copyright 2026 The PECOS Developers
 //
 // Licensed under the Apache License, Version 2.0
-//! Generator selection, product phase and pivot transfer for Z measurement.
+//! Generator selection, signed row products and pivot transfer for Z measurement.
 #![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
@@ -266,6 +266,83 @@ proof fn product_bits(
 
 spec fn valid_sites(x: Seq<u64>, sites: Seq<usize>, width: int) -> bool {
     forall|j: int| 0 <= j < sites.len() ==> #[trigger] sites[j] * width + width <= x.len()
+}
+
+// For each word, the processed prefix includes the current site only
+// once that word has been written. At completion this is membership in
+// the full list, independent of the order in which sites were visited.
+spec fn listed(sites: Seq<usize>, end: int, q: usize) -> bool {
+    exists|k: int| 0 <= k < end && sites[k] == q
+}
+
+spec fn support_updated(
+    old_plane: Seq<u64>,
+    plane: Seq<u64>,
+    mask: Seq<u64>,
+    sites: Seq<usize>,
+    j: int,
+    end: int,
+) -> bool {
+    &&& old_plane.len() == plane.len()
+    &&& forall|q: usize, w: int|
+        0 <= w < mask.len() && q * mask.len() + w < plane.len() ==> #[trigger] plane[q * mask.len()
+            + w] == if listed(sites, j + (w < end) as int, q) {
+            old_plane[q * mask.len() + w] ^ mask[w]
+        } else {
+            old_plane[q * mask.len() + w]
+        }
+}
+
+proof fn support_step(
+    orig: Seq<u64>,
+    plane: Seq<u64>,
+    mask: Seq<u64>,
+    sites: Seq<usize>,
+    j: int,
+    w: int,
+)
+    requires
+        0 <= j < sites.len(),
+        0 <= w < mask.len(),
+        sites.no_duplicates(),
+        valid_sites(orig, sites, mask.len() as int),
+        support_updated(orig, plane, mask, sites, j, w),
+    ensures
+        ({
+            let i = sites[j] * mask.len() + w;
+            support_updated(orig, plane.update(i, plane[i] ^ mask[w]), mask, sites, j, w + 1)
+        }),
+{
+    let width = mask.len() as int;
+    let i = sites[j] * width + w;
+    let next = plane.update(i, plane[i] ^ mask[w]);
+    assert forall|q: usize, k: int|
+        0 <= k < width && q * width + k < plane.len() implies #[trigger] next[q * width + k]
+        == if listed(sites, j + (k < w + 1) as int, q) {
+        orig[q * width + k] ^ mask[k]
+    } else {
+        orig[q * width + k]
+    } by {
+        let idx = q * width + k;
+        assert((idx == i) == (q == sites[j] && k == w)) by (nonlinear_arith)
+            requires
+                idx == q * width + k,
+                i == sites[j] * width + w,
+                0 <= k < width,
+                0 <= w < width,
+        ;
+        assert(plane[idx] == if listed(sites, j + (k < w) as int, q) {
+            orig[idx] ^ mask[k]
+        } else {
+            orig[idx]
+        });
+        if k == w {
+            assert(listed(sites, j + 1, q) == (listed(sites, j, q) || sites[j] == q));
+            if q == sites[j] {
+                assert(!listed(sites, j, q));
+            }
+        }
+    }
 }
 
 spec fn crossing_word(x: Seq<u64>, sites: Seq<usize>, width: int, w: int, end: int) -> u64

@@ -158,3 +158,71 @@ pub(crate) fn multiply_columns(
         }
     }
 }
+
+/// Left-multiply selected rows by the old pivot. Both planes use the
+/// same snapshot, including when an X site is also a Z site.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        old(minus)@.len() == selected@.len() == old(imag)@.len(),
+        old(x)@.len() == old(z)@.len(),
+        valid_sites(old(x)@, sites.0@, selected@.len() as int),
+        valid_sites(old(z)@, sites.1@, selected@.len() as int),
+        sites.0@.no_duplicates(), sites.1@.no_duplicates(),
+    ensures
+        columns_updated(old(minus)@, old(imag)@, final(minus)@, final(imag)@,
+                        selected@, old(x)@, sites.1@, phase, selected@.len() as int),
+        support_updated(old(x)@, final(x)@, selected@, sites.0@, sites.0@.len() as int, 0),
+        support_updated(old(z)@, final(z)@, selected@, sites.1@, sites.1@.len() as int, 0)
+))]
+pub(crate) fn multiply_selected(
+    minus: &mut [u64],
+    imag: &mut [u64],
+    x: &mut [u64],
+    z: &mut [u64],
+    selected: &[u64],
+    sites: (&[usize], &[usize]),
+    phase: (bool, bool),
+) {
+    let (xs, zs) = sites;
+    multiply_columns(minus, imag, selected, x, zs, phase);
+    xor_support(x, selected, xs);
+    xor_support(z, selected, zs);
+}
+
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        valid_sites(old(plane)@, sites@, selected@.len() as int),
+        sites@.no_duplicates(),
+    ensures support_updated(old(plane)@, final(plane)@, selected@, sites@, sites@.len() as int, 0)
+))]
+fn xor_support(plane: &mut [u64], selected: &[u64], sites: &[usize]) {
+    let width = selected.len();
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(plane@.len() == plane.len()); }
+    let mut j = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            j <= sites.len(), width == selected.len(), sites@.no_duplicates(),
+            old(plane)@.len() <= usize::MAX, valid_sites(old(plane)@, sites@, width as int),
+            support_updated(old(plane)@, plane@, selected@, sites@, j as int, 0)
+        decreases sites.len() - j
+    ))]
+    while j < sites.len() {
+        let base = sites[j] * width;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                j < sites.len(), width == selected.len(), sites@.no_duplicates(),
+                old(plane)@.len() <= usize::MAX, valid_sites(old(plane)@, sites@, width as int),
+                base == sites@[j as int] * width, w <= width,
+                support_updated(old(plane)@, plane@, selected@, sites@, j as int, w as int)
+        ))]
+        for w in 0..width {
+            #[cfg(verus_keep_ghost)]
+            proof! { support_step(old(plane)@, plane@, selected@, sites@, j as int, w as int); }
+            plane[base + w] ^= selected[w];
+        }
+        j += 1;
+    }
+}

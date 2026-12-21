@@ -3537,8 +3537,69 @@ mod unflippable_tests {
         });
     }
 
+    #[cfg(feature = "pymatching")]
+    fn assert_beam_matches_pymatching(dem: &str, syndrome: &[u8]) {
+        let model = DecodeModel::SingleDem(dem.into());
+        let predict = |name| {
+            DecoderSpec::parse(name)
+                .unwrap()
+                .build(&model)
+                .unwrap()
+                .decode_obs(syndrome)
+                .unwrap()
+        };
+        assert_eq!(predict("beamsearch"), predict("pymatching"));
+    }
+
+    #[cfg(feature = "pymatching")]
     #[test]
-    fn beam_errors_use_global_indices() {
+    fn beam_defers_to_pymatching() {
+        let dem = "error(0.1) D0 D1 L0
+                   error(0) D2 D4 L0 L1
+                   error(0.1) D2 D3 L0
+                   error(0.1) D2 D3 L0 L1
+                   error(0.1) D2 D3 L0
+                   error(0.1) D2 D3
+                   error(0.1) D2 D3 L0 L1
+                   error(0.1) D2 D3 ^ D3 D4 ^ D2 D4 L1
+                   detector(0,0,0) D0
+                   detector(1,0,0) D1
+                   detector(2,0,0) D2
+                   detector(3,0,0) D3
+                   detector(4,0,0) D4
+                   detector(5,0,0) D5";
+        assert_beam_matches_pymatching(dem, &[0, 0, 1, 0, 1, 0]);
+    }
+
+    #[cfg(feature = "pymatching")]
+    #[test]
+    fn beam_defers_zero_xor_components_to_pymatching() {
+        let dem = "error(0.1) D0 D1
+                   error(0.1) D1 D2 ^ D2 D3 ^ D1 D3 L0
+                   detector(0,0,0) D0
+                   detector(1,0,0) D1
+                   detector(2,0,0) D2
+                   detector(3,0,0) D3";
+        assert_beam_matches_pymatching(dem, &[0, 1, 0, 1]);
+    }
+
+    #[cfg(feature = "pymatching")]
+    #[test]
+    fn beam_rejects_zero_width_spec() {
+        let result = DecoderSpec::parse("beamsearch:k=0")
+            .unwrap()
+            .build(&DecodeModel::SingleDem("error(0.1) D0 L0".into()));
+        assert!(matches!(
+            result,
+            Err(DecoderError::InvalidConfiguration(message))
+                if message.contains("beam_width")
+                    && message.contains('0')
+                    && message.contains("at least 1")
+        ));
+    }
+
+    #[test]
+    fn beam_phase2_errors_use_global_indices() {
         use std::fmt::Write;
         let mut dem = String::from("error(0.1) D0 L0\n");
         for d in 0..12 {

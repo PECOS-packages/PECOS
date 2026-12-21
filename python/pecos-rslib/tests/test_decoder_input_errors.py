@@ -850,6 +850,26 @@ def test_css_unflippable_detector(sector):
     assert decoder.decode_css(bytes([1, 0, 0]), bytes([0, 0, 0])) == (1, 0)
 
 
+def test_beam_defers_to_pymatching():
+    dem = """error(0.1) D0 D1 L0
+error(0) D2 D4 L0 L1
+error(0.1) D2 D3 L0
+error(0.1) D2 D3 L0 L1
+error(0.1) D2 D3 L0
+error(0.1) D2 D3
+error(0.1) D2 D3 L0 L1
+error(0.1) D2 D3 ^ D3 D4 ^ D2 D4 L1
+detector(0,0,0) D0
+detector(1,0,0) D1
+detector(2,0,0) D2
+detector(3,0,0) D3
+detector(4,0,0) D4
+detector(5,0,0) D5"""
+    batch = SampleBatch([[0, 0, 1, 0, 1, 0]], [0])
+    expected = batch.decode(dem, "pymatching", predictions=True).predictions
+    assert batch.decode(dem, "beamsearch", predictions=True).predictions == expected
+
+
 @pytest.mark.parametrize("spec", ["beamsearch", "beamsearch:step=3", "beamsearch:step=2,buf=1"])
 def test_beam_unflippable_global_detector(spec):
     dem = "error(0.1) D0 L0\n"

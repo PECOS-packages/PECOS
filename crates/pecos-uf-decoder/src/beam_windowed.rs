@@ -83,7 +83,7 @@ fn render_soft_window(
 pub struct BeamSearchConfig {
     /// Windowed decoder parameters.
     pub window: BeamWindowConfig,
-    /// Number of beam hypotheses (K). Default 5.
+    /// Number of beam hypotheses (K). Must be at least 1. Default 5.
     pub beam_width: usize,
     /// Perturbation sigma for log-normal weight noise. Default 0.5.
     pub perturbation_sigma: f64,
@@ -113,21 +113,24 @@ struct Hypothesis {
 struct BeamWindow<D> {
     decoders: Vec<D>,
     local_to_global: Vec<u32>,
+    unflippable: Vec<usize>,
     is_core: Vec<bool>,
     num_local: usize,
 }
 
 /// Beam search windowed decoder.
 ///
-/// Maintains K correction hypotheses across window boundaries. Each window
-/// expands K hypotheses × K perturbed decoders = K² candidates, pruned
-/// to K by total correction weight. After all windows, picks the
-/// lowest-weight hypothesis and optionally runs a Phase-2 residual decode.
+/// Each Phase-1 window uses the original syndrome and expands up to K
+/// hypotheses with K decoders. The beam retains up to K candidates by total
+/// correction weight. Surviving hypotheses vote on the final prediction
+/// after an optional Phase-2 decode of each residual syndrome.
 ///
-/// The key insight: different hypotheses propagate different
-/// `correction_effect` vectors to subsequent windows, so each hypothesis
-/// sees a different modified syndrome. This explores different string
-/// continuations across window boundaries.
+/// With Phase 2, a window commits nothing if a fired detector has no incident
+/// edge in its [`DemMatchingGraph`](pecos_decoder_core::DemMatchingGraph).
+/// This skip list is exact for [`UfDecoder`](crate::UfDecoder), the only
+/// Phase-1 decoder built by the spec layer. Phase 2 decides feasibility on
+/// the residual syndrome. Without Phase 2, any such firing rejects the shot
+/// before window decoding.
 pub struct BeamSearchWindowedDecoder<D> {
     windows: Vec<BeamWindow<D>>,
     unflippable: Vec<usize>,
@@ -146,7 +149,8 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
     /// # Errors
     ///
     /// Returns `DecoderError` if the DEM is outside
-    /// [`StructuredDem::from_dem_str`]'s strict flattened grammar or factories fail.
+    /// [`StructuredDem::from_dem_str`]'s strict flattened grammar, the beam width
+    /// is zero, or a factory fails.
     pub fn from_dem<F1, F2>(
         dem: &str,
         config: BeamSearchConfig,
@@ -167,7 +171,8 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
     ///
     /// # Errors
     ///
-    /// Returns `DecoderError` if the model is incompatible or a factory fails.
+    /// Returns `DecoderError` if the beam width is zero, the model is incompatible,
+    /// or a factory fails.
     pub fn from_structured_dem<F1, F2>(
         dem: &StructuredDem,
         config: BeamSearchConfig,
@@ -178,10 +183,15 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
         F1: FnMut(&str) -> Result<D, DecoderError>,
         F2: FnMut(&StructuredDem) -> Result<Box<dyn ObservableDecoder>, DecoderError>,
     {
+        let k = config.beam_width;
+        if k == 0 {
+            return Err(DecoderError::InvalidConfiguration(
+                "beam_width must be at least 1, got 0".into(),
+            ));
+        }
         let (det_times, num_detectors, step_size, total_t) =
             window_parameters(dem, &config.window)?;
         let buffer_size = config.window.buffer_size;
-        let k = config.beam_width;
 
         let mut windows = Vec::new();
         let mut unflippable = Vec::new();
@@ -211,12 +221,18 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
                     touched[node as usize] = true;
                 }
             }
-            unflippable.extend(
-                touched
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(d, &t)| (!t).then_some(local_to_global[d] as usize)),
-            );
+            let local_unflippable: Vec<_> = touched
+                .iter()
+                .enumerate()
+                .filter_map(|(d, &t)| (!t).then_some(d))
+                .collect();
+            if phase2_factory.is_none() {
+                unflippable.extend(
+                    local_unflippable
+                        .iter()
+                        .map(|&d| local_to_global[d] as usize),
+                );
+            }
             let ext = config.window.core_extend as f64;
             let is_core: Vec<bool> = local_to_global
                 .iter()
@@ -252,6 +268,7 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
                 windows.push(BeamWindow {
                     decoders,
                     local_to_global,
+                    unflippable: local_unflippable,
                     is_core,
                     num_local,
                 });
@@ -291,13 +308,20 @@ impl<D: EdgeTrackingDecoder> ObservableDecoder for BeamSearchWindowedDecoder<D> 
     }
 
     /// # Errors
-    /// Returns `InvalidSyndrome` naming a global unflippable detector before window dispatch.
+    /// Rejects a wrong syndrome length and propagates decoder errors.
+    /// With Phase 2, a window commits nothing if a fired detector has no edge
+    /// in its matching graph. Phase 2 decides feasibility on the residual
+    /// syndrome and returns any error in its decoder family's own wording.
+    /// Without Phase 2, such a firing returns `InvalidSyndrome` naming the
+    /// global detector before window dispatch.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, DecoderError> {
         check_syndrome_length(self.num_detectors, syndrome.len())?;
-        pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
+        if self.residual_decoder.is_none() {
+            pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
+        }
         let k = self.beam_width;
         let commit_weight_max = self.commit_weight_max;
 
@@ -312,16 +336,18 @@ impl<D: EdgeTrackingDecoder> ObservableDecoder for BeamSearchWindowedDecoder<D> 
 
         // Process each window: expand K hypotheses × K decoders → prune to K.
         for window in &mut self.windows {
-            let actual_k = window.decoders.len();
-            let mut candidates: Vec<Hypothesis> = Vec::with_capacity(beam.len() * actual_k);
-
             // Build window syndrome from the original (Phase-1 windows are
             // independent — correction_effect is only used for Phase-2 residual).
             let mut window_syn = vec![0u8; window.num_local];
             for (local_id, &global_id) in window.local_to_global.iter().enumerate() {
                 window_syn[local_id] = syndrome[global_id as usize];
             }
+            if window.unflippable.iter().any(|&d| window_syn[d] != 0) {
+                continue;
+            }
 
+            let actual_k = window.decoders.len();
+            let mut candidates: Vec<Hypothesis> = Vec::with_capacity(beam.len() * actual_k);
             for hyp in &beam {
                 // Decode with each perturbed decoder.
                 for decoder in &mut window.decoders {
@@ -423,6 +449,99 @@ impl<D: EdgeTrackingDecoder> ObservableDecoder for BeamSearchWindowedDecoder<D> 
 mod tests {
     use super::*;
     use crate::{UfDecoder, UfDecoderConfig};
+    use pecos_decoder_core::obs_mask::ObsMask;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    // D4 is local detector 2 in the second window. Only the zero-XOR line touches it.
+    const TWO_WINDOWS: &str = "error(0.1) D0 D1 L0
+                               error(0.1) D2 D3
+                               error(0.1) D2 D3 ^ D3 D4 L1 ^ D2 D4
+                               detector(0,0,0) D0
+                               detector(1,0,0) D1
+                               detector(0,0,1) D2
+                               detector(1,0,1) D3
+                               detector(2,0,1) D4";
+
+    fn two_window_config() -> BeamSearchConfig {
+        BeamSearchConfig {
+            window: BeamWindowConfig {
+                step_size: 1,
+                buffer_size: 0,
+                commit_weight_max: 0.0,
+                ..BeamWindowConfig::default()
+            },
+            ..BeamSearchConfig::default()
+        }
+    }
+
+    struct RecordingDecoder(Rc<RefCell<Vec<Vec<u8>>>>);
+
+    impl ObservableDecoder for RecordingDecoder {
+        fn decode_obs(&mut self, syndrome: &[u8]) -> Result<ObsMask, DecoderError> {
+            self.0.borrow_mut().push(syndrome.to_vec());
+            Ok(ObsMask::from_u64(2))
+        }
+    }
+
+    #[test]
+    fn beam_skips_only_the_window_with_an_unflippable_firing() {
+        let residuals = Rc::new(RefCell::new(Vec::new()));
+        let phase2 = |_: &str| -> Result<Box<dyn ObservableDecoder>, DecoderError> {
+            Ok(Box::new(RecordingDecoder(Rc::clone(&residuals))))
+        };
+        let mut decoder = BeamSearchWindowedDecoder::from_dem(
+            TWO_WINDOWS,
+            two_window_config(),
+            |text| UfDecoder::from_dem(text, UfDecoderConfig::windowed()),
+            Some(phase2),
+        )
+        .unwrap();
+        assert_eq!(decoder.num_windows(), 2);
+        let mask = decoder.decode_to_observables(&[1, 1, 0, 1, 1]).unwrap();
+        assert_eq!(*residuals.borrow(), [[0, 0, 0, 1, 1]]);
+        assert_eq!(mask, 3);
+
+        // With D4 quiet the same window commits D2-D3.
+        decoder.decode_obs(&[0, 0, 1, 1, 0]).unwrap();
+        assert_eq!(*residuals.borrow(), [[0, 0, 0, 1, 1], [0; 5]]);
+    }
+
+    #[test]
+    fn beam_without_phase2_rejects_global_detector() {
+        let mut decoder = BeamSearchWindowedDecoder::from_dem(
+            TWO_WINDOWS,
+            two_window_config(),
+            |text| UfDecoder::from_dem(text, UfDecoderConfig::windowed()),
+            None::<fn(&str) -> Result<Box<dyn ObservableDecoder>, DecoderError>>,
+        )
+        .unwrap();
+        assert_eq!(decoder.num_windows(), 2);
+        let error = decoder.decode_obs(&[1, 1, 0, 1, 1]).unwrap_err();
+        assert!(matches!(error, DecoderError::InvalidSyndrome(_)));
+        assert!(error.to_string().contains("detector 4 fired"), "{error}");
+    }
+
+    #[test]
+    fn beam_rejects_zero_width() {
+        let config = BeamSearchConfig {
+            beam_width: 0,
+            ..two_window_config()
+        };
+        let result = BeamSearchWindowedDecoder::from_dem(
+            TWO_WINDOWS,
+            config,
+            |text| UfDecoder::from_dem(text, UfDecoderConfig::windowed()),
+            None::<fn(&str) -> Result<Box<dyn ObservableDecoder>, DecoderError>>,
+        );
+        assert!(matches!(
+            result,
+            Err(DecoderError::InvalidConfiguration(message))
+                if message.contains("beam_width")
+                    && message.contains('0')
+                    && message.contains("at least 1")
+        ));
+    }
 
     #[test]
     fn beamsearch_accepts_components_that_coincide_after_projection() {

@@ -34,9 +34,12 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   PyMatching (including correlated mode), and the decoder-spec / `ObservableDecoder` routes
   for Tesseract and Tesseract Trellis reject shots firing detectors that no
   mechanism in the decoder's model can flip, raising `ValueError` in Python
-  (#1266). Logical-subgraph and beam-search unflippable-detector errors name global
-  indices; other inner errors may still use local indices. CSS concatenated routes
-  name concatenated indices; separate-sector routes identify the sector.
+  (#1266). Logical-subgraph and beam-search unflippable-detector errors name
+  global indices. Other inner errors may still use local indices. With phase 2,
+  `beamsearch` skips a phase-1 window if a fired detector has no incident edge
+  in that window's matching graph. Phase 2 decides feasibility on the residual
+  syndrome and its decoder family determines the error wording. CSS concatenated
+  routes name concatenated indices. Separate-sector routes identify the sector.
   The default Rust `decode_batch_to_observables` prefixes per-shot errors.
   Python logical `decode_batch` and CSS `decode_count_batch` prefix per-shot
   errors. Logical `decode_count` and `decode_count_parallel` name unflippable and

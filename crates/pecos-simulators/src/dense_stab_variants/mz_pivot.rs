@@ -124,3 +124,74 @@ pub(super) fn select(n: usize, width: usize, qubit: usize, x: &[u64], z: &[u64])
     proof! { finish_search(n as int, qubit as int, x@, z@, pivot as int, best as int); }
     pivot
 }
+
+/// Copy the old pivot into its paired destabilizer while collecting the
+/// sites used by later row products. Run once per plane, before clearing it.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(
+    requires
+        pivot < n, stride == (n+63)/64,
+        stab.len() == old(dual).len() == n*stride,
+    ensures
+        copied(stab@, old(dual)@, final(dual)@, n as int, pivot as int, n as int),
+        final(sites)@ == positions(stab@, n as int, pivot as int, n as int)
+))]
+pub(super) fn copy_support(
+    n: usize,
+    stride: usize,
+    pivot: usize,
+    stab: &[u64],
+    dual: &mut [u64],
+    sites: &mut Vec<usize>,
+) {
+    let word = pivot / 64;
+    let mask = 1u64 << (pivot % 64);
+    sites.clear();
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            pivot < n, stride == (n+63)/64, word == pivot/64, mask == 1u64 << (pivot%64),
+            stab.len() == old(dual).len() == dual.len() == n*stride, q <= n,
+            copied(stab@, old(dual)@, dual@, n as int, pivot as int, q as int),
+            sites@ == positions(stab@, n as int, pivot as int, q as int)
+    ))]
+    for q in 0..n {
+        #[cfg(verus_keep_ghost)]
+        proof! { access(q, n as int, stride, word); }
+        let i = q * stride + word;
+        let bits = stab[i] & mask;
+        let next = (dual[i] & !mask) | bits;
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            read(stab[i as int], (pivot % 64) as u32);
+            copy_bits(stab[i as int], dual[i as int], (pivot % 64) as u32, next);
+            copy_step(stab@, old(dual)@, dual@, dual@.update(i as int, next), n as int, pivot as int, q as int);
+        }
+        dual[i] = next;
+        if bits != 0 {
+            sites.push(q);
+        }
+    }
+}
+
+/// The paired destabilizer already holds the pivot. Exclude it from
+/// the rows that will be multiplied by that pivot.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires pivot / 64 < column@.len(),
+    ensures
+        result@.len() == column@.len(),
+        forall|i:int| 0 <= i < 64*column@.len() ==>
+            #[trigger] selected(result@, i) == (i != pivot && selected(column@, i))
+))]
+pub(super) fn other_rows(column: &[u64], pivot: usize) -> Vec<u64> {
+    let mut rows = Vec::with_capacity(column.len());
+    rows.extend_from_slice(column);
+    #[cfg(verus_keep_ghost)]
+    proof! { assert(rows@ =~= column@); }
+    let word = pivot / 64;
+    let mask = 1u64 << (pivot % 64);
+    rows[word] &= !mask;
+    #[cfg(verus_keep_ghost)]
+    proof! { excluded(column@, rows@, pivot as int); }
+    rows
+}

@@ -1,7 +1,7 @@
 // Copyright 2026 The PECOS Developers
 //
 // Licensed under the Apache License, Version 2.0
-//! Generator selection, product phase and pivot phase transfer for Z measurement.
+//! Generator selection, product phase and pivot transfer for Z measurement.
 #![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
@@ -78,6 +78,17 @@ proof fn transfer_bits(s: u64, d: u64, lane: u32, value: bool, a: u64, b: u64)
                 },
         ;
     }
+    copy_bits(s, d, lane, b);
+}
+
+proof fn copy_bits(s: u64, d: u64, lane: u32, b: u64)
+    requires
+        lane < 64,
+        b == (d & !(1u64 << lane)) | (s & (1u64 << lane)),
+    ensures
+        replaced(d, b, lane, bit(s, lane)),
+{
+    let mask = 1u64 << lane;
     assert forall|k: u32| k < 64 implies #[trigger] bit(b, k) == (if k == lane {
         bit(s, lane)
     } else {

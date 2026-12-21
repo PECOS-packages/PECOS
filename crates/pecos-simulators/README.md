@@ -242,9 +242,10 @@ Unselected rows retain their phases.
 
 The callers supply the original pivot phase and the affected rows.
 `DenseStab` and `DenseStabColOnly` also share a verified calculation
-of the crossing parity. It XORs the **old** destination X columns at
-the supplied pivot Z sites. A positive X-only pivot needs no phase
-update. The other layouts compute the parity in their own row loops.
+of the crossing parity. For each selected row it XORs the **old**
+destination X bits at the supplied pivot Z sites. A positive X-only
+pivot needs no phase update. The other layouts compute the parity in
+their own row loops.
 The `random_mz_` tests exercise that wiring and the exported Y phase.
 
 For `DenseStabColOnly`, Verus also checks the
@@ -256,8 +257,22 @@ selector minimizes the number of X positions plus the number of Z
 positions, counting Y twice. The lowest row index wins a tie. A lone
 candidate needs no score, and a score of one is already minimal.
 
-Pivot choice in the other layouts, support updates, preservation of
-tableau validity and outcome probabilities remain outside these proofs.
+The column-only implementation copies the pivot while collecting its
+X and Z sites. Verus checks each plane separately. The paired
+destabilizer gets every pivot bit, including zeros. All other rows and
+padding keep their old bits. Each site list contains exactly the set
+positions in ascending order, even when the scratch buffer held sites
+from a previous measurement.
+
+Copying before the row products puts an X bit in the paired destabilizer
+at the measured site. Verus checks that `other_rows` removes exactly
+that row from the measured X column. The remaining rows still have
+their original X bits for the crossing calculation.
+
+The caller supplies the planes and the measured column. Pivot choice
+and support copying in the other layouts, the remaining support updates,
+tableau validity after collapse and outcome probabilities remain outside
+these proofs.
 
 ### Benchmarking deterministic Z measurement
 

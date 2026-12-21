@@ -1,8 +1,8 @@
 // Copyright 2026 The PECOS Developers
 //
 // Licensed under the Apache License, Version 2.0
-//! Pivot choice on the random branch of a column-only Z measurement.
-use super::super::{access, read};
+//! Pivot selection and support transfer for random column-only Z measurement.
+use super::super::{access, copy_bits, read, replaced};
 use super::*;
 
 #[path = "../src/dense_stab_variants/mz_pivot.rs"]
@@ -305,6 +305,134 @@ proof fn finish_search(n: int, q: int, x: Seq<u64>, z: Seq<u64>, p: int, best: i
     ) || (best == cost(x, z, n, i, n) && p <= i) by {
         column_bit(x, n, q, i);
         assert(!pending(width(n), 0, i));
+    }
+}
+
+// The pivot sites in ascending order, with one entry per set bit.
+spec fn positions(s: Seq<u64>, n: int, p: int, end: int) -> Seq<usize>
+    decreases end,
+{
+    if end <= 0 {
+        Seq::empty()
+    } else {
+        let prev = positions(s, n, p, end - 1);
+        if entry(s, n, end - 1, p) {
+            prev.push((end - 1) as usize)
+        } else {
+            prev
+        }
+    }
+}
+
+// State the copy by row and qubit, independently of the word mask.
+// Every other row, including padding, retains its original value.
+spec fn copied(s: Seq<u64>, d: Seq<u64>, after: Seq<u64>, n: int, p: int, end: int) -> bool {
+    forall|q: int, i: int|
+        0 <= q < n && 0 <= i < 64 * width(n) ==> #[trigger] entry(after, n, q, i) == if q < end && i
+            == p {
+            entry(s, n, q, p)
+        } else {
+            entry(d, n, q, i)
+        }
+}
+
+proof fn copy_step(
+    s: Seq<u64>,
+    d: Seq<u64>,
+    before: Seq<u64>,
+    after: Seq<u64>,
+    n: int,
+    p: int,
+    k: int,
+)
+    requires
+        0 <= p < n,
+        0 <= k < n,
+        s.len() == d.len() == before.len() == after.len() == n * width(n),
+        k * width(n) + p / 64 < before.len(),
+        copied(s, d, before, n, p, k),
+        ({
+            let idx = k * width(n) + p / 64;
+            &&& after == before.update(idx, after[idx])
+            &&& replaced(before[idx], after[idx], (p % 64) as u32, entry(s, n, k, p))
+        }),
+    ensures
+        copied(s, d, after, n, p, k + 1),
+{
+    let w = width(n);
+    let idx = k * w + p / 64;
+    assert forall|q: int, i: int| 0 <= q < n && 0 <= i < 64 * w implies #[trigger] entry(
+        after,
+        n,
+        q,
+        i,
+    ) == if q < k + 1 && i == p {
+        entry(s, n, q, p)
+    } else {
+        entry(d, n, q, i)
+    } by {
+        let j = q * w + i / 64;
+        assert(0 <= j < n * w) by (nonlinear_arith)
+            requires
+                0 <= q < n,
+                j == q * w + i / 64,
+                0 <= i / 64 < w,
+        ;
+        assert(entry(before, n, q, i) == if q < k && i == p {
+            entry(s, n, q, p)
+        } else {
+            entry(d, n, q, i)
+        });
+        if q != k {
+            assert(j != idx) by (nonlinear_arith)
+                requires
+                    q != k,
+                    j == q * w + i / 64,
+                    idx == k * w + p / 64,
+                    0 <= i / 64 < w,
+                    0 <= p / 64 < w,
+            ;
+        }
+        if j == idx {
+            let lane = (i % 64) as u32;
+            assert(lane < 64);
+            assert((lane == (p % 64) as u32) == (i == p));
+            assert(bit(after[idx], lane) == if i == p {
+                entry(s, n, k, p)
+            } else {
+                bit(before[idx], lane)
+            });
+        } else {
+            assert(after[j] == before[j]);
+        }
+    }
+}
+
+proof fn excluded(col: Seq<u64>, rows: Seq<u64>, p: int)
+    requires
+        0 <= p < 64 * col.len(),
+        rows == col.update(p / 64, col[p / 64] & !(1u64 << (p % 64) as u32)),
+    ensures
+        forall|i: int|
+            0 <= i < 64 * col.len() ==> #[trigger] selected(rows, i) == (i != p && selected(
+                col,
+                i,
+            )),
+{
+    let w = p / 64;
+    let mask = 1u64 << (p % 64) as u32;
+    let d = col[w];
+    assert((d & !mask) == (d & !mask) | (0u64 & mask)) by (bit_vector);
+    copy_bits(0, d, (p % 64) as u32, rows[w]);
+    empty_mask();
+    assert forall|i: int| 0 <= i < 64 * col.len() implies #[trigger] selected(rows, i) == (i != p
+        && selected(col, i)) by {
+        let lane = (i % 64) as u32;
+        assert(lane < 64);
+        if i / 64 == w {
+            assert((lane == (p % 64) as u32) == (i == p));
+            assert(!bit(0, lane));
+        }
     }
 }
 

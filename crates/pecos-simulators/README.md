@@ -182,14 +182,22 @@ For example, the product of Y on a control and Y on that control times
 Z on the target is positive Z on the target. Dropping just one of these
 phase contributions reverses the result.
 
-Run `just verus` to check the [single-generator shortcut](src/dense_stab_variants/mz.rs).
-For equal-length slices, the [proof](verification/dense_mz.rs) checks
-that the helper returns a sign exactly when the mask has one set bit,
-and that the sign is the corresponding bit in the minus plane. The
-caller supplies the right column and establishes determinism. The
-`col_only_mz_` tests exercise those choices, the full phase calculation
-and forced outcomes. The proof does not cover tableau validity or
-measurement collapse.
+Run `just verus` to check both [measurement helpers](src/dense_stab_variants/mz.rs).
+The [proof](verification/dense_mz.rs) checks that the shortcut returns
+a sign exactly when the mask has one set bit and reads the corresponding
+minus bit. For the general product, it models applying the selected
+generators to |0…0⟩ in increasing index order. Each Z contributes a
+sign from the incoming basis bit before X flips it. The reference
+adds the phase of each selected generator separately. Verus checks
+that counting the selected minus and i bits by word gives the same
+phase. With correctly sized planes, the helper returns the high bit
+of the phase exponent modulo four. For a product equal to ±Z, this
+is the exact sign.
+
+The caller must establish determinism and supply the right selection
+and planes from a valid tableau. The `col_only_mz_` tests exercise
+these choices, phase cancellation and forced outcomes. Tableau validity
+and random measurement collapse remain outside the proof.
 
 ### Benchmarking deterministic Z measurement
 

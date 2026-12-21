@@ -1,12 +1,14 @@
 // Copyright 2026 The PECOS Developers
 //
 // Licensed under the Apache License, Version 2.0
-//! Single-generator selection for deterministic Z measurement.
+//! Generator selection and product phase for deterministic Z measurement.
 #![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
 #[path = "../src/dense_stab_variants/mz.rs"]
 mod mz;
+mod set_bits;
+use set_bits::{bit, clear_lowest};
 
 verus! {
 
@@ -46,17 +48,28 @@ proof fn monotone(m: Seq<u64>, i: int, j: int)
     }
 }
 
+// Show that the mathematical count fits before using the u32 count.
+proof fn count_step(word: u64)
+    ensures
+        vstd::bits::nat_count_ones(word as nat) == word.count_ones(),
+        (word != 0) == (word.count_ones() > 0),
+        word.count_ones() == (word / 2).count_ones() + word % 2,
+    decreases word,
+{
+    reveal_with_fuel(vstd::bits::nat_count_ones, 2);
+    if word >= 2 {
+        count_step(word / 2);
+        assert((word / 2).count_ones() <= 64);
+    }
+}
+
 proof fn nonempty(bits: u64, sign: u64)
     ensures
         (bits != 0) == (bits.count_ones() > 0),
         bits == 0 ==> (bits & sign) == 0,
-    decreases bits,
 {
+    count_step(bits);
     assert(0u64 & sign == 0) by (bit_vector);
-    reveal_with_fuel(vstd::bits::nat_count_ones, 2);
-    if bits > 1 {
-        nonempty(bits / 2, sign);
-    }
 }
 
 fn check_single(m: &[u64], signs: &[u64]) -> (result: Option<bool>)
@@ -66,6 +79,236 @@ fn check_single(m: &[u64], signs: &[u64]) -> (result: Option<bool>)
         result == single(m@, signs@),
 {
     mz::single_sign(m, signs)
+}
+
+// Apply the selected stabilizers to |0...0>. In X-before-Z order, each
+// generator acts on the incoming basis label b by a sign (-1)^(z.b),
+// followed by b -> b XOR x. Phase is in quarter turns, modulo four.
+struct Action {
+    basis: Seq<bool>,
+    phase: int,
+}
+
+spec fn dot(b: Seq<bool>, z: Seq<u64>, width: int, w: int, lane: u32, n: int) -> int
+    decreases n,
+{
+    if n <= 0 {
+        0
+    } else {
+        dot(b, z, width, w, lane, n - 1) + if b[n - 1] && bit(z[(n - 1) * width + w], lane) {
+            1int
+        } else {
+            0int
+        }
+    }
+}
+
+spec fn flip(b: Seq<bool>, x: Seq<u64>, width: int, w: int, lane: u32) -> Seq<bool> {
+    Seq::new(b.len(), |q: int| b[q] != bit(x[q * width + w], lane))
+}
+
+spec fn act(x: Seq<u64>, z: Seq<u64>, width: int, w: int, lane: u32, a: Action) -> Action {
+    Action {
+        basis: flip(a.basis, x, width, w, lane),
+        phase: (a.phase + 2 * dot(a.basis, z, width, w, lane, a.basis.len() as int)) % 4,
+    }
+}
+
+// Each set lane acts once, in ascending order. The Rust loop uses
+// mask & (mask - 1) instead of toggling the selected lane explicitly.
+spec fn block(x: Seq<u64>, z: Seq<u64>, width: int, w: int, mask: u64, a: Action) -> Action
+    decreases mask,
+    via block_progress
+{
+    if mask == 0 {
+        a
+    } else {
+        let lane = mask.trailing_zeros();
+        block(x, z, width, w, mask ^ (1u64 << lane), act(x, z, width, w, lane, a))
+    }
+}
+
+#[verifier::decreases_by]
+proof fn block_progress(x: Seq<u64>, z: Seq<u64>, width: int, w: int, mask: u64, a: Action) {
+    if mask != 0 {
+        clear_lowest(mask, mask.trailing_zeros());
+    }
+}
+
+// Scalar phases commute with every factor. Read one generator at a time,
+// from the low lane up. A selected -1 adds two quarter turns and i adds one.
+spec fn scalar(m: u64, signs: u64, imag: u64) -> int
+    decreases m,
+{
+    if m == 0 {
+        0
+    } else {
+        let turns = if bit(m, 0) {
+            2 * (bit(signs, 0) as int) + (bit(imag, 0) as int)
+        } else {
+            0int
+        };
+        turns + scalar(m / 2, signs / 2, imag / 2)
+    }
+}
+
+// Split a masked population count into the low lane and the remaining lanes.
+proof fn count_lane(m: u64, plane: u64)
+    ensures
+        ({
+            let low = bit(m, 0) && bit(plane, 0);
+            (m & plane).count_ones() == ((m / 2) & (plane / 2)).count_ones() + low as int
+        }),
+{
+    assert((m & plane) / 2 == ((m / 2) & (plane / 2))) by (bit_vector);
+    assert(((m & plane) % 2 == 1) == (((m >> 0) & 1 != 0) && ((plane >> 0) & 1 != 0)))
+        by (bit_vector);
+    count_step(m & plane);
+}
+
+proof fn scalar_counts(m: u64, signs: u64, imag: u64)
+    ensures
+        scalar(m, signs, imag) == 2 * (m & signs).count_ones() + (m & imag).count_ones() as int,
+    decreases m,
+{
+    if m == 0 {
+        assert(0u64 & signs == 0 && 0u64 & imag == 0) by (bit_vector);
+        count_step(0);
+    } else {
+        count_lane(m, signs);
+        count_lane(m, imag);
+        scalar_counts(m / 2, signs / 2, imag / 2);
+    }
+}
+
+spec fn product(
+    n: int,
+    m: Seq<u64>,
+    signs: Seq<u64>,
+    imag: Seq<u64>,
+    x: Seq<u64>,
+    z: Seq<u64>,
+    words: int,
+) -> Action
+    decreases words,
+{
+    if words <= 0 {
+        Action { basis: Seq::new(n as nat, |q: int| false), phase: 0 }
+    } else {
+        let w = words - 1;
+        let a = product(n, m, signs, imag, x, z, w);
+        let turns = scalar(m[w], signs[w], imag[w]);
+        block(
+            x,
+            z,
+            m.len() as int,
+            w,
+            m[w],
+            Action { basis: a.basis, phase: (a.phase + turns) % 4 },
+        )
+    }
+}
+
+// The implementation stores a minus parity and a count of i factors.
+spec fn phase(minus: bool, num_i: int) -> int {
+    ((if minus {
+        2int
+    } else {
+        0int
+    }) + num_i) % 4
+}
+
+spec fn packed(basis: Seq<bool>, minus: bool, num_i: usize) -> Action {
+    Action { basis, phase: phase(minus, num_i as int) }
+}
+
+proof fn access(q: usize, n: int, width: usize, w: usize)
+    requires
+        q < n,
+        w < width,
+        n * width <= usize::MAX,
+    ensures
+        q * width + w < n * width,
+{
+    assert(q * width + w < n * width) by (nonlinear_arith)
+        requires
+            q < n,
+            w < width,
+    ;
+}
+
+proof fn read(word: u64, lane: u32)
+    requires
+        lane < 64,
+    ensures
+        (word & (1u64 << lane) != 0) == bit(word, lane),
+{
+    assert((word & (1u64 << lane) != 0) == ((word >> lane) & 1 != 0)) by (bit_vector)
+        requires
+            lane < 64,
+    ;
+}
+
+spec fn shape(
+    n: usize,
+    m: Seq<u64>,
+    signs: Seq<u64>,
+    imag: Seq<u64>,
+    x: Seq<u64>,
+    z: Seq<u64>,
+) -> bool {
+    &&& signs.len() == m.len() && imag.len() == m.len()
+    &&& x.len() == n * m.len() && z.len() == x.len()
+    &&& 64 * m.len() <= usize::MAX
+}
+
+proof fn add_signs(m: u64, signs: u64, imag: u64, minus: bool, count: usize)
+    ensures
+        (m & imag).count_ones() <= 64,
+        phase(minus != ((m & signs).count_ones() & 1 != 0), count + (m & imag).count_ones()) == (
+        phase(minus, count as int) + scalar(m, signs, imag)) % 4,
+{
+    scalar_counts(m, signs, imag);
+    let k = (m & signs).count_ones();
+    assert((k & 1 != 0) == (k % 2 == 1)) by (bit_vector);
+}
+
+proof fn finish(minus: bool, count: usize)
+    ensures
+        (minus != (count & 2 != 0)) == (phase(minus, count as int) >= 2),
+{
+    assert((count & 2 != 0) == (count % 4 >= 2)) by (bit_vector);
+}
+
+// The caller supplies the allocated column planes and a selection whose
+// product is signed Z. Only the reality of its phase on |0> is needed
+// to turn the high phase bit into the exact exponent.
+fn check_product(n: usize, m: &[u64], signs: &[u64], imag: &[u64], x: &[u64], z: &[u64]) -> (result:
+    bool)
+    requires
+        m@.len() == (n + 63) / 64,
+        signs@.len() == m@.len(),
+        imag@.len() == m@.len(),
+        x@.len() == n * m@.len(),
+        z@.len() == x@.len(),
+        product(n as int, m@, signs@, imag@, x@, z@, m@.len() as int).phase % 2 == 0,
+    ensures
+        product(n as int, m@, signs@, imag@, x@, z@, m@.len() as int).phase == if result {
+            2int
+        } else {
+            0int
+        },
+{
+    proof {
+        if n >= 64 {
+            assert(64 * m@.len() <= n * m@.len()) by (nonlinear_arith)
+                requires
+                    n >= 64,
+            ;
+            assert(x@.len() == x.len());
+        }
+    }
+    mz::product_sign(n, m, signs, imag, x, z)
 }
 
 } // verus!

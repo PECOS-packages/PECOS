@@ -42,6 +42,7 @@ use std::arch::x86_64::{__m256i, _mm256_xor_si256};
 
 mod cx;
 mod mz;
+mod mz_scan;
 
 // ========== Helper functions ==========
 
@@ -384,10 +385,7 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
         // Any stabilizer with X on this qubit makes the outcome random.
         let column = col_base..col_base + words_per_col;
         let stab_mask = &self.stab_col_x[column.clone()];
-        // Scan four words per comparison while retaining an early exit
-        // for random measurements. The last group can be incomplete.
-        let (groups, tail) = stab_mask.as_chunks::<4>();
-        if tail.iter().any(|&word| word != 0) || groups.iter().any(|group| *group != [0; 4]) {
+        if mz_scan::has_x(stab_mask) {
             return None;
         }
 

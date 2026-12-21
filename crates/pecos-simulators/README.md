@@ -205,9 +205,23 @@ the destabilizer X column.
 For Hermitian stabilizers the proof also derives that the selected
 product has real phase and that the shortcut, when applicable, gives
 the same sign as the full product. The caller supplies a valid qubit,
-the correct column slices and zero padding. The `col_only_mz_` tests
-exercise the Rust scan and dispatch. Preservation of tableau validity,
-measurement probabilities and random collapse are outside this proof.
+the correct column slices and zero padding.
+
+The [Kani harness](verification/dense_mz_scan.rs) checks the production
+[stabilizer X scan](src/dense_stab_variants/mz_scan.rs) against a
+word-by-word reference for every length from 0 through 32 words (up to
+2,048 qubits). It covers arbitrary bit patterns, including padding bits,
+and every remainder of the four-word scan. Run it from the repository root
+with the Kani version pinned in the [workflow](../../.github/workflows/kani.yml).
+
+```sh
+kani crates/pecos-simulators/verification/dense_mz_scan.rs --output-format terse
+```
+
+The `col_only_mz_` tests exercise column slicing and dispatch, including
+how the scan result determines which path runs. Preservation of tableau
+validity, measurement probabilities and random collapse remain outside
+these proofs.
 
 ### Benchmarking deterministic Z measurement
 

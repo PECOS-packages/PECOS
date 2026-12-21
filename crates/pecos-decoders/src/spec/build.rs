@@ -3740,6 +3740,18 @@ mod unflippable_tests {
 
     #[cfg(feature = "pymatching")]
     #[test]
+    fn beam_defers_window_parity_to_pymatching() {
+        // Each pair must have even parity in the window. PyMatching keeps
+        // the D1-D2 edge of the cancelling triangle in the full model.
+        let dem = "error(0.1) D0 D1
+                   error(0.1) D2 D3
+                   error(0.1) D4 D5
+                   error(0.1) D1 D2 L0 ^ D2 D4 ^ D1 D4";
+        assert_beam_matches_pymatching(dem, &[0, 1, 1, 0, 0, 0]);
+    }
+
+    #[cfg(feature = "pymatching")]
+    #[test]
     fn beam_defers_zero_xor_components_to_pymatching() {
         let dem = "error(0.1) D0 D1
                    error(0.1) D1 D2 ^ D2 D3 ^ D1 D3 L0

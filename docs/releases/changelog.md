@@ -16,10 +16,15 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   unflippable-detector wording of the #1266 entry below. BP+LSD, BP+OSD and
   BeliefFind syndrome inputs also check length (`InvalidDimensions`) and reject
   non-binary bytes; BP+OSD received vectors retain their existing interpretation.
-  `LogicalSubgraphDecoder`, its parallel variant, `LogicalCircuitDecoder` with
-  any budget, and beam-search composites report parity violations with global
-  detector indices. CSS UF checks each sector and names sector or concatenated
-  indices as appropriate. Other inner errors retain their indices.
+  `LogicalSubgraphDecoder`, its parallel variant, and `LogicalCircuitDecoder`
+  with any budget report parity violations with global detector indices.
+  `beamsearch`, which always has a phase 2, skips a phase-1 window if its
+  syndrome violates a parity rule of that window's matching graph. Phase 2
+  decides feasibility on the residual syndrome and its decoder family
+  determines the error wording. A Rust `BeamSearchWindowedDecoder` built
+  without phase 2 reports such violations with global detector indices before
+  decoding. CSS UF checks each sector and names sector or concatenated indices
+  as appropriate. Other inner errors retain their indices.
   `WindowedLogicalSubgraphDecoder` retains its window-solvability check: edgeless
   and boundaryless-pair observing regions can fail construction with a local row
   index, before a shot can be decoded. It has no global composite parity check.
@@ -34,8 +39,8 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   predict zero without constructing an inner decoder. This fixes construction
   failures when an observable's region has no edges and the inner spec is
   `bp_osd`, `bp_lsd`, `belief_find`, `relay_bp`, or `min_sum_bp`.
-  The randomized
-  fault-distance upper bound treats a rejected sample as having no witness.
+  The randomized fault-distance upper bound treats a rejected sample as having
+  no witness.
 
 - **Changed:** `WindowedLogicalSubgraphStrategy::new` takes a `CheckedWindowPlan`,
   returned by `LogicalSubgraphDecoder::window_plan`; `PlanEntry` gains `edgeless`.

@@ -117,7 +117,6 @@ struct BeamWindow<D> {
     decoders: Vec<D>,
     parity_rules: pecos_decoder_core::feasibility::ParityRules,
     local_to_global: Vec<u32>,
-    unflippable: Vec<usize>,
     is_core: Vec<bool>,
     num_local: usize,
 }
@@ -129,12 +128,11 @@ struct BeamWindow<D> {
 /// correction weight. Surviving hypotheses vote on the final prediction
 /// after an optional Phase-2 decode of each residual syndrome.
 ///
-/// With Phase 2, a window commits nothing if a fired detector has no incident
-/// edge in its [`DemMatchingGraph`](pecos_decoder_core::DemMatchingGraph).
-/// This skip list is exact for [`UfDecoder`](crate::UfDecoder), the only
-/// Phase-1 decoder built by the spec layer. Phase 2 decides feasibility on
-/// the residual syndrome. Without Phase 2, any such firing rejects the shot
-/// before window decoding.
+/// With Phase 2, a window commits nothing if its syndrome is outside the span
+/// of its [`DemMatchingGraph`](pecos_decoder_core::DemMatchingGraph). This is
+/// the graph used by [`UfDecoder`](crate::UfDecoder), the only Phase-1 decoder
+/// built by the spec layer. Phase 2 decides feasibility on the residual
+/// syndrome. Without Phase 2, any such window rejects the shot before decoding.
 pub struct BeamSearchWindowedDecoder<D> {
     windows: Vec<BeamWindow<D>>,
     unflippable: Vec<usize>,
@@ -225,9 +223,9 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
                     std::iter::once(edge.node1 as usize).chain(edge.node2.map(|d| d as usize))
                 }),
             );
-            let local_unflippable = parity_rules.untouched().to_vec();
             unflippable.extend(
-                local_unflippable
+                parity_rules
+                    .untouched()
                     .iter()
                     .map(|&d| local_to_global[d] as usize),
             );
@@ -267,7 +265,6 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
                     decoders,
                     parity_rules,
                     local_to_global,
-                    unflippable: local_unflippable,
                     is_core,
                     num_local,
                 });
@@ -309,13 +306,12 @@ impl<D: EdgeTrackingDecoder> ObservableDecoder for BeamSearchWindowedDecoder<D> 
 
     /// # Errors
     /// Rejects a wrong syndrome length and propagates decoder errors.
-    /// A parity violation in any window returns `InvalidSyndrome` naming global
-    /// detectors before window dispatch.
-    /// With Phase 2, a window commits nothing if a fired detector has no edge
-    /// in its matching graph. Phase 2 decides feasibility on the residual
-    /// syndrome and returns any error in its decoder family's own wording.
-    /// Without Phase 2, such a firing returns `InvalidSyndrome` naming the
-    /// global detector before window dispatch.
+    /// With Phase 2, skips any window whose syndrome fires a detector with
+    /// no incident edge or violates a parity rule of its matching graph.
+    /// Phase 2 decides feasibility on the residual syndrome and returns any
+    /// error in its decoder family's own wording. Without Phase 2, either
+    /// violation returns `InvalidSyndrome` naming global detectors before
+    /// window dispatch.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],
@@ -328,15 +324,17 @@ impl<D: EdgeTrackingDecoder> ObservableDecoder for BeamSearchWindowedDecoder<D> 
             *dst = u8::from(src != 0);
         }
         let syndrome = &self.normalized_syndrome;
-        for window in &self.windows {
-            if let Some(mut violation) = window
-                .parity_rules
-                .check(|d| syndrome[window.local_to_global[d] as usize] != 0)
-            {
-                for d in &mut violation.set_detectors {
-                    *d = window.local_to_global[*d] as usize;
+        if self.residual_decoder.is_none() {
+            for window in &self.windows {
+                if let Some(mut violation) = window
+                    .parity_rules
+                    .check(|d| syndrome[window.local_to_global[d] as usize] != 0)
+                {
+                    for d in &mut violation.set_detectors {
+                        *d = window.local_to_global[*d] as usize;
+                    }
+                    return Err(DecoderError::InvalidSyndrome(violation.message()));
                 }
-                return Err(DecoderError::InvalidSyndrome(violation.message()));
             }
         }
         let k = self.beam_width;
@@ -359,7 +357,13 @@ impl<D: EdgeTrackingDecoder> ObservableDecoder for BeamSearchWindowedDecoder<D> 
             for (local_id, &global_id) in window.local_to_global.iter().enumerate() {
                 window_syn[local_id] = syndrome[global_id as usize];
             }
-            if window.unflippable.iter().any(|&d| window_syn[d] != 0) {
+            // The full residual model can include edges missing from this window.
+            let rules = &window.parity_rules;
+            let is_fired = |d: usize| window_syn[d] != 0;
+            if self.residual_decoder.is_some()
+                && (rules.untouched().iter().copied().any(is_fired)
+                    || rules.check(is_fired).is_some())
+            {
                 continue;
             }
 
@@ -554,6 +558,45 @@ mod tests {
         let mask = decoder.decode_to_observables(&[1, 1, 0, 1, 1]).unwrap();
         assert_eq!(*residuals.borrow(), [[1, 1, 0, 0, 0]]);
         assert_eq!(mask, 3);
+    }
+
+    // The first window maps D2 and D3 to local detectors 0 and 1. Its matching
+    // graph drops the zero-prior boundary edge, leaving an even-parity pair.
+    const PARITY_WINDOWS: &str = "error(0.1) D2 D3
+                                  error(0) D2 L1
+                                  error(0.1) D0 D1 L0
+                                  detector(0,0,0) D2
+                                  detector(1,0,0) D3
+                                  detector(0,0,1) D0
+                                  detector(1,0,1) D1";
+    const PARITY_SHOT: [u8; 4] = [1, 1, 2, 0];
+
+    #[test]
+    fn beam_skips_only_the_window_with_a_parity_violation() {
+        let residuals = Residuals::default();
+        let mut decoder = recording_beam(PARITY_WINDOWS, two_window_config(), &residuals);
+        assert_eq!(decoder.num_windows(), 2);
+        let mask = decoder.decode_to_observables(&PARITY_SHOT).unwrap();
+        assert_eq!(*residuals.borrow(), [[0, 0, 1, 0]]);
+        assert_eq!(mask, 3);
+    }
+
+    #[test]
+    fn beam_without_phase2_reports_parity_in_global_indices() {
+        let mut decoder = BeamSearchWindowedDecoder::from_dem(
+            PARITY_WINDOWS,
+            two_window_config(),
+            |text| UfDecoder::from_dem(text, UfDecoderConfig::windowed()),
+            None::<fn(&str) -> Result<Box<dyn ObservableDecoder>, DecoderError>>,
+        )
+        .unwrap();
+        let error = decoder.decode_obs(&PARITY_SHOT).unwrap_err();
+        assert!(matches!(error, DecoderError::InvalidSyndrome(_)));
+        assert!(error.to_string().contains("detector 2 is set"), "{error}");
+        assert!(
+            error.to_string().contains("must have even parity"),
+            "{error}"
+        );
     }
 
     #[test]

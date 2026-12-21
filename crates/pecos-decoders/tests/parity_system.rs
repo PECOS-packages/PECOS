@@ -567,9 +567,9 @@ fn randomized_multiwindow_beam_span() {
                                     "rounds={rounds} step={step} buffer={buffer} mask={m}: {result:?}"
                                 );
                             } else {
-                                // Phase 2 also names global detectors. This population checks
-                                // feasibility end to end; the handcrafted five-detector test
-                                // separately pins the per-window precheck.
+                                // Phase 2 checks residual feasibility.
+                                // `beam_phase_two_span_and_nonbinary_bytes` separately
+                                // checks the global detector index.
                                 match result {
                                     Err(DecoderError::InvalidSyndrome(message)) => assert!(
                                         message.contains("must have even parity")

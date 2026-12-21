@@ -65,3 +65,14 @@ def test_uniform_noise_two_round_distance_six(basis: str) -> None:
     """PECOS proves d = 6 and stim's witness cross-checks it."""
     _cluster(basis, 2, 6, 6)
     _stim_witness(basis, 2, PINNED_WITNESS_SET_SIZE)
+
+
+@pytest.mark.parametrize("basis", ["X", "Z"])
+def test_two_round_derived_sector_distance(basis: str) -> None:
+    """A circuit-derived exact sector proves distance six for both memory observables."""
+    tc = memory_circuit(basis, 2)
+    dem = DetectorErrorModel.from_circuit(tc, **UNIFORM_NOISE)
+    reduction = dem.detector_sector_reduction(circuit=tc)
+    assert len(reduction.kept_detectors) < len(dem.detector_coordinates())
+    results = reduction.dem.per_observable_fault_distances(6)
+    assert [None if result is None else result.distance for result in results] == [6, 6]

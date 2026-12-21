@@ -56,3 +56,18 @@ def test_stim_weight_six(pair: str) -> None:
 def test_cluster_exact_six(pair: str) -> None:
     """PECOS proves d = 6 for all four observables."""
     _cluster(pair, 6, 6)
+
+
+@pytest.mark.parametrize("pair", PAIRS)
+def test_derived_sector_distance(pair: str) -> None:
+    """Exact sectors prove ZZ/XX distance six and refuse mixed-sector ZX observables."""
+    tc = cnot_circuit(*pair)
+    dem = DetectorErrorModel.from_circuit(tc, **UNIFORM_NOISE)
+    if pair == "ZX":
+        with pytest.raises(ValueError, match="no exact detector sector among"):
+            dem.detector_sector_reduction(circuit=tc)
+    else:
+        reduction = dem.detector_sector_reduction(circuit=tc)
+        assert len(reduction.kept_detectors) < len(dem.detector_coordinates())
+        results = reduction.dem.per_observable_fault_distances(6)
+        assert [None if result is None else result.distance for result in results] == [6, 6, 6, 6]

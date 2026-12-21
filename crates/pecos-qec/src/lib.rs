@@ -138,7 +138,8 @@ pub use distance_problem::{
 pub use fault_tolerance::dem_builder::{
     DecomposedFault, DemBuilder, DemBuilderError, DemOutput, DetectorDef, DetectorErrorModel,
     FaultMechanism, IdleNoiseFamily, MeasurementNoiseKind, NoiseConfig, PecosDemMetadataError,
-    TerminalDecompositionError, combine_probabilities,
+    TerminalDecompositionError, combine_probabilities, derive_detector_sectors,
+    derive_detector_sectors_from_tick_circuit,
 };
 pub use fault_tolerance::detector_sector::{DetectorSectorReduction, DetectorSectorReductionError};
 pub use fault_tolerance::{

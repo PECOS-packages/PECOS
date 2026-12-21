@@ -44,9 +44,14 @@ def assert_logical(dem, witness):
 
 
 @pytest.fixture(scope="module")
-def surface_dem():
+def surface_circuit():
+    return build_memory_circuit(distance=3, rounds=3, basis="Z")
+
+
+@pytest.fixture(scope="module")
+def surface_dem(surface_circuit):
     return DetectorErrorModel.from_circuit(
-        build_memory_circuit(distance=3, rounds=3, basis="Z"),
+        surface_circuit,
         p1=0.001,
         p2=0.001,
         p_meas=0.001,
@@ -119,3 +124,41 @@ def test_tiny_refusal_and_unknown_detector():
         dem.detector_sector_reduction(keep_detectors=[10])
     with pytest.raises(OverflowError):
         dem.detector_sector_reduction(keep_detectors=[-1])
+
+
+def test_circuit_derived_sector(surface_circuit, surface_dem):
+    """Tick and DAG derivations keep the same exact sector with distance three."""
+    reduction = surface_dem.detector_sector_reduction(circuit=surface_circuit)
+    assert len(reduction.kept_detectors) < len(surface_dem.detector_coordinates())
+    assert reduction.dem.connected_cluster_fault_distance(4).distance == 3
+    dag_reduction = surface_dem.detector_sector_reduction(circuit=surface_circuit.to_dag_circuit())
+    assert dag_reduction.kept_detectors == reduction.kept_detectors
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"keep_detectors": [], "fault_sector": "Z"},
+        {"keep_detectors": [], "circuit": 42},
+        {"fault_sector": "Z", "circuit": 42},
+        {"keep_detectors": [], "fault_sector": "Z", "circuit": 42},
+    ],
+)
+def test_three_keyword_exclusivity(surface_dem, kwargs):
+    """Exclusivity errors precede circuit type validation."""
+    with pytest.raises(ValueError, match=r"keep_detectors.*fault_sector.*circuit"):
+        surface_dem.detector_sector_reduction(**kwargs)
+
+
+def test_circuit_type(surface_dem):
+    """Circuit selection requires a TickCircuit or DagCircuit."""
+    with pytest.raises(TypeError, match=r"DagCircuit.*TickCircuit"):
+        surface_dem.detector_sector_reduction(circuit=42)
+
+
+def test_circuit_detector_ids_must_match(surface_dem):
+    """A different circuit's detector partition is rejected before selection."""
+    other = build_memory_circuit(distance=3, rounds=2, basis="Z")
+    with pytest.raises(ValueError, match="circuit's detector ids do not match this DEM's"):
+        surface_dem.detector_sector_reduction(circuit=other)

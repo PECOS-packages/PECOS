@@ -3,11 +3,8 @@ name: Kani
 permissions:
   contents: read
 
-# Kani model-checks the `#[cfg(kani)]` proof harnesses. They currently live in
-# pecos-core and pecos-qec, so the job runs when those crates, pecos-random,
-# or the workspace manifest changes, plus nightly to
-# catch toolchain or dependency drift. Like every validation workflow it also
-# runs on release tags. Kani uses its own pinned toolchain.
+# Check the core and QEC crates and the standalone simulator scan.
+# Nightly runs also catch toolchain and dependency drift.
 on:
   push:
     tags: [ "py-*", "jl-*", "rs-*" ]
@@ -16,6 +13,8 @@ on:
       - 'crates/pecos-core/**'
       - 'crates/pecos-qec/**'
       - 'crates/pecos-random/**'
+      - 'crates/pecos-simulators/src/dense_stab_variants/mz_scan.rs'
+      - 'crates/pecos-simulators/verification/dense_mz_scan.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/kani.yml'
@@ -25,6 +24,8 @@ on:
       - 'crates/pecos-core/**'
       - 'crates/pecos-qec/**'
       - 'crates/pecos-random/**'
+      - 'crates/pecos-simulators/src/dense_stab_variants/mz_scan.rs'
+      - 'crates/pecos-simulators/verification/dense_mz_scan.rs'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/kani.yml'
@@ -62,6 +63,9 @@ jobs:
         run: |
           cargo install --locked --version 0.68.0 kani-verifier
           cargo kani setup
+
+      - name: Verify the column-only Z measurement scan
+        run: kani crates/pecos-simulators/verification/dense_mz_scan.rs --output-format terse
 
       - name: Verify pecos-core proof harnesses
         run: cargo kani -p pecos-core -j 4 --output-format terse

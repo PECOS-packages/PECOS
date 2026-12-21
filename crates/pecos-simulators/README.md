@@ -294,6 +294,8 @@ cargo bench -p benchmarks --bench benchmarks -- 'DenseStabColOnly random MZ'
 Each iteration forces one random outcome per independent pair of qubits.
 The `one` case prepares |+⟩ on the target. The `two` case also prepares |+⟩
 on the control and applies CX, giving the target two candidate rows.
-The second row has the lower score. Setup and an initial check of every
-outcome run outside the timed loop. Throughput counts measurements,
-including the full collapse.
+Before timing, the benchmark checks that each target has its own X row
+with score one. In the `two` case the control also supplies an XX row
+with score two. It verifies the exact candidate list and each forced
+outcome outside the timed loop. Throughput counts full measurements,
+including collapse.

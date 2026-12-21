@@ -299,3 +299,23 @@ with score one. In the `two` case the control also supplies an XX row
 with score two. It verifies the exact candidate list and each forced
 outcome outside the timed loop. Throughput counts full measurements,
 including collapse.
+
+### Benchmarking Z measurement on mixed circuits
+
+```sh
+cargo bench -p benchmarks --bench benchmarks -- 'DenseStabColOnly mixed MZ'
+```
+
+For each register size (128, 256, 512 and 1,024 qubits) and seed (55, 77
+and 99), prepare a circuit of 30n triples of H(a), SZ(b) and CX(a, b)
+on distinct sites. Each iteration starts from a fresh clone and forces
+32 consecutive Z measurements on sites 0 through 31, alternating true
+and false. Criterion reports time per batch and throughput in individual
+measurements per second. Preparation, validation and cloning are untimed.
+
+A separate run checks the evolving tableau before each measurement.
+At least a quarter of the rows must be candidates and each candidate
+must score at least n/2 X-plus-Z positions. Each 64-row word must have
+at least two candidates so it still needs work after pivot exclusion.
+The check also verifies that each measurement takes the random branch
+and returns its forced outcome.

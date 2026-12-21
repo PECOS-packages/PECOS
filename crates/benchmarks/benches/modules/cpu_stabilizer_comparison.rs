@@ -34,12 +34,14 @@ use pecos::simulators::{
     SparseColOnly, SparseRowOnly, SparseStab,
 };
 use pecos_simulators::{StabilizerSimulator, StabilizerTableauSimulator};
+use std::cell::LazyCell;
 use std::hint::black_box;
 
 pub fn benchmarks<M: Measurement>(c: &mut Criterion<M>) {
     bench_cpu_stabilizer_surface_code(c);
     bench_col_only_fixed_mz(c);
     bench_col_only_random_mz(c);
+    bench_col_only_mixed_mz(c);
     bench_dense_cx::<DenseStabColOnly, _>(c, "DenseStabColOnly");
     bench_dense_cx::<DenseStab, _>(c, "DenseStab");
 }
@@ -69,11 +71,10 @@ fn bench_col_only_fixed_mz<M: Measurement>(c: &mut Criterion<M>) {
     group.finish();
 }
 
-/// Both setups give random outcomes even if the CX is missing. Check the
-/// candidate rows and their X-plus-Z scores once, before timing any calls.
-fn check_random_mz_candidates(sim: &DenseStabColOnly, targets: &[usize], paired: bool) {
+/// Collect (row, X-plus-Z score) for each target from the public tableau.
+fn mz_candidates(sim: &DenseStabColOnly, targets: &[usize]) -> Vec<Vec<(usize, usize)>> {
     let n = sim.num_qubits();
-    let mut candidates = vec![Vec::new(); n];
+    let mut candidates = vec![Vec::new(); targets.len()];
     for (row, line) in sim.stab_tableau().lines().enumerate() {
         let ops = line.trim_start_matches(['+', '-', 'i']).as_bytes();
         assert_eq!(ops.len(), n);
@@ -86,21 +87,25 @@ fn check_random_mz_candidates(sim: &DenseStabColOnly, targets: &[usize], paired:
                 _ => panic!("unexpected Pauli in stabilizer row {row}"),
             })
             .sum();
-        for &q in targets {
+        for (&q, rows) in targets.iter().zip(&mut candidates) {
             if matches!(ops[q], b'X' | b'Y') {
-                candidates[q].push((row, score));
+                rows.push((row, score));
             }
         }
     }
-    for &q in targets {
+    candidates
+}
+
+/// Both setups give random outcomes even if the CX is missing. Check the
+/// candidate rows and their X-plus-Z scores once, before timing any calls.
+fn check_random_mz_candidates(sim: &DenseStabColOnly, targets: &[usize], paired: bool) {
+    let n = sim.num_qubits();
+    let candidates = mz_candidates(sim, targets);
+    for (&q, rows) in targets.iter().zip(candidates) {
         if paired {
-            assert_eq!(
-                candidates[q],
-                [(q - 1, 2), (q, 1)],
-                "two candidates at {q} of {n}"
-            );
+            assert_eq!(rows, [(q - 1, 2), (q, 1)], "two candidates at {q} of {n}");
         } else {
-            assert_eq!(candidates[q], [(q, 1)], "one candidate at {q} of {n}");
+            assert_eq!(rows, [(q, 1)], "one candidate at {q} of {n}");
         }
     }
 }
@@ -139,6 +144,81 @@ fn bench_col_only_random_mz<M: Measurement>(c: &mut Criterion<M>) {
                         for &q in &targets {
                             black_box(sim.mz_forced(q, true));
                         }
+                    },
+                    BatchSize::PerIteration,
+                );
+            });
+        }
+    }
+    group.finish();
+}
+
+/// Reproduce the mixed circuits used to compare packed and scalar row products.
+/// Keep the xorshift64 stream independent of the simulator and host word size.
+fn mixed_mz_input(n: usize, seed: u64) -> DenseStabColOnly {
+    let mut sim = DenseStabColOnly::with_seed(n, seed);
+    let mut state = seed * 89_581;
+    let mut draw = |limit: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % limit as u64) as usize
+    };
+    for _ in 0..30 * n {
+        let a = draw(n);
+        let b = (a + 1 + draw(n - 1)) % n;
+        let (a, b) = (QubitId(a), QubitId(b));
+        sim.h(&[a]).sz(&[b]).cx(&[(a, b)]);
+    }
+    sim
+}
+
+/// Earlier measurements change later candidates. Check the evolving tableau
+/// and require work in every packed word even after excluding the pivot.
+fn check_mixed_mz(mut sim: DenseStabColOnly, seed: u64, measurements: &[(usize, bool)]) {
+    let n = sim.num_qubits();
+    for &(q, outcome) in measurements {
+        let candidates = mz_candidates(&sim, &[q]);
+        let rows = &candidates[0];
+        assert!(rows.len() >= n / 4, "few rows at {q} of {n}, seed {seed}");
+        let mut counts = vec![0; n.div_ceil(64)];
+        for &(row, score) in rows {
+            assert!(score >= n / 2, "sparse pivot at {q} of {n}, seed {seed}");
+            counts[row / 64] += 1;
+        }
+        assert!(
+            counts.iter().all(|&count| count >= 2),
+            "sparse word at {q} of {n}, seed {seed}"
+        );
+        let result = sim.mz_forced(q, outcome);
+        assert!(
+            !result.is_deterministic && result.outcome == outcome,
+            "unexpected MZ at {q} of {n}, seed {seed}"
+        );
+    }
+}
+
+fn bench_col_only_mixed_mz<M: Measurement>(c: &mut Criterion<M>) {
+    let mut group = c.benchmark_group("DenseStabColOnly mixed MZ");
+    let measurements: [_; 32] = std::array::from_fn(|q| (q, q % 2 == 0));
+    group.throughput(Throughput::Elements(measurements.len() as u64));
+    for n in [128, 256, 512, 1024] {
+        for seed in [55, 77, 99] {
+            // Skipped cases pay no setup cost. Validate only once, before warmup.
+            let prepared = LazyCell::new(|| {
+                let sim = mixed_mz_input(n, seed);
+                check_mixed_mz(sim.clone(), seed, &measurements);
+                sim
+            });
+            group.bench_function(BenchmarkId::new(format!("seed-{seed}"), n), |b| {
+                let sim = LazyCell::force(&prepared);
+                b.iter_batched_ref(
+                    || sim.clone(),
+                    |sim| {
+                        for &(q, outcome) in &measurements {
+                            black_box(sim.mz_forced(q, outcome));
+                        }
+                        black_box(&*sim);
                     },
                     BatchSize::PerIteration,
                 );

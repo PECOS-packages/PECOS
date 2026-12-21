@@ -3585,20 +3585,6 @@ mod unflippable_tests {
 
     #[cfg(feature = "pymatching")]
     #[test]
-    fn beam_rejects_zero_width_spec() {
-        let result = DecoderSpec::parse("beamsearch:k=0")
-            .unwrap()
-            .build(&DecodeModel::SingleDem("error(0.1) D0 L0".into()));
-        assert!(matches!(
-            result,
-            Err(DecoderError::InvalidConfiguration(message))
-                if message.contains("beam_width")
-                    && message.contains('0')
-                    && message.contains("at least 1")
-        ));
-    }
-
-    #[test]
     fn beam_phase2_errors_use_global_indices() {
         use std::fmt::Write;
         let mut dem = String::from("error(0.1) D0 L0\n");

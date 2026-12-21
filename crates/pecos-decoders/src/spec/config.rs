@@ -426,6 +426,7 @@ impl Default for PerturbedFusionBlossomConfig {
 /// the beamsearch string grammar has no `phase2` key.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BeamSearchConfig {
+    /// Number of beam hypotheses. Must be at least 1.
     pub beam_width: usize,
     pub perturbation_sigma: f64,
     pub seed: u64,

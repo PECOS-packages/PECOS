@@ -226,13 +226,11 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
                 .enumerate()
                 .filter_map(|(d, &t)| (!t).then_some(d))
                 .collect();
-            if phase2_factory.is_none() {
-                unflippable.extend(
-                    local_unflippable
-                        .iter()
-                        .map(|&d| local_to_global[d] as usize),
-                );
-            }
+            unflippable.extend(
+                local_unflippable
+                    .iter()
+                    .map(|&d| local_to_global[d] as usize),
+            );
             let ext = config.window.core_extend as f64;
             let is_core: Vec<bool> = local_to_global
                 .iter()
@@ -406,16 +404,20 @@ impl<D: EdgeTrackingDecoder> ObservableDecoder for BeamSearchWindowedDecoder<D> 
             beam = candidates;
         }
 
-        // Pick the result via majority vote across surviving hypotheses.
-        // Each hypothesis may have a different Phase-1 obs_mask; we also run
-        // Phase-2 on each to get the complete observable prediction.
-        if beam.is_empty() {
-            return Ok(pecos_decoder_core::obs_mask::ObsMask::new());
-        }
+        debug_assert!(
+            !beam.is_empty(),
+            "beam_width >= 1 is checked at construction and every window keeps its anchor decoder"
+        );
 
         // Collect final observable predictions from each hypothesis.
         let mut predictions: Vec<u64> = Vec::with_capacity(beam.len());
         if let Some(ref mut residual_dec) = self.residual_decoder {
+            // Window pruning removes only adjacent duplicates, so a duplicate
+            // separated by a different candidate can still reach phase 2. This
+            // pass changes nothing after a decoded window; it only collapses the
+            // K identical starting hypotheses when every window was skipped or
+            // there were no windows.
+            beam.dedup_by(|a, b| a.correction_effect == b.correction_effect);
             for hyp in &beam {
                 let residual_syn: Vec<u8> = syndrome
                     .iter()
@@ -475,7 +477,9 @@ mod tests {
         }
     }
 
-    struct RecordingDecoder(Rc<RefCell<Vec<Vec<u8>>>>);
+    type Residuals = Rc<RefCell<Vec<Vec<u8>>>>;
+
+    struct RecordingDecoder(Residuals);
 
     impl ObservableDecoder for RecordingDecoder {
         fn decode_obs(&mut self, syndrome: &[u8]) -> Result<ObsMask, DecoderError> {
@@ -484,19 +488,27 @@ mod tests {
         }
     }
 
-    #[test]
-    fn beam_skips_only_the_window_with_an_unflippable_firing() {
-        let residuals = Rc::new(RefCell::new(Vec::new()));
+    fn recording_beam(
+        dem: &str,
+        config: BeamSearchConfig,
+        residuals: &Residuals,
+    ) -> BeamSearchWindowedDecoder<UfDecoder> {
         let phase2 = |_: &str| -> Result<Box<dyn ObservableDecoder>, DecoderError> {
-            Ok(Box::new(RecordingDecoder(Rc::clone(&residuals))))
+            Ok(Box::new(RecordingDecoder(Rc::clone(residuals))))
         };
-        let mut decoder = BeamSearchWindowedDecoder::from_dem(
-            TWO_WINDOWS,
-            two_window_config(),
+        BeamSearchWindowedDecoder::from_dem(
+            dem,
+            config,
             |text| UfDecoder::from_dem(text, UfDecoderConfig::windowed()),
             Some(phase2),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn beam_skips_only_the_window_with_an_unflippable_firing() {
+        let residuals = Residuals::default();
+        let mut decoder = recording_beam(TWO_WINDOWS, two_window_config(), &residuals);
         assert_eq!(decoder.num_windows(), 2);
         let mask = decoder.decode_to_observables(&[1, 1, 0, 1, 1]).unwrap();
         assert_eq!(*residuals.borrow(), [[0, 0, 0, 1, 1]]);
@@ -505,6 +517,71 @@ mod tests {
         // With D4 quiet the same window commits D2-D3.
         decoder.decode_obs(&[0, 0, 1, 1, 0]).unwrap();
         assert_eq!(*residuals.borrow(), [[0, 0, 0, 1, 1], [0; 5]]);
+    }
+
+    #[test]
+    fn beam_commits_after_skipping_the_first_window() {
+        let dem = "error(0.1) D1 D2
+                   error(0.1) D1 D2 ^ D2 D0 L1 ^ D1 D0
+                   error(0.1) D3 D4 L0
+                   detector(0,0,0) D0
+                   detector(1,0,0) D1
+                   detector(2,0,0) D2
+                   detector(0,0,1) D3
+                   detector(1,0,1) D4";
+        let residuals = Residuals::default();
+        let mut decoder = recording_beam(dem, two_window_config(), &residuals);
+        assert_eq!(decoder.num_windows(), 2);
+        let mask = decoder.decode_to_observables(&[1, 1, 0, 1, 1]).unwrap();
+        assert_eq!(*residuals.borrow(), [[1, 1, 0, 0, 0]]);
+        assert_eq!(mask, 3);
+    }
+
+    #[test]
+    fn beam_calls_phase2_once_when_all_windows_are_skipped() {
+        let dem = "error(0.1) D0 L0
+                   error(0.1) D2 L1
+                   detector(0,0,0) D0
+                   detector(1,0,0) D1
+                   detector(0,0,1) D2
+                   detector(1,0,1) D3";
+        let residuals = Residuals::default();
+        let mut decoder = recording_beam(dem, two_window_config(), &residuals);
+        assert_eq!(decoder.num_windows(), 2);
+        let syndrome = [0, 1, 0, 1];
+        let mask = decoder.decode_to_observables(&syndrome).unwrap();
+        assert_eq!(*residuals.borrow(), [syndrome]);
+        assert_eq!(mask, 2);
+    }
+
+    #[test]
+    fn beam_preserves_distinct_hypotheses_for_phase2_vote() {
+        let dem = "error(0.1) D0 L0
+                   error(0.1) D1 L1
+                   detector(0,0,0) D0
+                   detector(1,0,0) D1";
+        // Both anchor weights are ln(9) = 2.197. With this seed the perturbed
+        // weights (D0, D1) are (1.887, 2.514) for member 1 and (2.697, 1.381)
+        // for member 2, so each moves a different edge above the commit
+        // threshold. A change to the PecosRng stream changes these weights.
+        let config = BeamSearchConfig {
+            window: BeamWindowConfig {
+                step_size: 1,
+                commit_weight_max: 2.25,
+                ..BeamWindowConfig::default()
+            },
+            beam_width: 3,
+            perturbation_sigma: 0.25,
+            seed: 50,
+        };
+        let residuals = Residuals::default();
+        let mut decoder = recording_beam(dem, config, &residuals);
+        assert_eq!(decoder.num_windows(), 1);
+        let mask = decoder.decode_to_observables(&[1, 1]).unwrap();
+        // In weight order the members commit D1, D0, then both. XOR with the
+        // recording decoder's mask 2 gives votes 0, 3 and 1.
+        assert_eq!(*residuals.borrow(), [[1, 0], [0, 1], [0, 0]], "mask {mask}");
+        assert_eq!(mask, 1);
     }
 
     #[test]

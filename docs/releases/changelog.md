@@ -61,6 +61,10 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   Python `TesseractDecoder` and `TesseractTrellisDecoder` classes continue reporting
   `low_confidence`.
 
+- **Fixed:** `beamsearch:k=0` and a Rust `BeamSearchWindowedDecoder` with
+  `beam_width` set to 0 are now rejected. Previously, both built successfully
+  and returned an empty observable mask for every shot.
+
 - **Breaking:** `DecoderError` gains a `Shot { shot, source }` variant for batch
   errors, retaining the source error category. Exhaustive matches need a new arm.
 

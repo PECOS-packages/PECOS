@@ -850,6 +850,11 @@ def test_css_unflippable_detector(sector):
     assert decoder.decode_css(bytes([1, 0, 0]), bytes([0, 0, 0])) == (1, 0)
 
 
+def test_beam_rejects_zero_width_spec():
+    with pytest.raises(ValueError, match="beamsearch k must be at least 1, got 0"):
+        SampleBatch([[0, 0]], [0]).decode(DEM, "beamsearch:k=0", predictions=True)
+
+
 def test_beam_defers_to_pymatching():
     dem = """error(0.1) D0 D1 L0
 error(0) D2 D4 L0 L1

@@ -6,7 +6,8 @@
 use super::*;
 
 /// Count X and Z positions separately, including two contributions for Y.
-#[inline]
+// Keep the scoring loop independent of register pressure in the rest of MZ.
+#[inline(never)]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires planes(n as int, width as int, x@, z@), row < n,
     ensures result == cost(x@, z@, n as int, row as int, n as int)
@@ -127,7 +128,8 @@ pub(super) fn select(n: usize, width: usize, qubit: usize, x: &[u64], z: &[u64])
 
 /// Copy the old pivot into its paired destabilizer while collecting the
 /// sites used by later row products. Run once per plane, before clearing it.
-#[inline]
+// Keep this loop out of the caller to limit register spills in both scans.
+#[inline(never)]
 #[cfg_attr(verus_keep_ghost, verus_spec(
     requires
         pivot < n, stride == (n+63)/64,
@@ -166,16 +168,25 @@ pub(super) fn copy_support(
         }
         let i = q * stride + word;
         let bits = stab[i] & mask;
-        let next = (dual[i] & !mask) | bits;
         #[cfg(verus_keep_ghost)]
         proof! {
-            read(stab[i as int], (pivot % 64) as u32);
-            copy_bits(stab[i as int], dual[i as int], (pivot % 64) as u32, next);
+            let s = stab[i as int];
+            let d = dual[i as int];
+            let lane = (pivot % 64) as u32;
+            let next = (d & !mask) | bits;
+            assert(next == (if bits != 0 { d | mask } else { d & !mask })) by (bit_vector)
+                requires lane < 64, mask == 1u64 << lane, bits == s & mask,
+                    next == (d & !mask) | bits;
+            read(s, lane);
+            copy_bits(s, d, lane, next);
             copy_step(stab@, old(dual)@, dual@, dual@.update(i as int, next), n as int, pivot as int, q as int);
         }
-        dual[i] = next;
+        // Reuse the site-list branch to set or clear just the pivot lane.
         if bits != 0 {
+            dual[i] |= mask;
             sites.push(q);
+        } else {
+            dual[i] &= !mask;
         }
     }
 }

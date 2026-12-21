@@ -97,6 +97,243 @@ proof fn transfer_bits(s: u64, d: u64, lane: u32, value: bool, a: u64, b: u64)
     }
 }
 
+// Phase exponent of a row, in quarter turns, before interpreting XZ as Y.
+spec fn exponent(m: bool, i: bool) -> int {
+    2 * (m as int) + (i as int)
+}
+
+spec fn updated_phase(old: int, phase: (bool, bool), selected: bool, crossed: bool) -> int {
+    if selected {
+        (old + exponent(phase.0, phase.1) + 2 * (crossed as int)) % 4
+    } else {
+        old
+    }
+}
+
+spec fn row_product(
+    m: u64,
+    i: u64,
+    a: u64,
+    b: u64,
+    lane: u32,
+    crossed: bool,
+    phase: (bool, bool),
+) -> bool {
+    forall|k: u32|
+        k < 64 ==> exponent(#[trigger] bit(a, k), bit(b, k)) == updated_phase(
+            exponent(bit(m, k), bit(i, k)),
+            phase,
+            k == lane,
+            crossed,
+        )
+}
+
+spec fn multiplied(
+    m: u64,
+    i: u64,
+    a: u64,
+    b: u64,
+    selected: u64,
+    crossings: u64,
+    phase: (bool, bool),
+) -> bool {
+    forall|k: u32|
+        k < 64 ==> exponent(#[trigger] bit(a, k), bit(b, k)) == updated_phase(
+            exponent(bit(m, k), bit(i, k)),
+            phase,
+            bit(selected, k),
+            bit(crossings, k),
+        )
+}
+
+proof fn single_product(
+    m: u64,
+    i: u64,
+    a: u64,
+    b: u64,
+    lane: u32,
+    crossed: bool,
+    phase: (bool, bool),
+)
+    requires
+        lane < 64,
+        multiplied(
+            m,
+            i,
+            a,
+            b,
+            1u64 << lane,
+            if crossed {
+                1u64 << lane
+            } else {
+                0u64
+            },
+            phase,
+        ),
+    ensures
+        row_product(m, i, a, b, lane, crossed, phase),
+{
+    assert forall|k: u32| k < 64 implies exponent(#[trigger] bit(a, k), bit(b, k)) == updated_phase(
+        exponent(bit(m, k), bit(i, k)),
+        phase,
+        k == lane,
+        crossed,
+    ) by {
+        assert((((1u64 << lane) >> k) & 1 != 0) == (k == lane)) by (bit_vector)
+            requires
+                lane < 64,
+                k < 64,
+        ;
+        assert((0u64 >> k) & 1 == 0) by (bit_vector)
+            requires
+                k < 64,
+        ;
+    }
+}
+
+proof fn product_bits(
+    m: u64,
+    i: u64,
+    a: u64,
+    b: u64,
+    selected: u64,
+    crossings: u64,
+    phase: (bool, bool),
+)
+    requires
+        a == m ^ (selected & ((if phase.0 {
+            !crossings
+        } else {
+            crossings
+        }) ^ (if phase.1 {
+            i
+        } else {
+            0u64
+        }))),
+        b == (if phase.1 {
+            i ^ selected
+        } else {
+            i
+        }),
+    ensures
+        multiplied(m, i, a, b, selected, crossings, phase),
+{
+    let neg = phase.0;
+    let im = phase.1;
+    assert forall|k: u32| k < 64 implies exponent(#[trigger] bit(a, k), bit(b, k)) == updated_phase(
+        exponent(bit(m, k), bit(i, k)),
+        phase,
+        bit(selected, k),
+        bit(crossings, k),
+    ) by {
+        assert(((a >> k) & 1 != 0) == (((m >> k) & 1 != 0) != (((selected >> k) & 1 != 0) && ((neg
+            != ((crossings >> k) & 1 != 0)) != (im && (i >> k) & 1 != 0))))) by (bit_vector)
+            requires
+                k < 64,
+                a == m ^ (selected & ((if neg {
+                    !crossings
+                } else {
+                    crossings
+                }) ^ (if im {
+                    i
+                } else {
+                    0u64
+                }))),
+        ;
+        assert(((b >> k) & 1 != 0) == (((i >> k) & 1 != 0) != (im && (selected >> k) & 1 != 0)))
+            by (bit_vector)
+            requires
+                k < 64,
+                b == (if im {
+                    i ^ selected
+                } else {
+                    i
+                }),
+        ;
+    }
+}
+
+spec fn valid_sites(x: Seq<u64>, sites: Seq<usize>, width: int) -> bool {
+    forall|j: int| 0 <= j < sites.len() ==> #[trigger] sites[j] * width + width <= x.len()
+}
+
+spec fn crossing_word(x: Seq<u64>, sites: Seq<usize>, width: int, w: int, end: int) -> u64
+    decreases end,
+{
+    if end <= 0 {
+        0
+    } else {
+        crossing_word(x, sites, width, w, end - 1) ^ x[sites[end - 1] * width + w]
+    }
+}
+
+spec fn columns_updated(
+    m: Seq<u64>,
+    i: Seq<u64>,
+    a: Seq<u64>,
+    b: Seq<u64>,
+    selected: Seq<u64>,
+    x: Seq<u64>,
+    sites: Seq<usize>,
+    phase: (bool, bool),
+    end: int,
+) -> bool {
+    &&& m.len() == i.len() == a.len() == b.len() == selected.len()
+    &&& forall|w: int|
+        0 <= w < m.len() ==> (if w < end {
+            multiplied(
+                m[w],
+                i[w],
+                #[trigger] a[w],
+                #[trigger] b[w],
+                selected[w],
+                crossing_word(x, sites, m.len() as int, w, sites.len() as int),
+                phase,
+            )
+        } else {
+            a[w] == m[w] && b[w] == i[w]
+        })
+}
+
+proof fn unchanged_product(m: u64, i: u64, selected: u64, crossings: u64, phase: (bool, bool))
+    requires
+        selected == 0 || (crossings == 0 && phase == (false, false)),
+    ensures
+        multiplied(m, i, m, i, selected, crossings, phase),
+{
+    assert forall|k: u32| k < 64 implies exponent(#[trigger] bit(m, k), bit(i, k)) == updated_phase(
+        exponent(bit(m, k), bit(i, k)),
+        phase,
+        bit(selected, k),
+        bit(crossings, k),
+    ) by {
+        assert((0u64 >> k) & 1 == 0) by (bit_vector)
+            requires
+                k < 64,
+        ;
+    }
+}
+
+proof fn x_only(m: Seq<u64>, i: Seq<u64>, selected: Seq<u64>, x: Seq<u64>, sites: Seq<usize>)
+    requires
+        m.len() == i.len() == selected.len(),
+        sites.len() == 0,
+    ensures
+        columns_updated(m, i, m, i, selected, x, sites, (false, false), m.len() as int),
+{
+    assert forall|w: int| 0 <= w < m.len() implies multiplied(
+        #[trigger] m[w],
+        i[w],
+        m[w],
+        i[w],
+        selected[w],
+        crossing_word(x, sites, m.len() as int, w, sites.len() as int),
+        (false, false),
+    ) by {
+        unchanged_product(m[w], i[w], selected[w], 0, (false, false));
+    }
+}
+
 spec fn weight(m: Seq<u64>, n: int) -> nat
     decreases n,
 {

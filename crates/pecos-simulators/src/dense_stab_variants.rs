@@ -522,6 +522,14 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
                 m
             })
             .collect();
+        pivot::multiply_columns(
+            &mut self.destab_signs_minus,
+            &mut self.destab_signs_i,
+            &anticom_destab_mask,
+            &self.destab_col_x,
+            &self.scratch_pivot_z,
+            (pivot_sign_minus, pivot_sign_i),
+        );
         for &q in &self.scratch_pivot_x {
             let base = q * words_per_col;
             for (w, &mask) in anticom_destab_mask.iter().enumerate().take(words_per_col) {
@@ -1077,10 +1085,19 @@ impl<R: SeedableRng + Rng + Debug> DenseStabRowOnly<R> {
             if self.destab_row_x[g * words_per_row + qubit_word] & qubit_mask != 0 {
                 let base_p = pivot_id * words_per_row;
                 let base_g = g * words_per_row;
+                let mut crossings = 0;
                 for w in 0..words_per_row {
+                    crossings ^= self.stab_row_z[base_p + w] & self.destab_row_x[base_g + w];
                     self.destab_row_x[base_g + w] ^= self.stab_row_x[base_p + w];
                     self.destab_row_z[base_g + w] ^= self.stab_row_z[base_p + w];
                 }
+                pivot::multiply_row(
+                    &mut self.destab_signs_minus,
+                    &mut self.destab_signs_i,
+                    g,
+                    crossings.count_ones() & 1 != 0,
+                    (pivot_sign_minus, pivot_sign_i),
+                );
             }
         }
 
@@ -1496,15 +1513,23 @@ impl SparseColOnly {
         let anticom_destabs: SmallVec<[u16; 8]> = self.destab_col_x[qubit].clone();
         for &g in &anticom_destabs {
             if g != pivot {
-                // XOR stab[pivot] into destab[g]
+                let mut crossed = false;
                 for q in 0..self.num_qubits {
+                    if Self::contains(&self.stab_col_z[q], pivot) {
+                        crossed ^= Self::contains(&self.destab_col_x[q], g);
+                        Self::toggle_in_col(&mut self.destab_col_z[q], g);
+                    }
                     if Self::contains(&self.stab_col_x[q], pivot) {
                         Self::toggle_in_col(&mut self.destab_col_x[q], g);
                     }
-                    if Self::contains(&self.stab_col_z[q], pivot) {
-                        Self::toggle_in_col(&mut self.destab_col_z[q], g);
-                    }
                 }
+                pivot::multiply_row(
+                    &mut self.destab_signs_minus,
+                    &mut self.destab_signs_i,
+                    g as usize,
+                    crossed,
+                    (pivot_sign_minus, pivot_sign_i),
+                );
             }
         }
 
@@ -1972,12 +1997,21 @@ impl SparseRowOnly {
                 continue;
             }
             if Self::contains(&self.destab_row_x[g], q) {
+                let mut crossed = false;
+                for &pq in &pivot_row_z {
+                    crossed ^= Self::contains(&self.destab_row_x[g], pq);
+                    Self::toggle_in_row(&mut self.destab_row_z[g], pq);
+                }
                 for &pq in &pivot_row_x {
                     Self::toggle_in_row(&mut self.destab_row_x[g], pq);
                 }
-                for &pq in &pivot_row_z {
-                    Self::toggle_in_row(&mut self.destab_row_z[g], pq);
-                }
+                pivot::multiply_row(
+                    &mut self.destab_signs_minus,
+                    &mut self.destab_signs_i,
+                    g,
+                    crossed,
+                    (pivot_sign_minus, pivot_sign_i),
+                );
             }
         }
 
@@ -2583,6 +2617,53 @@ mod tests {
         let pivot = &destabs.paulis()[0];
         assert_eq!(pivot.paulis(), &[(Pauli::Y, q)]);
         assert_eq!(pivot.phase(), QuarterPhase::PlusOne);
+    }
+
+    // Before CX the product of the two rows is ±IX or ±YX. CX maps it
+    // to ±IX or ±ZY. The final SZ on qubit 0 leaves that product unchanged
+    // while changing the crossing parity and the input factors of i.
+    fn check_destabilizer_product<S: StabilizerSimulator>() {
+        for other in [1, 64] {
+            let a = QubitId(0);
+            let b = QubitId(other);
+            for before in [false, true] {
+                for after in [false, true] {
+                    for negative in [false, true] {
+                        let mut sim = S::with_seed(other + 1, 7);
+                        sim.h(&[a]);
+                        if before {
+                            sim.sz(&[a]);
+                        }
+                        if negative {
+                            sim.z(&[a]);
+                        }
+                        sim.cx(&[(b, a)]);
+                        if after {
+                            sim.sz(&[a]);
+                        }
+                        assert!(!sim.mz_forced(0, false).is_deterministic);
+                        let sign = if negative { "-" } else { "+" };
+                        let gap = "I".repeat(other - 1);
+                        let expected = if before {
+                            format!("{sign}iZ{gap}Y")
+                        } else {
+                            format!("{sign}I{gap}X")
+                        };
+                        let rows = sim.destab_tableau();
+                        assert_eq!(rows.lines().nth(other), Some(expected.as_str()));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn random_mz_tracks_nonpivot_destabilizer_phase() {
+        check_destabilizer_product::<crate::DenseStab>();
+        check_destabilizer_product::<DenseStabColOnly>();
+        check_destabilizer_product::<DenseStabRowOnly>();
+        check_destabilizer_product::<SparseColOnly>();
+        check_destabilizer_product::<SparseRowOnly>();
     }
 
     #[test]

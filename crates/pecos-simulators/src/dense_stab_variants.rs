@@ -43,6 +43,7 @@ use std::arch::x86_64::{__m256i, _mm256_xor_si256};
 
 mod cx;
 mod mz;
+mod mz_pivot;
 mod mz_scan;
 
 // ========== Helper functions ==========
@@ -251,26 +252,6 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
         self.num_qubits
     }
 
-    /// Extract qubits where pivot has X or Z into scratch buffers.
-    fn extract_pivot_positions(&mut self, pivot_id: usize) {
-        let words_per_col = self.words_per_col;
-        let pivot_word = pivot_id / 64;
-        let pivot_mask = 1u64 << (pivot_id % 64);
-
-        self.scratch_pivot_x.clear();
-        self.scratch_pivot_z.clear();
-
-        for q in 0..self.num_qubits {
-            let base = q * words_per_col + pivot_word;
-            if self.stab_col_x[base] & pivot_mask != 0 {
-                self.scratch_pivot_x.push(q);
-            }
-            if self.stab_col_z[base] & pivot_mask != 0 {
-                self.scratch_pivot_z.push(q);
-            }
-        }
-    }
-
     // Keep the batch loop out of single-pair calls. Both paths share
     // the distinctness preflight in cx and the bounds guard in apply_cx.
     #[inline(never)]
@@ -408,46 +389,32 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
         let words_per_col = self.words_per_col;
         let col_base = qubit * words_per_col;
 
-        // Find minimum weight anti-commuting stabilizer
-        // Weight is computed by counting X and Z positions
-        let mut min_weight = usize::MAX;
-        let mut pivot_id = 0;
+        let pivot_id = mz_pivot::select(
+            self.num_qubits,
+            words_per_col,
+            qubit,
+            &self.stab_col_x,
+            &self.stab_col_z,
+        );
 
-        for w in 0..words_per_col {
-            let mut mask = self.stab_col_x[col_base + w];
-            while mask != 0 {
-                let g = w * 64 + mask.trailing_zeros() as usize;
-                let g_word = g / 64;
-                let g_mask = 1u64 << (g % 64);
-
-                // Count weight by scanning columns
-                let mut weight = 0;
-                for q in 0..self.num_qubits {
-                    let base = q * words_per_col + g_word;
-                    if self.stab_col_x[base] & g_mask != 0 {
-                        weight += 1;
-                    }
-                    if self.stab_col_z[base] & g_mask != 0 {
-                        weight += 1;
-                    }
-                }
-
-                if weight < min_weight {
-                    min_weight = weight;
-                    pivot_id = g;
-                    if weight == 1 {
-                        break;
-                    }
-                }
-                mask &= mask - 1;
-            }
-            if min_weight == 1 {
-                break;
-            }
-        }
-
-        // Extract pivot's X and Z positions for sparse iteration
-        self.extract_pivot_positions(pivot_id);
+        // Both row-product masks exclude the pivot. Its paired destabilizer
+        // can inherit the old support now, during the scan for pivot sites.
+        mz_pivot::copy_support(
+            self.num_qubits,
+            words_per_col,
+            pivot_id,
+            &self.stab_col_x,
+            &mut self.destab_col_x,
+            &mut self.scratch_pivot_x,
+        );
+        mz_pivot::copy_support(
+            self.num_qubits,
+            words_per_col,
+            pivot_id,
+            &self.stab_col_z,
+            &mut self.destab_col_z,
+            &mut self.scratch_pivot_z,
+        );
 
         // Cache pivot sign and position
         let pivot_sign_minus = get_sign(&self.stab_signs_minus, pivot_id);
@@ -511,17 +478,11 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
             }
         }
 
-        // Step 2b (Aaronson-Gottesman): XOR pivot stab into anti-commuting destabilizers
-        // Pre-compute anticom destab mask to avoid self-XOR when q == qubit
-        let anticom_destab_mask: Vec<u64> = (0..words_per_col)
-            .map(|w| {
-                let mut m = self.destab_col_x[col_base + w];
-                if w == pivot_word {
-                    m &= !pivot_mask;
-                }
-                m
-            })
-            .collect();
+        // Snapshot the other anticommuting rows before changing this column.
+        let anticom_destab_mask = mz_pivot::other_rows(
+            &self.destab_col_x[col_base..col_base + words_per_col],
+            pivot_id,
+        );
         pivot::multiply_columns(
             &mut self.destab_signs_minus,
             &mut self.destab_signs_i,
@@ -540,26 +501,6 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
             let base = q * words_per_col;
             for (w, &mask) in anticom_destab_mask.iter().enumerate().take(words_per_col) {
                 self.destab_col_z[base + w] ^= mask;
-            }
-        }
-
-        // Copy old stabilizer to destabilizer (sparse iteration)
-        for &q in &self.scratch_pivot_x {
-            let base = q * words_per_col + pivot_word;
-            self.destab_col_x[base] |= pivot_mask;
-        }
-        for &q in &self.scratch_pivot_z {
-            let base = q * words_per_col + pivot_word;
-            self.destab_col_z[base] |= pivot_mask;
-        }
-        // Clear positions not in pivot (need to iterate all for this)
-        for q in 0..self.num_qubits {
-            let base = q * words_per_col + pivot_word;
-            if self.stab_col_x[base] & pivot_mask == 0 {
-                self.destab_col_x[base] &= !pivot_mask;
-            }
-            if self.stab_col_z[base] & pivot_mask == 0 {
-                self.destab_col_z[base] &= !pivot_mask;
             }
         }
 
@@ -2666,6 +2607,57 @@ mod tests {
         check_destabilizer_product::<SparseRowOnly>();
     }
 
+    fn check_multirow_destabilizers<S: StabilizerSimulator>() {
+        let mut sim = S::with_seed(129, 7);
+        let target = QubitId(64);
+        // Put the pivot in row 0 while measuring qubit 64.
+        sim.swap(&[(QubitId(0), target)]).h(&[target]).sz(&[target]);
+        for control in [0, 63, 65, 128] {
+            sim.cx(&[(QubitId(control), target)]);
+        }
+        // Row 63 has odd crossing parity. Row 65 contributes a second
+        // factor of i. Row 127 has a phase that must stay untouched.
+        sim.h(&[QubitId(63)]).sz(&[QubitId(65), QubitId(127)]);
+
+        // On sites (0, 63, 64, 65, 128) the sole pivot is +ZXYZZ.
+        // Left-multiply each selected row by it. In X-before-Z storage
+        // a single Y contributes i. The paired row gets the pivot itself.
+        let gap = "I".repeat(62);
+        let mut expected: Vec<_> = sim.destab_tableau().lines().map(str::to_owned).collect();
+        expected[0] = format!("+iZ{gap}XYZ{gap}Z");
+        expected[63] = format!("-iZ{gap}YZZ{gap}Z");
+        expected[64] = format!("+iY{gap}XZZ{gap}Z");
+        expected[65] = format!("-Z{gap}XZX{gap}Z");
+        expected[128] = format!("+iZ{gap}XZZ{gap}Y");
+
+        for outcome in [false, true] {
+            let mut branch = sim.clone();
+            let result = branch.mz_forced(target.index(), outcome);
+            assert!(!result.is_deterministic);
+            assert_eq!(result.outcome, outcome);
+            let rows = branch.destab_tableau();
+            let mut actual = rows.lines();
+            for (row, want) in expected.iter().enumerate() {
+                assert_eq!(
+                    actual.next(),
+                    Some(want.as_str()),
+                    "{}, row {row}, outcome {outcome}",
+                    std::any::type_name::<S>()
+                );
+            }
+            assert_eq!(actual.next(), None);
+        }
+    }
+
+    #[test]
+    fn random_mz_updates_multiple_destabilizers_across_words() {
+        check_multirow_destabilizers::<crate::DenseStab>();
+        check_multirow_destabilizers::<DenseStabColOnly>();
+        check_multirow_destabilizers::<DenseStabRowOnly>();
+        check_multirow_destabilizers::<SparseColOnly>();
+        check_multirow_destabilizers::<SparseRowOnly>();
+    }
+
     #[test]
     fn col_only_mz_uses_the_paired_stabilizer_sign() {
         // SWAP moves the physical qubit without renumbering generators.
@@ -2696,6 +2688,55 @@ mod tests {
                     sim.cx(&[(q, QubitId(0))]).h(&[q]).sz(&[q]).z(&[q]);
                 }
                 check_fixed_mz(sim, 0, outcome);
+            }
+        }
+    }
+
+    #[test]
+    fn col_only_mz_overwrites_the_paired_row_before_other_products() {
+        // SWAP puts generator 64 at qubit 0. Its old destabilizer has
+        // X on 1 and Z on 2, both absent from the pivot Y(0) Z(128).
+        let mut sim = DenseStabColOnly::with_seed(129, 7);
+        let a = QubitId(0);
+        let d = QubitId(128);
+        sim.swap(&[(a, QubitId(64))])
+            .cx(&[(a, QubitId(1)), (a, QubitId(2))])
+            .h(&[a, QubitId(2)])
+            .sz(&[a])
+            .cx(&[(d, a)]);
+
+        let result = sim.mz_forced(0, true);
+        assert!(!result.is_deterministic && result.outcome);
+        // Row 64 inherits the pivot unchanged. Row 128 gets the product
+        // (Y Z)(X X) = Z Y on the two active sites.
+        let rows = sim.destab_tableau();
+        let gap = "I".repeat(127);
+        assert_eq!(rows.lines().nth(64).unwrap(), format!("+iY{gap}Z"));
+        assert_eq!(rows.lines().nth(128).unwrap(), format!("+iZ{gap}Y"));
+        check_fixed_mz(sim, 0, true);
+    }
+
+    #[test]
+    fn col_only_mz_pivot_counts_x_and_z_and_breaks_ties_by_row() {
+        // The two candidates are Xa Xb and Xb Xc. A local SZ on a
+        // changes the first to Ya Xb, which costs three positions.
+        for (a, b) in [(0, 1), (63, 64), (1, 128)] {
+            let c = b + 1;
+            for rotate in [false, true] {
+                let mut sim = DenseStabColOnly::with_seed(c + 1, 7);
+                sim.h(&[QubitId(a), QubitId(b)]);
+                sim.cx(&[(QubitId(b), QubitId(c)), (QubitId(a), QubitId(b))]);
+                if rotate {
+                    sim.sz(&[QubitId(a)]);
+                }
+                let expected = if rotate { b } else { a };
+                let before = sim.stab_tableau();
+                let result = sim.mz_forced(b, true);
+                assert!(!result.is_deterministic && result.outcome);
+                let after = sim.destab_tableau();
+                let pivot = before.lines().nth(expected).unwrap();
+                assert_eq!(after.lines().nth(expected), Some(pivot));
+                check_fixed_mz(sim, b, true);
             }
         }
     }

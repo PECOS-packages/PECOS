@@ -11,6 +11,9 @@ use super::set_bits::{bit, clear_lowest};
 use super::{block, check_product, product, scalar, Action};
 use vstd::prelude::*;
 
+#[path = "mz_pivot.rs"]
+mod mz_pivot;
+
 verus! {
 
 struct Tableau {

@@ -27,18 +27,19 @@
 //! - `GpuStabOpt` (optimized `GpuStab` variant)
 //! - `GpuStabParallel` (parallel `GpuStab` variant)
 
-use criterion::{BenchmarkId, Criterion, Throughput, measurement::Measurement};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, measurement::Measurement};
 use pecos::prelude::*;
 use pecos::simulators::{
     DenseStab, DenseStabColOnly, DenseStabRowOnly, GpuStab, GpuStabOpt, GpuStabParallel,
     SparseColOnly, SparseRowOnly, SparseStab,
 };
-use pecos_simulators::StabilizerSimulator;
+use pecos_simulators::{StabilizerSimulator, StabilizerTableauSimulator};
 use std::hint::black_box;
 
 pub fn benchmarks<M: Measurement>(c: &mut Criterion<M>) {
     bench_cpu_stabilizer_surface_code(c);
     bench_col_only_fixed_mz(c);
+    bench_col_only_random_mz(c);
     bench_dense_cx::<DenseStabColOnly, _>(c, "DenseStabColOnly");
     bench_dense_cx::<DenseStab, _>(c, "DenseStab");
 }
@@ -62,6 +63,85 @@ fn bench_col_only_fixed_mz<M: Measurement>(c: &mut Criterion<M>) {
             assert!(check.is_deterministic && check.outcome);
             group.bench_function(BenchmarkId::new(case, n), |b| {
                 b.iter(|| sim.mz_forced(black_box(target.index()), false));
+            });
+        }
+    }
+    group.finish();
+}
+
+/// Both setups give random outcomes even if the CX is missing. Check the
+/// candidate rows and their X-plus-Z scores once, before timing any calls.
+fn check_random_mz_candidates(sim: &DenseStabColOnly, targets: &[usize], paired: bool) {
+    let n = sim.num_qubits();
+    let mut candidates = vec![Vec::new(); n];
+    for (row, line) in sim.stab_tableau().lines().enumerate() {
+        let ops = line.trim_start_matches(['+', '-', 'i']).as_bytes();
+        assert_eq!(ops.len(), n);
+        let score: usize = ops
+            .iter()
+            .map(|op| match op {
+                b'I' => 0,
+                b'X' | b'Z' => 1,
+                b'Y' => 2,
+                _ => panic!("unexpected Pauli in stabilizer row {row}"),
+            })
+            .sum();
+        for &q in targets {
+            if matches!(ops[q], b'X' | b'Y') {
+                candidates[q].push((row, score));
+            }
+        }
+    }
+    for &q in targets {
+        if paired {
+            assert_eq!(
+                candidates[q],
+                [(q - 1, 2), (q, 1)],
+                "two candidates at {q} of {n}"
+            );
+        } else {
+            assert_eq!(candidates[q], [(q, 1)], "one candidate at {q} of {n}");
+        }
+    }
+}
+
+/// Independent targets stay random as earlier pairs collapse. The optional
+/// CX adds a second candidate with a higher score and a lower row index.
+fn bench_col_only_random_mz<M: Measurement>(c: &mut Criterion<M>) {
+    let mut group = c.benchmark_group("DenseStabColOnly random MZ");
+    for n in [64, 129, 320, 1024] {
+        // Include the final qubit even when the last word has one valid bit.
+        let targets: Vec<_> = (1 + n % 2..n).step_by(2).collect();
+        group.throughput(Throughput::Elements(targets.len() as u64));
+        for (case, paired) in [("one", false), ("two", true)] {
+            let setup = || {
+                let mut sim = DenseStabColOnly::with_seed(n, 42);
+                for &q in &targets {
+                    let target = QubitId(q);
+                    sim.h(&[target]);
+                    if paired {
+                        let control = QubitId(q - 1);
+                        sim.h(&[control]).cx(&[(control, target)]);
+                    }
+                }
+                sim
+            };
+            let mut check = setup();
+            check_random_mz_candidates(&check, &targets, paired);
+            for &q in &targets {
+                let result = check.mz_forced(q, true);
+                assert!(!result.is_deterministic && result.outcome);
+            }
+            group.bench_function(BenchmarkId::new(case, n), |b| {
+                b.iter_batched_ref(
+                    setup,
+                    |sim| {
+                        for &q in &targets {
+                            black_box(sim.mz_forced(q, true));
+                        }
+                    },
+                    BatchSize::PerIteration,
+                );
             });
         }
     }

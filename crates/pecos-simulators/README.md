@@ -242,12 +242,37 @@ Unselected rows retain their phases.
 
 The callers supply the original pivot phase and the affected rows.
 `DenseStab` and `DenseStabColOnly` also share a verified calculation
-of the crossing parity. It XORs the **old** destination X columns at
-the supplied pivot Z sites. A positive X-only pivot needs no phase
-update. The other layouts compute the parity in their own row loops.
+of the crossing parity. For each selected row it XORs the **old**
+destination X bits at the supplied pivot Z sites. A positive X-only
+pivot needs no phase update. The other layouts compute the parity in
+their own row loops.
 The `random_mz_` tests exercise that wiring and the exported Y phase.
-Pivot choice, support updates, preservation of tableau validity and
-outcome probabilities remain outside these proofs.
+
+For `DenseStabColOnly`, Verus also checks the
+[pivot selector](src/dense_stab_variants/mz_pivot.rs) against its
+[selection rule](verification/mz_pivot.rs). Given a valid site, correctly
+sized planes and a nonempty, zero-padded stabilizer X column at that site,
+the chosen row anticommutes with Z. To preserve generator order, the
+selector minimizes the number of X positions plus the number of Z
+positions, counting Y twice. The lowest row index wins a tie. A lone
+candidate needs no score, and a score of one is already minimal.
+
+The column-only implementation copies the pivot while collecting its
+X and Z sites. Verus checks each plane separately. The paired
+destabilizer gets every pivot bit, including zeros. All other rows and
+padding keep their old bits. Each site list contains exactly the set
+positions in ascending order, even when the scratch buffer held sites
+from a previous measurement.
+
+Copying before the row products puts an X bit in the paired destabilizer
+at the measured site. Verus checks that `other_rows` removes exactly
+that row from the measured X column. The remaining rows still have
+their original X bits for the crossing calculation.
+
+The caller supplies the planes and the measured column. Pivot choice
+and support copying in the other layouts, the remaining support updates,
+tableau validity after collapse and outcome probabilities remain outside
+these proofs.
 
 ### Benchmarking deterministic Z measurement
 
@@ -259,3 +284,18 @@ The `one`, `two` and `all` cases vary the number of selected generators.
 Each times a single `mz_forced` call on a fixed target in state |1⟩.
 The forced value is false to check that the deterministic result wins.
 Setup and the initial result check run outside the timed loop.
+
+### Benchmarking random Z measurement
+
+```sh
+cargo bench -p benchmarks --bench benchmarks -- 'DenseStabColOnly random MZ'
+```
+
+Each iteration forces one random outcome per independent pair of qubits.
+The `one` case prepares |+⟩ on the target. The `two` case also prepares |+⟩
+on the control and applies CX, giving the target two candidate rows.
+Before timing, the benchmark checks that each target has its own X row
+with score one. In the `two` case the control also supplies an XX row
+with score two. It verifies the exact candidate list and each forced
+outcome outside the timed loop. Throughput counts full measurements,
+including collapse.

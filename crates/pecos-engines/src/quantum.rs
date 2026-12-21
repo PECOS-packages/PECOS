@@ -3,7 +3,6 @@ use crate::byte_message::ByteMessage;
 use crate::byte_message::GateType;
 use dyn_clone::DynClone;
 use log::debug;
-use pecos_core::Angle64;
 use pecos_core::ChannelExpr;
 use pecos_core::QubitId;
 use pecos_core::RngManageable;
@@ -79,6 +78,16 @@ fn flat_to_pairs(qubits: &[QubitId]) -> Vec<(QubitId, QubitId)> {
             .map(|pair| (pair[0], pair[1])),
     );
     pairs
+}
+
+/// Convert a flat qubit slice `[c0, c1, t0, ...]` to a vec of triples.
+fn flat_to_triples(qubits: &[QubitId]) -> Vec<(QubitId, QubitId, QubitId)> {
+    qubits
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|&[a, b, c]| (a, b, c))
+        .collect()
 }
 
 trait ChannelDispatch {
@@ -381,32 +390,12 @@ fn process_clifford_message<S: CliffordGateable + CliffordRotation + QuantumSimu
     Ok(builder.build())
 }
 
-/// Apply diag(1, 1, 1, +/-i) exactly, including the control phase.
-fn apply_controlled_s<S: CliffordGateable + ArbitraryRotationGateable>(
-    sim: &mut S,
-    a: QubitId,
-    b: QubitId,
-    dagger: bool,
-) {
-    if dagger {
-        sim.tdg(&[a, b]);
-    } else {
-        sim.t(&[a, b]);
-    }
-    sim.cx(&[(a, b)]);
-    if dagger {
-        sim.t(&[b]);
-    } else {
-        sim.tdg(&[b]);
-    }
-    sim.cx(&[(a, b)]);
-}
-
 /// Process a `ByteMessage` against any simulator supporting full gate set.
 ///
 /// Shared gate dispatch for `StabVecEngine`, `DensityMatrixEngine`, etc.
-/// Supports all Clifford gates, arbitrary rotations, composite gates (CH, CCX),
-/// preparations, and measurements with MZ batching.
+/// Supports all Clifford gates, arbitrary rotations, the composite gates `CH`,
+/// `CS`, `CSdg`, `CCX` and `CCZ`, preparations, and measurements with MZ
+/// batching.
 fn process_general_message<
     S: CliffordGateable + ArbitraryRotationGateable + QuantumSimulator + ChannelDispatch,
 >(
@@ -528,45 +517,19 @@ fn process_general_message<
 
             // Composite gates (decomposed into primitives)
             GateType::CH => {
-                for qubits in cmd.qubits.as_chunks::<2>().0 {
-                    let target_slice = &[qubits[1]];
-                    sim.ry(Angle64::from_turn_ratio(1, 8), target_slice);
-                    sim.cx(&[(qubits[0], qubits[1])]);
-                    sim.ry(Angle64::from_turn_ratio(7, 8), target_slice);
-                }
+                sim.ch(&flat_to_pairs(&cmd.qubits));
             }
-            GateType::CS | GateType::CSdg => {
-                for &[a, b] in cmd.qubits.as_chunks::<2>().0 {
-                    apply_controlled_s(sim, a, b, cmd.gate_type == GateType::CSdg);
-                }
+            GateType::CS => {
+                sim.cs(&flat_to_pairs(&cmd.qubits));
             }
-            GateType::CCX | GateType::CCZ => {
-                for qubits in cmd.qubits.as_chunks::<3>().0 {
-                    let c0 = qubits[0];
-                    let c1 = qubits[1];
-                    let target = qubits[2];
-                    if cmd.gate_type == GateType::CCZ {
-                        sim.h(&[target]);
-                    }
-                    sim.h(&[target]);
-                    sim.cx(&[(c1, target)]);
-                    sim.tdg(&[target]);
-                    sim.cx(&[(c0, target)]);
-                    sim.t(&[target]);
-                    sim.cx(&[(c1, target)]);
-                    sim.tdg(&[target]);
-                    sim.cx(&[(c0, target)]);
-                    sim.t(&[c1]);
-                    sim.t(&[target]);
-                    sim.cx(&[(c0, c1)]);
-                    sim.h(&[target]);
-                    sim.t(&[c0]);
-                    sim.tdg(&[c1]);
-                    sim.cx(&[(c0, c1)]);
-                    if cmd.gate_type == GateType::CCZ {
-                        sim.h(&[target]);
-                    }
-                }
+            GateType::CSdg => {
+                sim.csdg(&flat_to_pairs(&cmd.qubits));
+            }
+            GateType::CCX => {
+                sim.ccx(&flat_to_triples(&cmd.qubits));
+            }
+            GateType::CCZ => {
+                sim.ccz(&flat_to_triples(&cmd.qubits));
             }
 
             // Rotation gates
@@ -1051,7 +1014,6 @@ where
                     let pairs = flat_to_pairs(&cmd.qubits);
                     self.simulator.cz(&pairs);
                 }
-                // CH = Ry(π/4)_target, CX(control, target), Ry(-π/4)_target
                 GateType::CH => {
                     if cmd.qubits.len() % 2 != 0 {
                         return Err(quantum_error(format!(
@@ -1064,13 +1026,8 @@ where
                             "Processing CH gate with control {:?} and target {:?}",
                             qubits[0], qubits[1]
                         );
-                        let target_slice = &[qubits[1]];
-                        self.simulator
-                            .ry(Angle64::from_turn_ratio(1, 8), target_slice);
-                        self.simulator.cx(&[(qubits[0], qubits[1])]);
-                        self.simulator
-                            .ry(Angle64::from_turn_ratio(7, 8), target_slice);
                     }
+                    self.simulator.ch(&flat_to_pairs(&cmd.qubits));
                 }
                 GateType::RZZ => {
                     if cmd.qubits.len() % 2 != 0 {
@@ -1177,15 +1134,11 @@ where
                     let pairs = flat_to_pairs(&cmd.qubits);
                     self.simulator.swap(&pairs);
                 }
-                GateType::CS | GateType::CSdg => {
-                    for &[a, b] in cmd.qubits.as_chunks::<2>().0 {
-                        apply_controlled_s(
-                            &mut self.simulator,
-                            a,
-                            b,
-                            cmd.gate_type == GateType::CSdg,
-                        );
-                    }
+                GateType::CS => {
+                    self.simulator.cs(&flat_to_pairs(&cmd.qubits));
+                }
+                GateType::CSdg => {
+                    self.simulator.csdg(&flat_to_pairs(&cmd.qubits));
                 }
                 GateType::CCX | GateType::CCZ => {
                     if cmd.qubits.len() % 3 != 0 {
@@ -1199,32 +1152,12 @@ where
                             "Processing CCX gate with controls {:?}, {:?} and target {:?}",
                             qubits[0], qubits[1], qubits[2]
                         );
-                        // Toffoli decomposition into Clifford+T gates
-                        let c0 = qubits[0];
-                        let c1 = qubits[1];
-                        let target = qubits[2];
-                        // Standard decomposition (15 gates)
-                        if cmd.gate_type == GateType::CCZ {
-                            self.simulator.h(&[target]);
-                        }
-                        self.simulator.h(&[target]);
-                        self.simulator.cx(&[(c1, target)]);
-                        self.simulator.tdg(&[target]);
-                        self.simulator.cx(&[(c0, target)]);
-                        self.simulator.t(&[target]);
-                        self.simulator.cx(&[(c1, target)]);
-                        self.simulator.tdg(&[target]);
-                        self.simulator.cx(&[(c0, target)]);
-                        self.simulator.t(&[c1]);
-                        self.simulator.t(&[target]);
-                        self.simulator.cx(&[(c0, c1)]);
-                        self.simulator.h(&[target]);
-                        self.simulator.t(&[c0]);
-                        self.simulator.tdg(&[c1]);
-                        self.simulator.cx(&[(c0, c1)]);
-                        if cmd.gate_type == GateType::CCZ {
-                            self.simulator.h(&[target]);
-                        }
+                    }
+                    let triples = flat_to_triples(&cmd.qubits);
+                    if cmd.gate_type == GateType::CCX {
+                        self.simulator.ccx(&triples);
+                    } else {
+                        self.simulator.ccz(&triples);
                     }
                 }
                 GateType::RX => {
@@ -2009,6 +1942,7 @@ pub fn new_stabilizer_engine_with_seed(num_qubits: usize, seed: u64) -> Box<dyn 
 mod tests {
     use super::*;
     use crate::byte_message::ByteMessageBuilder;
+    use pecos_core::Angle64;
     use std::f64::consts::FRAC_1_SQRT_2;
 
     #[derive(Clone, Debug)]
@@ -2220,8 +2154,14 @@ mod tests {
     }
 
     #[test]
-    fn diagonal_gates_are_exact_in_both_engine_dispatchers() {
-        for gt in [GateType::CS, GateType::CSdg, GateType::CCZ] {
+    fn composite_gates_are_exact_in_both_engine_dispatchers() {
+        for gt in [
+            GateType::CH,
+            GateType::CS,
+            GateType::CSdg,
+            GateType::CCX,
+            GateType::CCZ,
+        ] {
             let n = gt.quantum_arity();
             let qubits: Vec<_> = (0..n).map(QubitId).collect();
             for input in 0..=(1 << n) {
@@ -2239,13 +2179,28 @@ mod tests {
                 let mut engine = DenseStateVecEngine::new(n);
                 engine.process(prep.clone()).unwrap();
                 let mut expected = engine.simulator.state().clone();
-                let last = &mut expected[(1 << n) - 1];
-                let (re, im) = (last.re, last.im);
-                (last.re, last.im) = match gt {
-                    GateType::CS => (-im, re),
-                    GateType::CSdg => (im, -re),
-                    _ => (-re, -im),
-                };
+                let before = expected.clone();
+                for (i, amplitude) in expected.iter_mut().enumerate() {
+                    match gt {
+                        GateType::CH if i & 1 != 0 => {
+                            let low = i & !2;
+                            *amplitude = (before[low]
+                                + before[low | 2] * if i == low { 1.0 } else { -1.0 })
+                                * FRAC_1_SQRT_2;
+                        }
+                        GateType::CCX if i & 3 == 3 => *amplitude = before[i ^ 4],
+                        GateType::CS if i == 3 => {
+                            amplitude.re = -before[i].im;
+                            amplitude.im = before[i].re;
+                        }
+                        GateType::CSdg if i == 3 => {
+                            amplitude.re = before[i].im;
+                            amplitude.im = -before[i].re;
+                        }
+                        GateType::CCZ if i == 7 => *amplitude = -before[i],
+                        _ => {}
+                    }
+                }
                 let mut message = ByteMessage::quantum_operations_builder();
                 message.add_gate_command(&Gate::simple(gt, qubits.clone()));
                 let message = message.build();

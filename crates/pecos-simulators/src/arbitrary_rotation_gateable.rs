@@ -20,10 +20,10 @@ type QubitBuf = SmallVec<[QubitId; 8]>;
 /// A trait for implementing arbitrary rotation gates on a quantum system.
 ///
 /// This trait extends [`CliffordGateable`] and provides methods for applying
-/// single-qubit and two-qubit rotation gates around various axes.
+/// single-qubit and two-qubit rotations and `CH`, `CS`, `CSdg`, `CCX` and `CCZ` composites.
 ///
 /// # Slice-based API
-/// All methods take `&[QubitId]` slices, allowing both single-qubit and batch operations:
+/// Methods take slices of qubits, pairs or triples, allowing single and batch operations:
 ///
 /// - Single-qubit gates: `sim.rx(theta, &[QubitId(0)])` or batch: `sim.rx(theta, &[q0, q1, q2])`
 /// - Two-qubit gates: `sim.rzz(theta, &[(q0, q1)])` or batch: `sim.rzz(theta, &[(q0, q1), (q2, q3)])`
@@ -39,11 +39,173 @@ type QubitBuf = SmallVec<[QubitId; 8]>;
 ///
 /// Like [`CliffordGateable`], these methods do not check that a batch is free
 /// of repeated qubits: a batch must not repeat a qubit, including across all
-/// pairs of a two-qubit batch.
+/// pairs or triples of a batch.
 /// The result of a batch that breaks this rule is not defined. Callers that
 /// need the check can use [`try_apply_any_gate`](crate::try_apply_any_gate), which
 /// validates the command and checks simulator capacity before dispatch.
 pub trait ArbitraryRotationGateable: CliffordGateable {
+    /// Applies controlled-H to each (control, target) pair:
+    /// CH = |0><0| tensor I + |1><1| tensor H.
+    ///
+    /// Exact, including global phase, when this simulator's primitive gates
+    /// and `apply_global_phase` are exact; otherwise exact up to a global phase.
+    ///
+    /// # Parameters
+    /// - `pairs`: Operands in control, target order.
+    ///
+    /// # Returns
+    /// A mutable reference to `Self` for method chaining.
+    ///
+    /// # Panics
+    /// Panics before applying gates if an element repeats a qubit.
+    /// GPU backends panic if any operand is outside their register.
+    #[inline]
+    fn ch(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "CH");
+        for &(a, b) in pairs {
+            self.validate_qubits(&[a, b]);
+        }
+        for &(a, b) in pairs {
+            self.ry(Angle64::from_turn_ratio(1, 8), &[b]);
+            self.cx(&[(a, b)]);
+            // Angle64 stores [0, 2pi). Exactness requires ry to interpret this
+            // angle as signed (to_radians_signed); halving unsigned 7pi/4
+            // instead produces -CH, differing by a global phase.
+            self.ry(-Angle64::from_turn_ratio(1, 8), &[b]);
+        }
+        self
+    }
+
+    /// Applies controlled-S to each (control, target) pair: CS = diag(1, 1, 1, i)
+    /// in the basis |control, target>.
+    ///
+    /// Exact, including global phase, when this simulator's primitive gates
+    /// and `apply_global_phase` are exact; otherwise exact up to a global phase.
+    ///
+    /// # Parameters
+    /// - `pairs`: Operands in control, target order.
+    ///
+    /// # Returns
+    /// A mutable reference to `Self` for method chaining.
+    ///
+    /// # Panics
+    /// Panics before applying gates if an element repeats a qubit.
+    /// GPU backends panic if any operand is outside their register.
+    #[inline]
+    fn cs(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "CS");
+        for &(a, b) in pairs {
+            self.validate_qubits(&[a, b]);
+        }
+        for &(a, b) in pairs {
+            self.t(&[a, b]);
+            self.cx(&[(a, b)]);
+            self.tdg(&[b]);
+            self.cx(&[(a, b)]);
+        }
+        self
+    }
+
+    /// Applies controlled-S-dagger to each (control, target) pair:
+    /// `CSdg` = diag(1, 1, 1, -i) in the basis |control, target>.
+    ///
+    /// Exact, including global phase, when this simulator's primitive gates
+    /// and `apply_global_phase` are exact; otherwise exact up to a global phase.
+    ///
+    /// # Parameters
+    /// - `pairs`: Operands in control, target order.
+    ///
+    /// # Returns
+    /// A mutable reference to `Self` for method chaining.
+    ///
+    /// # Panics
+    /// Panics before applying gates if an element repeats a qubit.
+    /// GPU backends panic if any operand is outside their register.
+    #[inline]
+    fn csdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_pairs(pairs, "CSDG");
+        for &(a, b) in pairs {
+            self.validate_qubits(&[a, b]);
+        }
+        for &(a, b) in pairs {
+            self.tdg(&[a, b]);
+            self.cx(&[(a, b)]);
+            self.t(&[b]);
+            self.cx(&[(a, b)]);
+        }
+        self
+    }
+
+    /// Applies Toffoli to each (control, control, target) triple: CCX flips the
+    /// target when both controls are 1.
+    ///
+    /// Exact, including global phase, when this simulator's primitive gates
+    /// and `apply_global_phase` are exact; otherwise exact up to a global phase.
+    ///
+    /// # Parameters
+    /// - `triples`: Operands in control, control, target order.
+    ///
+    /// # Returns
+    /// A mutable reference to `Self` for method chaining.
+    ///
+    /// # Panics
+    /// Panics before applying gates if an element repeats a qubit.
+    /// GPU backends panic if any operand is outside their register.
+    #[inline]
+    fn ccx(&mut self, triples: &[(QubitId, QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_triples(triples, "CCX");
+        for &(a, b, c) in triples {
+            self.validate_qubits(&[a, b, c]);
+        }
+        for &(c0, c1, target) in triples {
+            self.h(&[target]);
+            self.cx(&[(c1, target)]);
+            self.tdg(&[target]);
+            self.cx(&[(c0, target)]);
+            self.t(&[target]);
+            self.cx(&[(c1, target)]);
+            self.tdg(&[target]);
+            self.cx(&[(c0, target)]);
+            self.t(&[c1]);
+            self.t(&[target]);
+            self.cx(&[(c0, c1)]);
+            self.h(&[target]);
+            self.t(&[c0]);
+            self.tdg(&[c1]);
+            self.cx(&[(c0, c1)]);
+        }
+        self
+    }
+
+    /// Applies controlled-controlled-Z to each (control, control, target)
+    /// triple: CCZ = diag(1, ..., 1, -1).
+    ///
+    /// Exact, including global phase, when this simulator's primitive gates
+    /// and `apply_global_phase` are exact; otherwise exact up to a global phase.
+    ///
+    /// # Parameters
+    /// - `triples`: Operands in control, control, target order.
+    ///
+    /// # Returns
+    /// A mutable reference to `Self` for method chaining.
+    ///
+    /// # Panics
+    /// Panics before applying gates if an element repeats a qubit.
+    /// GPU backends panic if any operand is outside their register.
+    #[inline]
+    fn ccz(&mut self, triples: &[(QubitId, QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_distinct_triples(triples, "CCZ");
+        for &(a, b, c) in triples {
+            self.validate_qubits(&[a, b, c]);
+        }
+        for &(c0, c1, target) in triples {
+            self.h(&[target]);
+            self.ccx(&[(c0, c1, target)]);
+            self.h(&[target]);
+        }
+        self
+    }
+
     /// Applies a rotation around the X-axis by an angle `theta`.
     ///
     /// Gate RX(theta) = exp(-i theta X/2) = cos(theta/2) I - i*sin(theta/2) X

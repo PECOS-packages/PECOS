@@ -34,6 +34,24 @@ pub(crate) fn validate_distinct_pairs(pairs: &[(QubitId, QubitId)], gate: &str) 
     validate_pairs(pairs, gate, |_, _| {});
 }
 
+/// Reject repeated operands within each triple before applying any gates.
+pub(crate) fn validate_distinct_triples(triples: &[(QubitId, QubitId, QubitId)], gate: &str) {
+    for &(a, b, c) in triples {
+        for (left, right) in [(a, b), (a, c), (b, c)] {
+            validate_distinct_operands(left, right, gate, "triple");
+        }
+    }
+}
+
+fn validate_distinct_operands(a: QubitId, b: QubitId, gate: &str, element: &str) {
+    assert_ne!(
+        a,
+        b,
+        "{gate} requires distinct qubits; repeated qubit {} appears twice in a {element}",
+        a.index()
+    );
+}
+
 /// Allow a kernel's bounds guard to share the existing distinctness pass.
 #[inline]
 pub(crate) fn validate_pairs(
@@ -42,12 +60,7 @@ pub(crate) fn validate_pairs(
     check_bounds: impl Fn(usize, usize),
 ) {
     for &(a, b) in pairs {
-        assert_ne!(
-            a,
-            b,
-            "{gate} requires distinct qubits; repeated qubit {} appears twice in a pair",
-            a.index()
-        );
+        validate_distinct_operands(a, b, gate, "pair");
         check_bounds(a.index(), b.index());
     }
 }

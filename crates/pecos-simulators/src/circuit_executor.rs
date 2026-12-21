@@ -10,7 +10,7 @@
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
-//! Batched circuit execution for Clifford simulators.
+//! Batched circuit execution for Clifford simulators and checked arbitrary-gate dispatch.
 //!
 //! This module provides efficient circuit execution using the full-fidelity
 //! batched gate commands stored by `TickCircuit`. Instead of dispatching each
@@ -54,6 +54,15 @@ fn flat_to_pairs(qubits: &[QubitId]) -> SmallVec<[(QubitId, QubitId); 4]> {
         .0
         .iter()
         .map(|pair| (pair[0], pair[1]))
+        .collect()
+}
+
+fn flat_to_triples(qubits: &[QubitId]) -> SmallVec<[(QubitId, QubitId, QubitId); 4]> {
+    qubits
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|&[a, b, c]| (a, b, c))
         .collect()
 }
 
@@ -135,9 +144,10 @@ impl<'a> CircuitExecutor<'a> {
 /// - an operand exceeds simulator capacity;
 /// - [`Gate::validate`] rejects the gate, for example for a repeated qubit, the
 ///   wrong angle count, or a qubit count that is not a multiple of its arity;
-/// - the gate type is not supported by Clifford dispatch: `T` and `Tdg`
-///   (use [`try_apply_any_gate`]), the composites `CH`, `CS`, `CSdg`, `CCX`
-///   and `CCZ`, `Channel`, and engine bookkeeping types such as `QFree`;
+/// - the gate type is not supported by Clifford dispatch: `T`, `Tdg` and the
+///   composites `CH`, `CS`, `CSdg`, `CCX` and `CCZ` (use
+///   [`try_apply_any_gate`]), `Channel`, and engine bookkeeping types such as
+///   `QFree`;
 /// - a rotation is not recognized as Clifford. Each angle must lie on the
 ///   Clifford grid (a multiple of pi/2, within the snapping tolerance) on its
 ///   own, so some parameterizations that are Clifford as a whole, such as
@@ -173,7 +183,9 @@ pub fn try_apply_gate<S: CliffordGateable>(
 ///
 /// Checks every operand against [`QuantumSimulator::qubit_capacity`] and runs
 /// [`Gate::validate`] exactly once before dispatch, rejecting repeated qubits.
-/// Angles need not be Clifford. Measurements are appended in operand order.
+/// Angles need not be Clifford. `CH`, `CS`, `CSdg`, `CCX` and `CCZ` go to the
+/// matching [`ArbitraryRotationGateable`] methods. Measurements are appended in
+/// operand order.
 ///
 /// [`QuantumSimulator::qubit_capacity`]: crate::QuantumSimulator::qubit_capacity
 ///
@@ -183,9 +195,8 @@ pub fn try_apply_gate<S: CliffordGateable>(
 /// - an operand exceeds simulator capacity;
 /// - [`Gate::validate`] rejects repeated qubits, incorrect angle counts, invalid
 ///   qubit counts, or other malformed payloads;
-/// - the gate type is not supported by this dispatch: the composites `CH`,
-///   `CS`, `CSdg`, `CCX` and `CCZ` (not decomposed here; build them from
-///   supported gates), `Channel`, and engine bookkeeping types such as `QFree`.
+/// - the gate type is not supported by this dispatch: `Channel`, and engine
+///   bookkeeping types such as `QFree`.
 ///
 /// # Examples
 ///
@@ -211,6 +222,21 @@ pub fn try_apply_any_gate<S: ArbitraryRotationGateable>(
     gate.validate()?;
     let qubits = gate.qubits.as_slice();
     match gate.gate_type {
+        GateType::CH => {
+            sim.ch(&flat_to_pairs(qubits));
+        }
+        GateType::CS => {
+            sim.cs(&flat_to_pairs(qubits));
+        }
+        GateType::CSdg => {
+            sim.csdg(&flat_to_pairs(qubits));
+        }
+        GateType::CCX => {
+            sim.ccx(&flat_to_triples(qubits));
+        }
+        GateType::CCZ => {
+            sim.ccz(&flat_to_triples(qubits));
+        }
         GateType::RZ => {
             sim.rz(gate.angles[0], qubits);
         }
@@ -447,16 +473,22 @@ fn dispatch_gate_command<S: CliffordGateable>(
             ];
             sim.try_u2q(before, interaction, after, &flat_to_pairs(qubits))?;
         }
-        // `try_apply_any_gate` applies T and Tdg itself, so only Clifford
-        // dispatch reaches this arm with them.
-        other @ (GateType::T | GateType::Tdg) => {
+        // `try_apply_any_gate` applies these itself, so only Clifford dispatch
+        // reaches this arm with them.
+        other @ (GateType::T
+        | GateType::Tdg
+        | GateType::CH
+        | GateType::CS
+        | GateType::CSdg
+        | GateType::CCX
+        | GateType::CCZ) => {
             return Err(format!(
                 "Gate type {other:?} is not Clifford; use try_apply_any_gate with a simulator that implements ArbitraryRotationGateable"
             ));
         }
         other => {
             return Err(format!(
-                "Gate type {other:?} is not supported by gate dispatch; decompose it into supported gates, or run it through an engine whose simulator supports it"
+                "Gate type {other:?} is not supported by gate dispatch; use an engine whose simulator supports it"
             ));
         }
     }
@@ -525,6 +557,7 @@ mod tests {
     use crate::{SparseStab, StabilizerTableauSimulator};
     use pecos_core::Angle64;
     use pecos_quantum::TickCircuit;
+    use std::f64::consts::FRAC_1_SQRT_2;
 
     /// An entangled state with non-Clifford phases, so a swapped angle slot or
     /// pair order gives a different state.
@@ -535,6 +568,176 @@ mod tests {
         sim.ry(pecos_core::radians!(0.41), &[QubitId(1)]);
         sim.cx(&[(QubitId(0), QubitId(1))]);
         sim
+    }
+
+    #[test]
+    fn arbitrary_rotation_composites_are_phase_exact() {
+        check_composites(|| crate::StateVecSoA::new(6), 1e-12);
+        check_composites(|| crate::StateVecAoS::new(6), 1e-12);
+        check_composites(|| crate::SparseStateVecSoA::new(6), 1e-12);
+        check_composites(|| crate::SparseStateVecAoS::new(6), 1e-12);
+        // Allow accumulated f32 rounding across preparation and decomposition.
+        check_composites(|| crate::StateVecSoA32::new(6), 1e-6);
+    }
+
+    #[test]
+    fn arbitrary_rotation_composites_reject_before_mutation() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        // Each invalid element repeats a different pair of operand slots.
+        // Pair gates use only the first one's (control, target) slots.
+        let invalid = [(3, 3, 4), (3, 4, 3), (4, 3, 3)];
+        for name in ["ch", "cs", "csdg", "ccx", "ccz"] {
+            let is_triple = name.starts_with("cc");
+            let invalid = if is_triple {
+                &invalid[..]
+            } else {
+                &invalid[..1]
+            };
+            for &(x, y, z) in invalid {
+                let label = format!("{name} with invalid element ({x}, {y}, {z})");
+                let mut sim = crate::StateVec::new(5);
+                // No qubit is in an eigenstate of the first element's gate, so
+                // applying that element before validating the second one shows.
+                sim.h(&[QubitId(0)]);
+                sim.ry(pecos_core::radians!(0.31), &[QubitId(1)]);
+                sim.ry(pecos_core::radians!(0.4), &[QubitId(2)]);
+                let before = sim.clone().state();
+                let pairs = [(QubitId(0), QubitId(1)), (QubitId(x), QubitId(y))];
+                let triples = [
+                    (QubitId(0), QubitId(1), QubitId(2)),
+                    (QubitId(x), QubitId(y), QubitId(z)),
+                ];
+                let error = catch_unwind(AssertUnwindSafe(|| match name {
+                    "ch" => {
+                        sim.ch(&pairs);
+                    }
+                    "cs" => {
+                        sim.cs(&pairs);
+                    }
+                    "csdg" => {
+                        sim.csdg(&pairs);
+                    }
+                    "ccx" => {
+                        sim.ccx(&triples);
+                    }
+                    _ => {
+                        sim.ccz(&triples);
+                    }
+                }))
+                .expect_err("invalid second element must panic before applying the first");
+                crate::state_vector_test_utils::assert_phase_exact_state_matches(
+                    &sim.state(),
+                    &before,
+                    0.0,
+                    &label,
+                );
+                let message = error.downcast_ref::<String>().unwrap();
+                assert!(
+                    message.contains(if is_triple { "triple" } else { "pair" }),
+                    "{label}: {message}"
+                );
+            }
+        }
+    }
+
+    fn check_composites<S: ArbitraryRotationGateable + crate::StateVectorAccess>(
+        make: impl Fn() -> S,
+        tolerance: f64,
+    ) {
+        use crate::state_vector_test_utils::assert_phase_exact_state_matches;
+        let prepare = || {
+            let mut sim = make();
+            for q in 0..6 {
+                sim.h(&[QubitId(q)]);
+                sim.rz(
+                    pecos_core::Angle64::try_from_radians(
+                        0.17 * f64::from(u32::try_from(q + 1).unwrap()),
+                    )
+                    .unwrap(),
+                    &[QubitId(q)],
+                );
+                sim.ry(pecos_core::radians!(0.23), &[QubitId(q)]);
+            }
+            sim.cx(&[(QubitId(0), QubitId(4)), (QubitId(2), QubitId(5))]);
+            // Paulis make the sparse simulators' Pauli frame live, so their
+            // frame-aware rotation paths are exercised.
+            sim.x(&[QubitId(1)]);
+            sim.z(&[QubitId(3)]);
+            sim
+        };
+        let all_roles = [(2, 0, 1), (5, 3, 4)];
+        for name in ["ch", "cs", "csdg", "ccx", "ccz"] {
+            // A single element catches a per-element global sign that the
+            // two-element batch would cancel.
+            for count in 1..=all_roles.len() {
+                let roles = &all_roles[..count];
+                let label = format!("{name} on {count} element(s)");
+                // Read the input state from an identically prepared twin:
+                // reading flushes the sparse Pauli frame, which must still be
+                // live in `sim` when the composite runs.
+                // Basis index bit q is qubit q; see verify_single_qubit_locality.
+                let mut expected = prepare().state_vector().unwrap();
+                for &(a, b, c) in roles {
+                    let before = expected.clone();
+                    for i in 0..before.len() {
+                        if i & (1 << a) == 0 {
+                            continue;
+                        }
+                        match name {
+                            "ch" => {
+                                let low = i & !(1 << b);
+                                expected[i] = (before[low]
+                                    + before[low | (1 << b)] * if i == low { 1.0 } else { -1.0 })
+                                    * FRAC_1_SQRT_2;
+                            }
+                            "cs" | "csdg" if i & (1 << b) != 0 => {
+                                let z = before[i];
+                                let sign = if name == "cs" { 1.0 } else { -1.0 };
+                                expected[i].re = -sign * z.im;
+                                expected[i].im = sign * z.re;
+                            }
+                            "ccx" if i & (1 << b) != 0 => expected[i] = before[i ^ (1 << c)],
+                            "ccz" if i & (1 << b) != 0 && i & (1 << c) != 0 => {
+                                expected[i] = -before[i];
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let pairs: Vec<_> = roles
+                    .iter()
+                    .map(|&(a, b, _)| (QubitId(a), QubitId(b)))
+                    .collect();
+                let triples: Vec<_> = roles
+                    .iter()
+                    .map(|&(a, b, c)| (QubitId(a), QubitId(b), QubitId(c)))
+                    .collect();
+                let mut sim = prepare();
+                match name {
+                    "ch" => {
+                        sim.ch(&pairs);
+                    }
+                    "cs" => {
+                        sim.cs(&pairs);
+                    }
+                    "csdg" => {
+                        sim.csdg(&pairs);
+                    }
+                    "ccx" => {
+                        sim.ccx(&triples);
+                    }
+                    _ => {
+                        sim.ccz(&triples);
+                    }
+                }
+                assert_phase_exact_state_matches(
+                    &sim.state_vector().unwrap(),
+                    &expected,
+                    tolerance,
+                    &label,
+                );
+            }
+        }
     }
 
     #[test]
@@ -571,6 +774,17 @@ mod tests {
             Gate::u2q(before, interaction, after, pairs),
             u2q(before, interaction, after, pairs)
         );
+        check!(Gate::ch(pairs), ch(pairs));
+        check!(Gate::cs(pairs), cs(pairs));
+        check!(Gate::csdg(pairs), csdg(pairs));
+        check!(
+            Gate::ccx(&[(QubitId(2), QubitId(0), QubitId(1))]),
+            ccx(&[(QubitId(2), QubitId(0), QubitId(1))])
+        );
+        check!(
+            Gate::ccz(&[(QubitId(2), QubitId(0), QubitId(1))]),
+            ccz(&[(QubitId(2), QubitId(0), QubitId(1))])
+        );
         check!(Gate::t(qubits), t(qubits));
         check!(Gate::tdg(qubits), tdg(qubits));
     }
@@ -592,10 +806,6 @@ mod tests {
             (
                 Gate::qfree(&[QubitId(0)]),
                 "Gate type QFree is not supported by gate dispatch",
-            ),
-            (
-                Gate::ccx(&[(QubitId(0), QubitId(1), QubitId(2))]),
-                "Gate type CCX is not supported by gate dispatch",
             ),
         ] {
             let mut sim = prepared_state();
@@ -808,6 +1018,23 @@ mod tests {
             assert_eq!(err, expected);
             assert_eq!(sim.full_tableau(), before, "{gate:?} changed the state");
             assert!(measurements.is_empty());
+        }
+    }
+
+    #[test]
+    fn clifford_dispatch_rejects_composites() {
+        for gate in [
+            Gate::ch(&[(QubitId(2), QubitId(0))]),
+            Gate::cs(&[(QubitId(2), QubitId(0))]),
+            Gate::csdg(&[(QubitId(2), QubitId(0))]),
+            Gate::ccx(&[(QubitId(2), QubitId(0), QubitId(1))]),
+            Gate::ccz(&[(QubitId(2), QubitId(0), QubitId(1))]),
+        ] {
+            let mut sim = SparseStab::new(3);
+            let before = sim.full_tableau();
+            let error = try_apply_gate(&mut sim, &gate, &mut Vec::new()).unwrap_err();
+            assert!(error.contains("not Clifford; use try_apply_any_gate"));
+            assert_eq!(sim.full_tableau(), before);
         }
     }
 

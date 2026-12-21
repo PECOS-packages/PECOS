@@ -27,9 +27,13 @@
 //!
 //! The protocol has no operation for a global scalar. Consequently,
 //! [`ForeignSimulator`] is suitable only for projective or measurement-only
-//! simulators, and exact named T/Tdg execution is rejected. In particular,
-//! those gates are never silently lowered to the phase-inexact RZ(+/-pi/4)
-//! rotations. A future protocol version can add native T/Tdg callbacks.
+//! simulators, and exact named T, Tdg, CS, `CSdg`, CCX and CCZ execution is
+//! rejected. In particular, those gates are never silently lowered to
+//! phase-inexact RZ(+/-pi/4) rotations. A future protocol version can add
+//! native callbacks for them. CH is allowed: it needs no global-phase
+//! operation, only `ry` and `cx`. Because rotation angles are sent unsigned,
+//! a backend that halves them may apply -CH, which differs only by a global
+//! phase and is unobservable in this projective protocol.
 //!
 //! **Lifecycle:**
 //! - `reset` -- reset to initial state
@@ -307,6 +311,30 @@ impl ArbitraryRotationGateable for ForeignSimulator {
         } else {
             panic!("foreign simulator does not support rotation gates (rzz is null)")
         }
+    }
+
+    fn cs(&mut self, _pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        panic!(
+            "foreign simulator protocol cannot apply exact CS: it has no native CS or global-phase operation"
+        )
+    }
+
+    fn csdg(&mut self, _pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        panic!(
+            "foreign simulator protocol cannot apply exact CSdg: it has no native CSdg or global-phase operation"
+        )
+    }
+
+    fn ccx(&mut self, _triples: &[(QubitId, QubitId, QubitId)]) -> &mut Self {
+        panic!(
+            "foreign simulator protocol cannot apply exact CCX: it has no native CCX or global-phase operation"
+        )
+    }
+
+    fn ccz(&mut self, _triples: &[(QubitId, QubitId, QubitId)]) -> &mut Self {
+        panic!(
+            "foreign simulator protocol cannot apply exact CCZ: it has no native CCZ or global-phase operation"
+        )
     }
 
     fn t(&mut self, _qubits: &[QubitId]) -> &mut Self {

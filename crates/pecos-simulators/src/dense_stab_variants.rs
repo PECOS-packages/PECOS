@@ -2666,6 +2666,57 @@ mod tests {
         check_destabilizer_product::<SparseRowOnly>();
     }
 
+    fn check_multirow_destabilizers<S: StabilizerSimulator>() {
+        let mut sim = S::with_seed(129, 7);
+        let target = QubitId(64);
+        // Put the pivot in row 0 while measuring qubit 64.
+        sim.swap(&[(QubitId(0), target)]).h(&[target]).sz(&[target]);
+        for control in [0, 63, 65, 128] {
+            sim.cx(&[(QubitId(control), target)]);
+        }
+        // Row 63 has odd crossing parity. Row 65 contributes a second
+        // factor of i. Row 127 has a phase that must stay untouched.
+        sim.h(&[QubitId(63)]).sz(&[QubitId(65), QubitId(127)]);
+
+        // On sites (0, 63, 64, 65, 128) the sole pivot is +ZXYZZ.
+        // Left-multiply each selected row by it. In X-before-Z storage
+        // a single Y contributes i. The paired row gets the pivot itself.
+        let gap = "I".repeat(62);
+        let mut expected: Vec<_> = sim.destab_tableau().lines().map(str::to_owned).collect();
+        expected[0] = format!("+iZ{gap}XYZ{gap}Z");
+        expected[63] = format!("-iZ{gap}YZZ{gap}Z");
+        expected[64] = format!("+iY{gap}XZZ{gap}Z");
+        expected[65] = format!("-Z{gap}XZX{gap}Z");
+        expected[128] = format!("+iZ{gap}XZZ{gap}Y");
+
+        for outcome in [false, true] {
+            let mut branch = sim.clone();
+            let result = branch.mz_forced(target.index(), outcome);
+            assert!(!result.is_deterministic);
+            assert_eq!(result.outcome, outcome);
+            let rows = branch.destab_tableau();
+            let mut actual = rows.lines();
+            for (row, want) in expected.iter().enumerate() {
+                assert_eq!(
+                    actual.next(),
+                    Some(want.as_str()),
+                    "{}, row {row}, outcome {outcome}",
+                    std::any::type_name::<S>()
+                );
+            }
+            assert_eq!(actual.next(), None);
+        }
+    }
+
+    #[test]
+    fn random_mz_updates_multiple_destabilizers_across_words() {
+        check_multirow_destabilizers::<crate::DenseStab>();
+        check_multirow_destabilizers::<DenseStabColOnly>();
+        check_multirow_destabilizers::<DenseStabRowOnly>();
+        check_multirow_destabilizers::<SparseColOnly>();
+        check_multirow_destabilizers::<SparseRowOnly>();
+    }
+
     #[test]
     fn col_only_mz_uses_the_paired_stabilizer_sign() {
         // SWAP moves the physical qubit without renumbering generators.

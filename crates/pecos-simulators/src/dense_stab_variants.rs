@@ -2659,6 +2659,42 @@ mod tests {
     }
 
     #[test]
+    fn col_only_mz_cancels_signed_y_on_multiple_stabilizers() {
+        let mut initial = DenseStabColOnly::with_seed(129, 7);
+        let target = QubitId(64);
+        let controls = [0, 63, 65, 128].map(QubitId);
+        // Row 0 measures at 64. Rows 63, 64, 65 and 128 span three words.
+        // Row 127 is an unselected neighbor with a nontrivial phase.
+        initial
+            .swap(&[(QubitId(0), target)])
+            .h(&controls)
+            .h(&[QubitId(127)]);
+        initial
+            .sz(&[QubitId(65), QubitId(127)])
+            .z(&[QubitId(63), QubitId(127)]);
+
+        let mut sim = initial.clone();
+        sim.h(&[target])
+            .cx(&controls.map(|q| (q, target)))
+            .sz(&[target])
+            .z(&[target]);
+        // The pivot is -Y. Each control gained that same factor, so the
+        // product must recover its original signed row, including any i.
+        for outcome in [false, true] {
+            let mut branch = sim.clone();
+            let result = branch.mz_forced(target.index(), outcome);
+            assert!(!result.is_deterministic);
+            assert_eq!(result.outcome, outcome);
+            let mut expected = initial.clone();
+            if outcome {
+                expected.x(&[target]);
+            }
+            assert_eq!(branch.stab_tableau(), expected.stab_tableau());
+            check_fixed_mz(branch, target.index(), outcome);
+        }
+    }
+
+    #[test]
     fn col_only_mz_uses_the_paired_stabilizer_sign() {
         // SWAP moves the physical qubit without renumbering generators.
         // Opposite signs distinguish the row index from the qubit index.

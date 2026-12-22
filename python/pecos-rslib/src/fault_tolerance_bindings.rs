@@ -6093,6 +6093,9 @@ impl PyLogicalSubgraphDecoder {
     /// ids. This lets callers supply an alternative observing-region
     /// construction (e.g. the paper's back-propagation / detecting-region set)
     /// and decode with the same machinery for direct comparison.
+    ///
+    /// Raises `ValueError` if a detector ID is outside the DEM's detector range
+    /// or appears more than once in the same observable's membership.
     #[staticmethod]
     #[pyo3(signature = (dem, membership, inner_decoder="fusion_blossom_serial"))]
     fn from_membership(

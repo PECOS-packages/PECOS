@@ -544,7 +544,10 @@ impl DemCheckMatrix {
     pub fn ensure_nonempty_support(&self) -> Result<(), DecoderError> {
         if self.num_mechanisms == 0 {
             return Err(DecoderError::InvalidConfiguration(
-                "no uncertain error mechanism remains after support reduction, every mechanism has probability 0 or 1 (possibly after an error_rate override)".into()
+                "no uncertain error mechanism remains after support reduction. The model has no \
+                 mechanisms or all effective probabilities are 0 or 1. Provide at least one \
+                 mechanism with 0 < p < 1 after any error_rate override."
+                    .into(),
             ));
         }
         Ok(())

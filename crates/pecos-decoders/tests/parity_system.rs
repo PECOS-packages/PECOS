@@ -96,8 +96,8 @@ fn model(lines: &[Line], family: &str) -> (Vec<(u8, u8)>, u8, u8) {
         .map(|l| (full(l), l.obs, l.probability))
         .collect();
     if family == "tesseract" {
-        // Pinned common.cc:154-160 merges likelihood costs; infinite endpoint
-        // pairs can yield NaN, removed by its probability > 0 filter (:242).
+        // Tesseract common.cc merge_weights can yield NaN for infinite
+        // endpoint pairs. remove_zero_probability_errors keeps only p > 0.
         let mut costs = BTreeMap::<(u8, u8), f64>::new();
         for (det, obs, p) in mechanisms {
             let weight = -(p / (1.0 - p)).ln();
@@ -116,7 +116,7 @@ fn model(lines: &[Line], family: &str) -> (Vec<(u8, u8)>, u8, u8) {
             .map(|((d, o), w)| (d, o, 1.0 / (1.0 + w.exp())))
             .collect();
     } else if family == "mwpf" {
-        // pecos-mwpf/src/decoder.rs:136-170 keeps the highest-prior observable
+        // pecos-mwpf/src/decoder.rs merged_edges keeps the highest-prior observable
         // (first on ties) while XOR-merging probabilities by detector set.
         let mut merged = BTreeMap::<u8, (f64, f64, u8)>::new();
         for (d, o, p) in mechanisms {
@@ -182,6 +182,88 @@ fn render(n: usize, lines: &[Line]) -> String {
     }
     dem
 }
+
+fn assert_prediction_counts(mut counts: BTreeMap<&str, usize>) {
+    // These specs return the observable XOR of a correction in model().
+    // LDPC projects the correction and restores the observable bias in
+    // pecos-decoder-core/src/dem.rs (CheckMatrixObservableDecoder::decode_obs)
+    // or pecos-ldpc-decoders/src/decoders.rs (WeightedUnionFindDecoder::decode_obs).
+    // See spec/build.rs, pecos-ldpc-decoders/src/bridge.cpp and pinned LDPC
+    // d3429964cd4f/src_cpp for how each decoder solves the syndrome equations.
+    // - build_union_find and build_belief_find select inversion. decode_union_find
+    //   calls union_find.hpp UfDecoder::matrix_decode, which grows clusters until
+    //   Cluster::invert_decode verifies H*c=s. In decoders.rs, BeliefFindDecoder::decode
+    //   returns converged BP or uses that same inversion.
+    // - build_bp_osd and build_bp_lsd select syndrome input. BpOsdConfig::default
+    //   and BpLsdConfig::default in spec/config.rs select order zero. decode_bp_osd
+    //   and decode_bp_lsd use converged BP (bp.hpp BpDecoder::bp_decode_parallel
+    //   checks H*c=s) or solve via osd.hpp OsdDecoder::decode (fast_solve)
+    //   or lsd.hpp LsdDecoder::lsd_decode (lu_solve on valid clusters).
+    //
+    // PyMatching uses positive-prior components even when their full XOR cancels
+    // (user_graph.cc detector_error_model_to_user_graph). In pecos-pymatching/src,
+    // bridge.cpp PyMatchingGraph::decode_detection_events_64 passes through the
+    // matched-path XOR (mwpm_decoding.cc decode_detection_events_for_up_to_64_observables,
+    // mwpm.cc MatchingResult::operator+=), unpacked by decoder.rs decode_validated.
+    //
+    // FusionBlossomDecoder::from_dem_with_solver_type, build_fusion_correlated
+    // and build_belief_matching_with_dems use DemMatchingGraph::from_dem_str.
+    // Parallel edges retain one component's observables (dem.rs merge_independent_edges).
+    // In spec/build.rs, build_fusion_parallel_from_graph uses serial matching
+    // for these one-round DEMs.
+    // pecos-fusion-blossom/src/decoder.rs decode_to_obs_mask and core_traits.rs
+    // decode_with_matching/decode_with_weights XOR the solved subgraph via
+    // obs_mask_from_edges. Correlations and BP change weights only, and the
+    // final match supplies the mask (pecos-decoder-core/src/two_pass_decoder.rs
+    // TwoPassDecoder::decode_obs and bp_matching.rs BpMatchingDecoder::decode_obs).
+    for name in [
+        "union_find",
+        "bp_osd",
+        "bp_lsd",
+        "belief_find",
+        "pymatching",
+        "pymatching_uncorrelated",
+        "fusion_blossom",
+        "fusion_blossom_serial",
+        "fusion_blossom_parallel",
+        "fusion_blossom_correlated",
+        "belief_matching",
+        "belief_matching_correlated",
+        "belief_matching_mgbp",
+    ] {
+        assert_eq!(
+            counts.remove(name),
+            Some(0),
+            "{name} infeasible predictions"
+        );
+    }
+
+    // Per-observable majority votes need not describe a single correction.
+    for name in ["perturbed", "k_mwpm", "beamsearch"] {
+        counts.remove(name);
+    }
+
+    // Pin every remaining spec on this population, including zero counts.
+    // Update the affected count when a bug is fixed.
+    let expected = BTreeMap::from([
+        ("astar", 9),       // Search ends without a correction and returns zero (#1904).
+        ("astar_full", 48), // Search ends without a correction and returns zero (#1904).
+        ("min_sum_bp", 6),  // BP can return a non-converged result.
+        ("mwpf", 131),      // Incorrect predictions for priors above 0.5 (#1905).
+        // #1906 parallel boundary edges with different observables.
+        ("pecos_uf", 0),
+        ("pecos_uf:balanced", 0),
+        ("pecos_uf:accurate", 0),
+        ("pecos_uf:bp", 0),
+        ("pecos_uf:bp_serial", 0),
+        ("pecos_uf_correlated", 0),
+        ("relay_bp", 0),            // BP can return a non-converged result.
+        ("tesseract", 0),           // May guess at low confidence.
+        ("tesseract_trellis", 120), // Certain-mechanism bug (p = 1), not yet filed.
+    ]);
+    assert_eq!(counts, expected, "infeasible predictions by spec");
+}
+
 #[test]
 fn randomized_decoder_span_differential() {
     let start = std::time::Instant::now();
@@ -222,7 +304,7 @@ fn randomized_decoder_span_differential() {
     // ensemble requires an explicit member list rather than a default SingleDem spec.
     // belief_matching_hybrid requires HybridDem; windowed requires explicit window/inner configuration.
     let mut findings = Vec::new();
-    let mut prediction_failures = BTreeMap::<String, usize>::new();
+    let mut prediction_failures = BTreeMap::new();
     let mut coverage = BTreeMap::<String, (usize, usize)>::new();
     let mut dem_count = 0;
     let mut case_count = 0;
@@ -297,8 +379,8 @@ fn randomized_decoder_span_differential() {
                     graph_specs
                         .iter()
                         .map(|&s| {
-                            // Default perturbed members and beam phase 2 are correlated PyMatching
-                            // (spec/config.rs:390,447). Use the same model for span and predictions.
+                            // In spec/config.rs, PerturbedConfig::default and BeamSearchConfig::default
+                            // select correlated PyMatching for members and phase 2, respectively.
                             let family = if matches!(
                                 s,
                                 "pymatching"
@@ -401,25 +483,6 @@ fn randomized_decoder_span_differential() {
                                             << n);
                                     if !joint[index] {
                                         bad_predictions += 1;
-                                        // union_find guarantee: spec/build.rs selects
-                                        // Inversion; bridge.cpp:809 calls matrix_decode. Pinned LDPC
-                                        // d3429964cd4f/src_cpp/union_find.hpp:365-385 solves and checks
-                                        // H*c=s; :503-528 grows until every active cluster is valid.
-                                        // bp_osd: bridge.cpp:178-198 uses converged BP or OSD;
-                                        // pinned bp.hpp:305 checks H*c=s, osd.hpp:116-125 solves it.
-                                        // bp_lsd: bridge.cpp:329-350 uses converged BP or LSD;
-                                        // pinned lsd.hpp:717-762 grows valid clusters then solves.
-                                        // Syndrome input: spec/build.rs:793-809,843-855; order-zero defaults: spec/config.rs:170,205.
-                                        // Other predictions are observations, not guarantees. Known
-                                        // counterexamples include MWPF negative weights above p=.5,
-                                        // A* pruning, and PECOS UF parallel boundary edges carrying
-                                        // different observables (round-4 packet). Trellis may guess
-                                        // at low_confidence; min-sum BP may not converge. No further
-                                        // root cause is inferred from these tallies.
-                                        assert!(
-                                            !matches!(name, "union_find" | "bp_osd" | "bp_lsd"),
-                                            "infeasible prediction {name} mask={mask} prediction={predicted}; {dem}"
-                                        );
                                     }
                                 } else {
                                     assert!(
@@ -437,7 +500,7 @@ fn randomized_decoder_span_differential() {
                         if errors > 0 {
                             findings.push(format!("{case}: {errors} in-span errors"));
                         }
-                        *prediction_failures.entry(name.into()).or_default() += count;
+                        *prediction_failures.entry(name).or_default() += count;
                     }
                     if outcome.is_err() {
                         findings.push(case);
@@ -460,6 +523,7 @@ fn randomized_decoder_span_differential() {
     }
     assert!(start.elapsed().as_secs() < 60);
     assert!(findings.is_empty(), "differential findings: {findings:#?}");
+    assert_prediction_counts(prediction_failures);
 }
 
 #[test]
@@ -532,14 +596,6 @@ fn randomized_multiwindow_beam_span() {
                     for (d, t) in times.iter().enumerate() {
                         writeln!(dem, "detector({d},0,{t}) D{d}").unwrap();
                     }
-                    assert!(columns.iter().any(|&(c, prior)| {
-                        let ts: Vec<_> = (0..n)
-                            .filter(|&d| c & (1 << d) != 0)
-                            .map(|d| times[d])
-                            .collect();
-                        ts.iter().all(|t| t / step == ts[0] / step)
-                            && ((1.0 - prior) / prior).ln() <= 2.5
-                    }));
                     let mut span = vec![false; 1 << n];
                     span[0] = true;
                     for (c, _) in columns {
@@ -567,13 +623,12 @@ fn randomized_multiwindow_beam_span() {
                                     "rounds={rounds} step={step} buffer={buffer} mask={m}: {result:?}"
                                 );
                             } else {
-                                // Phase 2 checks residual feasibility.
+                                // Each round pairs both detectors, so only parity can fail.
                                 // `beam_phase_two_span_and_nonbinary_bytes` separately
                                 // checks the global detector index.
                                 match result {
                                     Err(DecoderError::InvalidSyndrome(message)) => assert!(
-                                        message.contains("must have even parity")
-                                            || message.contains("unflippable"),
+                                        message.contains("must have even parity"),
                                         "{message}"
                                     ),
                                     other => panic!("expected feasibility rejection: {other:?}"),

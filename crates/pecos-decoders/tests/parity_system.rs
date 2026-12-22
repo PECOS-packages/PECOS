@@ -242,6 +242,10 @@ fn assert_prediction_counts(mut counts: BTreeMap<&str, usize>) {
     for name in ["perturbed", "k_mwpm", "beamsearch"] {
         counts.remove(name);
     }
+    // mwpf answers wrongly for priors above 0.5 (#1905). Its negative-weight path
+    // collects defects from a randomly seeded hash set, and the tied solution it
+    // picks decides the mask, so the count is not pinned.
+    counts.remove("mwpf");
 
     // Pin every remaining spec on this population, including zero counts.
     // Update the affected count when a bug is fixed.
@@ -249,17 +253,19 @@ fn assert_prediction_counts(mut counts: BTreeMap<&str, usize>) {
         ("astar", 9),       // Search ends without a correction and returns zero (#1904).
         ("astar_full", 48), // Search ends without a correction and returns zero (#1904).
         ("min_sum_bp", 6),  // BP can return a non-converged result.
-        ("mwpf", 131),      // Incorrect predictions for priors above 0.5 (#1905).
-        // #1906 parallel boundary edges with different observables.
+        // #1906 (parallel boundary edges carrying different observables) is still
+        // open; this population does not trigger it.
         ("pecos_uf", 0),
         ("pecos_uf:balanced", 0),
         ("pecos_uf:accurate", 0),
         ("pecos_uf:bp", 0),
         ("pecos_uf:bp_serial", 0),
         ("pecos_uf_correlated", 0),
-        ("relay_bp", 0),            // BP can return a non-converged result.
-        ("tesseract", 0),           // May guess at low confidence.
-        ("tesseract_trellis", 120), // Certain-mechanism bug (p = 1), not yet filed.
+        ("relay_bp", 0),  // BP can return a non-converged result.
+        ("tesseract", 0), // May guess at low confidence.
+        // Observed with p = 1 mechanisms: a reproducer decodes correctly at p = 0.999
+        // and wrongly at p = 1. Not yet filed.
+        ("tesseract_trellis", 120),
     ]);
     assert_eq!(counts, expected, "infeasible predictions by spec");
 }
@@ -483,6 +489,9 @@ fn randomized_decoder_span_differential() {
                                             << n);
                                     if !joint[index] {
                                         bad_predictions += 1;
+                                        eprintln!(
+                                            "infeasible prediction {name} n={n} trial={trial} mask={mask} predicted={predicted}; {dem}"
+                                        );
                                     }
                                 } else {
                                     assert!(

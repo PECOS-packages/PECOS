@@ -55,6 +55,16 @@ a separate shot inserts X after round one. Later Z checks must match the
 first round with exactly the affected rows flipped. Each shot supplies its
 own first-round Z outcomes because those outcomes are random.
 
+## Historical synthetic workloads
+
+The groups labeled `Synthetic` retain the older H, CX and MZ sequence for
+simulator, noise and sampler comparisons. Here `d` controls the register
+size. Ancillas carry over between rounds and the circuit does not extract
+both types of surface-code checks. Use `rotated_x_d` for memory results.
+Simulation throughput counts the actual input gate sequence, including
+the initial H gates. The original d=11 ten-round sequence has 5,791
+operations. Sampling throughput counts measurement results across shots.
+
 ## Fault Catalog Benchmarks
 
 The fault-catalog suite covers rotated surface-code memory circuits at

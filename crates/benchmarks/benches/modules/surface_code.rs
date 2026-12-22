@@ -10,19 +10,17 @@
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
-//! Surface code benchmarks for `SymbolicSparseStab` and `MeasurementSampler`.
-//!
-//! These benchmarks simulate realistic QEC workloads:
-//! - Distance 5, 11, 17 surface codes
-//! - Multiple rounds of syndrome extraction
-//! - Both simulation and sampling phases
+//! Historical synthetic CX and measurement workload for simulation and sampling.
+//! The size parameter d sets the register size. Ancilla controls start in
+//! |0⟩ and ancillas carry over between rounds. For rotated surface-code memory
+//! with X and Z checks, see the `rotated_memory` module.
 
+use benchmarks::synthetic::{Op, SyntheticParams, run_circuit_only, simulate_synthetic};
 use criterion::{BenchmarkId, Criterion, Throughput, measurement::Measurement};
 use pecos::prelude::*;
 use pecos::simulators::measurement_sampler::{MeasurementSampler, SequentialMeasurementSampler};
 use pecos::simulators::{
-    SparseStab, SparseStabBitSet, SparseStabGeneric, SparseStabVecSet, SymbolicSparseStab,
-    SymbolicSparseStabVecSet,
+    SparseStab, SparseStabBitSet, SparseStabVecSet, SymbolicSparseStab, SymbolicSparseStabVecSet,
 };
 use pecos_engines::quantum::SparseStabEngine;
 use pecos_engines::{Engine, EngineSystem, QuantumSystem};
@@ -30,150 +28,28 @@ use rand::RngExt;
 use std::hint::black_box;
 
 pub fn benchmarks<M: Measurement>(c: &mut Criterion<M>) {
-    bench_surface_code_simulation(c);
+    bench_synthetic_simulation(c);
     bench_sparse_stab_simulation(c);
     bench_bitset_vs_vecset_simulation(c);
     bench_sparse_stab_bitset_vs_vecset(c);
-    bench_surface_code_noisy(c);
-    bench_surface_code_sampling(c);
-    bench_surface_code_shot_scaling(c);
-    bench_simd_vs_scalar(c);
+    bench_synthetic_noisy(c);
+    bench_synthetic_sampling(c);
+    bench_synthetic_shot_scaling(c);
+    bench_sampling_apis(c);
 }
 
-/// Surface code parameters for a given distance.
-struct SurfaceCodeParams {
-    distance: usize,
-    /// Total qubits: data + ancillas
-    num_qubits: usize,
-    /// Number of data qubits: d^2
-    num_data: usize,
-    /// Number of ancilla qubits (X and Z stabilizers): d^2 - 1
-    num_ancillas: usize,
-    /// Data qubit indices: `0..num_data`
-    #[allow(dead_code)]
-    data_start: usize,
-    /// Ancilla qubit indices: `num_data..num_qubits`
-    ancilla_start: usize,
-}
-
-impl SurfaceCodeParams {
-    fn new(distance: usize) -> Self {
-        let num_data = distance * distance;
-        let num_ancillas = num_data - 1; // (d^2-1)/2 X-type + (d^2-1)/2 Z-type
-        let num_qubits = num_data + num_ancillas;
-        Self {
-            distance,
-            num_qubits,
-            num_data,
-            num_ancillas,
-            data_start: 0,
-            ancilla_start: num_data,
+fn run_circuit_vecset(sim: &mut SymbolicSparseStabVecSet, params: &SyntheticParams, rounds: usize) {
+    params.visit(rounds, |op| match op {
+        Op::H(q) => {
+            sim.h(&[q]);
         }
-    }
-
-    /// Get the neighbors of an ancilla (simplified model).
-    /// In a real surface code, ancillas connect to 2-4 data qubits.
-    /// We model this as: bulk ancillas have 4 neighbors, boundary have 2.
-    fn ancilla_neighbors(&self, ancilla_idx: usize) -> Vec<usize> {
-        // Simplified: map ancilla to a position and find its data qubit neighbors
-        // For benchmarking purposes, we just need realistic connectivity patterns
-        let d = self.distance;
-        let ancilla_local = ancilla_idx; // 0..num_ancillas
-
-        // Arrange ancillas in a (d-1) x d + d x (d-1) pattern approximately
-        // Simplified: just use modular arithmetic to get 2-4 neighbors
-        let mut neighbors = Vec::with_capacity(4);
-
-        // Each ancilla connects to some data qubits based on its position
-        // Use a deterministic pattern that gives 2-4 neighbors
-        let base = ancilla_local % self.num_data;
-        neighbors.push(base);
-
-        if ancilla_local + 1 < self.num_data {
-            neighbors.push((base + 1) % self.num_data);
+        Op::Cx(a, b) => {
+            sim.cx(&[(a, b)]);
         }
-
-        // Bulk ancillas get more neighbors
-        if ancilla_local < self.num_ancillas / 2 {
-            // X-type stabilizers (roughly half)
-            if base + d < self.num_data {
-                neighbors.push(base + d);
-            }
-            if ancilla_local > d && base >= d {
-                neighbors.push(base - d);
-            }
-        } else {
-            // Z-type stabilizers (roughly half)
-            if base + d < self.num_data {
-                neighbors.push(base + d);
-            }
-            if base + d + 1 < self.num_data {
-                neighbors.push((base + d + 1) % self.num_data);
-            }
+        Op::Mz(q) => {
+            sim.mz(&[q]);
         }
-
-        neighbors
-    }
-}
-
-/// Simulate surface code syndrome extraction using `SymbolicSparseStab`.
-///
-/// This creates realistic measurement patterns where:
-/// - Each ancilla is entangled with 2-4 data qubits via CNOT gates
-/// - Ancillas are measured, creating non-deterministic outcomes in round 1
-/// - Subsequent rounds create computed measurements (XOR with previous round)
-fn simulate_surface_code(params: &SurfaceCodeParams, rounds: usize) -> SymbolicSparseStab {
-    let mut sim = SymbolicSparseStab::new(params.num_qubits);
-    sim.reset();
-    run_circuit_only(&mut sim, params, rounds);
-    sim
-}
-
-/// Run surface code circuit on VecSet-based simulator WITHOUT reset.
-/// Assumes the simulator is already in a clean initial state.
-/// Use this to benchmark pure circuit simulation without reset overhead.
-fn run_circuit_vecset(
-    sim: &mut SymbolicSparseStabVecSet,
-    params: &SurfaceCodeParams,
-    rounds: usize,
-) {
-    // Initialize data qubits in |+> state (typical for X-error detection)
-    for i in 0..params.num_data {
-        sim.h(&[i]);
-    }
-
-    // Perform syndrome extraction rounds
-    for _round in 0..rounds {
-        // Reset ancillas to |0>
-        // In practice we'd do a reset, but for symbolic sim ancillas start in |0>
-        // and measurements handle the state update
-
-        // Entangle ancillas with their data qubit neighbors
-        for a in 0..params.num_ancillas {
-            let ancilla = params.ancilla_start + a;
-            let neighbors = params.ancilla_neighbors(a);
-
-            // Apply CNOT gates: ancilla as target for Z-stabilizers, as control for X-stabilizers
-            // Simplified: alternate pattern
-            if a < params.num_ancillas / 2 {
-                // X-type: CNOT with ancilla as control
-                for &data in &neighbors {
-                    sim.cx(&[(ancilla, data)]);
-                }
-            } else {
-                // Z-type: CNOT with ancilla as target
-                for &data in &neighbors {
-                    sim.cx(&[(data, ancilla)]);
-                }
-            }
-        }
-
-        // Measure all ancillas
-        for a in 0..params.num_ancillas {
-            let ancilla = params.ancilla_start + a;
-            sim.mz(&[ancilla]);
-        }
-    }
+    });
 }
 
 /// Benchmark the simulation phase (running circuits through `SymbolicSparseStab`).
@@ -182,21 +58,20 @@ fn run_circuit_vecset(
 /// - `circuit_only`: Pure circuit simulation (reset happens in setup, not timed)
 /// - `full_shot`: Reset + circuit on populated simulator (Monte Carlo pattern)
 /// - `with_alloc`: Fresh allocation + reset + circuit (one-shot pattern)
-fn bench_surface_code_simulation<M: Measurement>(c: &mut Criterion<M>) {
+fn bench_synthetic_simulation<M: Measurement>(c: &mut Criterion<M>) {
     use criterion::BatchSize;
 
-    let mut group = c.benchmark_group("Surface Code - Simulation");
+    let mut group = c.benchmark_group("Synthetic - Simulation");
 
     // Test different distances and round counts
     for distance in [5, 11, 17] {
-        let params = SurfaceCodeParams::new(distance);
+        let params = SyntheticParams::new(distance);
 
         for rounds in [1, 3, 5, 10, 20] {
             let label = format!("d{distance}_r{rounds}");
 
             // Throughput: number of gates + measurements
-            // Rough estimate: rounds * (ancillas * avg_neighbors CNOTs + ancillas measurements)
-            let ops_per_run = rounds * (params.num_ancillas * 3 + params.num_ancillas); // ~3 CNOTs + 1 meas per ancilla
+            let ops_per_run = params.gate_count(rounds);
             group.throughput(Throughput::Elements(ops_per_run as u64));
 
             // 1. Circuit-only: Pure simulation without reset overhead
@@ -240,9 +115,8 @@ fn bench_surface_code_simulation<M: Measurement>(c: &mut Criterion<M>) {
             });
 
             // 3. With allocation: Fresh alloc + reset + circuit (one-shot pattern)
-            // Note: Criterion drops return value after timing, so drop cost not included
             group.bench_with_input(BenchmarkId::new("with_alloc", &label), &(), |b, ()| {
-                b.iter(|| black_box(simulate_surface_code(&params, rounds)));
+                b.iter(|| black_box(simulate_synthetic(&params, rounds)));
             });
         }
     }
@@ -250,72 +124,22 @@ fn bench_surface_code_simulation<M: Measurement>(c: &mut Criterion<M>) {
     group.finish();
 }
 
-/// Run surface code circuit on `SparseStab` (for Monte Carlo benchmarking).
-fn run_circuit_sparse_stab<S: pecos_core::IndexSet, R: Rng + SeedableRng + std::fmt::Debug>(
-    sim: &mut SparseStabGeneric<S, R>,
-    params: &SurfaceCodeParams,
+fn run_circuit_sparse_stab(
+    sim: &mut impl CliffordGateable,
+    params: &SyntheticParams,
     rounds: usize,
 ) {
-    use pecos::quantum::QubitId;
-
-    // Initialize data qubits in |+> state
-    for i in 0..params.num_data {
-        sim.h(&[QubitId::from(i)]);
-    }
-
-    // Perform syndrome extraction rounds
-    for _round in 0..rounds {
-        for a in 0..params.num_ancillas {
-            let ancilla = QubitId::from(params.ancilla_start + a);
-            let neighbors = params.ancilla_neighbors(a);
-
-            if a < params.num_ancillas / 2 {
-                for &data in &neighbors {
-                    sim.cx(&[(ancilla, QubitId::from(data))]);
-                }
-            } else {
-                for &data in &neighbors {
-                    sim.cx(&[(QubitId::from(data), ancilla)]);
-                }
-            }
+    params.visit(rounds, |op| match op {
+        Op::H(q) => {
+            sim.h(&[QubitId(q)]);
         }
-
-        for a in 0..params.num_ancillas {
-            let ancilla = QubitId::from(params.ancilla_start + a);
-            sim.mz(&[ancilla]);
+        Op::Cx(a, b) => {
+            sim.cx(&[(QubitId(a), QubitId(b))]);
         }
-    }
-}
-
-/// Run surface code circuit on `SymbolicSparseStab` (`BitSet` version).
-fn run_circuit_only(sim: &mut SymbolicSparseStab, params: &SurfaceCodeParams, rounds: usize) {
-    // Initialize data qubits in |+> state
-    for i in 0..params.num_data {
-        sim.h(&[i]);
-    }
-
-    // Perform syndrome extraction rounds
-    for _round in 0..rounds {
-        for a in 0..params.num_ancillas {
-            let ancilla = params.ancilla_start + a;
-            let neighbors = params.ancilla_neighbors(a);
-
-            if a < params.num_ancillas / 2 {
-                for &data in &neighbors {
-                    sim.cx(&[(ancilla, data)]);
-                }
-            } else {
-                for &data in &neighbors {
-                    sim.cx(&[(data, ancilla)]);
-                }
-            }
+        Op::Mz(q) => {
+            sim.mz(&[QubitId(q)]);
         }
-
-        for a in 0..params.num_ancillas {
-            let ancilla = params.ancilla_start + a;
-            sim.mz(&[ancilla]);
-        }
-    }
+    });
 }
 
 /// Benchmark `SparseStab` directly (what Monte Carlo uses internally).
@@ -326,15 +150,15 @@ fn run_circuit_only(sim: &mut SymbolicSparseStab, params: &SurfaceCodeParams, ro
 fn bench_sparse_stab_simulation<M: Measurement>(c: &mut Criterion<M>) {
     use criterion::BatchSize;
 
-    let mut group = c.benchmark_group("SparseStab - Simulation");
+    let mut group = c.benchmark_group("Synthetic SparseStab - Simulation");
 
     for distance in [5, 11, 17] {
-        let params = SurfaceCodeParams::new(distance);
+        let params = SyntheticParams::new(distance);
 
         for rounds in [1, 5, 10] {
             let label = format!("d{distance}_r{rounds}");
 
-            let ops_per_run = rounds * (params.num_ancillas * 3 + params.num_ancillas);
+            let ops_per_run = params.gate_count(rounds);
             group.throughput(Throughput::Elements(ops_per_run as u64));
 
             // Circuit-only: reset in setup (not timed)
@@ -385,15 +209,15 @@ fn bench_sparse_stab_simulation<M: Measurement>(c: &mut Criterion<M>) {
 fn bench_bitset_vs_vecset_simulation<M: Measurement>(c: &mut Criterion<M>) {
     use criterion::BatchSize;
 
-    let mut group = c.benchmark_group("BitSet vs VecSet - Symbolic");
+    let mut group = c.benchmark_group("Synthetic BitSet vs VecSet - Symbolic");
 
     for distance in [5, 11, 17] {
-        let params = SurfaceCodeParams::new(distance);
+        let params = SyntheticParams::new(distance);
 
         for rounds in [1, 5, 10] {
             let label = format!("d{distance}_r{rounds}");
 
-            let ops_per_run = rounds * (params.num_ancillas * 3 + params.num_ancillas);
+            let ops_per_run = params.gate_count(rounds);
             group.throughput(Throughput::Elements(ops_per_run as u64));
 
             // VecSet version (baseline)
@@ -441,43 +265,6 @@ fn bench_bitset_vs_vecset_simulation<M: Measurement>(c: &mut Criterion<M>) {
     group.finish();
 }
 
-/// Run surface code circuit on `SparseStabVecSet` (for `BitSet` vs `VecSet` comparison).
-fn run_circuit_sparse_stab_vecset<R: Rng + SeedableRng + std::fmt::Debug>(
-    sim: &mut SparseStabVecSet<R>,
-    params: &SurfaceCodeParams,
-    rounds: usize,
-) {
-    use pecos::quantum::QubitId;
-
-    // Initialize data qubits in |+> state
-    for i in 0..params.num_data {
-        sim.h(&[QubitId::from(i)]);
-    }
-
-    // Perform syndrome extraction rounds
-    for _round in 0..rounds {
-        for a in 0..params.num_ancillas {
-            let ancilla = QubitId::from(params.ancilla_start + a);
-            let neighbors = params.ancilla_neighbors(a);
-
-            if a < params.num_ancillas / 2 {
-                for &data in &neighbors {
-                    sim.cx(&[(ancilla, QubitId::from(data))]);
-                }
-            } else {
-                for &data in &neighbors {
-                    sim.cx(&[(QubitId::from(data), ancilla)]);
-                }
-            }
-        }
-
-        for a in 0..params.num_ancillas {
-            let ancilla = QubitId::from(params.ancilla_start + a);
-            sim.mz(&[ancilla]);
-        }
-    }
-}
-
 /// Benchmark comparing BitSet-based vs VecSet-based `SparseStab` simulators.
 ///
 /// Both simulators implement the same stabilizer algorithm but with different
@@ -487,15 +274,15 @@ fn run_circuit_sparse_stab_vecset<R: Rng + SeedableRng + std::fmt::Debug>(
 fn bench_sparse_stab_bitset_vs_vecset<M: Measurement>(c: &mut Criterion<M>) {
     use criterion::BatchSize;
 
-    let mut group = c.benchmark_group("BitSet vs VecSet - SparseStab");
+    let mut group = c.benchmark_group("Synthetic BitSet vs VecSet - SparseStab");
 
     for distance in [5, 11, 17] {
-        let params = SurfaceCodeParams::new(distance);
+        let params = SyntheticParams::new(distance);
 
         for rounds in [1, 5, 10] {
             let label = format!("d{distance}_r{rounds}");
 
-            let ops_per_run = rounds * (params.num_ancillas * 3 + params.num_ancillas);
+            let ops_per_run = params.gate_count(rounds);
             group.throughput(Throughput::Elements(ops_per_run as u64));
 
             // VecSet version (baseline)
@@ -513,7 +300,7 @@ fn bench_sparse_stab_bitset_vs_vecset<M: Measurement>(c: &mut Criterion<M>) {
                             sim
                         },
                         |mut sim| {
-                            run_circuit_sparse_stab_vecset(&mut sim, &params, rounds);
+                            run_circuit_sparse_stab(&mut sim, &params, rounds);
                             black_box(sim)
                         },
                         BatchSize::SmallInput,
@@ -546,68 +333,42 @@ fn bench_sparse_stab_bitset_vs_vecset<M: Measurement>(c: &mut Criterion<M>) {
     group.finish();
 }
 
-/// Build a surface code syndrome extraction circuit as a `ByteMessage`.
-///
-/// This creates the same circuit structure as `simulate_surface_code` but
-/// in `ByteMessage` format for use with the engine infrastructure.
-fn build_surface_code_circuit(params: &SurfaceCodeParams, rounds: usize) -> ByteMessage {
+fn build_synthetic_circuit(params: &SyntheticParams, rounds: usize) -> ByteMessage {
     let mut builder = ByteMessageBuilder::new();
     let _ = builder.for_quantum_operations();
-
-    // Initialize data qubits in |+> state
-    for i in 0..params.num_data {
-        builder.h(&[i]);
-    }
-
-    // Perform syndrome extraction rounds
-    for _round in 0..rounds {
-        // Entangle ancillas with their data qubit neighbors
-        for a in 0..params.num_ancillas {
-            let ancilla = params.ancilla_start + a;
-            let neighbors = params.ancilla_neighbors(a);
-
-            if a < params.num_ancillas / 2 {
-                // X-type: CNOT with ancilla as control
-                for &data in &neighbors {
-                    builder.cx(&[(ancilla, data)]);
-                }
-            } else {
-                // Z-type: CNOT with ancilla as target
-                for &data in &neighbors {
-                    builder.cx(&[(data, ancilla)]);
-                }
-            }
+    params.visit(rounds, |op| match op {
+        Op::H(q) => {
+            builder.h(&[q]);
         }
-
-        // Measure all ancillas
-        for a in 0..params.num_ancillas {
-            let ancilla = params.ancilla_start + a;
-            builder.mz(&[ancilla]);
+        Op::Cx(a, b) => {
+            builder.cx(&[(a, b)]);
         }
-    }
-
+        Op::Mz(q) => {
+            builder.mz(&[q]);
+        }
+    });
     builder.build()
 }
 
-/// Benchmark noisy surface code simulation using `SparseStabEngine` with `DepolarizingNoiseModel`.
+/// Benchmark noisy synthetic simulation using `SparseStabEngine` with `DepolarizingNoiseModel`.
 ///
 /// This benchmarks the full noisy simulation pipeline:
 /// - Circuit transformation through noise model
 /// - Stabilizer state evolution through `SparseStab`
 /// - Multiple shots with different noise realizations
-fn bench_surface_code_noisy<M: Measurement>(c: &mut Criterion<M>) {
-    let mut group = c.benchmark_group("Surface Code - Noisy");
+fn bench_synthetic_noisy<M: Measurement>(c: &mut Criterion<M>) {
+    let mut group = c.benchmark_group("Synthetic - Noisy");
 
     // Test different distances and error rates
     for distance in [5, 11] {
-        let params = SurfaceCodeParams::new(distance);
+        let params = SyntheticParams::new(distance);
         let rounds = 3; // Fixed rounds for noise benchmarks
 
         // Build the circuit once
-        let circuit = build_surface_code_circuit(&params, rounds);
+        let circuit = build_synthetic_circuit(&params, rounds);
 
         // Throughput: number of gates + measurements per shot
-        let ops_per_run = rounds * (params.num_ancillas * 3 + params.num_ancillas);
+        let ops_per_run = params.gate_count(rounds);
 
         for &error_rate in &[0.0, 0.001, 0.01] {
             let label = format!("d{distance}_r{rounds}_p{error_rate}");
@@ -666,19 +427,19 @@ fn bench_surface_code_noisy<M: Measurement>(c: &mut Criterion<M>) {
 }
 
 /// Benchmark the sampling phase with pre-computed measurement histories.
-fn bench_surface_code_sampling<M: Measurement>(c: &mut Criterion<M>) {
-    let mut group = c.benchmark_group("Surface Code - Sampling");
+fn bench_synthetic_sampling<M: Measurement>(c: &mut Criterion<M>) {
+    let mut group = c.benchmark_group("Synthetic - Sampling");
 
     let shots = 100_000;
 
     for distance in [5, 11, 17] {
-        let params = SurfaceCodeParams::new(distance);
+        let params = SyntheticParams::new(distance);
 
         for rounds in [1, 5, 10, 20] {
             let label = format!("d{distance}_r{rounds}");
 
             // Pre-compute the measurement history
-            let sim = simulate_surface_code(&params, rounds);
+            let sim = simulate_synthetic(&params, rounds);
             let history = sim.measurement_history().clone();
             let num_measurements = history.len();
 
@@ -703,23 +464,21 @@ fn bench_surface_code_sampling<M: Measurement>(c: &mut Criterion<M>) {
 
 /// Benchmark how sampling scales with shot count.
 ///
-/// Tests a fixed circuit (d=11, 5 rounds = 600 measurements) with varying shot counts
-/// from 1K to 1B to understand shot scaling behavior.
-fn bench_surface_code_shot_scaling<M: Measurement>(c: &mut Criterion<M>) {
-    let mut group = c.benchmark_group("Surface Code - Shot Scaling");
+/// The columnar sampler scales from 1,000 to 100 million shots.
+/// The sequential comparison stops at one million shots.
+fn bench_synthetic_shot_scaling<M: Measurement>(c: &mut Criterion<M>) {
+    let mut group = c.benchmark_group("Synthetic - Shot Scaling");
 
     // Use d=11, 5 rounds as a representative workload (600 measurements)
-    let params = SurfaceCodeParams::new(11);
+    let params = SyntheticParams::new(11);
     let rounds = 5;
-    let sim = simulate_surface_code(&params, rounds);
+    let sim = simulate_synthetic(&params, rounds);
     let history = sim.measurement_history().clone();
     let num_measurements = history.len();
 
     let sequential_sampler = SequentialMeasurementSampler::new(&history);
     let sampler = MeasurementSampler::new(&history);
 
-    // Test shot counts from 1K to 1B (powers of 10)
-    // Note: 1B shots may take a while, so we include it but it can be skipped
     for shots in [1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000] {
         let label = format!("{shots}shots");
 
@@ -742,19 +501,18 @@ fn bench_surface_code_shot_scaling<M: Measurement>(c: &mut Criterion<M>) {
     group.finish();
 }
 
-/// Benchmark comparing SIMD-native vs scalar APIs.
-///
-/// This isolates the SIMD processing time from the conversion overhead.
-fn bench_simd_vs_scalar<M: Measurement>(c: &mut Criterion<M>) {
+/// Compare the columnar sampler's result formats and RNG choices.
+/// Both the raw and wrapped results use the same SIMD sampling path.
+fn bench_sampling_apis<M: Measurement>(c: &mut Criterion<M>) {
     use rand::SeedableRng;
     use rand::rngs::SmallRng;
 
-    let mut group = c.benchmark_group("SIMD vs Scalar");
+    let mut group = c.benchmark_group("Synthetic - Sampling APIs");
 
     // Use d=11, 5 rounds as a representative workload
-    let params = SurfaceCodeParams::new(11);
+    let params = SyntheticParams::new(11);
     let rounds = 5;
-    let sim = simulate_surface_code(&params, rounds);
+    let sim = simulate_synthetic(&params, rounds);
     let history = sim.measurement_history().clone();
     let num_measurements = history.len();
 
@@ -763,12 +521,12 @@ fn bench_simd_vs_scalar<M: Measurement>(c: &mut Criterion<M>) {
 
     group.throughput(Throughput::Elements(num_measurements as u64 * shots as u64));
 
-    // Regular API: sample() returns SampleResult (uses SmallRng internally)
+    // The default API creates a PecosRng and wraps the columns in SampleResult.
     group.bench_with_input(BenchmarkId::new("sample", "d11_r5"), &(), |b, ()| {
         b.iter(|| black_box(sampler.sample(shots)));
     });
 
-    // sample_with_rng: should be identical to sample() but with explicit RNG
+    // Use the same SmallRng setup here and in the raw comparison below.
     group.bench_with_input(
         BenchmarkId::new("sample_with_rng", "d11_r5"),
         &(),
@@ -780,7 +538,7 @@ fn bench_simd_vs_scalar<M: Measurement>(c: &mut Criterion<M>) {
         },
     );
 
-    // Raw API with SmallRng seeded from ThreadRng (exactly like sample())
+    // Return raw columns without the SampleResult wrapper.
     group.bench_with_input(
         BenchmarkId::new("sample_raw_from_threadrng", "d11_r5"),
         &(),
@@ -886,129 +644,4 @@ fn bench_xor_operations<M: Measurement>(c: &mut Criterion<M>) {
     });
 
     group.finish();
-}
-
-#[cfg(test)]
-mod tests {
-
-    #[test]
-    fn test_surface_code_params() {
-        let p5 = SurfaceCodeParams::new(5);
-        assert_eq!(p5.num_data, 25);
-        assert_eq!(p5.num_ancillas, 24);
-        assert_eq!(p5.num_qubits, 49);
-
-        let p11 = SurfaceCodeParams::new(11);
-        assert_eq!(p11.num_data, 121);
-        assert_eq!(p11.num_ancillas, 120);
-        assert_eq!(p11.num_qubits, 241);
-
-        let p17 = SurfaceCodeParams::new(17);
-        assert_eq!(p17.num_data, 289);
-        assert_eq!(p17.num_ancillas, 288);
-        assert_eq!(p17.num_qubits, 577);
-    }
-
-    #[test]
-    fn test_surface_code_simulation_runs() {
-        // Just verify simulation completes without panic
-        let params = SurfaceCodeParams::new(5);
-        let sim = simulate_surface_code(&params, 3);
-
-        // Should have 3 rounds * 24 ancillas = 72 measurements
-        assert_eq!(sim.measurement_count(), 72);
-    }
-
-    #[test]
-    fn test_surface_code_sampling() {
-        let params = SurfaceCodeParams::new(5);
-        let sim = simulate_surface_code(&params, 2);
-        let history = sim.measurement_history();
-
-        let sampler = MeasurementSampler::new(history);
-        let result = sampler.sample(1000);
-
-        assert_eq!(result.shots(), 1000);
-        assert_eq!(result.num_measurements(), 48); // 2 rounds * 24 ancillas
-    }
-
-    #[test]
-    fn test_ancilla_neighbors() {
-        let params = SurfaceCodeParams::new(5);
-
-        // Each ancilla should have 2-4 neighbors
-        for a in 0..params.num_ancillas {
-            let neighbors = params.ancilla_neighbors(a);
-            assert!(
-                neighbors.len() >= 1 && neighbors.len() <= 4,
-                "Ancilla {} has {} neighbors",
-                a,
-                neighbors.len()
-            );
-
-            // All neighbors should be valid data qubit indices
-            for &n in &neighbors {
-                assert!(n < params.num_data, "Invalid neighbor index {}", n);
-            }
-        }
-    }
-
-    #[test]
-    fn test_measurement_type_distribution() {
-        // Analyze what types of measurements we're generating
-        let params = SurfaceCodeParams::new(11);
-        let sim = simulate_surface_code(&params, 5);
-        let history = sim.measurement_history();
-        let kinds = MeasurementKind::from_history(history);
-
-        let mut fixed = 0;
-        let mut random = 0;
-        let mut copy = 0;
-        let mut copy_flipped = 0;
-        let mut computed = 0;
-        let mut computed_deps_sum = 0;
-
-        for kind in &kinds {
-            match kind {
-                MeasurementKind::Fixed(_) => fixed += 1,
-                MeasurementKind::Random => random += 1,
-                MeasurementKind::Copy(_) => copy += 1,
-                MeasurementKind::CopyFlipped(_) => copy_flipped += 1,
-                MeasurementKind::Computed { deps, .. } => {
-                    computed += 1;
-                    computed_deps_sum += deps.len();
-                }
-            }
-        }
-
-        let total = kinds.len();
-        let avg_deps = if computed > 0 {
-            computed_deps_sum as f64 / computed as f64
-        } else {
-            0.0
-        };
-
-        println!("\n=== Measurement Type Distribution (d=11, 5 rounds) ===");
-        println!("Total measurements: {total}");
-        println!(
-            "  Fixed:       {fixed:4} ({:.1}%)",
-            100.0 * fixed as f64 / total as f64
-        );
-        println!(
-            "  Random:      {random:4} ({:.1}%)",
-            100.0 * random as f64 / total as f64
-        );
-        println!(
-            "  Copy:        {copy:4} ({:.1}%)",
-            100.0 * copy as f64 / total as f64
-        );
-        println!(
-            "  CopyFlipped: {copy_flipped:4} ({:.1}%)",
-            100.0 * copy_flipped as f64 / total as f64
-        );
-        println!(
-            "  Computed:    {computed:4} ({:.1}%) - avg {avg_deps:.1} deps",
-            100.0 * computed as f64 / total as f64
-        );
-    }
 }

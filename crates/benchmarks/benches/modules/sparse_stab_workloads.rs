@@ -8,7 +8,7 @@ use criterion::{BenchmarkId, Criterion};
 use pecos_core::{BitSet, IndexSet, PauliOperator};
 use pecos_qec::{
     BivariateBicycleCode, BivariateTricycleCode, HypergraphProductCode, MemoryBasis,
-    ParityCheckMatrix, SurfaceCode, bb_memory_circuit, coloration_memory_circuit,
+    ParityCheckMatrix, bb_memory_circuit, coloration_memory_circuit,
     connected_cluster_code_distance, discover_logical_operators,
 };
 use pecos_quantum::{AnnotationKind, GateType, TickCircuit};
@@ -124,23 +124,7 @@ fn color_distance(h: &ParityCheckMatrix, d: usize) {
 fn corpus() -> Vec<Workload> {
     let mut workloads = Vec::new();
     for d in [3, 5, 7, 11, 15, 21] {
-        let code = SurfaceCode::rotated(d).expect("valid surface-code distance");
-        let matrix = |checks: &[pecos_qec::StabilizerCheck]| {
-            ParityCheckMatrix::from_dense(
-                checks
-                    .iter()
-                    .map(|check| {
-                        let mut row = vec![0; code.num_data_qubits()];
-                        for q in check.qubits() {
-                            row[q] = 1;
-                        }
-                        row
-                    })
-                    .collect(),
-            )
-            .expect("valid surface-code parity check matrix")
-        };
-        let (hx, hz) = (matrix(code.x_stabilizers()), matrix(code.z_stabilizers()));
+        let (hx, hz) = super::rotated_schedule::checks(d);
         assert_eq!(hx.num_qubits(), d * d);
         assert_eq!(hx.num_qubits() - hx.rank() - hz.rank(), 1);
         workloads.push(css("surface", format!("d{d}"), &hx, &hz, d));

@@ -31,6 +31,9 @@ use the same rotated surface-code X memory circuit at distances 5, 11 and
 measurements from the earlier synthetic timings.
 
 ```bash
+# Check valid and deliberately modified schedules
+cargo test --locked -p benchmarks --test rotated_schedule
+
 # Exercise the circuits and their untimed checks once
 cargo test --locked -p benchmarks --bench benchmarks -- 'rotated_x_d' --test
 
@@ -41,15 +44,19 @@ cargo bench --locked -p benchmarks --bench benchmarks -- 'CPU Stabilizer Compari
 cargo test --locked -p benchmarks --features cppsparsestab --bench benchmarks -- 'rotated_x_d' --test
 ```
 
-Each iteration times one `CircuitExecutor` run, including preparation,
-ancilla reinitialization, both check types and final data readout. Circuit
-construction, simulator allocation and validation happen outside timing.
+Each iteration times one `CircuitExecutor::run`, including its qubit
+capacity checks and gate validation, preparation, ancilla reinitialization,
+both check types and final data readout. Circuit construction, simulator
+allocation, schedule checks and the clean and fault-injection shots described
+below happen outside timing.
 Throughput counts individual gates in the scheduled circuit, including
 preparations and measurements. A CX pair counts once. For example, the
 distance-11 ten-round circuit contains 7,042 operations.
 
-During setup, each round's directed CX pairs must match the X and Z
-parity-check matrices, including when there is only one round. The circuit
+During setup, the benchmark checks that the circuit prepares every data
+qubit in the X basis once at the start and each ancilla in its own basis
+before every round's CX gates. Each round's directed CX pairs must match
+the X and Z parity-check matrices, even for a single round. The circuit
 must read the Z ancillas, then the X ancillas each round, and finally all
 data qubits in the X basis. Each selected backend runs a clean shot. All
 detectors, including those that use the final readout, and the logical X
@@ -70,6 +77,8 @@ both types of surface-code checks. Use `rotated_x_d` for memory results.
 Simulation throughput counts the actual input gate sequence, including
 the initial H gates. The original d=11 ten-round sequence has 5,791
 operations. Sampling throughput counts measurement results across shots.
+The `Synthetic - Sampling APIs` group compares raw and wrapped results
+and different random number generators. Both result formats use SIMD.
 
 Run `cargo test --locked -p benchmarks --lib synthetic` to check register
 sizes, connectivity, gate counts, measurement history and sampling.

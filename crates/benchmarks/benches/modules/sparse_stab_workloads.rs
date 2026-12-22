@@ -124,7 +124,7 @@ fn color_distance(h: &ParityCheckMatrix, d: usize) {
 fn corpus() -> Vec<Workload> {
     let mut workloads = Vec::new();
     for d in [3, 5, 7, 11, 15, 21] {
-        let (hx, hz) = super::rotated_memory::checks(d);
+        let (hx, hz) = super::rotated_schedule::checks(d);
         assert_eq!(hx.num_qubits(), d * d);
         assert_eq!(hx.num_qubits() - hx.rank() - hz.rank(), 1);
         workloads.push(css("surface", format!("d{d}"), &hx, &hz, d));

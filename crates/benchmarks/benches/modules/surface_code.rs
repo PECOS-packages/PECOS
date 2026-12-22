@@ -35,7 +35,7 @@ pub fn benchmarks<M: Measurement>(c: &mut Criterion<M>) {
     bench_synthetic_noisy(c);
     bench_synthetic_sampling(c);
     bench_synthetic_shot_scaling(c);
-    bench_simd_vs_scalar(c);
+    bench_sampling_apis(c);
 }
 
 fn run_circuit_vecset(sim: &mut SymbolicSparseStabVecSet, params: &SyntheticParams, rounds: usize) {
@@ -464,8 +464,8 @@ fn bench_synthetic_sampling<M: Measurement>(c: &mut Criterion<M>) {
 
 /// Benchmark how sampling scales with shot count.
 ///
-/// Tests a fixed circuit (d=11, 5 rounds = 600 measurements) with varying shot counts
-/// from 1K to 1B to understand shot scaling behavior.
+/// The columnar sampler scales from 1,000 to 100 million shots.
+/// The sequential comparison stops at one million shots.
 fn bench_synthetic_shot_scaling<M: Measurement>(c: &mut Criterion<M>) {
     let mut group = c.benchmark_group("Synthetic - Shot Scaling");
 
@@ -479,8 +479,6 @@ fn bench_synthetic_shot_scaling<M: Measurement>(c: &mut Criterion<M>) {
     let sequential_sampler = SequentialMeasurementSampler::new(&history);
     let sampler = MeasurementSampler::new(&history);
 
-    // Test shot counts from 1K to 1B (powers of 10)
-    // Note: 1B shots may take a while, so we include it but it can be skipped
     for shots in [1_000, 10_000, 100_000, 1_000_000, 10_000_000, 100_000_000] {
         let label = format!("{shots}shots");
 
@@ -503,14 +501,13 @@ fn bench_synthetic_shot_scaling<M: Measurement>(c: &mut Criterion<M>) {
     group.finish();
 }
 
-/// Benchmark comparing SIMD-native vs scalar APIs.
-///
-/// This isolates the SIMD processing time from the conversion overhead.
-fn bench_simd_vs_scalar<M: Measurement>(c: &mut Criterion<M>) {
+/// Compare the columnar sampler's result formats and RNG choices.
+/// Both the raw and wrapped results use the same SIMD sampling path.
+fn bench_sampling_apis<M: Measurement>(c: &mut Criterion<M>) {
     use rand::SeedableRng;
     use rand::rngs::SmallRng;
 
-    let mut group = c.benchmark_group("Synthetic SIMD vs Scalar");
+    let mut group = c.benchmark_group("Synthetic - Sampling APIs");
 
     // Use d=11, 5 rounds as a representative workload
     let params = SyntheticParams::new(11);
@@ -524,12 +521,12 @@ fn bench_simd_vs_scalar<M: Measurement>(c: &mut Criterion<M>) {
 
     group.throughput(Throughput::Elements(num_measurements as u64 * shots as u64));
 
-    // Regular API: sample() returns SampleResult (uses SmallRng internally)
+    // The default API creates a PecosRng and wraps the columns in SampleResult.
     group.bench_with_input(BenchmarkId::new("sample", "d11_r5"), &(), |b, ()| {
         b.iter(|| black_box(sampler.sample(shots)));
     });
 
-    // sample_with_rng: should be identical to sample() but with explicit RNG
+    // Use the same SmallRng setup here and in the raw comparison below.
     group.bench_with_input(
         BenchmarkId::new("sample_with_rng", "d11_r5"),
         &(),
@@ -541,7 +538,7 @@ fn bench_simd_vs_scalar<M: Measurement>(c: &mut Criterion<M>) {
         },
     );
 
-    // Raw API with SmallRng seeded from ThreadRng (exactly like sample())
+    // Return raw columns without the SampleResult wrapper.
     group.bench_with_input(
         BenchmarkId::new("sample_raw_from_threadrng", "d11_r5"),
         &(),

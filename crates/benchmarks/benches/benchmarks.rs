@@ -37,6 +37,7 @@ mod modules {
     pub mod pecos_neo_comparison;
     pub mod rng;
     mod rotated_memory;
+    mod rotated_schedule;
     pub mod set_ops;
     #[cfg(feature = "cppsparsestab")]
     pub mod sparse_stab_vs_cpp;

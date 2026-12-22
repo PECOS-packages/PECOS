@@ -66,6 +66,49 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   and `cz_batched` ignored destabilizer sign tracking. `CommandBuffer` grouped
   buffered gates by kind, so `h(&[0])` then `x(&[0])` ran X before H (#1605).
 
+- **Fixed:** A*, PECOS UF (including correlated and BP modes), `CssUfDecoder`,
+  PyMatching (including correlated mode), and the decoder-spec / `ObservableDecoder` routes
+  for Tesseract and Tesseract Trellis reject shots firing detectors that no
+  mechanism in the decoder's model can flip, raising `ValueError` in Python
+  (#1266). Logical-subgraph and beam-search unflippable-detector errors name
+  global indices. Other inner errors may still use local indices. With phase 2,
+  `beamsearch` skips a phase-1 window if a fired detector has no incident edge
+  in that window's matching graph. Phase 2 decides feasibility on the residual
+  syndrome and its decoder family determines the error wording. CSS concatenated
+  routes name concatenated indices. Separate-sector routes identify the sector.
+  The default Rust `decode_batch_to_observables` prefixes per-shot errors.
+  Python logical `decode_batch` and CSS `decode_count_batch` prefix per-shot
+  errors. Logical `decode_count` and `decode_count_parallel` name unflippable and
+  wrong-length shots; parallel logical batches choose the first failing chunk in
+  shot order. Inner batch errors are rebased to global shot indices, including
+  sub-batch diagnostic messages. PyMatching dense/packed batches use typed shot
+  context for unflippable errors. Python shot context retains internal-message
+  formatting.
+  This includes `irreducible=drop` shots whose fired detector's mechanisms were
+  all dropped. The `union_find` spec drops impossible mechanisms; certain
+  mechanisms retain their previous zero weight pending the parity check in #1868. Union Find
+  rejects invalid caller-built PCM lengths and row/column indices with `InvalidInput`
+  before FFI. BP-OSD, BP-LSD, soft-information BP, Flip, BeliefFind and quantum MBP also
+  validate caller-built matrices. All of them, Union Find included, reject a matrix whose
+  rows plus columns plus entries exceed the C++ `int` limit (`i32::MAX`); for MBP the
+  limit applies to the combined HX/HZ matrix.
+  Union Find rejects unflippable-detector and non-binary shots before C++, so it
+  no longer hangs on these shots. Native Tesseract `decode_detections` and the
+  Python `TesseractDecoder` and `TesseractTrellisDecoder` classes continue reporting
+  `low_confidence`.
+
+- **Fixed:** `beamsearch:k=0` and a Rust `BeamSearchWindowedDecoder` with
+  `beam_width` set to 0 are now rejected. Previously, both built successfully
+  and returned an empty observable mask for every shot.
+
+- **Breaking:** `DecoderError` gains a `Shot { shot, source }` variant for batch
+  errors, retaining the source error category. Exhaustive matches need a new arm.
+
+- **Breaking:** the Rust `LdpcError` enum has a new variant,
+  `InvalidSyndrome(String)`, for invalid syndromes above. Exhaustive matches on
+  `LdpcError` need a new arm; the error converts to `DecoderError::InvalidSyndrome`
+  and raises `ValueError` in Python.
+
 - **Fixed:** Fusion Blossom (and k-MWPM, which uses it) now returns an error naming
   the fired detectors when a syndrome has an odd number of detection events in a
   part of the matching graph with no boundary, instead of panicking or hanging

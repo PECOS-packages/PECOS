@@ -85,13 +85,14 @@ impl PyMatchingDecoder {
     /// Returns a [`PyMatchingError`](crate::PyMatchingError), checked in this
     /// order and before the buffer is written, if:
     /// - The syndrome length is outside the range [`Self::decode`] accepts
+    /// - An unflippable detector fires
     /// - The observable buffer is too small
     /// - Decoding fails
     pub fn decode_into(&mut self, syndrome: &[u8], observable_buffer: &mut [u8]) -> Result<f64> {
         self.validate_syndrome(syndrome)?;
         self.validate_buffer_size(observable_buffer, "Observable")?;
 
-        let result = self.decode(syndrome)?;
+        let result = self.decode_validated(syndrome)?;
         let observables = &mut observable_buffer[..self.num_decoded_observables()];
         observables.fill(0);
         let copy_len = result.observable.len().min(observables.len());
@@ -111,6 +112,7 @@ impl PyMatchingDecoder {
     /// Returns a [`PyMatchingError`](crate::PyMatchingError), checked in this
     /// order and before the buffer is written, if:
     /// - The syndrome length is outside the range [`Self::decode`] accepts
+    /// - An unflippable detector fires
     /// - The buffer's observable buffer is narrower than this decoder's
     ///   decoded observables, for example because it was created for another
     ///   decoder; call [`Self::create_decode_buffer`] again
@@ -134,7 +136,9 @@ impl PyMatchingDecoder {
         buffer.clear();
         buffer.syndrome_buffer.extend_from_slice(syndrome);
 
-        let weight = self.decode_into(&buffer.syndrome_buffer, &mut buffer.observable_buffer)?;
+        let result = self.decode_validated(&buffer.syndrome_buffer)?;
+        buffer.observable_buffer[..width].copy_from_slice(&result.observable);
+        let weight = result.weight;
 
         Ok(DecodingResult {
             observable: buffer.observable_buffer[..width].to_vec(),

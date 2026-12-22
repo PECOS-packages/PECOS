@@ -452,6 +452,8 @@ fn split_rows<T: Copy>(
 /// Complete `PyMatching` decoder with full API
 pub struct PyMatchingDecoder {
     graph: UniquePtr<ffi::PyMatchingGraph>,
+    unflippable: Vec<usize>,
+    support_dirty: bool,
     num_detectors: usize,
     num_nodes: usize,
     config: PyMatchingConfig,
@@ -464,6 +466,26 @@ impl fmt::Display for PyMatchingDecoder {
 }
 
 impl PyMatchingDecoder {
+    fn refresh_support(&mut self) {
+        if !self.support_dirty {
+            return;
+        }
+        let mut touched = vec![false; self.num_nodes];
+        for edge in self.get_all_edges() {
+            if edge.node2 == Some(edge.node1) {
+                continue;
+            }
+            touched[edge.node1] = true;
+            if let Some(node) = edge.node2 {
+                touched[node] = true;
+            }
+        }
+        self.unflippable = (0..self.num_nodes)
+            .filter(|&d| !touched[d] && !self.is_boundary_node(d))
+            .collect();
+        self.support_dirty = false;
+    }
+
     fn validate_error_probability(error_probability: f64) -> Result<()> {
         if !(0.0..1.0).contains(&error_probability) || error_probability == 0.0 {
             return Err(PyMatchingError::Configuration(format!(
@@ -680,12 +702,15 @@ impl PyMatchingDecoder {
 
         let num_detectors = ffi::pymatching_get_num_detectors(&graph);
         let num_nodes = ffi::pymatching_get_num_nodes(&graph);
-        Ok(Self {
+        let decoder = Self {
+            unflippable: Vec::new(),
+            support_dirty: true,
             graph,
             num_detectors,
             num_nodes,
             config,
-        })
+        };
+        Ok(decoder)
     }
 
     /// Create a decoder from a Detector Error Model (DEM) string
@@ -693,6 +718,12 @@ impl PyMatchingDecoder {
     /// # Errors
     /// Returns an error if the DEM string is invalid or cannot be parsed.
     pub fn from_dem(dem_string: &str) -> Result<Self> {
+        let mut decoder = Self::from_dem_unprepared(dem_string)?;
+        decoder.refresh_support();
+        Ok(decoder)
+    }
+
+    fn from_dem_unprepared(dem_string: &str) -> Result<Self> {
         pecos_decoder_core::dem::grammar::validate_dem_text(dem_string)?;
         let graph = ffi::create_pymatching_graph_from_dem(dem_string)?;
 
@@ -707,12 +738,15 @@ impl PyMatchingDecoder {
         };
 
         let num_detectors = ffi::pymatching_get_num_detectors(&graph);
-        Ok(Self {
+        let decoder = Self {
+            unflippable: Vec::new(),
+            support_dirty: true,
             graph,
             num_detectors,
             num_nodes,
             config,
-        })
+        };
+        Ok(decoder)
     }
 
     /// Create a decoder from a DEM and override every graph edge's error probability.
@@ -728,8 +762,9 @@ impl PyMatchingDecoder {
         dem_string: &str,
         error_probability: f64,
     ) -> Result<Self> {
-        let mut decoder = Self::from_dem(dem_string)?;
+        let mut decoder = Self::from_dem_unprepared(dem_string)?;
         decoder.set_all_error_probabilities(error_probability)?;
+        decoder.refresh_support();
         Ok(decoder)
     }
 
@@ -744,6 +779,7 @@ impl PyMatchingDecoder {
         Self::validate_error_probability(error_probability)?;
         Self::derived_weight(error_probability)?;
         ffi::pymatching_set_all_error_probabilities(self.graph.pin_mut(), error_probability);
+        self.support_dirty = true;
         Ok(())
     }
 
@@ -788,12 +824,16 @@ impl PyMatchingDecoder {
         };
 
         let num_detectors = ffi::pymatching_get_num_detectors(&graph);
-        Ok(Self {
+        let mut decoder = Self {
+            unflippable: Vec::new(),
+            support_dirty: true,
             graph,
             num_detectors,
             num_nodes,
             config,
-        })
+        };
+        decoder.refresh_support();
+        Ok(decoder)
     }
 
     /// Create a decoder from a check matrix
@@ -908,6 +948,7 @@ impl PyMatchingDecoder {
             config.measurement_error_probabilities.as_deref(),
         )?;
 
+        decoder.refresh_support();
         Ok(decoder)
     }
 
@@ -1066,6 +1107,7 @@ impl PyMatchingDecoder {
             error_prob,
             config.merge_strategy.into(),
         );
+        self.support_dirty = true;
         self.num_detectors = ffi::pymatching_get_num_detectors(&self.graph);
         self.num_nodes = ffi::pymatching_get_num_nodes(&self.graph);
         result?;
@@ -1129,6 +1171,7 @@ impl PyMatchingDecoder {
             error_probability,
             merge_strategy.into(),
         );
+        self.support_dirty = true;
         self.num_detectors = ffi::pymatching_get_num_detectors(&self.graph);
         self.num_nodes = ffi::pymatching_get_num_nodes(&self.graph);
         result?;
@@ -1249,6 +1292,7 @@ impl PyMatchingDecoder {
             )));
         }
         let result = ffi::pymatching_set_boundary(self.graph.pin_mut(), boundary);
+        self.support_dirty = true;
         self.num_detectors = ffi::pymatching_get_num_detectors(&self.graph);
         self.num_nodes = ffi::pymatching_get_num_nodes(&self.graph);
         Ok(result?)
@@ -1294,9 +1338,12 @@ impl PyMatchingDecoder {
         ))
     }
 
-    /// Reject a dense syndrome whose length [`Self::validate_syndrome_width`] rejects.
-    pub(crate) fn validate_syndrome(&self, syndrome: &[u8]) -> Result<()> {
-        self.validate_syndrome_width(syndrome.len())
+    /// Reject an unsupported width or a fired detector with no usable incident edge.
+    pub(crate) fn validate_syndrome(&mut self, syndrome: &[u8]) -> Result<()> {
+        self.validate_syndrome_width(syndrome.len())?;
+        self.refresh_support();
+        pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
+        Ok(())
     }
 
     /// Decode detection events
@@ -1305,7 +1352,7 @@ impl PyMatchingDecoder {
     ///
     /// # Errors
     ///
-    /// Returns an invalid-syndrome error unless `detection_events` has between
+    /// Returns an invalid-syndrome error if an unflippable detector fires, or unless `detection_events` has between
     /// [`Self::num_detectors`] and [`Self::num_nodes`] entries.
     /// Entry `i` is node `i`, so with a boundary node below the highest
     /// detector, the entries past `num_detectors` address the top detectors.
@@ -1313,15 +1360,20 @@ impl PyMatchingDecoder {
     /// the matcher is first built, for example an edge weight above its maximum,
     /// or if the result, one entry per graph observable past 64 observables,
     /// cannot be allocated. Also returns an error if decoding fails.
+    #[must_use = "The decoding result should be used"]
+    pub fn decode(&mut self, detection_events: &[u8]) -> Result<DecodingResult> {
+        self.validate_syndrome(detection_events)?;
+
+        self.decode_validated(detection_events)
+    }
+
+    /// Decode a syndrome already checked by the public entry point.
     ///
     /// # Panics
     ///
     /// This function will not panic. The internal `expect()` is safe because
     /// the value `(obs_mask >> i) & 1` is always 0 or 1, which fits in a `u8`.
-    #[must_use = "The decoding result should be used"]
-    pub fn decode(&mut self, detection_events: &[u8]) -> Result<DecodingResult> {
-        self.validate_syndrome(detection_events)?;
-
+    pub(crate) fn decode_validated(&mut self, detection_events: &[u8]) -> Result<DecodingResult> {
         // Use optimized method for ≤64 observables, extended method otherwise
         if self.config.num_observables <= OPTIMIZED_OBSERVABLE_LIMIT {
             let result = ffi::decode_detection_events_64(self.graph.pin_mut(), detection_events)?;
@@ -1364,7 +1416,7 @@ impl PyMatchingDecoder {
     /// A value of -1 in detector2 indicates matching to boundary
     ///
     /// # Errors
-    /// Returns an invalid-syndrome error unless `detection_events` has a length
+    /// Returns an invalid-syndrome error if an unflippable detector fires, or unless `detection_events` has a length
     /// [`Self::decode`] accepts, or an error if matching fails.
     #[must_use = "The matched pairs should be used"]
     pub fn decode_to_matched_pairs(&mut self, detection_events: &[u8]) -> Result<Vec<MatchedPair>> {
@@ -1415,7 +1467,7 @@ impl PyMatchingDecoder {
     /// These are detector pairs that form edges, not detection event pairs
     ///
     /// # Errors
-    /// Returns an invalid-syndrome error unless `detection_events` has a length
+    /// Returns an invalid-syndrome error if an unflippable detector fires, or unless `detection_events` has a length
     /// [`Self::decode`] accepts, or an error if edge extraction fails.
     pub fn decode_to_edges(&mut self, detection_events: &[u8]) -> Result<Vec<MatchedPair>> {
         self.validate_syndrome(detection_events)?;
@@ -1433,6 +1485,7 @@ impl PyMatchingDecoder {
     ///
     /// # Errors
     /// Returns an error if shot data is invalid, parameters are inconsistent, or batch decoding fails.
+    /// An unflippable firing names the shot and the detector index.
     /// Returns [`PyMatchingError::InvalidGraph`] if one shot's predictions, sized
     /// by the graph's observable count, cannot be allocated, and
     /// [`PyMatchingError::Configuration`] if only `num_shots` makes the output too
@@ -1468,6 +1521,35 @@ impl PyMatchingDecoder {
                 weights: vec![],
                 bit_packed: config.bit_packed_output,
             });
+        }
+
+        self.refresh_support();
+        if !self.unflippable.is_empty() {
+            for shot in 0..num_shots {
+                let row = &shots[shot * stride..][..stride];
+                let message = pecos_decoder_core::errors::unflippable_detector_message(
+                    &self.unflippable,
+                    |d| {
+                        if d >= num_detectors {
+                            false
+                        } else if config.bit_packed_input {
+                            row[d / 8] & (1 << (d % 8)) != 0
+                        } else {
+                            row[d] != 0
+                        }
+                    },
+                );
+                if let Some(message) = message {
+                    return Err(PyMatchingError::Dem(
+                        pecos_decoder_core::DecoderError::Shot {
+                            shot,
+                            source: Box::new(pecos_decoder_core::DecoderError::InvalidSyndrome(
+                                message,
+                            )),
+                        },
+                    ));
+                }
+            }
         }
 
         // The backend writes one row per shot, padded to the graph's observable count.
@@ -1944,6 +2026,7 @@ impl PyMatchingDecoder {
             decoder.add_edge(n1, n2, &[i], None, Some(error_rate), None)?;
         }
 
+        decoder.refresh_support();
         Ok(decoder)
     }
 

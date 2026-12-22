@@ -419,8 +419,9 @@ impl DemSupport {
             .filter(|&index| syndrome[index] != 0);
         if let Some(index) = fired.next() {
             let count = 1 + fired.count();
+            let noun = if count == 1 { "detector" } else { "detectors" };
             return Err(DecoderError::InvalidSyndrome(format!(
-                "detector {index} fired but no uncertain error mechanism can flip it ({count} dead detectors fired)"
+                "detector {index} fired but no uncertain error mechanism can flip it ({count} dead {noun} fired)"
             )));
         }
         Ok(())

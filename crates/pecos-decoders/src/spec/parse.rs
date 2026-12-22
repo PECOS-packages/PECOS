@@ -298,6 +298,9 @@ fn parse_beamsearch(params: &str) -> Result<DecoderSpec, DecoderError> {
             _ => return unknown_key("beamsearch", key),
         }
     }
+    if config.beam_width == 0 {
+        return invalid("beamsearch k must be at least 1, got 0");
+    }
     Ok(DecoderSpec::BeamSearch(config))
 }
 
@@ -829,5 +832,15 @@ mod tests {
         );
         assert!(parse("windowed:step=1,buffer=0,inner=pymatching_uncorrelated").is_ok());
         assert!(parse("beamsearch:step=3,buf=2,wmax=2.5,K=2,sigma=0.3,seed=7").is_ok());
+    }
+
+    #[test]
+    fn beam_rejects_zero_width_spec() {
+        let error = DecoderSpec::parse("beamsearch:k=0").unwrap_err();
+        assert!(matches!(
+            error,
+            DecoderError::InvalidConfiguration(message)
+                if message == "beamsearch k must be at least 1, got 0"
+        ));
     }
 }

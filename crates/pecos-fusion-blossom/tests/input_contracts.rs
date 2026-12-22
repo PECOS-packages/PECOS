@@ -1142,3 +1142,21 @@ fn no_matching_retains_every_detector_for_relabeling() {
     };
     assert_eq!(detectors, (0..13).collect::<Vec<_>>());
 }
+
+#[test]
+fn logical_inner_shot_is_global() {
+    use pecos_decoder_core::logical_subgraph::LogicalSubgraphDecoder;
+    let mut decoder =
+        LogicalSubgraphDecoder::from_membership("error(0.1) D0 D1 L0", &[vec![0, 1]], |graph| {
+            Ok(Box::new(FusionBlossomDecoder::from_matching_graph(graph)?))
+        })
+        .unwrap();
+    let error = decoder
+        .decode_count_batched_with_offset(&[vec![0, 0], vec![1, 0]], &[], 50)
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        pecos_decoder_core::DecoderError::Shot { shot: 51, .. }
+    ));
+    assert!(error.to_string().contains("shot 51:"));
+}

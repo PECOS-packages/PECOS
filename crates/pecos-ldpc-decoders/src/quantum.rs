@@ -101,7 +101,7 @@ impl MbpDecoder {
     ///
     /// # Errors
     ///
-    /// Returns `LdpcError::InvalidInput` if the matrices have invalid dimensions or if parameters are out of range.
+    /// Returns `LdpcError::InvalidInput` if the matrices have invalid dimensions or coordinates, their combined rows, columns and entries exceed `i32::MAX`, or if parameters are out of range.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         hx: &SparseMatrix,
@@ -120,11 +120,31 @@ impl MbpDecoder {
             ));
         }
 
+        // The combined C++ matrix sums row heads, column heads and entries in one
+        // `int`, with the same allocation-counter caveat as `validate_ffi_matrix`.
+        let combined = hx
+            .rows
+            .checked_add(hz.rows)
+            .and_then(|rows| rows.checked_add(hx.cols))
+            .and_then(|heads| heads.checked_add(hx.row_indices.len()))
+            .and_then(|total| total.checked_add(hz.row_indices.len()));
+        if combined.is_none_or(|total| total > i32::MAX as usize) {
+            return Err(LdpcError::InvalidInput(format!(
+                "combined HX/HZ rows {} + {}, columns {} and entries {} + {} exceed i32::MAX ({}), the C++ matrix's int limit; use smaller matrices",
+                hx.rows,
+                hz.rows,
+                hx.cols,
+                hx.row_indices.len(),
+                hz.row_indices.len(),
+                i32::MAX
+            )));
+        }
+
         let (error_rate, normalized_bias) = mbp_channel(error_rate, xyz_bias)?;
 
         // Create sparse matrix representations
-        let hx_repr = hx.to_ffi_repr();
-        let hz_matrix_repr = hz.to_ffi_repr();
+        let hx_repr = hx.to_ffi_repr()?;
+        let hz_matrix_repr = hz.to_ffi_repr()?;
 
         let inner = ffi::create_mbp_decoder(
             &hx_repr,

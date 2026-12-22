@@ -8,6 +8,13 @@ use thiserror::Error;
 /// Common error type for all decoder operations
 #[derive(Error, Debug)]
 pub enum DecoderError {
+    /// A batch error retaining the failing shot and original error category.
+    #[error("shot {shot}: {source}")]
+    Shot {
+        shot: usize,
+        source: Box<DecoderError>,
+    },
+
     /// Invalid input dimensions
     #[error("Invalid input dimensions: expected {expected}, got {actual}")]
     InvalidDimensions { expected: usize, actual: usize },
@@ -80,6 +87,24 @@ pub enum DecoderError {
     /// Other errors (for compatibility)
     #[error(transparent)]
     Other(#[from] anyhow::Error),
+}
+
+impl DecoderError {
+    /// Translate a batch-local shot index into the caller's shot space.
+    ///
+    /// Errors without shot context are unchanged, and the source error is always
+    /// kept. Callers that accept an offset check the last shot index up front;
+    /// the index saturates rather than wrapping if one does not.
+    #[must_use]
+    pub fn rebase_shot(self, first_shot: usize) -> Self {
+        match self {
+            Self::Shot { shot, source } => Self::Shot {
+                shot: first_shot.saturating_add(shot),
+                source,
+            },
+            other => other,
+        }
+    }
 }
 
 /// Reject a dense syndrome whose length differs from the decoder's detector count.
@@ -219,4 +244,43 @@ impl<E: std::error::Error + Send + Sync + 'static> ErrorConvert for E {
     fn to_decoder_error(self) -> DecoderError {
         DecoderError::Other(anyhow::Error::new(self))
     }
+}
+
+/// Reject fired detectors with no incident mechanism in the decoder's search structure.
+///
+/// `unflippable` must be sorted by detector index. Missing syndrome bytes are
+/// ignored; nonzero bytes are fired.
+///
+/// # Errors
+/// Returns [`DecoderError::InvalidSyndrome`] naming the first unflippable
+/// detector that fired and the total number of such fired detectors.
+pub fn check_unflippable_detectors(unflippable: &[usize], syndrome: &[u8]) -> Result<()> {
+    match unflippable_detector_message(unflippable, |d| syndrome.get(d).is_some_and(|&v| v != 0)) {
+        Some(message) => Err(DecoderError::InvalidSyndrome(message)),
+        None => Ok(()),
+    }
+}
+
+/// Describe fired detectors with no incident mechanism in the decoder's model.
+///
+/// Returns `None` when none fired. `unflippable` must be sorted by detector
+/// index; `is_fired` reads the caller's dense or packed syndrome at that index.
+#[must_use]
+pub fn unflippable_detector_message(
+    unflippable: &[usize],
+    is_fired: impl Fn(usize) -> bool,
+) -> Option<String> {
+    let mut fired = unflippable
+        .iter()
+        .copied()
+        .filter(|&detector| is_fired(detector));
+    if let Some(detector) = fired.next() {
+        let count = 1 + fired.count();
+        let noun = if count == 1 { "detector" } else { "detectors" };
+        return Some(format!(
+            "detector {detector} fired but no error mechanism in the decoder's model can flip it \
+             ({count} unflippable {noun} fired); the shot came from a different model, or a projection (such as irreducible=drop or a logical-subgraph projection) removed every mechanism that flips it"
+        ));
+    }
+    None
 }

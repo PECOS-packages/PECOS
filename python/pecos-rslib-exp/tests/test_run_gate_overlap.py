@@ -24,7 +24,7 @@ def sim(request):
     ],
 )
 def test_rejects_overlapping_locations(sim, gate, locations, duplicates):
-    with pytest.raises(ValueError) as exc:
+    with pytest.raises(ValueError, match="requires distinct qubits") as exc:
         sim.run_gate(gate, locations)
     assert str(exc.value) == f"{gate} requires distinct qubits; duplicated qubits: {duplicates}"
 

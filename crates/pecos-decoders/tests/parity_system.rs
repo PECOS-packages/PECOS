@@ -264,7 +264,7 @@ fn assert_prediction_counts(mut counts: BTreeMap<&str, usize>) {
         ("relay_bp", 0),  // BP can return a non-converged result.
         ("tesseract", 0), // May guess at low confidence.
         // Observed with p = 1 mechanisms: a reproducer decodes correctly at p = 0.999
-        // and wrongly at p = 1. Not yet filed.
+        // and wrongly at p = 1 (#1917).
         ("tesseract_trellis", 120),
     ]);
     assert_eq!(counts, expected, "infeasible predictions by spec");

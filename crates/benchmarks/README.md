@@ -23,6 +23,38 @@ Alternatively, run manually with:
 RUSTFLAGS="-C target-cpu=native" cargo bench -p benchmarks
 ```
 
+## Rotated surface-code memory
+
+The CPU stabilizer, W versus Y, and optional Rust versus C++ comparisons
+use the same rotated surface-code X memory circuit at distances 5, 11 and
+17. The `rotated_x_d{distance}_r{rounds}` case names distinguish these
+measurements from the earlier synthetic timings.
+
+```bash
+# Exercise the circuits and their untimed checks once
+cargo test --locked -p benchmarks --bench benchmarks -- 'rotated_x_d' --test
+
+# Time the column-only dense simulator at distance 11 over ten rounds
+cargo bench --locked -p benchmarks --bench benchmarks -- 'CPU Stabilizer Comparison/DenseStabColOnly/rotated_x_d11_r10'
+
+# Include the optional C++ comparison
+cargo test --locked -p benchmarks --features cppsparsestab --bench benchmarks -- 'rotated_x_d' --test
+```
+
+Each iteration times one `CircuitExecutor` run, including preparation,
+ancilla reinitialization, both check types and final data readout. Circuit
+construction, simulator allocation and validation happen outside timing.
+Throughput counts individual gates in the scheduled circuit, including
+preparations and measurements. A CX pair counts once. For example, the
+distance-11 ten-round circuit contains 7,042 operations.
+
+Before timing each selected case, the backend runs a clean shot and a shot
+with Z on the first data qubit before the first CX. The X checks must
+match the affected rows of the parity-check matrix. For multiple rounds,
+a separate shot inserts X after round one. Later Z checks must match the
+first round with exactly the affected rows flipped. Each shot supplies its
+own first-round Z outcomes because those outcomes are random.
+
 ## Fault Catalog Benchmarks
 
 The fault-catalog suite covers rotated surface-code memory circuits at

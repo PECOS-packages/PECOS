@@ -5,8 +5,8 @@
 
 use criterion::{BatchSize, BenchmarkGroup, BenchmarkId, Throughput, measurement::Measurement};
 use pecos_qec::{MemoryBasis, ParityCheckMatrix, SurfaceCode, coloration_memory_circuit};
-use pecos_quantum::{GateType, TickCircuit};
-use pecos_simulators::{CircuitExecutor, CliffordGateable};
+use pecos_quantum::{AnnotationKind, GateType, TickCircuit};
+use pecos_simulators::{CircuitExecutor, CliffordGateable, MeasurementResult};
 use std::cell::LazyCell;
 use std::hint::black_box;
 
@@ -30,6 +30,72 @@ pub(super) fn checks(d: usize) -> (ParityCheckMatrix, ParityCheckMatrix) {
     (matrix(code.x_stabilizers()), matrix(code.z_stabilizers()))
 }
 
+// First-round Z outcomes are random, so even a clean shot cannot tell us
+// whether every Z ancilla interacted with the right data qubits.
+fn validate_schedule(circuit: &TickCircuit, hx: &[Vec<u8>], hz: &[Vec<u8>], rounds: usize) {
+    let data_start = hx.len();
+    let z_start = data_start + hx[0].len();
+    let mut expected = Vec::new();
+    for (check, row) in hx.iter().enumerate() {
+        for (q, &bit) in row.iter().enumerate() {
+            if bit != 0 {
+                expected.push((check, data_start + q));
+            }
+        }
+    }
+    for (check, row) in hz.iter().enumerate() {
+        for (q, &bit) in row.iter().enumerate() {
+            if bit != 0 {
+                expected.push((data_start + q, z_start + check));
+            }
+        }
+    }
+    // Compare multisets so coloring and batching can change freely.
+    expected.sort_unstable();
+    let mut gates = circuit
+        .iter_gate_instances()
+        .filter(|g| matches!(g.gate_type(), GateType::CX | GateType::MX | GateType::MZ))
+        .peekable();
+    let mut actual = Vec::with_capacity(expected.len());
+    for r in 0..rounds {
+        actual.clear();
+        while let Some(gate) = gates.next_if(|g| g.gate_type() == GateType::CX) {
+            let pair = gate.qubits();
+            actual.push((pair[0].index(), pair[1].index()));
+        }
+        actual.sort_unstable();
+        assert_eq!(actual.len(), expected.len(), "round {r} directed CX pairs");
+        for (got, want) in actual.iter().zip(&expected) {
+            assert_eq!(got, want, "round {r} directed CX pairs");
+        }
+        for (kind, range) in [
+            (GateType::MZ, z_start..z_start + hz.len()),
+            (GateType::MX, 0..data_start),
+        ] {
+            for q in range {
+                let gate = gates.next().expect("missing ancilla readout");
+                assert_eq!(
+                    (gate.gate_type(), gate.qubits()[0].index()),
+                    (kind, q),
+                    "round {r} ancilla readout"
+                );
+            }
+        }
+    }
+    for q in data_start..z_start {
+        let gate = gates.next().expect("missing final data readout");
+        assert_eq!(
+            (gate.gate_type(), gate.qubits()[0].index()),
+            (GateType::MX, q),
+            "final data readout"
+        );
+    }
+    assert!(
+        gates.next().is_none(),
+        "extra CX or measurement after data readout"
+    );
+}
+
 pub(super) struct RotatedMemory {
     circuit: TickCircuit,
     label: String,
@@ -45,8 +111,11 @@ impl RotatedMemory {
         let (hx, hz) = checks(distance);
         let circuit = coloration_memory_circuit(&hx, &hz, rounds, MemoryBasis::X)
             .expect("valid rotated surface-code memory circuit");
-        let first_column = |matrix: &ParityCheckMatrix| {
-            let column: Vec<_> = matrix.rows().iter().map(|row| row[0] != 0).collect();
+        let x_rows = hx.rows();
+        let z_rows = hz.rows();
+        validate_schedule(&circuit, &x_rows, &z_rows, rounds);
+        let first_column = |rows: &[Vec<u8>]| {
+            let column: Vec<_> = rows.iter().map(|row| row[0] != 0).collect();
             assert!(column.contains(&true));
             column
         };
@@ -60,9 +129,44 @@ impl RotatedMemory {
             label: format!("rotated_x_d{distance}_r{rounds}"),
             rounds,
             num_qubits: num_checks + hx.num_qubits(),
-            flipped_z: first_column(&hz),
-            flipped_x: first_column(&hx),
+            flipped_z: first_column(&z_rows),
+            flipped_x: first_column(&x_rows),
         }
+    }
+
+    // Closing detectors compare the final data parities to the last X
+    // syndrome. The logical X observable must still have eigenvalue +1.
+    fn validate_clean(&self, name: &str, results: &[MeasurementResult]) {
+        let mut detectors = 0;
+        let mut observables = 0;
+        for annotation in self.circuit.annotations() {
+            let ids = match &annotation.kind {
+                AnnotationKind::Detector {
+                    measurement_ids, ..
+                } => {
+                    detectors += 1;
+                    measurement_ids
+                }
+                AnnotationKind::Observable { measurement_ids } => {
+                    observables += 1;
+                    measurement_ids
+                }
+                AnnotationKind::TrackedPauli { .. } => continue,
+            };
+            assert!(!ids.is_empty(), "empty memory annotation");
+            let parity = ids
+                .iter()
+                .fold(false, |p, id| p ^ results[id.index()].outcome);
+            assert!(
+                !parity,
+                "{name} {} odd clean parity for {:?}",
+                self.label, annotation.label
+            );
+        }
+        let nx = self.flipped_x.len();
+        let nz = self.flipped_z.len();
+        assert_eq!(detectors, 2 * nx + (self.rounds - 1) * (nx + nz));
+        assert_eq!(observables, 1);
     }
 
     // The generator allocates X ancillas, data, then Z ancillas. It reads Z
@@ -74,6 +178,9 @@ impl RotatedMemory {
         let check = |circuit: &TickCircuit, error: Option<GateType>| {
             let results = CircuitExecutor::new(circuit).run(&mut setup()).unwrap();
             assert_eq!(results.len(), circuit.num_measurements());
+            if error.is_none() {
+                self.validate_clean(name, &results);
+            }
             for (r, round) in results[..self.rounds * width]
                 .chunks_exact(width)
                 .enumerate()

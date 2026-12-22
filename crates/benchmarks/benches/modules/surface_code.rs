@@ -15,6 +15,7 @@
 //! |0⟩ and ancillas carry over between rounds. For rotated surface-code memory
 //! with X and Z checks, see the `rotated_memory` module.
 
+use benchmarks::synthetic::{Op, SyntheticParams, run_circuit_only, simulate_synthetic};
 use criterion::{BenchmarkId, Criterion, Throughput, measurement::Measurement};
 use pecos::prelude::*;
 use pecos::simulators::measurement_sampler::{MeasurementSampler, SequentialMeasurementSampler};
@@ -35,86 +36,6 @@ pub fn benchmarks<M: Measurement>(c: &mut Criterion<M>) {
     bench_synthetic_sampling(c);
     bench_synthetic_shot_scaling(c);
     bench_simd_vs_scalar(c);
-}
-
-enum Op {
-    H(usize),
-    Cx(usize, usize),
-    Mz(usize),
-}
-
-struct SyntheticParams {
-    distance: usize,
-    num_data: usize,
-    num_ancillas: usize,
-    num_qubits: usize,
-}
-
-impl SyntheticParams {
-    fn new(distance: usize) -> Self {
-        let num_data = distance * distance;
-        let num_ancillas = num_data - 1;
-        Self {
-            distance,
-            num_data,
-            num_ancillas,
-            num_qubits: num_data + num_ancillas,
-        }
-    }
-
-    // Preserve the historical connectivity, including the asymmetric boundary.
-    fn ancilla_neighbors(&self, a: usize) -> Vec<usize> {
-        let d = self.distance;
-        let mut neighbors = Vec::with_capacity(4);
-        neighbors.push(a);
-        neighbors.push(a + 1);
-        if a + d < self.num_data {
-            neighbors.push(a + d);
-        }
-        if a < self.num_ancillas / 2 {
-            if a > d {
-                neighbors.push(a - d);
-            }
-        } else if a + d + 1 < self.num_data {
-            neighbors.push(a + d + 1);
-        }
-        neighbors
-    }
-
-    // Count and execute the same H, CX and MZ stream on every backend.
-    fn visit(&self, rounds: usize, mut emit: impl FnMut(Op)) {
-        for q in 0..self.num_data {
-            emit(Op::H(q));
-        }
-        for _ in 0..rounds {
-            for a in 0..self.num_ancillas {
-                let ancilla = self.num_data + a;
-                for data in self.ancilla_neighbors(a) {
-                    if a < self.num_ancillas / 2 {
-                        emit(Op::Cx(ancilla, data));
-                    } else {
-                        emit(Op::Cx(data, ancilla));
-                    }
-                }
-            }
-            for ancilla in self.num_data..self.num_qubits {
-                emit(Op::Mz(ancilla));
-            }
-        }
-    }
-
-    fn gate_count(&self, rounds: usize) -> usize {
-        let mut count = 0;
-        self.visit(rounds, |_| count += 1);
-        count
-    }
-}
-
-fn simulate_synthetic(params: &SyntheticParams, rounds: usize) -> SymbolicSparseStab {
-    let mut sim = SymbolicSparseStab::new(params.num_qubits);
-    sim.reset();
-    run_circuit_only(&mut sim, params, rounds);
-    sim
 }
 
 fn run_circuit_vecset(sim: &mut SymbolicSparseStabVecSet, params: &SyntheticParams, rounds: usize) {
@@ -217,20 +138,6 @@ fn run_circuit_sparse_stab(
         }
         Op::Mz(q) => {
             sim.mz(&[QubitId(q)]);
-        }
-    });
-}
-
-fn run_circuit_only(sim: &mut SymbolicSparseStab, params: &SyntheticParams, rounds: usize) {
-    params.visit(rounds, |op| match op {
-        Op::H(q) => {
-            sim.h(&[q]);
-        }
-        Op::Cx(a, b) => {
-            sim.cx(&[(a, b)]);
-        }
-        Op::Mz(q) => {
-            sim.mz(&[q]);
         }
     });
 }
@@ -740,129 +647,4 @@ fn bench_xor_operations<M: Measurement>(c: &mut Criterion<M>) {
     });
 
     group.finish();
-}
-
-#[cfg(test)]
-mod tests {
-
-    #[test]
-    fn test_synthetic_params() {
-        let p5 = SyntheticParams::new(5);
-        assert_eq!(p5.num_data, 25);
-        assert_eq!(p5.num_ancillas, 24);
-        assert_eq!(p5.num_qubits, 49);
-
-        let p11 = SyntheticParams::new(11);
-        assert_eq!(p11.num_data, 121);
-        assert_eq!(p11.num_ancillas, 120);
-        assert_eq!(p11.num_qubits, 241);
-
-        let p17 = SyntheticParams::new(17);
-        assert_eq!(p17.num_data, 289);
-        assert_eq!(p17.num_ancillas, 288);
-        assert_eq!(p17.num_qubits, 577);
-    }
-
-    #[test]
-    fn test_synthetic_simulation_runs() {
-        // Just verify simulation completes without panic
-        let params = SyntheticParams::new(5);
-        let sim = simulate_synthetic(&params, 3);
-
-        // Should have 3 rounds * 24 ancillas = 72 measurements
-        assert_eq!(sim.measurement_count(), 72);
-    }
-
-    #[test]
-    fn test_synthetic_sampling() {
-        let params = SyntheticParams::new(5);
-        let sim = simulate_synthetic(&params, 2);
-        let history = sim.measurement_history();
-
-        let sampler = MeasurementSampler::new(history);
-        let result = sampler.sample(1000);
-
-        assert_eq!(result.shots(), 1000);
-        assert_eq!(result.num_measurements(), 48); // 2 rounds * 24 ancillas
-    }
-
-    #[test]
-    fn test_ancilla_neighbors() {
-        let params = SyntheticParams::new(5);
-
-        // Each ancilla should have 2-4 neighbors
-        for a in 0..params.num_ancillas {
-            let neighbors = params.ancilla_neighbors(a);
-            assert!(
-                neighbors.len() >= 1 && neighbors.len() <= 4,
-                "Ancilla {} has {} neighbors",
-                a,
-                neighbors.len()
-            );
-
-            // All neighbors should be valid data qubit indices
-            for &n in &neighbors {
-                assert!(n < params.num_data, "Invalid neighbor index {}", n);
-            }
-        }
-    }
-
-    #[test]
-    fn test_measurement_type_distribution() {
-        // Analyze what types of measurements we're generating
-        let params = SyntheticParams::new(11);
-        let sim = simulate_synthetic(&params, 5);
-        let history = sim.measurement_history();
-        let kinds = MeasurementKind::from_history(history);
-
-        let mut fixed = 0;
-        let mut random = 0;
-        let mut copy = 0;
-        let mut copy_flipped = 0;
-        let mut computed = 0;
-        let mut computed_deps_sum = 0;
-
-        for kind in &kinds {
-            match kind {
-                MeasurementKind::Fixed(_) => fixed += 1,
-                MeasurementKind::Random => random += 1,
-                MeasurementKind::Copy(_) => copy += 1,
-                MeasurementKind::CopyFlipped(_) => copy_flipped += 1,
-                MeasurementKind::Computed { deps, .. } => {
-                    computed += 1;
-                    computed_deps_sum += deps.len();
-                }
-            }
-        }
-
-        let total = kinds.len();
-        let avg_deps = if computed > 0 {
-            computed_deps_sum as f64 / computed as f64
-        } else {
-            0.0
-        };
-
-        println!("\n=== Measurement Type Distribution (d=11, 5 rounds) ===");
-        println!("Total measurements: {total}");
-        println!(
-            "  Fixed:       {fixed:4} ({:.1}%)",
-            100.0 * fixed as f64 / total as f64
-        );
-        println!(
-            "  Random:      {random:4} ({:.1}%)",
-            100.0 * random as f64 / total as f64
-        );
-        println!(
-            "  Copy:        {copy:4} ({:.1}%)",
-            100.0 * copy as f64 / total as f64
-        );
-        println!(
-            "  CopyFlipped: {copy_flipped:4} ({:.1}%)",
-            100.0 * copy_flipped as f64 / total as f64
-        );
-        println!(
-            "  Computed:    {computed:4} ({:.1}%) - avg {avg_deps:.1} deps",
-            100.0 * computed as f64 / total as f64
-        );
-    }
 }

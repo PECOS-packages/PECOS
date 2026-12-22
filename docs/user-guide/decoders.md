@@ -174,43 +174,46 @@ let pcm = SparseMatrix::from_coo(2, 4, rows, cols)?;
 
 ### LDPC Decoders
 
-DEM-built Relay-BP, min-sum BP, BP-OSD, BP-LSD and BeliefFind handle
+DEM-built Relay-BP, min-sum BP, BP-OSD, BP-LSD, BeliefFind and union-find handle
 probability-0 and probability-1 mechanisms exactly: impossible mechanisms are
 removed, and certain mechanisms contribute fixed syndrome and observable biases.
-Reduction follows any uniform `error_rate` override and duplicate merging
-(BeliefFind does not merge duplicates). Detector and observable indices stay the
-same. Construction fails if no uncertain error mechanism remains after support
-reduction, including with `error_rate=0`. A biased syndrome that fires a
-detector that no uncertain error mechanism can flip raises an error naming the
-lowest such index and the number that fired. This includes declared-but-unused
-detectors and aborts batch decoding. Syndrome lengths and binary values are
-checked before applying biases.
+For the BP families, reduction follows any uniform `error_rate` override.
+Union-find has no such override. BeliefFind and union-find do not merge
+duplicate mechanisms; the other four merge before reduction. Detector and
+observable indices stay the same. Construction fails if no uncertain error
+mechanism remains after support reduction, including a BP `error_rate=0`
+override. A biased syndrome that fires a detector that no uncertain error
+mechanism can flip raises an error naming the lowest such index and the number
+that fired. This includes declared-but-unused detectors and aborts batch
+decoding. Syndrome lengths and binary values are checked before applying biases.
 
 Python decoder surfaces raise `ValueError` for caller input errors, including
 empty reduced support, fired dead detectors, wrong syndrome lengths, and invalid
 configuration. This applies to `DemAwareDecoder`,
 `StructuredDemDecoder.decode_syndrome`, spec builds, `SampleBatch.decode`,
 `DemSampler` decoding, logical decoder constructors and `decode`/`decode_count`,
-and the raw `pecos_rslib.decoders` classes. Only the families with support
-reduction (Relay-BP, min-sum BP, BP-OSD, BP-LSD and BeliefFind) and the
-`windowed` family check syndrome values: they raise `ValueError` for a byte
-other than 0 or 1. So do an `ensemble` with such a member and
-`WindowedLogicalSubgraphDecoder`, whose subgraphs decode through windowed
-union-find. The other families treat any nonzero byte as a fired detector.
+and the raw `pecos_rslib.decoders` classes. The support-reducing families are
+Relay-BP, min-sum BP, BP-OSD, BP-LSD, BeliefFind and union-find. Direct syndrome
+inputs to these decoders and the `windowed` family check binary values and raise
+`ValueError` for a byte other than 0 or 1. This binary check also applies to an
+`ensemble` with such a member and `WindowedLogicalSubgraphDecoder`, whose
+subgraphs decode through windowed union-find. `SampleBatch` converts input
+values to detection bits before decoding. The other families treat any nonzero
+byte as a fired detector.
 PyMatching with boundary nodes accepts dense syndromes of `num_detectors` to
 `num_nodes` entries, as upstream PyMatching does, and ignores the entries at
 boundary nodes. Internal and backend execution failures remain `RuntimeError`.
 An exception that a Python-implemented decoder (`PyForeignDecoder` or a decoder
-provider) raises while decoding reaches the caller unchanged; batch decoding adds
-a note naming the shot. Negative or too-large integers for unsigned parameters
-raise `OverflowError` (Python's integer conversion), except where a parameter's
-documentation says `ValueError`.
+provider) raises while decoding reaches the caller unchanged; batch decoding
+adds a note naming the shot. Negative or too-large integers for unsigned
+parameters raise `OverflowError` (Python's integer conversion), except where a
+parameter's documentation says `ValueError`.
 Input errors abort batch decoding.
 `SampleBatch.compare_decoders` raises `ValueError` before decoding if either
 decoder's detector count differs from the batch, and otherwise counts per-shot
-decode errors as outcomes. `DemAwareDecoder.from_dem(..., "union_find", ...)` has no
-prior override: passing `error_rate` raises `ValueError`, even for a valid
-probability. The spec `union_find` uses DEM priors as edge weights.
+decode errors as outcomes. `DemAwareDecoder.from_dem(..., "union_find", ...)`
+has no prior override: passing `error_rate` raises `ValueError`, even for a
+valid probability. The spec `union_find` uses DEM priors as edge weights.
 
 Raw BP-OSD, BP-LSD, soft-information BP and BeliefFind builders require finite
 priors strictly in `(0, 1)`. MBP requires a finite error rate in `(0, 1)` and

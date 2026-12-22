@@ -209,6 +209,7 @@ impl Solver {
 pub struct MwpfDecoder {
     /// The MWPF solver, or `None` when the model has no edges, so no detector can fire.
     solver: Option<Solver>,
+    parity_rules: pecos_decoder_core::feasibility::ParityRules,
     /// Per-edge observable bitmask (indexed by deduped edge index).
     edge_obs: Vec<u64>,
     /// Number of detectors.
@@ -277,6 +278,10 @@ impl MwpfDecoder {
                 vertex_of_detector.push(None);
             }
         }
+        let parity_rules = pecos_decoder_core::feasibility::ParityRules::new(
+            dem.num_detectors,
+            kept.iter().map(|(ds, _, _)| ds.iter().copied()),
+        );
         let mut hyperedges = Vec::with_capacity(kept.len());
         let mut edge_obs = Vec::with_capacity(kept.len());
         for (detectors, weight, obs_mask) in kept {
@@ -321,6 +326,7 @@ impl MwpfDecoder {
         };
 
         Ok(Self {
+            parity_rules,
             solver,
             edge_obs,
             num_detectors: dem.num_detectors,
@@ -338,7 +344,8 @@ impl MwpfDecoder {
     ///
     /// Returns `MwpfError::InvalidDimensions` if the syndrome length differs from
     /// `num_detectors`, or `MwpfError::InvalidSyndrome` if a detector that no error
-    /// mechanism can flip fired.
+    /// mechanism can flip fired or the syndrome violates a parity rule of the
+    /// retained hyperedge model.
     ///
     /// # Panics
     ///
@@ -351,19 +358,23 @@ impl MwpfDecoder {
                 actual: syndrome.len(),
             });
         }
+        if let Some(message) = pecos_decoder_core::errors::unflippable_detector_message(
+            self.parity_rules.untouched(),
+            |d| syndrome[d] != 0,
+        ) {
+            return Err(MwpfError::InvalidSyndrome(message));
+        }
+        if let Some(violation) = self.parity_rules.check(|d| syndrome[d] != 0) {
+            return Err(MwpfError::InvalidSyndrome(violation.message()));
+        }
         // Reuse defect buffer across shots
         self.defect_buf.clear();
         for (detector, &value) in syndrome.iter().enumerate() {
             if value == 0 {
                 continue;
             }
-            match self.vertex_of_detector.get(detector) {
-                Some(Some(vertex)) => self.defect_buf.push(*vertex),
-                _ => {
-                    return Err(MwpfError::InvalidSyndrome(format!(
-                        "detector {detector} fired but no error mechanism in the DEM can flip it"
-                    )));
-                }
+            if let Some(vertex) = self.vertex_of_detector[detector] {
+                self.defect_buf.push(vertex);
             }
         }
 

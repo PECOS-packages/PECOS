@@ -6,6 +6,10 @@
 
 #[cxx::bridge]
 pub(crate) mod ffi {
+    struct DetectorColumn {
+        detectors: Vec<usize>,
+    }
+
     // Struct representations for C++ interop
     #[derive(Debug)]
     pub struct TesseractConfigRepr {
@@ -61,7 +65,7 @@ pub(crate) mod ffi {
         include!("tesseract_bridge.h");
 
         type TesseractDecoderWrapper;
-        fn get_unflippable_detectors(decoder: &TesseractDecoderWrapper) -> Result<Vec<usize>>;
+        fn get_detector_columns(decoder: &TesseractDecoderWrapper) -> Result<Vec<DetectorColumn>>;
 
         /// Create a Tesseract decoder from a detector error model string.
         ///
@@ -187,9 +191,9 @@ pub(crate) mod ffi {
         ) -> Result<f64>;
 
         type TesseractTrellisDecoderWrapper;
-        fn trellis_unflippable_detectors(
+        fn trellis_detector_columns(
             decoder: &TesseractTrellisDecoderWrapper,
-        ) -> Result<Vec<usize>>;
+        ) -> Result<Vec<DetectorColumn>>;
 
         /// Create a Tesseract trellis-mode decoder from a detector error model string.
         ///

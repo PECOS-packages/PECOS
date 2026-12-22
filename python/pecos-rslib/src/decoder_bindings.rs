@@ -3498,7 +3498,8 @@ impl DemDecoderConfig {
 /// `num_mechanisms` and repr. Empty reduced support raises `ValueError`.
 /// `decode_syndrome` validates length and binary values, applies both biases,
 /// and raises `ValueError` naming the lowest fired dead detector and count.
-/// Declared-but-unused detectors are included. Union-find does not reduce.
+/// Declared-but-unused detectors are included. Union-find reduces support
+/// without merging duplicates.
 /// The result provides `observable_flips`, like `PyMatching` and Tesseract.
 ///
 /// # Example
@@ -3554,16 +3555,14 @@ impl PyDemAwareDecoder {
         if let Some(rate) = config.error_rate() {
             dcm.error_priors.fill(rate);
         }
-        let support = if merges_duplicates {
-            let (reduced, support) = dcm.merge_duplicate_symptoms().reduce_support();
-            reduced
-                .ensure_nonempty_support()
-                .map_err(decoder_runtime_error_to_py)?;
-            dcm = reduced;
-            support
-        } else {
-            pecos_decoder_core::DemSupport::default()
-        };
+        if merges_duplicates {
+            dcm = dcm.merge_duplicate_symptoms();
+        }
+        let (reduced, support) = dcm.reduce_support();
+        reduced
+            .ensure_nonempty_support()
+            .map_err(decoder_runtime_error_to_py)?;
+        dcm = reduced;
 
         // The check matrix shape and observable map are structural properties of
         // the DEM and are deliberately never accepted as caller overrides.

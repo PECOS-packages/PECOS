@@ -24,6 +24,7 @@ pub struct DecodingResult {
 /// count cannot change them.
 pub struct RelayBpDecoder {
     inner: RelayBp,
+    parity_rules: pecos_decoder_core::feasibility::ParityRules,
     syndrome: Vec<u8>,
     num_checks: usize,
     num_bits: usize,
@@ -48,7 +49,13 @@ impl RelayBpDecoder {
             .map_err(|error| RelayBpError::InvalidMatrix(native_message(error)))?;
         let inner = RelayBp::new(graph, relay_config.to_native(check_matrix.ncols())?)
             .map_err(|error| RelayBpError::Configuration(native_message(error)))?;
+        let parity_rules = pecos_decoder_core::feasibility::ParityRules::new(
+            check_matrix.nrows(),
+            (0..check_matrix.ncols())
+                .map(|c| (0..check_matrix.nrows()).filter(move |&r| check_matrix[[r, c]] != 0)),
+        );
         Ok(Self {
+            parity_rules,
             inner,
             syndrome: Vec::with_capacity(check_matrix.nrows()),
             num_checks: check_matrix.nrows(),
@@ -70,9 +77,18 @@ impl RelayBpDecoder {
     ///
     /// Returns [`RelayBpError::InvalidDimensions`] if the syndrome length doesn't
     /// match the number of checks, or [`RelayBpError::InvalidSyndrome`] if an entry
-    /// is not binary.
+    /// is not binary, an untouched check fires, or a model parity rule is violated.
     pub fn decode(&mut self, syndrome: &ArrayView1<u8>) -> Result<DecodingResult> {
         copy_syndrome(syndrome, self.num_checks, &mut self.syndrome)?;
+        if let Some(message) = pecos_decoder_core::errors::unflippable_detector_message(
+            self.parity_rules.untouched(),
+            |d| self.syndrome[d] != 0,
+        ) {
+            return Err(RelayBpError::InvalidSyndrome(message));
+        }
+        if let Some(violation) = self.parity_rules.check(|d| self.syndrome[d] != 0) {
+            return Err(RelayBpError::InvalidSyndrome(violation.message()));
+        }
         let seed = syndrome_seed(self.seed, &self.syndrome);
         self.inner
             .decode(&self.syndrome, seed)
@@ -111,6 +127,7 @@ impl RelayBpDecoder {
 /// min-sum belief propagation without memory or relay legs.
 pub struct MinSumBpDecoder {
     inner: RelayBp,
+    parity_rules: pecos_decoder_core::feasibility::ParityRules,
     syndrome: Vec<u8>,
     num_checks: usize,
     num_bits: usize,
@@ -131,7 +148,13 @@ impl MinSumBpDecoder {
             .map_err(|error| RelayBpError::InvalidMatrix(native_message(error)))?;
         let inner = RelayBp::new(graph, config.to_native()?)
             .map_err(|error| RelayBpError::Configuration(native_message(error)))?;
+        let parity_rules = pecos_decoder_core::feasibility::ParityRules::new(
+            check_matrix.nrows(),
+            (0..check_matrix.ncols())
+                .map(|c| (0..check_matrix.nrows()).filter(move |&r| check_matrix[[r, c]] != 0)),
+        );
         Ok(Self {
+            parity_rules,
             inner,
             syndrome: Vec::with_capacity(check_matrix.nrows()),
             num_checks: check_matrix.nrows(),
@@ -153,9 +176,18 @@ impl MinSumBpDecoder {
     ///
     /// Returns [`RelayBpError::InvalidDimensions`] if the syndrome length doesn't
     /// match the number of checks, or [`RelayBpError::InvalidSyndrome`] if an entry
-    /// is not binary.
+    /// is not binary, an untouched check fires, or a model parity rule is violated.
     pub fn decode(&mut self, syndrome: &ArrayView1<u8>) -> Result<DecodingResult> {
         copy_syndrome(syndrome, self.num_checks, &mut self.syndrome)?;
+        if let Some(message) = pecos_decoder_core::errors::unflippable_detector_message(
+            self.parity_rules.untouched(),
+            |d| self.syndrome[d] != 0,
+        ) {
+            return Err(RelayBpError::InvalidSyndrome(message));
+        }
+        if let Some(violation) = self.parity_rules.check(|d| self.syndrome[d] != 0) {
+            return Err(RelayBpError::InvalidSyndrome(violation.message()));
+        }
         self.inner
             .decode(&self.syndrome, 0)
             .map(result)

@@ -222,6 +222,15 @@ def test_css_count_erasures_wrong_lengths(x_length, z_length):
     assert decoder.count_erasures(bytes(1), bytes(2)) == 0
 
 
+_EDGELESS_DEM = "error(0.1) D3 L1\ndetector(3,0,0) D3\nerror(0) D0 L0\ndetector(1,0,0) D0"
+_EDGELESS_COORDS = [{"X": [(1.0, 0.0)], "Z": []}, {"X": [(3.0, 0.0)], "Z": []}]
+# The impossible D1 boundary mechanism establishes the observing region.
+_PARITY_DEM = (
+    "error(0.1) D0 L0\nerror(0.1) D1 D2 L1\ndetector(1,0,0) D0\n"
+    "detector(2,0,0) D1\ndetector(2,0,0) D2\nerror(0) D1 L1"
+)
+_PARITY_COORDS = [{"X": [(1.0, 0.0)], "Z": []}, {"X": [(2.0, 0.0)], "Z": []}]
+
 # A two-detector model whose logical subgraph holds only D0, so a zero-padded short
 # syndrome or a truncated long one would decode without error.
 _LOGICAL_DEM = """error(0.1) D0 L0
@@ -233,12 +242,12 @@ detector(1, 0, 1) D1
 _LOGICAL_STAB_COORDS = [{"X": [(1.0, 0.0)], "Z": []}]
 
 
-def _logical_descriptor():
-    segment = {"num_detectors": 2, "dem": _LOGICAL_DEM, "stab_coords": _LOGICAL_STAB_COORDS}
+def _logical_descriptor(dem=_LOGICAL_DEM, coords=_LOGICAL_STAB_COORDS, detectors=2, observables=1):
+    segment = {"num_detectors": detectors, "dem": dem, "stab_coords": coords}
     return {
-        "full_dem": _LOGICAL_DEM,
+        "full_dem": dem,
         "segments": [segment],
-        "num_observables": 1,
+        "num_observables": observables,
         "num_frame_slots": 2,
         "boundary_gates": [],
     }
@@ -450,7 +459,8 @@ def test_logical_membership_does_not_hide_a_prior_above_half(dem, membership):
 
 # PyMatching classifies upstream failures by phase: anything that fails while it
 # parses DEM text or builds the graph or matcher is a rejection of the graph
-# (`ValueError`); a failure while decoding a syndrome stays `RuntimeError`.
+# (`ValueError`); out-of-span syndromes are also rejected before FFI.
+# Other decode-phase exceptions retain their `RuntimeError` mapping.
 @pytest.mark.parametrize(
     "dem",
     [
@@ -502,10 +512,10 @@ def test_pymatching_matcher_build_rejection_is_input_error():
         decoder.decode_syndrome([1, 1])
 
 
-def test_pymatching_decode_phase_failure_stays_runtime_error():
-    # An odd-parity syndrome with no boundary has no perfect matching.
+def test_pymatching_no_perfect_matching_is_invalid_syndrome():
+    # Exact graph parity rejects a no-perfect-matching syndrome before FFI.
     decoder = PyMatchingDecoder.from_dem("error(0.1) D0 D1")
-    with pytest.raises(RuntimeError, match="No perfect matching"):
+    with pytest.raises(ValueError, match="detector 0 is set.*set of 2 detectors that must have even parity"):
         decoder.decode_syndrome([1, 0])
 
 
@@ -917,12 +927,125 @@ def test_logical_parallel_names_first_failing_chunk_shot():
             decoder.decode_count_parallel(batch, dem, coords, num_workers=4)
 
 
-def test_logical_parallel_inner_error_names_global_shot():
-    dem = "error(0.1) D0 L0\nerror(0.1) D1 D2 L1\ndetector(1,0,0) D0\ndetector(2,0,0) D1\ndetector(2,0,0) D2"
-    coords = [{"X": [(1.0, 0.0)], "Z": []}, {"X": [(2.0, 0.0)], "Z": []}]
-    # A D1 boundary mechanism establishes the observing region but is impossible.
-    dem += "\nerror(0) D1 L1"
+def test_logical_parallel_parity_error_names_global_shot():
+    dem, coords = _PARITY_DEM, _PARITY_COORDS
     decoder = LogicalSubgraphDecoder(dem, coords, "fusion_blossom")
     batch = SampleBatch([[0, 0, 0]] * 3 + [[0, 1, 0]], [0] * 4)
-    with pytest.raises(ValueError, match="shot 3:.*odd number"):
+    with pytest.raises(ValueError, match="shot 3:.*detector 1 is set.*must have even parity"):
         decoder.decode_count_parallel(batch, dem, coords, num_workers=2)
+
+
+@pytest.mark.timeout(15, method="thread")
+@pytest.mark.parametrize(
+    "spec",
+    [
+        "astar",
+        "astar_full",
+        "pecos_uf",
+        "pecos_uf:balanced",
+        "pecos_uf:accurate",
+        "pecos_uf:bp",
+        "pecos_uf:bp_serial",
+        "pecos_uf_correlated",
+        "tesseract",
+        "tesseract_trellis",
+        "union_find",
+        "bp_lsd",
+        "bp_osd",
+        "belief_find",
+        "relay_bp",
+        "min_sum_bp",
+        "mwpf",
+        "pymatching",
+        "pymatching_uncorrelated",
+        "perturbed",
+        "beamsearch",
+        "belief_matching",
+        "belief_matching_correlated",
+        "belief_matching_mgbp",
+        "k_mwpm",
+        "fusion_blossom",
+        "fusion_blossom_serial",
+        "fusion_blossom_parallel",
+        "fusion_blossom_correlated",
+        "perturbed_fb_corr",
+        "belief_matching_hybrid:error(0.1) D0 D1 L0\nerror(0.1) D2",
+    ],
+)
+def test_parity_issue_received_syndrome(spec):
+    dem = "error(0.1) D0 D1 L0\nerror(0.1) D2"
+    # Fusion-based routes retain their existing component-parity diagnostic.
+    message = (
+        "odd number of detection events"
+        if spec.startswith(("belief_matching", "fusion_blossom", "k_mwpm", "perturbed_fb_corr"))
+        else "must have even parity"
+    )
+    with pytest.raises(ValueError, match=message):
+        SampleBatch([[1, 0, 0]], [0]).decode(dem, spec, workers=1)
+
+
+@pytest.mark.timeout(15, method="thread")
+def test_direct_lsd_parity_and_untouched():
+    from pecos_rslib.decoders import BpLsdBuilder, SparseMatrix
+
+    for matrix, syndrome, message in [
+        ([[1], [1]], [1, 0], "must have even parity"),
+        ([[1], [1]], [2, 1], "must be 0 or 1"),
+        ([[1], [0]], [0, 1], "detector 1 fired"),
+    ]:
+        decoder = BpLsdBuilder(SparseMatrix(matrix), error_rate=0.1).build()
+        with pytest.raises(ValueError, match=message):
+            decoder.decode(syndrome)
+
+
+@pytest.mark.timeout(15, method="thread")
+@pytest.mark.parametrize("family", ["bp_lsd", "bp_osd", "union_find", "relay_bp", "min_sum_bp"])
+def test_dem_aware_parity(family):
+    decoder = DemAwareDecoder.from_dem("error(0.1) D0 D1 L0\nerror(0.1) D2", family)
+    with pytest.raises(ValueError, match="must have even parity"):
+        decoder.decode_syndrome([1, 0, 0])
+
+
+@pytest.mark.timeout(15, method="thread")
+@pytest.mark.parametrize("inner", ["union_find", "bp_osd"])
+def test_edgeless_first_logical_subgraph_keeps_observable_slots(inner):
+    dem, coords = _EDGELESS_DEM, _EDGELESS_COORDS
+    decoder = LogicalSubgraphDecoder(dem, coords, inner)
+    batch = SampleBatch([[0, 0, 0, 1]], [2])
+    assert decoder.decode_count(batch) == 0
+
+
+@pytest.mark.timeout(15, method="thread")
+@pytest.mark.parametrize("inner", ["union_find", "bp_osd"])
+def test_bounded_logical_checked_plan(inner):
+    decoder = LogicalCircuitDecoder(
+        _logical_descriptor(_EDGELESS_DEM, _EDGELESS_COORDS, 4, 2),
+        budget="windowed",
+        inner_decoder=inner,
+    )
+    assert decoder.actual_num_windows == [0, 1]
+    assert decoder.decode([0, 0, 0, 1]) == 2
+    dem, coords = _PARITY_DEM, _PARITY_COORDS
+    decoder = LogicalCircuitDecoder(_logical_descriptor(dem, coords, 3, 2), budget="windowed", inner_decoder=inner)
+    with pytest.raises(ValueError, match="detector 1 is set"):
+        decoder.decode([0, 1, 0])
+
+
+@pytest.mark.timeout(15, method="thread")
+def test_dem_aware_union_find_reduced_support():
+    decoder = DemAwareDecoder.from_dem("error(1) D0 L0\nerror(0.1) D0 L1", "union_find")
+    assert list(decoder.decode_syndrome([0]).observable_flips) == [True, True]
+    decoder = DemAwareDecoder.from_dem("error(1) D0\nerror(0.1) D0 D1 L0", "union_find")
+    for shot in ([0, 0], [1, 1]):
+        with pytest.raises(ValueError, match="even parity"):
+            decoder.decode_syndrome(shot)
+    with pytest.raises(ValueError, match="no uncertain"):
+        DemAwareDecoder.from_dem("error(1) D0\nerror(0) D1", "union_find")
+    with pytest.raises(ValueError, match="0 or 1"):
+        decoder.decode_syndrome([2, 0])
+
+
+@pytest.mark.timeout(15, method="thread")
+def test_logical_membership_rejects_repeated_detector():
+    with pytest.raises(ValueError, match="observable 0.*detector 3"):
+        LogicalSubgraphDecoder.from_membership("error(0.1) D3 D4 L0", [[3, 3, 4]], "pecos_uf")

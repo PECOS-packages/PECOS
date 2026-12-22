@@ -85,6 +85,8 @@ fn validate_bp_tuning(
 /// BP+OSD Decoder
 pub struct BpOsdDecoder {
     inner: UniquePtr<ffi::BpOsdDecoder>,
+    parity_rules: pecos_decoder_core::feasibility::ParityRules,
+    input_vector_type: InputVectorType,
 }
 
 impl BpOsdDecoder {
@@ -134,6 +136,7 @@ impl BpOsdDecoder {
         random_schedule_seed: Option<i32>,
     ) -> Result<Self, LdpcError> {
         let sparse_repr = pcm.to_ffi_repr()?;
+        let parity_rules = matrix_parity_rules(pcm);
         // Validate input type if OSD is enabled
         if osd_method != OsdMethod::Off && input_vector_type != InputVectorType::Syndrome {
             return Err(LdpcError::InvalidInput(
@@ -176,20 +179,33 @@ impl BpOsdDecoder {
         )
         .map_err(|e| LdpcError::Ldpc(e.what().to_string()))?;
 
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            parity_rules,
+            input_vector_type,
+        })
     }
 
     /// Decode an input vector (syndrome or received vector based on `input_vector_type`)
     ///
     /// # Errors
     ///
+    /// For syndrome input, returns `LdpcError::InvalidDimensions` if the length
+    /// differs from the check count, or `LdpcError::InvalidSyndrome` if a byte is
+    /// non-binary, an untouched check fires, or a model parity rule is violated.
+    /// Received vectors skip these detector checks (`Auto` selects a received
+    /// vector when the input length equals the bit count).
     /// Returns `LdpcError::Ldpc` if the C++ decoder encounters an error during decoding.
     ///
     /// # Panics
     ///
     /// Panics if the input array is not contiguous in memory.
     pub fn decode(&mut self, input: &ArrayView1<u8>) -> Result<DecodingResult, LdpcError> {
-        // Input validation is done in the C++ code based on input_vector_type
+        if self.input_vector_type != InputVectorType::ReceivedVector
+            && !(self.input_vector_type == InputVectorType::Auto && input.len() == self.bit_count())
+        {
+            validate_parity_input(input, self.check_count(), &self.parity_rules)?;
+        }
         let input_slice = input.as_slice().expect("input array must be contiguous");
         let result = ffi::decode_bp_osd(self.inner.pin_mut(), input_slice)
             .map_err(|e| LdpcError::Ldpc(e.what().to_string()))?;
@@ -325,6 +341,7 @@ impl BpOsdDecoder {
 /// BP+LSD Decoder
 pub struct BpLsdDecoder {
     inner: UniquePtr<ffi::BpLsdDecoder>,
+    parity_rules: pecos_decoder_core::feasibility::ParityRules,
 }
 
 impl BpLsdDecoder {
@@ -379,6 +396,7 @@ impl BpLsdDecoder {
         random_schedule_seed: Option<i32>,
     ) -> Result<Self, LdpcError> {
         let sparse_repr = pcm.to_ffi_repr()?;
+        let parity_rules = matrix_parity_rules(pcm);
         if lsd_method == OsdMethod::Off {
             return Err(LdpcError::InvalidInput(format!(
                 "lsd_method Off with lsd_order {lsd_order}: LSD cannot be disabled; use Osd0 with lsd_order 0 for LSD-0, or OsdCs/OsdE with a positive order for reprocessing"
@@ -449,20 +467,26 @@ impl BpLsdDecoder {
         )
         .map_err(|e| LdpcError::Ldpc(e.what().to_string()))?;
 
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            parity_rules,
+        })
     }
 
-    /// Decode an input vector (syndrome or received vector based on `input_vector_type`)
+    /// Decode a syndrome vector
     ///
     /// # Errors
     ///
+    /// Returns `LdpcError::InvalidDimensions` if the length differs from the
+    /// check count, or `LdpcError::InvalidSyndrome` if a byte is non-binary,
+    /// an untouched check fires, or a model parity rule is violated.
     /// Returns `LdpcError::Ldpc` if the C++ decoder encounters an error during decoding.
     ///
     /// # Panics
     ///
     /// Panics if the input array is not contiguous in memory.
     pub fn decode(&mut self, input: &ArrayView1<u8>) -> Result<DecodingResult, LdpcError> {
-        // Input validation is done in the C++ code based on input_vector_type
+        validate_parity_input(input, self.check_count(), &self.parity_rules)?;
         let input_slice = input.as_slice().expect("input array must be contiguous");
         let result = ffi::decode_bp_lsd(self.inner.pin_mut(), input_slice)
             .map_err(|e| LdpcError::Ldpc(e.what().to_string()))?;
@@ -927,6 +951,7 @@ impl FlipDecoder {
 /// Union Find Decoder
 pub struct UnionFindDecoder {
     inner: UniquePtr<ffi::UnionFindDecoder>,
+    parity_rules: pecos_decoder_core::feasibility::ParityRules,
     uf_method: UfMethod,
     unflippable: Vec<usize>,
 }
@@ -973,6 +998,7 @@ impl UnionFindDecoder {
 
         Ok(Self {
             inner: decoder,
+            parity_rules: matrix_parity_rules(pcm),
             uf_method,
             unflippable: touched
                 .iter()
@@ -996,7 +1022,7 @@ impl UnionFindDecoder {
     /// count, `LdpcError::InvalidInput` if the LLR length doesn't match the bit count or an LLR
     /// is NaN (infinite LLRs are allowed),
     /// `LdpcError::InvalidSyndrome` if a fired check has an all-zero PCM row (called a detector in the message),
-    /// or a syndrome byte is not binary,
+    /// a syndrome byte is not binary, or a model parity rule is violated,
     /// or `LdpcError::Ldpc` if the C++ decoder encounters an error.
     pub fn decode(
         &mut self,
@@ -1048,6 +1074,9 @@ impl UnionFindDecoder {
         {
             return Err(LdpcError::InvalidSyndrome(message));
         }
+        if let Some(violation) = self.parity_rules.check(|d| syndrome_vec[d] != 0) {
+            return Err(LdpcError::InvalidSyndrome(violation.message()));
+        }
         let result = ffi::decode_union_find(
             self.inner.pin_mut(),
             &syndrome_vec,
@@ -1085,9 +1114,23 @@ pub struct WeightedUnionFindDecoder {
     decoder: UnionFindDecoder,
     dem: pecos_decoder_core::DemCheckMatrix,
     llrs: Vec<f64>,
+    support: pecos_decoder_core::dem::DemSupport,
 }
 
 impl WeightedUnionFindDecoder {
+    /// Attach the deterministic bias and untouched rows from support reduction.
+    ///
+    /// # Errors
+    /// Returns `InvalidConfiguration` for inconsistent support dimensions.
+    pub fn with_support(
+        mut self,
+        support: pecos_decoder_core::dem::DemSupport,
+    ) -> Result<Self, pecos_decoder_core::DecoderError> {
+        support.validate_dimensions(self.dem.num_detectors)?;
+        self.support = support;
+        Ok(self)
+    }
+
     /// Wrap a Union-Find decoder with DEM priors and observable mappings.
     ///
     /// `llrs` is either empty (unweighted growth) or holds one weight per
@@ -1109,30 +1152,41 @@ impl WeightedUnionFindDecoder {
                 llrs.len()
             )));
         }
-        Ok(Self { decoder, dem, llrs })
+        Ok(Self {
+            decoder,
+            dem,
+            llrs,
+            support: pecos_decoder_core::dem::DemSupport::default(),
+        })
     }
 }
 
 impl pecos_decoder_core::ObservableDecoder for WeightedUnionFindDecoder {
     /// # Errors
     /// Returns `DecoderError::InvalidDimensions` for a wrong syndrome length.
-    /// Returns `DecoderError::InvalidSyndrome` for non-binary bytes or a fired
-    /// check with an all-zero PCM row
-    /// (called a detector in the message). Propagates native decode failures.
+    /// Returns `DecoderError::InvalidSyndrome` for non-binary bytes, a fired
+    /// untouched detector, or a model parity violation after biasing. Returns
+    /// `InvalidConfiguration` for inconsistent support dimensions, and propagates
+    /// native decode failures.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, pecos_decoder_core::DecoderError> {
-        let syndrome = Array1::from_vec(syndrome.to_vec());
+        let mut biased = syndrome.to_vec();
+        self.support
+            .bias_syndrome(&mut biased, self.dem.num_detectors)?;
+        let syndrome = Array1::from_vec(biased);
         // With LLRs, grow one bit at a time in LLR order; with empty LLRs
         // (unweighted), the C++ growth adds all candidates per step.
         let result = self
             .decoder
             .decode(&syndrome.view(), &self.llrs, 1)
             .map_err(pecos_decoder_core::DecoderError::from)?;
-        Ok(self
+        let mut observables = self
             .dem
-            .observables_obsmask_from_correction(result.decoding.as_slice().unwrap_or(&[])))
+            .observables_obsmask_from_correction(result.decoding.as_slice().unwrap_or(&[]));
+        observables ^= self.support.observable_bias();
+        Ok(observables)
     }
 }
 
@@ -1218,7 +1272,8 @@ impl BeliefFindDecoder {
     /// # Errors
     ///
     /// Returns `LdpcError::InvalidDimensions` if the syndrome length doesn't match the check count,
-    /// `LdpcError::InvalidSyndrome` if the Union Find fallback rejects the syndrome,
+    /// `LdpcError::InvalidSyndrome` if a byte is non-binary, an untouched check
+    /// fires, or a model parity rule is violated (checked before BP runs),
     /// or `LdpcError::Ldpc` if BP produces a NaN log-probability ratio before
     /// Union Find fallback or either decoding stage fails.
     ///
@@ -1314,5 +1369,85 @@ impl BeliefFindDecoder {
     #[must_use]
     pub fn channel_probs(&self) -> Array1<f64> {
         self.bp_decoder.channel_probs()
+    }
+}
+
+// Called only after to_ffi_repr validates the caller-owned COO arrays.
+fn matrix_parity_rules(pcm: &SparseMatrix) -> pecos_decoder_core::feasibility::ParityRules {
+    let mut columns = vec![Vec::new(); pcm.cols];
+    for (&row, &col) in pcm.row_indices.iter().zip(&pcm.col_indices) {
+        columns[col as usize].push(row as usize);
+    }
+    // The engine inserts coordinates idempotently; repeated COO entries are
+    // set membership, unlike the primitive's repeated-target XOR semantics.
+    for column in &mut columns {
+        column.sort_unstable();
+        column.dedup();
+    }
+    pecos_decoder_core::feasibility::ParityRules::new(pcm.rows, columns)
+}
+
+fn validate_parity_input(
+    input: &ArrayView1<u8>,
+    checks: usize,
+    rules: &pecos_decoder_core::feasibility::ParityRules,
+) -> Result<(), LdpcError> {
+    if input.len() != checks {
+        return Err(LdpcError::InvalidDimensions {
+            expected: checks,
+            actual: input.len(),
+        });
+    }
+    if let Some((index, &value)) = input.iter().enumerate().find(|&(_, &v)| v > 1) {
+        return Err(LdpcError::InvalidSyndrome(format!(
+            "syndrome index {index} must be 0 or 1, got {value}"
+        )));
+    }
+    if let Some(message) =
+        pecos_decoder_core::errors::unflippable_detector_message(rules.untouched(), |d| {
+            input[d] != 0
+        })
+    {
+        return Err(LdpcError::InvalidSyndrome(message));
+    }
+    if let Some(violation) = rules.check(|d| input[d] != 0) {
+        return Err(LdpcError::InvalidSyndrome(violation.message()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod parity_list_tests {
+    use super::*;
+    #[test]
+    fn kept_list_equals_primitive() {
+        let pcm = SparseMatrix::from_coo(4, 1, vec![0, 0, 1], vec![0, 0, 0]).unwrap();
+        let decoder = UnionFindDecoder::new(&pcm, UfMethod::Inversion).unwrap();
+        assert_eq!(decoder.unflippable, decoder.parity_rules.untouched());
+    }
+}
+
+#[cfg(test)]
+mod support_attachment_tests {
+    use super::*;
+    #[test]
+    fn weighted_union_find_rejects_wrong_support_at_construction() {
+        let (_, support) =
+            pecos_decoder_core::DemCheckMatrix::from_dem_str("error(1) D0 D1 D2\nerror(0.1) D0")
+                .unwrap()
+                .reduce_support();
+        let dem = pecos_decoder_core::DemCheckMatrix::from_dem_str("error(0.1) D0 D1").unwrap();
+        let h = SparseMatrix::from_dense(&dem.check_matrix.view());
+        let inner = UnionFindDecoder::new(&h, UfMethod::Inversion).unwrap();
+        let error = WeightedUnionFindDecoder::new(inner, dem, vec![])
+            .unwrap()
+            .with_support(support)
+            .err()
+            .unwrap();
+        assert!(matches!(
+            error,
+            pecos_decoder_core::DecoderError::InvalidConfiguration(_)
+        ));
+        assert!(error.to_string().contains("length 3"));
     }
 }

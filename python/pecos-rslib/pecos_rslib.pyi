@@ -3522,7 +3522,14 @@ class qec:
             dem: str,
             membership: Sequence[Sequence[int]],
             inner_decoder: str = ...,
-        ) -> qec.LogicalSubgraphDecoder: ...
+        ) -> qec.LogicalSubgraphDecoder:
+            """Build from per-observable lists of full-DEM detector IDs.
+
+            Raises `ValueError` if a detector ID is outside the DEM's detector range
+            or appears more than once in the same observable's membership.
+            """
+            ...
+
         @staticmethod
         def count_ghost_edges(dem: str, stab_coords: Sequence[Mapping[str, Any]]) -> tuple[int, int]: ...
         @property
@@ -4349,7 +4356,8 @@ class decoders:
         in num_mechanisms and repr. Empty reduced support raises ValueError.
         decode_syndrome validates length and binary values, applies both biases,
         and raises ValueError naming the lowest fired dead detector and count.
-        Declared-but-unused detectors are included. Union-find does not reduce.
+        Declared-but-unused detectors are included. Union-find reduces support
+        without merging duplicates.
         """
 
         @staticmethod

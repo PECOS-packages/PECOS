@@ -371,7 +371,11 @@ impl DemSupport {
         &self.dead_detectors
     }
 
-    fn validate_dimensions(&self, num_detectors: usize) -> Result<(), DecoderError> {
+    /// Validate bias length and dead-detector indices against the matrix width.
+    ///
+    /// # Errors
+    /// Returns `InvalidConfiguration` for inconsistent dimensions.
+    pub fn validate_dimensions(&self, num_detectors: usize) -> Result<(), DecoderError> {
         if !self.syndrome_bias.is_empty() && self.syndrome_bias.len() != num_detectors {
             return Err(DecoderError::InvalidConfiguration(format!(
                 "support bias length {} does not match matrix detector count {num_detectors}; attach the support returned by `reduce_support` for this matrix",
@@ -532,7 +536,7 @@ impl DemCheckMatrix {
         (self, support)
     }
 
-    /// Require at least one mechanism before constructing a reduced BP kernel.
+    /// Require at least one mechanism before constructing a reduced decoder kernel.
     ///
     /// # Errors
     /// Returns `InvalidConfiguration` when support reduction removed every column
@@ -540,7 +544,10 @@ impl DemCheckMatrix {
     pub fn ensure_nonempty_support(&self) -> Result<(), DecoderError> {
         if self.num_mechanisms == 0 {
             return Err(DecoderError::InvalidConfiguration(
-                "no uncertain error mechanism remains after support reduction, for example because of error_rate=0".into()
+                "no uncertain error mechanism remains after support reduction. The model has no \
+                 mechanisms or all effective probabilities are 0 or 1. Provide at least one \
+                 mechanism with 0 < p < 1 after any error_rate override."
+                    .into(),
             ));
         }
         Ok(())

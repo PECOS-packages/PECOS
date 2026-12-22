@@ -264,15 +264,28 @@ padding keep their old bits. Each site list contains exactly the set
 positions in ascending order, even when the scratch buffer held sites
 from a previous measurement.
 
-Copying before the row products puts an X bit in the paired destabilizer
-at the measured site. Verus checks that `other_rows` removes exactly
-that row from the measured X column. The remaining rows still have
-their original X bits for the crossing calculation.
+The column-only implementation uses the same packed product for both
+stabilizers and destabilizers. Before each product, `other_rows` snapshots
+the measured X column into reusable scratch space. Verus checks that
+the mask clears only the pivot bit and the return value reports
+whether any rows remain selected. The caller skips empty masks.
+Excluding the pivot protects both the old stabilizer and its newly
+copied destabilizer.
 
-The caller supplies the planes and the measured column. Pivot choice
-and support copying in the other layouts, the remaining support updates,
-tableau validity after collapse and outcome probabilities remain outside
-these proofs.
+Given the mask, pivot phase and duplicate-free site lists within the
+planes, Verus checks `multiply_selected` against the signed product.
+The phase calculation uses the original X plane, even for a pivot Y.
+At each listed X or Z site the corresponding plane is XORed with the
+mask. All other sites and unselected rows, including zero-padded lanes,
+keep their bits. The copy proof establishes the bounds and uniqueness
+of each site list. The `col_only_mz_cancels_signed_y_on_multiple_stabilizers`
+test checks both outcomes with selected rows spanning three words.
+
+The caller still supplies the planes, measured column and old pivot
+phase. The proofs do not cover the full call sequence, replacement of
+the pivot support with Z, tableau validity after collapse or outcome
+probabilities. Support updates in other layouts are also outside this
+proof.
 
 ### Benchmarking deterministic Z measurement
 

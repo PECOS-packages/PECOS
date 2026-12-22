@@ -177,6 +177,7 @@ pub struct DenseStabColOnly<R: SeedableRng + Rng + Debug = PecosRng> {
     // Scratch buffers for measurement (sparse iteration)
     scratch_pivot_x: Vec<usize>,
     scratch_pivot_z: Vec<usize>,
+    scratch_rows: Vec<u64>,
 
     rng: R,
 }
@@ -224,6 +225,7 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
             destab_signs_i: vec![0; sign_size],
             scratch_pivot_x: Vec::with_capacity(num_qubits),
             scratch_pivot_z: Vec::with_capacity(num_qubits),
+            scratch_rows: vec![0; words_per_col],
             rng,
         };
         sim.init_state();
@@ -384,7 +386,6 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
         })
     }
 
-    #[allow(clippy::too_many_lines)]
     fn nondeterministic_meas(&mut self, qubit: usize, outcome: bool) -> MeasurementResult {
         let words_per_col = self.words_per_col;
         let col_base = qubit * words_per_col;
@@ -416,94 +417,40 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
             &mut self.scratch_pivot_z,
         );
 
-        // Cache pivot sign and position
-        let pivot_sign_minus = get_sign(&self.stab_signs_minus, pivot_id);
-        let pivot_sign_i = get_sign(&self.stab_signs_i, pivot_id);
-        let pivot_word = pivot_id / 64;
-        let pivot_mask = 1u64 << (pivot_id % 64);
-
-        // Handle pivot's i-phase contribution (bulk operation before per-generator loop)
-        if pivot_sign_i {
-            for w in 0..words_per_col {
-                let mut anticom = self.stab_col_x[col_base + w];
-                if w == pivot_word {
-                    anticom &= !pivot_mask;
-                }
-                // Toggle minus for anticom stabs that have i (i * i = -1)
-                self.stab_signs_minus[w] ^= anticom & self.stab_signs_i[w];
-                // Toggle i for all anticom stabs
-                self.stab_signs_i[w] ^= anticom;
-            }
-        }
-
-        // XOR pivot into other anti-commuting stabilizers
-        for w in 0..words_per_col {
-            let mut mask = self.stab_col_x[col_base + w];
-            if w == pivot_word {
-                mask &= !pivot_mask;
-            }
-
-            while mask != 0 {
-                let g = w * 64 + mask.trailing_zeros() as usize;
-                let g_word = g / 64;
-                let g_mask = 1u64 << (g % 64);
-
-                // Phase calculation: count Z_pivot & X_g overlaps (sparse iteration)
-                let mut count = 0;
-                for &q in &self.scratch_pivot_z {
-                    let base = q * words_per_col + g_word;
-                    if self.stab_col_x[base] & g_mask != 0 {
-                        count += 1;
-                    }
-                }
-                if count & 1 != 0 {
-                    toggle_sign(&mut self.stab_signs_minus, g);
-                }
-
-                if pivot_sign_minus {
-                    toggle_sign(&mut self.stab_signs_minus, g);
-                }
-
-                // XOR pivot into g (sparse iteration over pivot positions)
-                for &q in &self.scratch_pivot_x {
-                    let base = q * words_per_col + g_word;
-                    self.stab_col_x[base] ^= g_mask;
-                }
-                for &q in &self.scratch_pivot_z {
-                    let base = q * words_per_col + g_word;
-                    self.stab_col_z[base] ^= g_mask;
-                }
-
-                mask &= mask - 1;
-            }
-        }
-
-        // Snapshot the other anticommuting rows before changing this column.
-        let anticom_destab_mask = mz_pivot::other_rows(
-            &self.destab_col_x[col_base..col_base + words_per_col],
-            pivot_id,
+        let phase = (
+            get_sign(&self.stab_signs_minus, pivot_id),
+            get_sign(&self.stab_signs_i, pivot_id),
         );
-        pivot::multiply_columns(
+        let sites = (
+            self.scratch_pivot_x.as_slice(),
+            self.scratch_pivot_z.as_slice(),
+        );
+        // Snapshot each measured X column before the product changes it.
+        // Both masks exclude the pivot, so its old phase and copy survive.
+        let mut multiply = |x: &mut [u64], z: &mut [u64], minus: &mut [u64], imag: &mut [u64]| {
+            if mz_pivot::other_rows(
+                &x[col_base..col_base + words_per_col],
+                pivot_id,
+                &mut self.scratch_rows,
+            ) {
+                pivot::multiply_selected(minus, imag, x, z, &self.scratch_rows, sites, phase);
+            }
+        };
+        multiply(
+            &mut self.stab_col_x,
+            &mut self.stab_col_z,
+            &mut self.stab_signs_minus,
+            &mut self.stab_signs_i,
+        );
+        multiply(
+            &mut self.destab_col_x,
+            &mut self.destab_col_z,
             &mut self.destab_signs_minus,
             &mut self.destab_signs_i,
-            &anticom_destab_mask,
-            &self.destab_col_x,
-            &self.scratch_pivot_z,
-            (pivot_sign_minus, pivot_sign_i),
         );
-        for &q in &self.scratch_pivot_x {
-            let base = q * words_per_col;
-            for (w, &mask) in anticom_destab_mask.iter().enumerate().take(words_per_col) {
-                self.destab_col_x[base + w] ^= mask;
-            }
-        }
-        for &q in &self.scratch_pivot_z {
-            let base = q * words_per_col;
-            for (w, &mask) in anticom_destab_mask.iter().enumerate().take(words_per_col) {
-                self.destab_col_z[base + w] ^= mask;
-            }
-        }
 
+        let pivot_word = pivot_id / 64;
+        let pivot_mask = 1u64 << (pivot_id % 64);
         // Replace pivot stabilizer with Z_qubit (sparse clear using scratch)
         for &q in &self.scratch_pivot_x {
             let base = q * words_per_col + pivot_word;
@@ -2656,6 +2603,42 @@ mod tests {
         check_multirow_destabilizers::<DenseStabRowOnly>();
         check_multirow_destabilizers::<SparseColOnly>();
         check_multirow_destabilizers::<SparseRowOnly>();
+    }
+
+    #[test]
+    fn col_only_mz_cancels_signed_y_on_multiple_stabilizers() {
+        let mut initial = DenseStabColOnly::with_seed(129, 7);
+        let target = QubitId(64);
+        let controls = [0, 63, 65, 128].map(QubitId);
+        // Row 0 measures at 64. Rows 63, 64, 65 and 128 span three words.
+        // Row 127 is an unselected neighbor with a nontrivial phase.
+        initial
+            .swap(&[(QubitId(0), target)])
+            .h(&controls)
+            .h(&[QubitId(127)]);
+        initial
+            .sz(&[QubitId(65), QubitId(127)])
+            .z(&[QubitId(63), QubitId(127)]);
+
+        let mut sim = initial.clone();
+        sim.h(&[target])
+            .cx(&controls.map(|q| (q, target)))
+            .sz(&[target])
+            .z(&[target]);
+        // The pivot is -Y. Each control gained that same factor, so the
+        // product must recover its original signed row, including any i.
+        for outcome in [false, true] {
+            let mut branch = sim.clone();
+            let result = branch.mz_forced(target.index(), outcome);
+            assert!(!result.is_deterministic);
+            assert_eq!(result.outcome, outcome);
+            let mut expected = initial.clone();
+            if outcome {
+                expected.x(&[target]);
+            }
+            assert_eq!(branch.stab_tableau(), expected.stab_tableau());
+            check_fixed_mz(branch, target.index(), outcome);
+        }
     }
 
     #[test]

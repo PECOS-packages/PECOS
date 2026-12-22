@@ -2,7 +2,7 @@
 //
 // Licensed under the Apache License, Version 2.0
 //! Pivot selection and support transfer for random column-only Z measurement.
-use super::super::{access, copy_bits, read, replaced};
+use super::super::{access, copy_bits, read, replaced, valid_sites};
 use super::*;
 
 #[path = "../src/dense_stab_variants/mz_pivot.rs"]

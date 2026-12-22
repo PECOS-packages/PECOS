@@ -419,7 +419,7 @@ fn build_k_mwpm(
     Ok(Box::new(KMwpmDecoder::new(
         inner,
         CoreConfig { k: config.k },
-    )))
+    )?))
 }
 
 #[cfg(not(feature = "fusion-blossom"))]
@@ -2403,6 +2403,36 @@ mod tests {
                 .build(&DecodeModel::SingleDem(DEM.to_string()))
                 .unwrap();
             assert!(decoder.decode_obs(&[0, 0]).is_ok(), "failed {family}");
+        }
+    }
+
+    #[cfg(feature = "fusion-blossom")]
+    #[test]
+    fn zero_prior_spec_regression() {
+        let dem = "error(0.2) D0 D2\nerror(0.5) D0 D3\nerror(0.1) D1 D2\nerror(0.5) D2 D4\nerror(0.3) D2\ndetector D4\n";
+        for spec in ["fusion_blossom", "k_mwpm:k=1", "k_mwpm:k=2", "k_mwpm:k=10"] {
+            let mut decoder = DecoderSpec::parse(spec)
+                .unwrap()
+                .build(&DecodeModel::SingleDem(dem.into()))
+                .unwrap();
+            assert_eq!(decoder.decode_to_observables(&[1, 1, 0, 1, 0]).unwrap(), 0);
+        }
+    }
+
+    #[cfg(feature = "fusion-blossom")]
+    #[test]
+    fn k_mwpm_class_likelihood_decision() {
+        let p = 1.0 / (1.0 + 2.0f64.exp());
+        let q = 1.0 / (1.0 + 1.15f64.exp());
+        let dem = format!(
+            "error({p}) D0 L0\nerror({q}) D0 D1\nerror({q}) D1\nerror({q}) D0 D2\nerror({q}) D2\n"
+        );
+        for (spec, expected) in [("fusion_blossom", 1), ("k_mwpm:k=3", 0)] {
+            let mut decoder = DecoderSpec::parse(spec)
+                .unwrap()
+                .build(&DecodeModel::SingleDem(dem.clone()))
+                .unwrap();
+            assert_eq!(decoder.decode_to_observables(&[1, 0, 0]).unwrap(), expected);
         }
     }
 

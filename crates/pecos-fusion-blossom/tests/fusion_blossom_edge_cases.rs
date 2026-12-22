@@ -229,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn test_zero_weight_edges() {
+    fn test_static_zero_inputs_are_floored() {
         let config = FusionBlossomConfig {
             num_nodes: Some(4),
             num_observables: 1,
@@ -239,7 +239,7 @@ mod tests {
 
         let mut decoder = FusionBlossomDecoder::new(config).unwrap();
 
-        // Add zero-weight edges
+        // Zero static inputs are floored to 0.002 per edge
         decoder.add_edge(0, 1, &[0], Some(0.0)).unwrap();
         decoder.add_edge(1, 2, &[0], Some(0.0)).unwrap();
         decoder.add_edge(2, 3, &[0], Some(0.0)).unwrap();
@@ -250,8 +250,8 @@ mod tests {
         assert!(result.is_ok());
         let decoding = result.unwrap();
         assert!(
-            decoding.weight.abs() < f64::EPSILON,
-            "Weight should be zero but was {}",
+            (decoding.weight - 0.006).abs() < f64::EPSILON,
+            "Three floored edges should cost 0.006 but cost {}",
             decoding.weight
         );
     }

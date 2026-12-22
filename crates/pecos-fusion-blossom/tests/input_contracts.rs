@@ -526,8 +526,8 @@ fn floating_dynamic_weights_above_safe_bound_are_rejected() {
 fn raw_dynamic_weights_above_safe_bound_are_rejected() {
     use fusion_blossom::util::Weight;
     // A huge declared node count needs no node allocation before solving.
-    // It lowers the bound to 1 so an i32 weight can exercise this check.
-    let num_nodes = usize::try_from(Weight::MAX / 2).unwrap();
+    // It lowers the bound to 2 so an i32 weight can exercise this check.
+    let num_nodes = usize::try_from(Weight::MAX / 3).unwrap();
     let mut decoder = FusionBlossomDecoder::new(FusionBlossomConfig {
         num_nodes: Some(num_nodes),
         ..Default::default()
@@ -536,7 +536,7 @@ fn raw_dynamic_weights_above_safe_bound_are_rejected() {
     decoder.add_edge(0, 1, &[], Some(0.0)).unwrap();
     for options in [false, true] {
         let data = SyndromeData {
-            dynamic_weights: Some(vec![(0, 2)]),
+            dynamic_weights: Some(vec![(0, 4)]),
             ..Default::default()
         };
         let result = if options {
@@ -547,7 +547,7 @@ fn raw_dynamic_weights_above_safe_bound_are_rejected() {
         let Err(FusionBlossomError::InvalidSyndrome(message)) = result else {
             panic!("expected InvalidSyndrome, got {result:?}");
         };
-        assert_bound_message(&message, 2, 1);
+        assert_bound_message(&message, 4, 2);
         assert_eq!(decoder.num_edges(), 1);
     }
 }
@@ -1045,7 +1045,7 @@ fn k_mwpm_propagates_boundaryless_odd_syndromes() {
         ),
     ] {
         let decoder = FusionBlossomDecoder::from_dem(dem).unwrap();
-        let mut decoder = KMwpmDecoder::new(decoder, KMwpmConfig::default());
+        let mut decoder = KMwpmDecoder::new(decoder, KMwpmConfig::default()).unwrap();
         let result = decoder.decode_obs(&syndrome);
         let Err(pecos_decoder_core::DecoderError::InvalidSyndrome(message)) = result else {
             panic!("expected core invalid syndrome, got {result:?}");

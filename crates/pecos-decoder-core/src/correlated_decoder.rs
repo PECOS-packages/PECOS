@@ -91,6 +91,44 @@ pub trait EdgeTrackingDecoder: MatchingDecoder {
     fn num_detectors(&self) -> usize;
 }
 
+/// Exact matching with forced and forbidden edges.
+pub trait ConstrainedMatchingDecoder: EdgeTrackingDecoder {
+    /// Check that the configured solver and graph support exact constrained matching.
+    ///
+    /// # Errors
+    /// Returns an error for unsupported solver configurations or graphs.
+    fn check_constrained_support(&self) -> Result<(), DecoderError>;
+
+    /// Exact cost the solver minimises for this edge, in units of `cost_unit()`.
+    ///
+    /// # Errors
+    /// An out-of-range index returns an error naming the index and edge count.
+    fn edge_cost(&self, edge_idx: usize) -> Result<u64, DecoderError>;
+
+    /// Log-likelihood weight of one cost unit (0.001 for Fusion Blossom milliunits).
+    fn cost_unit(&self) -> f64;
+    /// Solve the residual syndrome obtained by flipping the detector endpoints of
+    /// every committed edge. The implementation identifies detectors; virtual or
+    /// boundary vertices are never flipped. Return the minimum-cost residual
+    /// correction with all committed and excluded edges removed. Committed edges
+    /// are not included in the returned correction.
+    ///
+    /// Return `Ok(None)` only when removals make the residual unexplainable.
+    /// With no removals, input errors (including length and boundaryless odd
+    /// parity) are the same as for `decode_with_matching`. An empty residual
+    /// returns `Ok(Some(vec![]))` without calling the solver.
+    ///
+    /// # Errors
+    /// Repeated or overlapping constraints are caller errors naming the edge.
+    /// Out-of-range indices are errors naming the index and `num_edges`.
+    fn decode_constrained(
+        &mut self,
+        syndrome: &[u8],
+        committed: &[usize],
+        excluded: &[usize],
+    ) -> Result<Option<Vec<usize>>, DecoderError>;
+}
+
 /// Two-pass correlated MWPM decoder.
 ///
 /// Wraps a `MatchingDecoder` with DGR-style correlation tracking and

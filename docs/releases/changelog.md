@@ -6,6 +6,35 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- **Fixed:** Fusion Blossom no longer panics on static p = 0.5 (or nearly 0.5)
+  edges: all static weights below 0.002, including explicit zeros in add_edge,
+  add_boundary_edge and check-matrix constructors, are floored at 2 milliunits.
+  Reported weight, edge_endpoints and edge_weight values reflect the 0.002 floor.
+  Dynamic weights below 0.002 (which round down to zero) and erasures can still
+  trigger the library panic.
+
+- **Fixed:** k-MWPM now enumerates corrections in exact cost order and decides by
+  logical-class likelihood, fixing ignored exclusions (which always returned MWPM),
+  unweighted per-bit voting, and lost ancestor commitments in grandchildren (#1835).
+  Each expansion costs about |R| constrained solves; K <= 2 is identical to MWPM
+  and a conservative likelihood bound with rounding slack stops enumeration early
+  without changing the full-list decision.
+  Corrections containing a nonempty empty-boundary subset may not be enumerated
+  because the minimum-weight-cycle child is omitted. A failing child solve now
+  fails the shot. Constrained matching rejects duplicate endpoint pairs.
+
+- **Breaking:** new `ConstrainedMatchingDecoder` trait is required by `KMwpmDecoder`;
+  UF is no longer accepted. Fusion Blossom supports constrained matching only with
+  the exact Serial solver (`max_tree_size: None`). `KMwpmDecoder::new` now returns
+  `Result` and checks solver support at construction, for every K. It also rejects,
+  for every K, graphs with duplicate endpoint pairs and graphs whose exclusion
+  weight (sum of static weights plus 2) exceeds the Fusion Blossom safe bound,
+  even though plain Fusion Blossom accepts these graphs.
+  Static Fusion Blossom weights below 0.002 (including explicit zeros) now count
+  as 0.002 per edge in `edge_endpoints`, `edge_weight` and `DecodingResult.weight`,
+  and `add_edge` and `add_boundary_edge` return `InvalidGraph` when the safe bound
+  is below 2.
+
 - **Added:** Checked, opt-in detector-sector reduction for DEM fault distance in
   Rust and Python, with exhaustive closure validation and witness lifting to
   the full model (#1885).

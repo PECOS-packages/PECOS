@@ -13,6 +13,19 @@ Provides quantum circuit representation data structures for PECOS, including DAG
 - `Circuit`, `CircuitMut` - Circuit traits
 - `Gate`, `GateType` - Gate representations
 
+## Packed binary matrices
+
+`F2Matrix::mul` and `F2Matrix::transpose` use [packed kernels](src/pauli_sequence/packed.rs).
+Run `just verus` from the repository root to check their [proofs](verification/packed.rs).
+Each input row must contain exactly enough 64-bit words for its declared
+width. The kernels ignore unused high bits and clear them in the output.
+Multiplication computes the XOR of pairwise bit products over the shared
+dimension. The transpose supplies zero padding for the right operand of
+each dot product.
+
+The proofs cover the kernels for compatible dimensions. Rust tests exercise
+the public methods, including the panic on incompatible dimensions.
+
 ## Usage
 
 ```rust

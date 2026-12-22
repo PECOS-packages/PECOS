@@ -6,6 +6,10 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- **Fixed:** Python `run_gate` on `Mast`, `StabMps`, and `StabMpsCompile` now
+  validates all locations before applying any gate. Overlapping locations and
+  mixed one- and two-qubit locations raise `ValueError`.
+
 - **Fixed:** Fusion Blossom no longer panics on static p = 0.5 (or nearly 0.5)
   edges: all static weights below 0.002, including explicit zeros in add_edge,
   add_boundary_edge and check-matrix constructors, are floored at 2 milliunits.

@@ -50,6 +50,7 @@
 //! ```
 
 mod cx;
+mod h;
 pub(crate) mod pivot;
 
 use crate::{CliffordGateable, MeasurementResult, QuantumSimulator, StabilizerTableauSimulator};
@@ -397,86 +398,47 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
         }
     }
 
-    fn apply_h(&mut self, qubit: usize) {
-        self.check_qubit(qubit);
-        let words_per_row = self.words_per_row;
-        let words_per_col = self.words_per_col;
-        let num_qubits = self.num_qubits;
-
-        // Apply to stabs
-        Self::apply_h_to_gens(
-            &mut self.stab_row_x,
-            &mut self.stab_row_z,
-            &mut self.stab_col_x,
-            &mut self.stab_col_z,
-            &mut self.stab_signs_minus,
-            words_per_row,
-            words_per_col,
-            num_qubits,
-            qubit,
-        );
-
-        // Apply to destabs
-        Self::apply_h_to_gens(
-            &mut self.destab_row_x,
-            &mut self.destab_row_z,
-            &mut self.destab_col_x,
-            &mut self.destab_col_z,
-            &mut self.destab_signs_minus,
-            words_per_row,
-            words_per_col,
-            num_qubits,
-            qubit,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)] // tableau bitwise ops need separate X/Z arrays + dimensions
     #[inline(always)]
-    fn apply_h_to_gens(
-        row_x: &mut [u64],
-        row_z: &mut [u64],
-        col_x: &mut [u64],
-        col_z: &mut [u64],
-        signs_minus: &mut [u64],
-        words_per_row: usize,
-        words_per_col: usize,
-        num_rows: usize,
-        qubit: usize,
-    ) {
-        // H: X -> Z, Z -> X, Y -> -Y
-        let col_base = qubit * words_per_col;
-        debug_assert!(col_base + words_per_col <= col_x.len());
-        debug_assert!(col_base + words_per_col <= col_z.len());
-        debug_assert!(words_per_col <= signs_minus.len());
-
-        // Update phases for Y -> -Y and swap X/Z columns in one pass
-        for w in 0..words_per_col {
-            // SAFETY: the gate validated the column. Its length and the
-            // length of each sign vector are both words_per_col.
-            unsafe {
-                let cx = *col_x.get_unchecked(col_base + w);
-                let cz = *col_z.get_unchecked(col_base + w);
-                *signs_minus.get_unchecked_mut(w) ^= cx & cz;
-                *col_x.get_unchecked_mut(col_base + w) = cz;
-                *col_z.get_unchecked_mut(col_base + w) = cx;
-            }
+    fn apply_h_group(&mut self, group: &[QubitId]) {
+        let word = group[0].index() / 64;
+        let mut mask = 0u64;
+        for &q in group {
+            self.check_qubit(q.index());
+            mask = h::toggle(mask, q.index());
         }
-
-        // Swap X and Z in rows using XOR swap
-        let qubit_word = qubit / 64;
-        let mask = 1u64 << (qubit % 64);
-        for g in 0..num_rows {
-            let row_idx = g * words_per_row + qubit_word;
-            debug_assert!(row_idx < row_x.len());
-            debug_assert!(row_idx < row_z.len());
-            // SAFETY: g indexes a row and the validated qubit selects a word in it.
-            unsafe {
-                let rx = *row_x.get_unchecked(row_idx);
-                let rz = *row_z.get_unchecked(row_idx);
-                let diff = (rx ^ rz) & mask;
-                *row_x.get_unchecked_mut(row_idx) = rx ^ diff;
-                *row_z.get_unchecked_mut(row_idx) = rz ^ diff;
-            }
+        for &q in group {
+            h::column(
+                &mut self.stab_col_x,
+                &mut self.stab_col_z,
+                &mut self.stab_signs_minus,
+                q.index(),
+            );
+            h::column(
+                &mut self.destab_col_x,
+                &mut self.destab_col_z,
+                &mut self.destab_signs_minus,
+                q.index(),
+            );
+        }
+        // SAFETY: every target is in range, so its word is inside
+        // every row. All four planes have num_qubits complete rows.
+        unsafe {
+            h::rows(
+                &mut self.stab_row_x,
+                &mut self.stab_row_z,
+                self.num_qubits,
+                self.words_per_row,
+                word,
+                mask,
+            );
+            h::rows(
+                &mut self.destab_row_x,
+                &mut self.destab_row_z,
+                self.num_qubits,
+                self.words_per_row,
+                word,
+                mask,
+            );
         }
     }
 
@@ -974,8 +936,14 @@ impl<R: SeedableRng + Rng + Debug + Clone> QuantumSimulator for DenseStab<R> {
 
 impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
-        for &q in qubits {
-            self.apply_h(q.index());
+        // Keep single gates on the direct path. Targets in the same packed
+        // word can share a row traversal, with repeated H gates cancelling.
+        if qubits.len() == 1 {
+            self.apply_h_group(qubits);
+        } else {
+            for group in qubits.chunk_by(|a, b| a.index() / 64 == b.index() / 64) {
+                self.apply_h_group(group);
+            }
         }
         self
     }
@@ -1507,7 +1475,7 @@ impl StabilizerSimulator for DenseStab<PecosRng> {
 mod tests {
     use super::*;
 
-    // CX acts on individual Pauli labels, so the rows need not be independent
+    // Clifford gates act on individual Pauli labels, so the rows need not be independent
     // or commuting. Populate coherent views without using any gate under test.
     fn fill_plane(rows: &mut [u64], cols: &mut [u64], n: usize, offset: usize) {
         let width = n.div_ceil(64);
@@ -1549,6 +1517,86 @@ mod tests {
         }
         assert_eq!(rows, expected, "rows at n={n}");
         assert_eq!(cols, transposed, "columns at n={n}");
+    }
+
+    #[test]
+    fn h_preserves_dual_views_and_signed_paulis() {
+        for n in [1, 2, 63, 64, 65, 127, 128, 129, 241, 577] {
+            let mut sim = DenseStab::with_seed(n, 42);
+            fill_plane(&mut sim.stab_row_x, &mut sim.stab_col_x, n, 0);
+            fill_plane(&mut sim.stab_row_z, &mut sim.stab_col_z, n, 2);
+            fill_plane(&mut sim.destab_row_x, &mut sim.destab_col_x, n, 4);
+            fill_plane(&mut sim.destab_row_z, &mut sim.destab_col_z, n, 6);
+            for g in 0..n {
+                if g % 2 == 0 {
+                    set_sign(&mut sim.stab_signs_minus, g);
+                    set_sign(&mut sim.destab_signs_i, g);
+                } else {
+                    set_sign(&mut sim.destab_signs_minus, g);
+                    set_sign(&mut sim.stab_signs_i, g);
+                }
+            }
+            // Derive the conjugation from the original rows, including Y -> -Y.
+            // Check complete allocations so untouched sites and padding count too.
+            let mut sites = vec![QubitId(0), QubitId(n / 2), QubitId(n - 1)];
+            sites.dedup();
+            if n > 64 {
+                // Revisit a word after another group and cancel a repeated H.
+                sites.extend([QubitId(63), QubitId(2), QubitId(2), QubitId(64)]);
+            }
+            let mut expected = sim.clone();
+            let width = n.div_ceil(64);
+            let conjugate = |rx: &mut [u64],
+                             rz: &mut [u64],
+                             cx: &mut [u64],
+                             cz: &mut [u64],
+                             minus: &mut [u64]| {
+                for &QubitId(q) in &sites {
+                    for g in 0..n {
+                        let r = g * width + q / 64;
+                        let col = q * width + g / 64;
+                        let bit = 1 << (q % 64);
+                        match (rx[r] & bit != 0, rz[r] & bit != 0) {
+                            (true, true) => minus[g / 64] ^= 1 << (g % 64),
+                            (true, false) | (false, true) => {
+                                rx[r] ^= bit;
+                                rz[r] ^= bit;
+                                cx[col] ^= 1 << (g % 64);
+                                cz[col] ^= 1 << (g % 64);
+                            }
+                            (false, false) => {}
+                        }
+                    }
+                }
+            };
+            conjugate(
+                &mut expected.stab_row_x,
+                &mut expected.stab_row_z,
+                &mut expected.stab_col_x,
+                &mut expected.stab_col_z,
+                &mut expected.stab_signs_minus,
+            );
+            conjugate(
+                &mut expected.destab_row_x,
+                &mut expected.destab_row_z,
+                &mut expected.destab_col_x,
+                &mut expected.destab_col_z,
+                &mut expected.destab_signs_minus,
+            );
+            sim.h(&sites);
+            assert_eq!(sim.stab_row_x, expected.stab_row_x);
+            assert_eq!(sim.stab_row_z, expected.stab_row_z);
+            assert_eq!(sim.stab_col_x, expected.stab_col_x);
+            assert_eq!(sim.stab_col_z, expected.stab_col_z);
+            assert_eq!(sim.stab_signs_minus, expected.stab_signs_minus);
+            assert_eq!(sim.stab_signs_i, expected.stab_signs_i);
+            assert_eq!(sim.destab_row_x, expected.destab_row_x);
+            assert_eq!(sim.destab_row_z, expected.destab_row_z);
+            assert_eq!(sim.destab_col_x, expected.destab_col_x);
+            assert_eq!(sim.destab_col_z, expected.destab_col_z);
+            assert_eq!(sim.destab_signs_minus, expected.destab_signs_minus);
+            assert_eq!(sim.destab_signs_i, expected.destab_signs_i);
+        }
     }
 
     #[test]

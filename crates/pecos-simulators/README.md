@@ -90,6 +90,32 @@ Full measurement reports any local basis level. Computational measurement is
 strict: it returns an error when a site has population outside `|0>, |1>`, avoiding
 an implicit device-specific rule for assigning leakage to a detector outcome.
 
+## Batched Hadamards in `DenseStab`
+
+Hadamard conjugation exchanges X and Z and negates Y. For each target,
+the [column update](src/dense_stab/h.rs) swaps the X and Z columns and
+toggles the minus bit on precisely the generators with both bits set.
+The imaginary phase bit stays unchanged.
+
+Consecutive targets in the same 64-qubit word share one pass over the
+generator rows. A mask selects the sites appearing an odd number of
+times in the group. Each selected site exchanges its X and Z bits.
+The implementation preserves input order and reuses the existing
+register check. It needs no sorting or scratch allocation.
+
+Run `just verus` to check the [Hadamard proof](verification/dense_h.rs)
+through the dense CX driver. Verus verifies the mask update, the full
+column and sign update, and the row update for any mask, including
+bounds on the unchecked row accesses. A verified caller composes them
+for one site in either generator set, assuming matching input bits,
+correct buffer sizes and a valid qubit. The Rust test
+`h_preserves_dual_views_and_signed_paulis` exercises the public batch
+grouping and field selection, including repeated targets, word boundaries
+and untouched padding.
+
+For a circuit-level comparison that includes X preparation and readout, run
+`cargo bench --locked -p benchmarks --bench benchmarks -- 'CPU Stabilizer Comparison/DenseStab/rotated_x_d'`.
+
 ## Verifying dense CX updates
 
 Run `just verus` from the repository root with the toolchain pinned in the

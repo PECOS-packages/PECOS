@@ -19,24 +19,36 @@ use pecos_core::{Angle64, QubitId};
 /// A snapshot of Mast's rotation buffer for predicting injection costs.
 /// Measurements return placeholders. Only use this for sequences whose
 /// injection cost is independent of measurement outcomes.
+///
+/// A replay must not include [`QuantumSimulator::reset`]. It restores Mast's full
+/// capacity, invalidating comparisons with the snapshot's remaining injections.
 pub struct MastInjectionCounter {
     num_data_qubits: usize,
     merge_rz: bool,
     pending_rz: Vec<Option<Angle64>>,
     injections: usize,
+    flushed_injections: usize,
 }
 
 impl Mast {
     /// Start counting additional injections from the current pending rotations.
     /// Replay the proposed gates on this counter and compare
     /// [`MastInjectionCounter::injections`] with [`Self::remaining_injections`].
+    /// Do not replay [`QuantumSimulator::reset`]. The comparison uses the
+    /// remaining capacity at snapshot time. Take a fresh snapshot after reset.
     #[must_use]
     pub fn injection_counter(&self) -> MastInjectionCounter {
         MastInjectionCounter {
             num_data_qubits: self.num_data_qubits,
             merge_rz: self.merge_rz,
-            pending_rz: self.pending_rz.clone(),
+            // Mast ignores even live pending slots while merging is disabled.
+            pending_rz: if self.merge_rz {
+                self.pending_rz.clone()
+            } else {
+                Vec::new()
+            },
             injections: 0,
+            flushed_injections: 0,
         }
     }
 }
@@ -48,11 +60,19 @@ impl MastInjectionCounter {
         self.injections
     }
 
+    /// How many of [`Self::injections`] come from flushing pending merged RZ rotations.
+    #[must_use]
+    pub fn flushed_injections(&self) -> usize {
+        self.flushed_injections
+    }
+
     fn flush_pending_rz(&mut self, q: usize) {
         if self.merge_rz
             && let Some(theta) = self.pending_rz[q].take()
+            && clifford_rz(theta).is_none()
         {
-            self.injections += usize::from(clifford_rz(theta).is_none());
+            self.injections += 1;
+            self.flushed_injections += 1;
         }
     }
 
@@ -70,6 +90,7 @@ impl QuantumSimulator for MastInjectionCounter {
     fn reset(&mut self) -> &mut Self {
         self.pending_rz.fill(None);
         self.injections = 0;
+        self.flushed_injections = 0;
         self
     }
 
@@ -192,7 +213,11 @@ mod tests {
                             mast.$($gate)+;
                             let context = format!("{} merge={merge} pending={pending} deferred={deferred}", stringify!($($gate)+));
                             assert_eq!(counter.injections(), mast.num_ancillas_used() - before, "{context}");
-                            assert_eq!(counter.pending_rz, mast.pending_rz, "{context}");
+                            if merge {
+                                assert_eq!(counter.pending_rz, mast.pending_rz, "{context}");
+                            } else {
+                                assert!(counter.pending_rz.is_empty(), "{context}");
+                            }
                         }};
                     }
                     check!(identity(q));
@@ -249,6 +274,36 @@ mod tests {
     }
 
     #[test]
+    fn counter_matches_mast_when_mpz_corrects_outcome_one() {
+        let q = &[QubitId(0)];
+        for merge in [false, true] {
+            let mut saw_one = false;
+            for seed in 0..64 {
+                let mut mast = Mast::with_seed(1, 4, seed).with_merge_rz(merge);
+                mast.h(q).t(q);
+                let before = mast.num_ancillas_used();
+                let mut counter = mast.injection_counter();
+                let predicted = counter.mpz(q);
+                let measured = mast.mpz(q);
+                assert!(!predicted[0].outcome);
+                assert_eq!(counter.injections(), mast.num_ancillas_used() - before);
+                if merge {
+                    assert_eq!(counter.pending_rz, mast.pending_rz);
+                }
+                if measured[0].outcome {
+                    saw_one = true;
+                    assert!(!mast.mz(q)[0].outcome);
+                    break;
+                }
+            }
+            assert!(
+                saw_one,
+                "mpz never applied its X correction with merge={merge}"
+            );
+        }
+    }
+
+    #[test]
     fn counter_tracks_cumulative_injections() {
         let a = &[QubitId(0)];
         let b = &[QubitId(1)];
@@ -263,7 +318,12 @@ mod tests {
                     counter.$($gate)+;
                     mast.$($gate)+;
                     assert_eq!(counter.injections(), mast.num_ancillas_used(), "{}", stringify!($($gate)+));
-                    assert_eq!(counter.pending_rz, mast.pending_rz);
+                    if merge {
+                        assert_eq!(counter.pending_rz, mast.pending_rz);
+                        assert_eq!(counter.flushed_injections(), counter.injections());
+                    } else {
+                        assert_eq!(counter.flushed_injections(), 0);
+                    }
                 }};
             }
             step!(t(a));
@@ -280,8 +340,6 @@ mod tests {
             step!(rz(theta, b));
             step!(flush());
             step!(t(a));
-            step!(reset());
-            step!(flush());
         }
     }
 }

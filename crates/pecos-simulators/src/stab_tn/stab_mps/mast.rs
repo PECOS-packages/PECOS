@@ -328,13 +328,24 @@ impl Mast {
     fn apply_clifford_rz(&mut self, theta: Angle64, q: usize) -> bool {
         let qubits = &[QubitId(q)];
         match clifford_rz(theta) {
-            Some(GateType::I) => return true,
-            Some(GateType::Z) => self.tableau.z(qubits),
-            Some(GateType::SZ) => self.tableau.sz(qubits),
-            Some(GateType::SZdg) => self.tableau.szdg(qubits),
-            _ => return false,
-        };
-        true
+            Some(GateType::I) => true,
+            Some(GateType::Z) => {
+                self.tableau.z(qubits);
+                true
+            }
+            Some(GateType::SZ) => {
+                self.tableau.sz(qubits);
+                true
+            }
+            Some(GateType::SZdg) => {
+                self.tableau.szdg(qubits);
+                true
+            }
+            None => false,
+            Some(other) => {
+                unreachable!("try_simplify_rotation(RZ, _) only returns I/Z/SZ/SZdg, got {other:?}")
+            }
+        }
     }
 
     /// Apply RZ through the full tableau-to-MPS Pauli decomposition, including

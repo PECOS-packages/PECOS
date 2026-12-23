@@ -12,11 +12,11 @@
 
 use pecos_core::{Angle64, QubitId};
 use pecos_simulators::stab_tn::mps::MpsConfig;
-use pecos_simulators::stab_tn::stab_mps::mast::{Mast, ProjectionOrder};
+use pecos_simulators::stab_tn::stab_mps::mast::{Mast, MastInjectionCounter, ProjectionOrder};
 use pecos_simulators::{ArbitraryRotationGateable, QuantumSimulator};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::{IntoPyDict, PyDict, PyTuple};
 
 /// Python MAST simulator.
 ///
@@ -153,12 +153,19 @@ impl<'a, 'py> GateCall<'a, 'py> {
 }
 
 impl PyMast {
-    fn check_capacity(&self, symbol: &str, needed: usize) -> PyResult<()> {
+    fn check_capacity(&self, symbol: &str, counter: &MastInjectionCounter) -> PyResult<()> {
         let remaining = self.inner.remaining_injections();
+        let needed = counter.injections();
         if needed > remaining {
+            let flushed = counter.flushed_injections();
+            let detail = if flushed == 0 {
+                String::new()
+            } else {
+                format!(", {flushed} from flushing pending merged RZ rotations")
+            };
             let capacity = self.inner.num_ancillas_used() + remaining;
             return Err(PyValueError::new_err(format!(
-                "{symbol} exceeds injection capacity (needed {needed}, remaining {remaining}, max_non_clifford={capacity}). Construct Mast with a larger max_non_clifford."
+                "{symbol} exceeds injection capacity (needed {needed}{detail}, remaining {remaining}, max_non_clifford={capacity}). Construct Mast with a larger max_non_clifford."
             )));
         }
         Ok(())
@@ -167,7 +174,7 @@ impl PyMast {
     fn run_single(&mut self, gate: &mut GateCall<'_, '_>, target: Target) -> PyResult<Option<u8>> {
         let mut counter = self.inner.injection_counter();
         gate.apply(&mut counter, target)?;
-        self.check_capacity(gate.symbol, counter.injections())?;
+        self.check_capacity(gate.symbol, &counter)?;
         gate.apply(&mut self.inner, target)
     }
 
@@ -231,12 +238,12 @@ impl PyMast {
         numerical_flag_redetection: Option<bool>,
     ) -> PyResult<Self> {
         if num_qubits.checked_add(max_non_clifford).is_none() {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            return Err(PyValueError::new_err(
                 "num_qubits + max_non_clifford exceeds platform capacity",
             ));
         }
         if max_truncation_error.is_some_and(|error| !error.is_finite() || error < 0.0) {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            return Err(PyValueError::new_err(
                 "max_truncation_error must be finite and non-negative",
             ));
         }
@@ -266,7 +273,7 @@ impl PyMast {
                 "min_span" => ProjectionOrder::MinSpan,
                 "input" => ProjectionOrder::Input,
                 _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                    return Err(PyValueError::new_err(
                         "projection_order must be 'min_span' or 'input'",
                     ));
                 }
@@ -415,7 +422,7 @@ impl PyMast {
     fn flush(&mut self) -> PyResult<()> {
         let mut counter = self.inner.injection_counter();
         counter.flush();
-        self.check_capacity("flush", counter.injections())?;
+        self.check_capacity("flush", &counter)?;
         self.inner.flush();
         Ok(())
     }
@@ -465,14 +472,14 @@ impl PyMast {
         params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Option<u8>> {
         if location.len() != 2 {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            return Err(PyValueError::new_err(
                 "Two-qubit gate requires exactly 2 qubit locations",
             ));
         }
         let q1 = self.check_qubit(location.get_item(0)?.extract::<isize>()?, symbol)?;
         let q2 = self.check_qubit(location.get_item(1)?.extract::<isize>()?, symbol)?;
         if q1 == q2 {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            return Err(PyValueError::new_err(
                 "Two-qubit gate requires distinct qubit locations",
             ));
         }
@@ -517,7 +524,6 @@ impl PyMast {
         params: Option<&Bound<'_, PyDict>>,
         py: Python<'_>,
     ) -> PyResult<Py<PyDict>> {
-        let output = PyDict::new(py);
         let validated =
             crate::validate_gate_locations(symbol, locations, |q| self.check_qubit(q, symbol))?;
         let mut gate = GateCall::new(symbol, params);
@@ -536,12 +542,15 @@ impl PyMast {
             gate.apply(&mut counter, target)?;
             targets.push((location, target));
         }
-        self.check_capacity(symbol, counter.injections())?;
+        self.check_capacity(symbol, &counter)?;
+        let mut measurements = Vec::new();
         for (location, target) in targets {
             if let Some(value) = gate.apply(&mut self.inner, target)? {
-                output.set_item(location, value)?;
+                measurements.push((location, value));
             }
         }
-        Ok(output.into())
+        // Hashing or comparing the original Python keys can run user code.
+        // Finish all measurements before building the result dictionary.
+        Ok(measurements.into_py_dict(py)?.unbind())
     }
 }

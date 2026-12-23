@@ -6,9 +6,10 @@ import pecos_rslib_exp as exp
 import pytest
 
 
-def capacity_error(symbol, needed, remaining, capacity):
+def capacity_error(symbol, needed, remaining, capacity, *, flushed=0):
+    detail = f", {flushed} from flushing pending merged RZ rotations" if flushed else ""
     message = (
-        f"{symbol} exceeds injection capacity (needed {needed}, remaining {remaining}, "
+        f"{symbol} exceeds injection capacity (needed {needed}{detail}, remaining {remaining}, "
         f"max_non_clifford={capacity}). Construct Mast with a larger max_non_clifford."
     )
     return pytest.raises(ValueError, match=f"^{re.escape(message)}$")
@@ -72,7 +73,7 @@ def test_pending_rotation_only_costs_capacity_when_materialized(symbol):
     sim.run_gate("Z", {0})
     sim.run_gate("CZ", {(0, 1)})
     before = snapshot(sim)
-    with capacity_error(symbol, 1, 0, 1):
+    with capacity_error(symbol, 1, 0, 1, flushed=1):
         sim.run_gate(symbol, {(0, 1)} if symbol == "SZZ" else {0})
     assert snapshot(sim) == before
     # The rejected call must leave the pending T available for cancellation.
@@ -89,7 +90,7 @@ def test_zero_capacity_allows_merging_through_s():
     assert sim.num_ancillas_used == 0
 
     sim.run_1q_gate("T", 0)
-    with capacity_error("H", 1, 0, 0):
+    with capacity_error("H", 1, 0, 0, flushed=1):
         sim.run_1q_gate("H", 0)
 
 
@@ -99,7 +100,7 @@ def test_flush_rejects_all_pending_rotations_together():
     sim.run_gate("T", {0, 1})
     assert sim.num_ancillas_used == 0
     before = snapshot(sim)
-    with capacity_error("flush", 2, 1, 1):
+    with capacity_error("flush", 2, 1, 1, flushed=2):
         sim.flush()
     assert snapshot(sim) == before
     sim.run_gate("Tdg", {0, 1})
@@ -122,3 +123,23 @@ def test_rotation_converts_angle_once_for_both_passes_and_all_locations():
     sim.run_gate("RZ", {0, 1}, angle=angle)
     assert angle.calls == 1
     assert sim.num_ancillas_used == 2
+
+
+def test_result_key_error_occurs_after_all_measurements():
+    class Location(int):
+        fail = False
+
+        def __hash__(self):
+            if self.fail:
+                msg = "result key failed"
+                raise RuntimeError(msg)
+            return super().__hash__()
+
+    sim = exp.Mast(2, 2, merge_rz=True)
+    sim.run_gate("T", {0, 1})
+    locations = {Location(0), Location(1)}
+    Location.fail = True
+    with pytest.raises(RuntimeError, match="result key failed"):
+        sim.run_gate("MZ", locations)
+    assert sim.num_ancillas_used == 2
+    assert len(sim.projection_records()) == 2

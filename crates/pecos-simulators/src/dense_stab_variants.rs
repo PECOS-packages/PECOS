@@ -42,7 +42,7 @@ use smallvec::SmallVec;
 use std::arch::x86_64::{__m256i, _mm256_xor_si256};
 
 mod cx;
-mod mz;
+pub(crate) mod mz;
 mod mz_pivot;
 mod mz_scan;
 
@@ -2434,7 +2434,11 @@ mod tests {
         }
     }
 
-    fn check_fixed_mz(mut sim: DenseStabColOnly, q: usize, expected: bool) {
+    fn check_fixed_mz<S: StabilizerSimulator + RngManageable>(
+        mut sim: S,
+        q: usize,
+        expected: bool,
+    ) {
         let mut before = sim.clone();
         let measured = sim.mz(&[QubitId(q)]);
         assert!(measured[0].is_deterministic);
@@ -2444,7 +2448,10 @@ mod tests {
         assert_eq!(forced.outcome, expected);
         assert_eq!(sim.stab_tableau(), before.stab_tableau());
         assert_eq!(sim.destab_tableau(), before.destab_tableau());
-        assert_eq!(sim.rng.random::<u64>(), before.rng.random::<u64>());
+        assert_eq!(
+            sim.rng_mut().random::<u64>(),
+            before.rng_mut().random::<u64>()
+        );
     }
 
     // In X-before-Z storage the row for +Y is +iXZ. Moving that row
@@ -2642,12 +2649,17 @@ mod tests {
     }
 
     #[test]
-    fn col_only_mz_uses_the_paired_stabilizer_sign() {
+    fn dense_mz_uses_the_paired_stabilizer_sign() {
+        check_paired_sign::<crate::DenseStab>();
+        check_paired_sign::<DenseStabColOnly>();
+    }
+
+    fn check_paired_sign<S: StabilizerSimulator + RngManageable>() {
         // SWAP moves the physical qubit without renumbering generators.
         // Opposite signs distinguish the row index from the qubit index.
         for g in [1, 63, 64, 65, 127, 128] {
             for outcome in [false, true] {
-                let mut sim = DenseStabColOnly::with_seed(g + 1, 42);
+                let mut sim = S::with_seed(g + 1, 42);
                 sim.x(&[QubitId(if outcome { g } else { 0 })]);
                 sim.swap(&[(QubitId(0), QubitId(g))]);
                 check_fixed_mz(sim, 0, outcome);
@@ -2656,13 +2668,19 @@ mod tests {
     }
 
     #[test]
-    fn col_only_mz_combines_phases_across_words() {
+    fn dense_mz_combines_phases_across_words() {
+        check_product_phases::<crate::DenseStab>();
+        check_product_phases::<DenseStabColOnly>();
+    }
+
+    fn check_product_phases<S: StabilizerSimulator + RngManageable>() {
         // The controls are zero during CX. Later rotations on them cannot
         // affect the target. For one control the selected factors are
         // -Y_c and -/+Y_c Z_t. Their two i phases cancel the X/Z crossing.
-        for controls in [&[1][..], &[64], &[1, 64, 128]] {
+        // Controls 1 and 65 put two crossings in the same lane of different words.
+        for controls in [&[1][..], &[64], &[1, 65], &[1, 64, 128]] {
             for outcome in [false, true] {
-                let mut sim = DenseStabColOnly::with_seed(129, 42);
+                let mut sim = S::with_seed(129, 42);
                 if outcome {
                     sim.x(&[QubitId(0)]);
                 }
@@ -2725,14 +2743,19 @@ mod tests {
     }
 
     #[test]
-    fn col_only_mz_single_destabilizer_can_still_be_random() {
+    fn dense_mz_single_destabilizer_can_still_be_random() {
+        check_random_single_destabilizer::<crate::DenseStab>();
+        check_random_single_destabilizer::<DenseStabColOnly>();
+    }
+
+    fn check_random_single_destabilizer<S: StabilizerSimulator + RngManageable>() {
         // SZ then H prepares |+> with an X component in BOTH generators.
         // Place the only nonzero word in each position in turn, including
         // a second full group and the three trailing words.
         for n in [65, 641] {
             for target in (0..n).step_by(64) {
                 for outcome in [false, true] {
-                    let mut sim = DenseStabColOnly::with_seed(n, 42);
+                    let mut sim = S::with_seed(n, 42);
                     let q = QubitId(target);
                     sim.sz(&[q]).h(&[q]);
                     let forced = sim.mz_forced(target, outcome);

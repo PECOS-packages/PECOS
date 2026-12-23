@@ -50,9 +50,11 @@
 //! ```
 
 mod cx;
+mod fixed;
 mod h;
 pub(crate) mod pivot;
 
+use crate::dense_stab_variants::mz;
 use crate::{CliffordGateable, MeasurementResult, QuantumSimulator, StabilizerTableauSimulator};
 use core::fmt::Debug;
 use pecos_core::{Pauli, PauliString, Phase, QuarterPhase, QubitId, RngManageable};
@@ -535,47 +537,22 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
     }
 
     fn deterministic_meas(&mut self, qubit: usize) -> MeasurementResult {
-        // Outcome is computed by considering destabilizers with X on the qubit
-        let col_base = qubit * self.words_per_col;
-        let words_per_row = self.words_per_row;
-        let words_per_col = self.words_per_col;
+        let base = qubit * self.words_per_col;
+        let selected = &self.destab_col_x[base..base + self.words_per_col];
 
-        // Count intersection of destab_col_x[q] with stab_signs_minus and stab_signs_i
-        let mut num_minuses: usize = 0;
-        let mut num_is: usize = 0;
-        for w in 0..words_per_col {
-            let destab_mask = self.destab_col_x[col_base + w];
-            num_minuses += (destab_mask & self.stab_signs_minus[w]).count_ones() as usize;
-            num_is += (destab_mask & self.stab_signs_i[w]).count_ones() as usize;
-        }
-
-        // Use scratch buffer for cumulative_x (avoids allocation)
-        self.scratch_row.fill(0);
-
-        // For each destabilizer with X on q, count Z-X overlaps with accumulated X
-        for w in 0..words_per_col {
-            let mut mask = self.destab_col_x[col_base + w];
-            while mask != 0 {
-                let destab_id = w * 64 + mask.trailing_zeros() as usize;
-                let row_base = destab_id * words_per_row;
-
-                // Count overlap of stab_row_z[destab_id] with cumulative_x and XOR into scratch
-                for ww in 0..words_per_row {
-                    num_minuses += (self.stab_row_z[row_base + ww] & self.scratch_row[ww])
-                        .count_ones() as usize;
-                    self.scratch_row[ww] ^= self.stab_row_x[row_base + ww];
-                }
-
-                mask &= mask - 1;
-            }
-        }
-
-        // Add i phase contribution
-        if num_is & 3 != 0 {
-            num_minuses += 1;
-        }
-
-        let outcome = num_minuses & 1 != 0;
+        // The stabilizer X column is empty. If just one destabilizer
+        // has X here, its paired stabilizer is already signed Z.
+        let outcome = mz::single_sign(selected, &self.stab_signs_minus).unwrap_or_else(|| {
+            self.scratch_row.fill(0);
+            fixed::product_sign(
+                selected,
+                &self.stab_signs_minus,
+                &self.stab_signs_i,
+                &self.stab_row_x,
+                &self.stab_row_z,
+                &mut self.scratch_row,
+            )
+        });
         MeasurementResult {
             outcome,
             is_deterministic: true,
@@ -1386,6 +1363,22 @@ mod tests {
             }
         }
         assert_eq!(cols, transposed, "columns at n={n}");
+    }
+
+    #[test]
+    fn dense_mz_ignores_stale_scratch_on_a_fixed_product() {
+        // The target stays in |1>. Its two selected stabilizers are
+        // +Z0 and -Z0 Z128, so a stale X128 would reverse the sign.
+        let mut sim = DenseStab::with_seed(129, 42);
+        let q = QubitId(128);
+        sim.x(&[q]).cx(&[(QubitId(0), q)]);
+        let before = sim.clone();
+        assert_eq!(before.gens_data(false).0[q.index()], [0, 128]);
+        sim.scratch_row.fill(u64::MAX);
+        let result = sim.mz_forced(q.index(), false);
+        assert!(result.is_deterministic && result.outcome);
+        assert_eq!(sim.gens_data(true), before.gens_data(true));
+        assert_eq!(sim.gens_data(false), before.gens_data(false));
     }
 
     #[test]

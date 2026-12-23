@@ -15,7 +15,7 @@ use pecos_simulators::stab_tn::mps::MpsConfig;
 use pecos_simulators::stab_tn::stab_mps::mast::{Mast, ProjectionOrder};
 use pecos_simulators::{ArbitraryRotationGateable, CliffordGateable, QuantumSimulator};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PySet, PyTuple};
+use pyo3::types::{PyDict, PyTuple};
 
 /// Python MAST simulator.
 ///
@@ -508,7 +508,7 @@ impl PyMast {
     /// Apply a gate to a set of one- or two-qubit locations.
     ///
     /// `locations` must be a `set`; each item is either a zero-based qubit
-    /// integer or an ordered two-integer tuple. Rotation keyword `angle` is in
+    /// integer, a 1-tuple, or an ordered two-integer tuple. Rotation keyword `angle` is in
     /// radians. The returned dictionary contains entries only for measurement
     /// locations, mapped to integer outcomes. Bit-bearing results use the
     /// shared convention `bits[q] == qubit q` wherever represented as rows.
@@ -529,10 +529,12 @@ impl PyMast {
     /// | 2 | `CX`, `CNOT`; `CY`; `CZ`; `SXX`; `SXXdg`; `SYY`; `SYYdg`; `SZZ`; `SZZdg`; `SWAP` | none |
     /// | 2 | `RZZ` | `angle` in radians |
     ///
-    /// Raises `TypeError` when `locations` or its items have the wrong Python
-    /// shape, `IndexError` for an out-of-range qubit, `ValueError` for bad arity,
-    /// repeated pair members, an unsupported symbol, or an invalid angle, and
-    /// `PanicException` if injection capacity is exceeded.
+    /// All locations are validated before any gate is applied.
+    /// Raises `TypeError` for the wrong Python shape, `IndexError` for an
+    /// out-of-range qubit, and `ValueError` for bad or mixed arity, repeated
+    /// pair members, overlapping locations, an unsupported symbol, or an invalid angle.
+    /// Raises `PanicException` if injection capacity is exceeded; capacity is
+    /// not checked up front, so gates applied before that panic stay applied.
     #[pyo3(signature = (symbol, locations, **params))]
     fn run_gate(
         &mut self,
@@ -542,24 +544,12 @@ impl PyMast {
         py: Python<'_>,
     ) -> PyResult<Py<PyDict>> {
         let output = PyDict::new(py);
-        let locations_set: Bound<PySet> = locations.clone().cast_into()?;
-        for location in locations_set.iter() {
-            let loc_tuple: Bound<'_, PyTuple> = if location.is_instance_of::<PyTuple>() {
-                location.clone().cast_into()?
-            } else {
-                PyTuple::new(py, std::slice::from_ref(&location))?
-            };
-            let result = match loc_tuple.len() {
-                1 => {
-                    let qubit: isize = loc_tuple.get_item(0)?.extract()?;
-                    self.run_1q_gate(symbol, qubit, params)?
-                }
-                2 => self.run_2q_gate(symbol, &loc_tuple, params)?,
-                _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                        "Gate location must be 1 or 2 qubits",
-                    ));
-                }
+        let validated =
+            crate::validate_gate_locations(symbol, locations, |q| self.check_qubit(q, symbol))?;
+        for (location, target) in validated {
+            let result = match target {
+                crate::GateTarget::Single(q) => self.run_1q_gate(symbol, q, params)?,
+                crate::GateTarget::Pair(pair) => self.run_2q_gate(symbol, &pair, params)?,
             };
             if let Some(value) = result {
                 output.set_item(location, value)?;

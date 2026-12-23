@@ -369,6 +369,18 @@ impl ParityRules {
     /// Check only multi-detector rules; callers check untouched detectors first.
     #[must_use]
     pub fn check(&self, is_fired: impl Fn(usize) -> bool) -> Option<ParityViolation> {
+        let (rule_size, members) = self.first_violated_rule(&is_fired)?;
+        Some(ParityViolation {
+            set_detectors: members.filter(|&d| is_fired(d)).collect(),
+            rule_size,
+        })
+    }
+
+    /// Size and all members of the first violated rule, including quiet detectors.
+    pub(crate) fn first_violated_rule(
+        &self,
+        is_fired: impl Fn(usize) -> bool,
+    ) -> Option<(usize, impl Iterator<Item = usize> + '_)> {
         if self.rule_sizes.is_empty() {
             return None;
         }
@@ -384,15 +396,10 @@ impl ParityRules {
             }
         }
         let rule = odd.iter().position(|&odd| odd)?;
-        Some(ParityViolation {
-            set_detectors: self
-                .members
-                .iter()
-                .filter_map(|&(d, c)| {
-                    (self.component_rules[c].contains(&rule) && is_fired(d)).then_some(d)
-                })
-                .collect(),
-            rule_size: self.rule_sizes[rule],
-        })
+        let members = self
+            .members
+            .iter()
+            .filter_map(move |&(d, c)| self.component_rules[c].contains(&rule).then_some(d));
+        Some((self.rule_sizes[rule], members))
     }
 }

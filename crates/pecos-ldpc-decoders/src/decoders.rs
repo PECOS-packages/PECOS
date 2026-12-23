@@ -85,7 +85,7 @@ fn validate_bp_tuning(
 /// BP+OSD Decoder
 pub struct BpOsdDecoder {
     inner: UniquePtr<ffi::BpOsdDecoder>,
-    parity_rules: pecos_decoder_core::feasibility::ParityRules,
+    pub(crate) parity_rules: pecos_decoder_core::feasibility::ParityRules,
     input_vector_type: InputVectorType,
 }
 
@@ -341,7 +341,7 @@ impl BpOsdDecoder {
 /// BP+LSD Decoder
 pub struct BpLsdDecoder {
     inner: UniquePtr<ffi::BpLsdDecoder>,
-    parity_rules: pecos_decoder_core::feasibility::ParityRules,
+    pub(crate) parity_rules: pecos_decoder_core::feasibility::ParityRules,
 }
 
 impl BpLsdDecoder {
@@ -951,7 +951,7 @@ impl FlipDecoder {
 /// Union Find Decoder
 pub struct UnionFindDecoder {
     inner: UniquePtr<ffi::UnionFindDecoder>,
-    parity_rules: pecos_decoder_core::feasibility::ParityRules,
+    pub(crate) parity_rules: pecos_decoder_core::feasibility::ParityRules,
     uf_method: UfMethod,
     unflippable: Vec<usize>,
 }
@@ -1181,7 +1181,13 @@ impl pecos_decoder_core::ObservableDecoder for WeightedUnionFindDecoder {
         let result = self
             .decoder
             .decode(&syndrome.view(), &self.llrs, 1)
-            .map_err(|error| self.support.explain_rejection(error.into()))?;
+            .map_err(|error| {
+                self.support.explain_rejection(
+                    error.into(),
+                    &syndrome,
+                    Some(&self.decoder.parity_rules),
+                )
+            })?;
         let mut observables = self
             .dem
             .observables_obsmask_from_correction(result.decoding.as_slice().unwrap_or(&[]));
@@ -1196,7 +1202,7 @@ impl pecos_decoder_core::ObservableDecoder for WeightedUnionFindDecoder {
 /// falls back to Union Find using the soft information from BP.
 pub struct BeliefFindDecoder {
     pcm: SparseMatrix,
-    bp_decoder: BpOsdDecoder, // We use BpOsdDecoder with OSD disabled
+    pub(crate) bp_decoder: BpOsdDecoder, // We use BpOsdDecoder with OSD disabled
     uf_decoder: UnionFindDecoder,
     uf_method: UfMethod,
     bits_per_step: usize,

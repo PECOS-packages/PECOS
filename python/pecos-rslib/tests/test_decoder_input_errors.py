@@ -1036,7 +1036,25 @@ def test_dem_aware_explains_certain_mechanism_bias(family):
         assert message.startswith(f"{original}. The checked syndrome is the shot XOR")
         assert "certain (p=1) mechanisms" in message
         assert "may be inconsistent" in message
-        assert "DEM's p=1 lines or the error_rate override" in message
+        assert message.endswith("Check the DEM's p=1 lines.")
+
+
+@pytest.mark.timeout(15, method="thread")
+@pytest.mark.parametrize("family", ["bp_lsd", "bp_osd", "union_find", "relay_bp", "min_sum_bp"])
+@pytest.mark.parametrize(
+    ("mechanisms", "shot", "detail"),
+    [
+        ("error(0.1) D2 D3\nerror(1) D2", [1, 0, 0, 0], "detector 0 is set"),
+        ("error(1) D0 D1 L0", [1, 0], "detector 1 is set"),
+        ("error(1) D3", [0, 0, 1, 1], "detector 2 fired"),
+    ],
+    ids=["later-rule", "even-flips", "dead-detector"],
+)
+def test_dem_aware_unrelated_bias(family, mechanisms, shot, detail):
+    decoder = DemAwareDecoder.from_dem(f"error(0.1) D0 D1\n{mechanisms}", family)
+    with pytest.raises(ValueError, match=detail) as rejection:
+        decoder.decode_syndrome(shot)
+    assert "shot XOR" not in str(rejection.value)
 
 
 @pytest.mark.timeout(15, method="thread")

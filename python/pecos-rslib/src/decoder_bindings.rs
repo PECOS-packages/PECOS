@@ -3834,41 +3834,53 @@ impl PyDemAwareDecoder {
     /// Raises `ValueError` for wrong length, non-binary input, or fired dead
     /// detectors after biasing, including declared-but-unused detectors.
     fn decode_syndrome(&mut self, mut syndrome: Vec<u8>) -> PyResult<PyDemAwareResult> {
+        use pecos_decoder_core::Decoder;
+
         self.support
             .bias_syndrome(&mut syndrome, self.dem_check_matrix.num_detectors)
             .map_err(decoder_runtime_error_to_py)?;
         let arr = Array1::from_vec(syndrome);
-        let ldpc_error = |mut error| {
+        let ldpc_error = |mut error, rules| {
             if let pecos_decoders::LdpcError::InvalidSyndrome(message) = &mut error {
-                self.support.append_bias_explanation(message);
+                self.support.append_bias_explanation(message, &arr, rules);
             }
             decoder_runtime_error_to_py(error)
         };
-        let relay_error = |mut error| {
+        let relay_error = |mut error, rules| {
             if let pecos_decoders::RelayBpError::InvalidSyndrome(message) = &mut error {
-                self.support.append_bias_explanation(message);
+                self.support.append_bias_explanation(message, &arr, rules);
             }
             relay_error_to_py(error)
         };
         let (decoding, converged, iterations) = match &mut self.inner {
             InnerDecoder::BpOsd(d) => {
-                let r = d.decode(&arr.view()).map_err(ldpc_error)?;
+                let r = d
+                    .decode(&arr.view())
+                    .map_err(|error| ldpc_error(error, d.parity_rules()))?;
                 (r.decoding.to_vec(), r.converged, r.iterations)
             }
             InnerDecoder::BpLsd(d) => {
-                let r = d.decode(&arr.view()).map_err(ldpc_error)?;
+                let r = d
+                    .decode(&arr.view())
+                    .map_err(|error| ldpc_error(error, d.parity_rules()))?;
                 (r.decoding.to_vec(), r.converged, r.iterations)
             }
             InnerDecoder::UnionFind(d) => {
-                let r = d.decode(&arr.view(), &[], 0).map_err(ldpc_error)?;
+                let r = d
+                    .decode(&arr.view(), &[], 0)
+                    .map_err(|error| ldpc_error(error, d.parity_rules()))?;
                 (r.decoding.to_vec(), r.converged, r.iterations)
             }
             InnerDecoder::RelayBp(d) => {
-                let r = d.decode(&arr.view()).map_err(relay_error)?;
+                let r = d
+                    .decode(&arr.view())
+                    .map_err(|error| relay_error(error, d.parity_rules()))?;
                 (r.decoding.to_vec(), r.converged, r.iterations)
             }
             InnerDecoder::MinSumBp(d) => {
-                let r = d.decode(&arr.view()).map_err(relay_error)?;
+                let r = d
+                    .decode(&arr.view())
+                    .map_err(|error| relay_error(error, d.parity_rules()))?;
                 (r.decoding.to_vec(), r.converged, r.iterations)
             }
         };

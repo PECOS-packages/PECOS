@@ -48,9 +48,9 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   As for the other five support-reducing families, construction fails if no
   uncertain mechanism remains, and a biased shot firing a detector untouched by
   uncertain mechanisms raises the `DemSupport` input error (`InvalidSyndrome`,
-  Python `ValueError`). When certain mechanisms change the syndrome, all six
-  families now explain the fixed detector flips in dead-detector and parity
-  errors and suggest checking the DEM's p=1 lines or the `error_rate` override.
+  Python `ValueError`). All six families explain the fixed flips and suggest
+  checking the DEM's p=1 lines only when those flips cause a dead detector
+  to fire or change the parity of the reported rule.
   In `LogicalSubgraphDecoder`, its parallel variant, and
   `LogicalCircuitDecoder` (including bounded budgets), edgeless projections
   predict zero without constructing an inner decoder. This fixes construction

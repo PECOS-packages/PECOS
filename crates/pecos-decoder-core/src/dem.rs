@@ -6,6 +6,7 @@
 pub mod grammar;
 
 use crate::errors::{DecoderError, check_syndrome_length};
+use crate::feasibility::ParityRules;
 use grammar::{Kind, Target, index_u32, parse_line, target_indices, xor_indices};
 
 pub(crate) fn dimension_count(max_index: Option<u32>, kind: &str) -> Result<usize, DecoderError> {
@@ -394,24 +395,42 @@ impl DemSupport {
         Ok(())
     }
 
-    /// Append the bias explanation to a reduced decoder's syndrome rejection.
+    const BIAS_EXPLANATION: &str = ". The checked syndrome is the shot XOR the detector flips of the model's \
+         certain (p=1) mechanisms. The shot may be inconsistent with mechanisms the \
+         model marks certain. Check the DEM's p=1 lines.";
+
+    /// Explain a reduced decoder's parity rejection when the bias caused it.
     /// Call only after `bias_syndrome` has validated and transformed the shot.
     #[must_use]
-    pub fn explain_rejection(&self, mut error: DecoderError) -> DecoderError {
+    pub fn explain_rejection(
+        &self,
+        mut error: DecoderError,
+        syndrome: &ndarray::Array1<u8>,
+        rules: Option<&ParityRules>,
+    ) -> DecoderError {
         if let DecoderError::InvalidSyndrome(message) = &mut error {
-            self.append_bias_explanation(message);
+            self.append_bias_explanation(message, syndrome, rules);
         }
         error
     }
 
-    /// Preserve backend-specific wording and explain only a nonzero net detector flip.
-    pub fn append_bias_explanation(&self, message: &mut String) {
-        if self.syndrome_bias.contains(&1) {
-            message.push_str(
-                ". The checked syndrome is the shot XOR the detector flips of the model's \
-                 certain (p=1) mechanisms. The shot may be inconsistent with mechanisms the \
-                 model marks certain. Check the DEM's p=1 lines or the error_rate override.",
-            );
+    /// Append an explanation to `message` only if the bias changed the parity
+    /// of the first violated rule. Call only after `bias_syndrome` has transformed
+    /// the shot, using the checked syndrome and the rejecting decoder's rules.
+    pub fn append_bias_explanation(
+        &self,
+        message: &mut String,
+        syndrome: &ndarray::Array1<u8>,
+        rules: Option<&ParityRules>,
+    ) {
+        // Inner decoders check untouched rows before checking parity.
+        if !self.syndrome_bias.is_empty()
+            && let Some(rules) = rules
+            && !rules.untouched().iter().any(|&d| syndrome[d] != 0)
+            && let Some((_, members)) = rules.first_violated_rule(|d| syndrome[d] != 0)
+            && members.fold(0, |parity, d| parity ^ self.syndrome_bias[d]) != 0
+        {
+            message.push_str(Self::BIAS_EXPLANATION);
         }
     }
 
@@ -443,11 +462,20 @@ impl DemSupport {
             .copied()
             .filter(|&index| syndrome[index] != 0);
         if let Some(index) = fired.next() {
-            let count = 1 + fired.count();
+            let mut count = 1_usize;
+            let mut bias_involved = self.syndrome_bias.get(index) == Some(&1);
+            for d in fired {
+                count += 1;
+                bias_involved |= self.syndrome_bias.get(d) == Some(&1);
+            }
             let noun = if count == 1 { "detector" } else { "detectors" };
-            return Err(self.explain_rejection(DecoderError::InvalidSyndrome(format!(
+            let mut message = format!(
                 "detector {index} fired but no uncertain error mechanism can flip it ({count} dead {noun} fired)"
-            ))));
+            );
+            if bias_involved {
+                message.push_str(Self::BIAS_EXPLANATION);
+            }
+            return Err(DecoderError::InvalidSyndrome(message));
         }
         Ok(())
     }
@@ -1106,7 +1134,13 @@ where
         let result = self
             .decoder
             .decode(&self.syndrome_arr.view())
-            .map_err(|error| self.support.explain_rejection(error.into()))?;
+            .map_err(|error| {
+                self.support.explain_rejection(
+                    error.into(),
+                    &self.syndrome_arr,
+                    self.decoder.parity_rules(),
+                )
+            })?;
 
         let correction = result.correction();
         let mut observables = self.dem.observables_obsmask_from_correction(correction);

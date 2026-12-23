@@ -24,7 +24,7 @@ pub struct DecodingResult {
 /// count cannot change them.
 pub struct RelayBpDecoder {
     inner: RelayBp,
-    parity_rules: pecos_decoder_core::feasibility::ParityRules,
+    pub(crate) parity_rules: pecos_decoder_core::feasibility::ParityRules,
     syndrome: Vec<u8>,
     num_checks: usize,
     num_bits: usize,
@@ -127,7 +127,7 @@ impl RelayBpDecoder {
 /// min-sum belief propagation without memory or relay legs.
 pub struct MinSumBpDecoder {
     inner: RelayBp,
-    parity_rules: pecos_decoder_core::feasibility::ParityRules,
+    pub(crate) parity_rules: pecos_decoder_core::feasibility::ParityRules,
     syndrome: Vec<u8>,
     num_checks: usize,
     num_bits: usize,

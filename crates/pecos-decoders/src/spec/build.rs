@@ -3548,6 +3548,17 @@ mod unflippable_tests {
         }
     }
 
+    const SUPPORT_REDUCING_SPECS: &[&str] = &[
+        "union_find",
+        "bp_osd",
+        "bp_lsd",
+        "belief_find",
+        #[cfg(feature = "relay-bp")]
+        "relay_bp",
+        #[cfg(feature = "relay-bp")]
+        "min_sum_bp",
+    ];
+
     #[test]
     fn parity_issue_and_biased_support() {
         for name in [
@@ -3594,16 +3605,7 @@ mod unflippable_tests {
                 );
             });
         }
-        for name in [
-            "union_find",
-            "bp_osd",
-            "bp_lsd",
-            "belief_find",
-            #[cfg(feature = "relay-bp")]
-            "relay_bp",
-            #[cfg(feature = "relay-bp")]
-            "min_sum_bp",
-        ] {
+        for &name in SUPPORT_REDUCING_SPECS {
             with_timeout(move || {
                 let plain = pecos_decoder_core::errors::parity_rule_message(&[0], 2);
                 for certain in ["", "error(1) L0\n", "error(1) D0\nerror(1) D0 L0\n"] {
@@ -3646,14 +3648,59 @@ mod unflippable_tests {
                         "shot XOR",
                         "certain (p=1) mechanisms",
                         "may be inconsistent",
-                        "DEM's p=1 lines",
-                        "error_rate override",
+                        "Check the DEM's p=1 lines.",
                     ] {
                         assert!(message.contains(part), "{name}: {message}");
                     }
                 }
             });
         }
+    }
+
+    fn assert_unrelated_bias(dem: &str, shot: &[u8], detail: &str) {
+        for &name in SUPPORT_REDUCING_SPECS {
+            let mut decoder = DecoderSpec::parse(name)
+                .unwrap()
+                .build(&DecodeModel::SingleDem(dem.into()))
+                .unwrap();
+            let error = decoder.decode_obs(shot).unwrap_err();
+            assert!(
+                matches!(error, DecoderError::InvalidSyndrome(_)),
+                "{name}: {error}"
+            );
+            assert!(error.to_string().contains(detail), "{name}: {error}");
+            assert!(!error.to_string().contains("shot XOR"), "{name}: {error}");
+        }
+    }
+
+    #[test]
+    fn unrelated_bias_parity() {
+        // Both rules fail after biasing, but only the second changed parity.
+        assert_unrelated_bias(
+            "error(0.1) D0 D1\nerror(0.1) D2 D3\nerror(1) D2",
+            &[1, 0, 0, 0],
+            "detector 0 is set",
+        );
+    }
+
+    #[test]
+    fn unrelated_bias_even_flips() {
+        // Two flips inside the reported rule leave it odd.
+        assert_unrelated_bias(
+            "error(0.1) D0 D1\nerror(1) D0 D1 L0",
+            &[1, 0],
+            "detector 1 is set",
+        );
+    }
+
+    #[test]
+    fn unrelated_bias_dead_detector() {
+        // D3 has a fixed flip, but only D2 fires after biasing.
+        assert_unrelated_bias(
+            "error(0.1) D0 D1\nerror(1) D3",
+            &[0, 0, 1, 1],
+            "detector 2 fired",
+        );
     }
 
     #[test]

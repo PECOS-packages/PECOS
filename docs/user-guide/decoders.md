@@ -186,10 +186,11 @@ override. A biased syndrome that fires a detector that no uncertain error
 mechanism can flip raises an error naming the lowest such index and the number
 that fired. This includes declared-but-unused detectors and aborts batch
 decoding. Syndrome lengths and binary values are checked before applying biases.
-If certain mechanisms change any detector bit, dead-detector and parity errors
-explain that the checked syndrome is the shot XOR the fixed detector flips.
-Check the DEM's p=1 lines or any `error_rate` override. Observable-only flips
-and detector flips that cancel leave the usual rejection message unchanged.
+The checked syndrome is the shot XOR the fixed detector flips. The error
+explains this and suggests checking the DEM's p=1 lines only if those flips
+cause at least one dead detector to fire or change the parity of the first
+violated rule. Flips outside that rule or an even number of flips within it
+leave the parity error unchanged.
 
 Python decoder surfaces raise `ValueError` for caller input errors, including
 empty reduced support, fired dead detectors, wrong syndrome lengths, and invalid

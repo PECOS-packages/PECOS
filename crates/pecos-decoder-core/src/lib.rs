@@ -99,6 +99,12 @@ pub trait Decoder {
     /// - Internal decoder errors occur
     fn decode(&mut self, input: &ArrayView1<u8>) -> Result<Self::Result, Self::Error>;
 
+    /// Prepared syndrome rules, if used, in the order checked by `decode`.
+    /// Support-reducing wrappers consult them only to explain a rejection.
+    fn parity_rules(&self) -> Option<&feasibility::ParityRules> {
+        None
+    }
+
     /// Get the number of checks (rows in parity check matrix)
     fn check_count(&self) -> usize;
 

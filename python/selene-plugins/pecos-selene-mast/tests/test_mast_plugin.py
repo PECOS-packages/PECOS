@@ -39,6 +39,18 @@ def test_mast_rejects_non_integer_capacity(value: object) -> None:
         MastPlugin(max_non_clifford=value)
 
 
+def test_mast_accepts_index_integers() -> None:
+    """Integer-like values such as NumPy integers are normalized to int."""
+
+    class IndexInteger:
+        def __index__(self) -> int:
+            return 7
+
+    plugin = MastPlugin(max_non_clifford=IndexInteger())
+    assert type(plugin.max_non_clifford) is int
+    assert plugin.get_init_args() == ["7"]
+
+
 def test_mast_rejects_negative_capacity() -> None:
     """The injection budget cannot be negative."""
     with pytest.raises(ValueError, match="max_non_clifford must be non-negative, got -1"):

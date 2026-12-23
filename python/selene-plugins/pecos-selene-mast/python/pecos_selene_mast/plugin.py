@@ -12,6 +12,7 @@
 
 """PECOS Mast plugin for Selene."""
 
+import operator
 import platform
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,12 +49,18 @@ class MastPlugin(Simulator):
         capacity = self.max_non_clifford
         if capacity is None:
             return
-        if isinstance(capacity, bool) or not isinstance(capacity, int):
-            msg = f"max_non_clifford must be an integer, got {capacity!r}"
+        msg = f"max_non_clifford must be an integer, got {capacity!r}"
+        if isinstance(capacity, bool):
             raise TypeError(msg)
+        try:
+            # operator.index accepts int subclasses and NumPy integers, but not floats or strings.
+            capacity = operator.index(capacity)
+        except TypeError:
+            raise TypeError(msg) from None
         if capacity < 0:
             msg = f"max_non_clifford must be non-negative, got {capacity!r}"
             raise ValueError(msg)
+        self.max_non_clifford = capacity
 
     def get_init_args(self) -> list[str]:
         """Return the initialization arguments for the Rust plugin.

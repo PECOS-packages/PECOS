@@ -303,12 +303,12 @@ impl SimulatorInterfaceFactory for MastSimulatorFactory {
         n_qubits: u64,
         args: &[impl AsRef<str>],
     ) -> Result<Box<Self::Interface>> {
-        // Selene supplies the program name at index zero.
+        // Selene passes a placeholder argv[0] before the plugin arguments.
         let max_nc = if let Some(arg) = args.get(1) {
             let value = arg.as_ref();
-            value.parse::<usize>().map_err(|_| {
+            value.parse::<usize>().map_err(|err| {
                 anyhow!(
-                    "Mast plugin expects a non-negative integer for max_non_clifford, got '{value}'"
+                    "Mast plugin expects a non-negative integer that fits in usize for max_non_clifford, got '{value}': {err}"
                 )
             })?
         } else {
@@ -342,7 +342,12 @@ mod tests {
     #[test]
     fn factory_rejects_invalid_injection_capacity() {
         use selene_core::simulator::interface::SimulatorInterfaceFactory;
-        for value in ["-1", "1.5"] {
+        let too_large = (u128::from(u64::MAX) + 1).to_string();
+        for (value, reason) in [
+            ("-1", "invalid digit found in string"),
+            ("1.5", "invalid digit found in string"),
+            (too_large.as_str(), "number too large to fit in target type"),
+        ] {
             let error = Arc::new(MastSimulatorFactory)
                 .init(1, &["", value])
                 .err()
@@ -350,7 +355,7 @@ mod tests {
             assert_eq!(
                 error.to_string(),
                 format!(
-                    "Mast plugin expects a non-negative integer for max_non_clifford, got '{value}'"
+                    "Mast plugin expects a non-negative integer that fits in usize for max_non_clifford, got '{value}': {reason}"
                 )
             );
         }

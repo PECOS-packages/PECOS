@@ -14,7 +14,7 @@ def capacity_error(symbol, needed, remaining, capacity, *, merge_rz=False):
     if merge_rz:
         message += (
             " With merge_rz, each deferred RZ rotation that remains non-Clifford uses a slot "
-            "when H, CX, a measurement, or flush applies it."
+            "when H, CX, a gate built from them, a measurement, or flush applies it."
         )
     return pytest.raises(ValueError, match=f"^{re.escape(message)}$")
 

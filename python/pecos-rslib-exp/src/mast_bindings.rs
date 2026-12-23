@@ -158,7 +158,7 @@ impl PyMast {
         let needed = counter.injections();
         if needed > remaining {
             let explanation = if counter.merge_rz() {
-                " With merge_rz, each deferred RZ rotation that remains non-Clifford uses a slot when H, CX, a measurement, or flush applies it."
+                " With merge_rz, each deferred RZ rotation that remains non-Clifford uses a slot when H, CX, a gate built from them, a measurement, or flush applies it."
             } else {
                 ""
             };

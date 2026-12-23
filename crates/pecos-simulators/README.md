@@ -196,14 +196,16 @@ generation. The 256/320 and 960/1,024 cases straddle the 4/5 and 15/16
 word boundaries. Use a filter such as `'DenseStab CX batch/2048$'` to
 isolate a single size and call pattern.
 
-## Z measurement on the column-only layout
+## Z measurement in `DenseStab` and `DenseStabColOnly`
+
+### Deterministic Z measurement
 
 For a valid pure stabilizer tableau and a qubit in the register,
-`DenseStabColOnly` first checks the stabilizer X column. A set bit means
-that a stabilizer anticommutes with Z on this qubit. Both outcomes are
-possible, even if exactly one destabilizer has X there. The forced API
-then takes the requested branch and a repeat measurement gives that
-outcome deterministically.
+both `DenseStab` and `DenseStabColOnly` first check the stabilizer X column.
+A set bit means a stabilizer anticommutes with Z on this qubit. Both
+outcomes are possible, even if exactly one destabilizer has X there.
+The forced API then takes the requested branch and a repeat measurement
+gives that outcome deterministically.
 
 Otherwise, the outcome is fixed. The destabilizer X column selects
 **stabilizers** by index. Each bit gives the commutation of the measured
@@ -222,7 +224,8 @@ For example, the product of Y on a control and Y on that control times
 Z on the target is positive Z on the target. Dropping just one of these
 phase contributions reverses the result.
 
-Run `just verus` to check both [measurement helpers](src/dense_stab_variants/mz.rs).
+Run `just verus` to check the
+[shared shortcut and column-only product](src/dense_stab_variants/mz.rs).
 The [proof](verification/dense_mz.rs) checks that the shortcut returns
 a sign exactly when the mask has one set bit and reads the corresponding
 minus bit. For the general product, it models applying the selected
@@ -230,24 +233,35 @@ generators to |0…0⟩ in increasing index order. Each Z contributes a
 sign from the incoming basis bit before X flips it. The reference
 adds the phase of each selected generator separately. Verus checks
 that counting the selected minus and i bits by word gives the same
-phase. With correctly sized planes, the helper returns the high bit
+phase. With correctly sized planes, the column-only helper returns the high bit
 of the phase exponent modulo four. For a product equal to ±Z, this
 is the exact sign.
 
-The [selection proof](verification/mz_selection.rs) connects these helpers
-to the tableau. It assumes that the stabilizers commute, each stabilizer
-anticommutes with exactly its paired destabilizer, and the commutation
-pattern against all rows distinguishes Pauli labels up to sign. Under
-these assumptions, a padded mask produces the label of Z on the target
+`DenseStab` computes the [full product from packed rows](src/dense_stab/fixed.rs).
+It XORs minus signs and crossing words together before counting bits
+once. It counts factors of i separately because each pair adds a minus.
+The [row proof](verification/mz_rows.rs) checks the high phase bit against
+a model that counts every crossing before updating the accumulated X bits.
+It assumes the selected rows fit in the supplied planes and the caller
+zeroes the accumulator. The caller also maintains agreement between
+the row and column views.
+
+The [selection proof](verification/mz_selection.rs) connects the shared
+shortcut and column-only product to the tableau. It assumes that the
+stabilizers commute, each stabilizer anticommutes with exactly its paired
+destabilizer, and the commutation pattern against all rows distinguishes
+Pauli labels up to sign. Under these assumptions, a padded mask produces
+the label of Z on the target
 **if and only if** the stabilizer X column is zero and the mask equals
 the destabilizer X column.
 
 For Hermitian stabilizers the proof also derives that the selected
 product has real phase and that the shortcut, when applicable, gives
 the same sign as the full product. The caller supplies a valid qubit,
-the correct column slices and zero padding.
+the correct column slices and zero padding. Equivalence of the packed
+row and column models under transposition remains outside these proofs.
 
-The [Kani harness](verification/dense_mz_scan.rs) checks the production
+The [Kani harness](verification/dense_mz_scan.rs) checks the column-only
 [stabilizer X scan](src/dense_stab_variants/mz_scan.rs) against a
 word-by-word reference for every length from 0 through 32 words (up to
 2,048 qubits). It covers arbitrary bit patterns, including padding bits,
@@ -258,8 +272,8 @@ with the Kani version pinned in the [workflow](../../.github/workflows/kani.yml)
 kani crates/pecos-simulators/verification/dense_mz_scan.rs --output-format terse
 ```
 
-The `col_only_mz_` tests exercise column slicing and dispatch, including
-how the scan result determines which path runs.
+The `dense_mz_` tests exercise selection, phases, scratch reuse and
+dispatch. The `col_only_mz_` tests cover additional column-only behavior.
 
 ### Random Z measurement
 
@@ -346,6 +360,7 @@ probabilities. The dual layout shares the column XOR proof described above.
 
 ```sh
 cargo bench -p benchmarks --bench benchmarks -- 'DenseStabColOnly fixed MZ'
+cargo bench -p benchmarks --bench benchmarks -- 'DenseStab fixed MZ'
 ```
 
 The `one`, `two` and `all` cases vary the number of selected generators.

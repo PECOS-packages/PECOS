@@ -293,6 +293,61 @@ spec fn support_updated(
         }
 }
 
+// DenseStab includes the pivot in both column masks. At an arbitrary
+// site the stabilizer bit cancels itself, while the cleared paired bit
+// receives the original support. The caller supplies the site list and
+// clears the old paired support before applying the second mask.
+fn check_pivot_support(
+    stab: &mut [u64],
+    dual: &mut [u64],
+    sm: &[u64],
+    dm: &[u64],
+    sites: &[usize],
+    q: usize,
+    w: usize,
+    lane: u32,
+)
+    requires
+        old(stab)@.len() == old(dual)@.len(),
+        w < sm.len() == dm.len(),
+        lane < 64,
+        bit(sm@[w as int], lane),
+        bit(dm@[w as int], lane),
+        sites@.no_duplicates(),
+        valid_sites(old(stab)@, sites@, sm@.len() as int),
+        q * sm.len() + w < old(stab)@.len(),
+        bit(old(stab)@[q * sm.len() + w], lane) == listed(sites@, sites@.len() as int, q),
+        !bit(old(dual)@[q * sm.len() + w], lane),
+    ensures
+        !bit(final(stab)@[q * sm.len() + w], lane),
+        bit(final(dual)@[q * sm.len() + w], lane) == bit(old(stab)@[q * sm.len() + w], lane),
+{
+    pivot::xor_support(stab, sm, sites);
+    pivot::xor_support(dual, dm, sites);
+    proof {
+        let i = q * sm.len() + w;
+        let s = old(stab)@[i];
+        let d = old(dual)@[i];
+        let a = sm@[w as int];
+        let b = dm@[w as int];
+        if listed(sites@, sites@.len() as int, q) {
+            assert(stab@[i] == s ^ a);
+            assert(dual@[i] == d ^ b);
+            assert(!bit(s ^ a, lane) && bit(d ^ b, lane)) by (bit_vector)
+                requires
+                    lane < 64,
+                    bit(s, lane),
+                    !bit(d, lane),
+                    bit(a, lane),
+                    bit(b, lane),
+            ;
+        } else {
+            assert(stab@[i] == s);
+            assert(dual@[i] == d);
+        }
+    }
+}
+
 proof fn support_step(
     orig: Seq<u64>,
     plane: Seq<u64>,

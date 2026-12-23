@@ -76,10 +76,28 @@ fn set_bit_col(data: &mut [u64], words_per_col: usize, qubit: usize, row: usize)
     data[word_idx] |= 1u64 << (row % 64);
 }
 
-#[inline(always)]
-fn clear_bit_col(data: &mut [u64], words_per_col: usize, qubit: usize, row: usize) {
-    let word_idx = qubit * words_per_col + row / 64;
-    data[word_idx] &= !(1u64 << (row % 64));
+/// Visit the support in ascending order. The last word is zero-padded.
+#[inline]
+fn visit_sites(row: &[u64], mut visit: impl FnMut(usize)) {
+    for (w, &bits) in row.iter().enumerate() {
+        let mut word = bits;
+        while word != 0 {
+            visit(w * 64 + word.trailing_zeros() as usize);
+            word &= word - 1;
+        }
+    }
+}
+
+#[inline]
+fn collect_sites(row: &[u64], sites: &mut Vec<usize>) {
+    sites.clear();
+    visit_sites(row, |q| sites.push(q));
+}
+
+#[inline]
+fn clear_columns(columns: &mut [u64], width: usize, pivot: usize, row: &[u64]) {
+    let keep = !(1u64 << (pivot % 64));
+    visit_sites(row, |q| columns[q * width + pivot / 64] &= keep);
 }
 
 #[inline(always)]
@@ -650,62 +668,31 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
             }
         }
 
-        // Save anticom_mask before modifying columns (it gets zeroed when q == qubit)
-        // Use scratch_row to store anticom_mask since it's the right size (words_per_col)
-        for w in 0..words_per_col {
-            self.scratch_row[w] = self.stab_col_x[col_base + w];
-        }
+        // Snapshot the measured column before updating any X sites. It
+        // includes the pivot, so the XOR clears the pivot's own column
+        // entries. Keep the original rows until the copy is complete.
+        let column = col_base..col_base + words_per_col;
+        let base = pivot_id * words_per_row;
+        let row = base..base + words_per_row;
+        let pivot_x = &self.stab_row_x[row.clone()];
+        let pivot_z = &self.stab_row_z[row.clone()];
+        self.scratch_row
+            .copy_from_slice(&self.stab_col_x[column.clone()]);
+        collect_sites(pivot_x, &mut self.scratch_qubits);
+        pivot::xor_support(
+            &mut self.stab_col_x,
+            &self.scratch_row,
+            &self.scratch_qubits,
+        );
+        collect_sites(pivot_z, &mut self.scratch_qubits);
+        pivot::xor_support(
+            &mut self.stab_col_z,
+            &self.scratch_row,
+            &self.scratch_qubits,
+        );
 
-        // Update columns - use scratch buffer to avoid allocations
-        // Process pivot_x_qubits: XOR anticom into stab_col_x and clear pivot bit
-        self.scratch_qubits.clear();
-        {
-            let base = pivot_id * words_per_row;
-            for w in 0..words_per_row {
-                let mut word = self.stab_row_x[base + w];
-                while word != 0 {
-                    let bit = word.trailing_zeros() as usize;
-                    self.scratch_qubits.push(w * 64 + bit);
-                    word &= word - 1;
-                }
-            }
-        }
-        for &q in &self.scratch_qubits {
-            for w in 0..words_per_col {
-                let anticom_mask = self.scratch_row[w];
-                self.stab_col_x[q * words_per_col + w] ^= anticom_mask;
-            }
-            clear_bit_col(&mut self.stab_col_x, words_per_col, q, pivot_id);
-        }
-
-        // Process pivot_z_qubits: XOR anticom into stab_col_z and clear pivot bit
-        self.scratch_qubits.clear();
-        {
-            let base = pivot_id * words_per_row;
-            for w in 0..words_per_row {
-                let mut word = self.stab_row_z[base + w];
-                while word != 0 {
-                    let bit = word.trailing_zeros() as usize;
-                    self.scratch_qubits.push(w * 64 + bit);
-                    word &= word - 1;
-                }
-            }
-        }
-        for &q in &self.scratch_qubits {
-            for w in 0..words_per_col {
-                let anticom_mask = self.scratch_row[w];
-                self.stab_col_z[q * words_per_col + w] ^= anticom_mask;
-            }
-            clear_bit_col(&mut self.stab_col_z, words_per_col, q, pivot_id);
-        }
-
-        // Step 2b (Aaronson-Gottesman): XOR pivot into anti-commuting destabilizers
-        // Find destabilizers that anti-commute with Z_q (have X on measured qubit)
-        // Reuse scratch_row for the destab anticom mask
-        for w in 0..words_per_col {
-            self.scratch_row[w] = self.destab_col_x[col_base + w];
-        }
-        // Exclude pivot from the anticom mask
+        // Only nonpivot destabilizers participate in the signed product.
+        self.scratch_row.copy_from_slice(&self.destab_col_x[column]);
         self.scratch_row[pivot_id / 64] &= !(1u64 << (pivot_id % 64));
 
         // scratch_qubits still holds the old pivot's Z support.
@@ -718,160 +705,52 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
             (pivot_sign_minus, pivot_sign_i),
         );
         // XOR pivot's stab rows into anti-commuting destabilizer rows
-        let pivot_row_base = pivot_id * words_per_row;
         for w in 0..words_per_col {
             let mut mask = self.scratch_row[w];
             while mask != 0 {
                 let g = w * 64 + mask.trailing_zeros() as usize;
                 let base_g = g * words_per_row;
                 for ww in 0..words_per_row {
-                    self.destab_row_x[base_g + ww] ^= self.stab_row_x[pivot_row_base + ww];
-                    self.destab_row_z[base_g + ww] ^= self.stab_row_z[pivot_row_base + ww];
+                    self.destab_row_x[base_g + ww] ^= pivot_x[ww];
+                    self.destab_row_z[base_g + ww] ^= pivot_z[ww];
                 }
                 mask &= mask - 1;
             }
         }
 
-        // Update destab columns for qubits where pivot has X
-        self.scratch_qubits.clear();
-        {
-            for w in 0..words_per_row {
-                let mut word = self.stab_row_x[pivot_row_base + w];
-                while word != 0 {
-                    let bit = word.trailing_zeros() as usize;
-                    self.scratch_qubits.push(w * 64 + bit);
-                    word &= word - 1;
-                }
-            }
-        }
-        for &q in &self.scratch_qubits {
-            for w in 0..words_per_col {
-                self.destab_col_x[q * words_per_col + w] ^= self.scratch_row[w];
-            }
-        }
+        // Clear the old paired row in both column planes. Including
+        // its now-zero lane in the XOR copies the pivot while updating
+        // the other selected rows. Reuse the Z sites from the phase step.
+        clear_columns(
+            &mut self.destab_col_x,
+            words_per_col,
+            pivot_id,
+            &self.destab_row_x[row.clone()],
+        );
+        clear_columns(
+            &mut self.destab_col_z,
+            words_per_col,
+            pivot_id,
+            &self.destab_row_z[row.clone()],
+        );
+        self.scratch_row[pivot_id / 64] |= 1u64 << (pivot_id % 64);
+        pivot::xor_support(
+            &mut self.destab_col_z,
+            &self.scratch_row,
+            &self.scratch_qubits,
+        );
+        collect_sites(pivot_x, &mut self.scratch_qubits);
+        pivot::xor_support(
+            &mut self.destab_col_x,
+            &self.scratch_row,
+            &self.scratch_qubits,
+        );
+        self.destab_row_x[row.clone()].copy_from_slice(pivot_x);
+        self.destab_row_z[row.clone()].copy_from_slice(pivot_z);
 
-        // Update destab columns for qubits where pivot has Z
-        self.scratch_qubits.clear();
-        {
-            for w in 0..words_per_row {
-                let mut word = self.stab_row_z[pivot_row_base + w];
-                while word != 0 {
-                    let bit = word.trailing_zeros() as usize;
-                    self.scratch_qubits.push(w * 64 + bit);
-                    word &= word - 1;
-                }
-            }
-        }
-        for &q in &self.scratch_qubits {
-            for w in 0..words_per_col {
-                self.destab_col_z[q * words_per_col + w] ^= self.scratch_row[w];
-            }
-        }
-
-        // Copy old pivot stabilizer to destabilizer BEFORE replacing it
-        // First clear old destab columns
-        let pivot_base = pivot_id * words_per_row;
-        self.scratch_qubits.clear();
-        {
-            for w in 0..words_per_row {
-                let mut word = self.destab_row_x[pivot_base + w];
-                while word != 0 {
-                    let bit = word.trailing_zeros() as usize;
-                    self.scratch_qubits.push(w * 64 + bit);
-                    word &= word - 1;
-                }
-            }
-        }
-        for &q in &self.scratch_qubits {
-            clear_bit_col(&mut self.destab_col_x, words_per_col, q, pivot_id);
-        }
-
-        self.scratch_qubits.clear();
-        {
-            for w in 0..words_per_row {
-                let mut word = self.destab_row_z[pivot_base + w];
-                while word != 0 {
-                    let bit = word.trailing_zeros() as usize;
-                    self.scratch_qubits.push(w * 64 + bit);
-                    word &= word - 1;
-                }
-            }
-        }
-        for &q in &self.scratch_qubits {
-            clear_bit_col(&mut self.destab_col_z, words_per_col, q, pivot_id);
-        }
-
-        // Copy stabilizer rows to destabilizer rows
-        for w in 0..words_per_row {
-            self.destab_row_x[pivot_base + w] = self.stab_row_x[pivot_base + w];
-            self.destab_row_z[pivot_base + w] = self.stab_row_z[pivot_base + w];
-        }
-
-        // Set destab columns to match the copied rows
-        self.scratch_qubits.clear();
-        {
-            for w in 0..words_per_row {
-                let mut word = self.stab_row_x[pivot_base + w];
-                while word != 0 {
-                    let bit = word.trailing_zeros() as usize;
-                    self.scratch_qubits.push(w * 64 + bit);
-                    word &= word - 1;
-                }
-            }
-        }
-        for &q in &self.scratch_qubits {
-            set_bit_col(&mut self.destab_col_x, words_per_col, q, pivot_id);
-        }
-
-        self.scratch_qubits.clear();
-        {
-            for w in 0..words_per_row {
-                let mut word = self.stab_row_z[pivot_base + w];
-                while word != 0 {
-                    let bit = word.trailing_zeros() as usize;
-                    self.scratch_qubits.push(w * 64 + bit);
-                    word &= word - 1;
-                }
-            }
-        }
-        for &q in &self.scratch_qubits {
-            set_bit_col(&mut self.destab_col_z, words_per_col, q, pivot_id);
-        }
-
-        // NOW replace pivot stabilizer with Z_qubit
-        // First, clear old column entries for qubits where pivot had X
-        self.scratch_qubits.clear();
-        for w in 0..words_per_row {
-            let mut word = self.stab_row_x[pivot_base + w];
-            while word != 0 {
-                let bit = word.trailing_zeros() as usize;
-                self.scratch_qubits.push(w * 64 + bit);
-                word &= word - 1;
-            }
-        }
-        for &q in &self.scratch_qubits {
-            clear_bit_col(&mut self.stab_col_x, words_per_col, q, pivot_id);
-        }
-
-        // Clear old column entries for qubits where pivot had Z
-        self.scratch_qubits.clear();
-        for w in 0..words_per_row {
-            let mut word = self.stab_row_z[pivot_base + w];
-            while word != 0 {
-                let bit = word.trailing_zeros() as usize;
-                self.scratch_qubits.push(w * 64 + bit);
-                word &= word - 1;
-            }
-        }
-        for &q in &self.scratch_qubits {
-            clear_bit_col(&mut self.stab_col_z, words_per_col, q, pivot_id);
-        }
-
-        // Now clear rows and set new Z_qubit
-        for w in 0..words_per_row {
-            self.stab_row_x[pivot_base + w] = 0;
-            self.stab_row_z[pivot_base + w] = 0;
-        }
+        // Install signed Z at the measured site.
+        self.stab_row_x[row.clone()].fill(0);
+        self.stab_row_z[row].fill(0);
         set_bit_row(&mut self.stab_row_z, words_per_row, pivot_id, qubit);
         set_bit_col(&mut self.stab_col_z, words_per_col, qubit, pivot_id);
 
@@ -1485,20 +1364,85 @@ mod tests {
     ) {
         let width = n.div_ceil(64);
         let mut expected = before.to_vec();
-        let mut transposed = vec![0; n * width];
-        for (g, row) in expected.chunks_exact_mut(width).enumerate() {
+        for row in expected.chunks_exact_mut(width) {
             for &(QubitId(c), QubitId(t)) in pairs {
                 let (src, dst) = if z_plane { (t, c) } else { (c, t) };
                 let bit = (row[src / 64] >> (src % 64)) & 1;
                 row[dst / 64] ^= bit << (dst % 64);
             }
+        }
+        assert_eq!(rows, expected, "rows at n={n}");
+        assert_transpose(rows, cols, n);
+    }
+
+    #[track_caller]
+    fn assert_transpose(rows: &[u64], cols: &[u64], n: usize) {
+        let width = n.div_ceil(64);
+        let mut transposed = vec![0; n * width];
+        for (g, row) in rows.chunks_exact(width).enumerate() {
             for q in 0..n {
                 let bit = (row[q / 64] >> (q % 64)) & 1;
                 transposed[q * width + g / 64] |= bit << (g % 64);
             }
         }
-        assert_eq!(rows, expected, "rows at n={n}");
         assert_eq!(cols, transposed, "columns at n={n}");
+    }
+
+    #[test]
+    fn random_mz_replaces_pivot_in_both_views() {
+        // Clear the last bit of one column word and the first bit of the next.
+        check_random_mz_pivot(127);
+        check_random_mz_pivot(128);
+    }
+
+    #[track_caller]
+    fn check_random_mz_pivot(p: usize) {
+        // The old paired row overlaps the pivot and has a Y at site 1
+        // that must disappear from both planes.
+        let mut initial = DenseStab::with_seed(129, 7);
+        let q = QubitId(64);
+        initial
+            .swap(&[(QubitId(p), q)])
+            .sz(&[q])
+            .cx(&[(q, QubitId(1))])
+            .h(&[q])
+            .sz(&[q])
+            .z(&[q])
+            .cx(&[(q, QubitId(0))])
+            .sz(&[QubitId(1)])
+            .cx(&[(QubitId(63), q)]);
+        let (_, _, old_x, old_z) = initial.gens_data(false);
+        assert_eq!(old_x[p], [0, 1, 64]);
+        assert_eq!(old_z[p], [1]);
+
+        for outcome in [false, true] {
+            let mut sim = initial.clone();
+            let result = sim.mz_forced(q.index(), outcome);
+            assert!(!result.is_deterministic);
+            assert_eq!(result.outcome, outcome);
+            // The paired row inherits -X0 Z63 Y64 and the new pivot is signed Z64.
+            let (_, _, dx, dz) = sim.gens_data(false);
+            assert_eq!(dx[p], [0, 64]);
+            assert_eq!(dz[p], [63, 64]);
+            assert!(get_sign(&sim.destab_signs_minus, p));
+            assert!(get_sign(&sim.destab_signs_i, p));
+            let (_, _, sx, sz) = sim.gens_data(true);
+            assert_eq!(sx[p], [] as [usize; 0]);
+            assert_eq!(sz[p], [64]);
+            assert_eq!(get_sign(&sim.stab_signs_minus, p), outcome);
+            assert!(!get_sign(&sim.stab_signs_i, p));
+            for (rows, cols) in [
+                (&sim.stab_row_x, &sim.stab_col_x),
+                (&sim.stab_row_z, &sim.stab_col_z),
+                (&sim.destab_row_x, &sim.destab_col_x),
+                (&sim.destab_row_z, &sim.destab_col_z),
+            ] {
+                assert_transpose(rows, cols, sim.num_qubits);
+            }
+            let repeat = sim.mz_forced(q.index(), !outcome);
+            assert!(repeat.is_deterministic);
+            assert_eq!(repeat.outcome, outcome);
+        }
     }
 
     #[test]

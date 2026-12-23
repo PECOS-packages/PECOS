@@ -135,7 +135,8 @@ impl pecos_decoder_core::correlated_decoder::MatchingDecoder for FusionBlossomDe
             .filter_map(|(i, &v)| if v != 0 { Some(i) } else { None })
             .collect();
 
-        if defects.is_empty() {
+        // Multi-leaf solvers must reject actual overrides even on an empty shot.
+        if defects.is_empty() && self.partition_count() <= 1 {
             return Ok((0, Vec::new()));
         }
 

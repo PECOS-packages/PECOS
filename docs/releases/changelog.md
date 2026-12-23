@@ -10,12 +10,17 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   validates all locations before applying any gate. Overlapping locations and
   mixed one- and two-qubit locations raise `ValueError`.
 
-- **Fixed:** Fusion Blossom no longer panics on static p = 0.5 (or nearly 0.5)
-  edges: all static weights below 0.002, including explicit zeros in add_edge,
-  add_boundary_edge and check-matrix constructors, are floored at 2 milliunits.
-  Reported weight, edge_endpoints and edge_weight values reflect the 0.002 floor.
-  Dynamic weights below 0.002 (which round down to zero) and erasures can still
-  trigger the library panic.
+- **Fixed:** Fusion Blossom now handles zero static weights, erasures and zero
+  dynamic weights without panicking and preserves zero costs exactly (#1908).
+  Equal-cost corrections may differ from previous releases. Invalid Parallel
+  partitions now return `Configuration` at solver construction instead of
+  panicking. Partition `vertex_num` must equal the full vertex count, including
+  the appended boundary. Omitting an isolated trailing vertex is no longer
+  accepted. Edges between independent partitions return `Configuration` unless
+  an interface or fusion makes one endpoint's owner an ancestor of the other.
+  Multiple partitions also reject erasures and dynamic weights with
+  `Configuration`. Use the Serial solver for those shots. Out-of-range
+  entries in the public `virtual_vertices` field now return `InvalidGraph`.
 
 - **Fixed:** k-MWPM now enumerates corrections in exact cost order and decides by
   logical-class likelihood, fixing ignored exclusions (which always returned MWPM),
@@ -34,9 +39,7 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   for every K, graphs with duplicate endpoint pairs and graphs whose exclusion
   weight (sum of static weights plus 2) exceeds the Fusion Blossom safe bound,
   even though plain Fusion Blossom accepts these graphs.
-  Static Fusion Blossom weights below 0.002 (including explicit zeros) now count
-  as 0.002 per edge in `edge_endpoints`, `edge_weight` and `DecodingResult.weight`,
-  and `add_edge` and `add_boundary_edge` return `InvalidGraph` when the safe bound
+  `add_edge` and `add_boundary_edge` return `InvalidGraph` when the safe bound
   is below 2.
 
 - **Added:** Checked, opt-in detector-sector reduction for DEM fault distance in

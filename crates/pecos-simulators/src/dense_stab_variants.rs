@@ -2439,19 +2439,24 @@ mod tests {
         q: usize,
         expected: bool,
     ) {
-        let mut before = sim.clone();
-        let measured = sim.mz(&[QubitId(q)]);
+        let mut regular = sim.clone();
+        let mut forced = sim.clone();
+        let next = sim.rng_mut().random::<u64>();
+        let check_unchanged = |after: &mut S| {
+            assert_eq!(after.stab_tableau(), sim.stab_tableau());
+            assert_eq!(after.destab_tableau(), sim.destab_tableau());
+            assert_eq!(after.rng_mut().random::<u64>(), next);
+        };
+
+        let measured = regular.mz(&[QubitId(q)]);
         assert!(measured[0].is_deterministic);
         assert_eq!(measured[0].outcome, expected);
-        let forced = sim.mz_forced(q, !expected);
-        assert!(forced.is_deterministic);
-        assert_eq!(forced.outcome, expected);
-        assert_eq!(sim.stab_tableau(), before.stab_tableau());
-        assert_eq!(sim.destab_tableau(), before.destab_tableau());
-        assert_eq!(
-            sim.rng_mut().random::<u64>(),
-            before.rng_mut().random::<u64>()
-        );
+        check_unchanged(&mut regular);
+
+        let result = forced.mz_forced(q, !expected);
+        assert!(result.is_deterministic);
+        assert_eq!(result.outcome, expected);
+        check_unchanged(&mut forced);
     }
 
     // In X-before-Z storage the row for +Y is +iXZ. Moving that row

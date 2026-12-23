@@ -54,16 +54,24 @@ pub fn benchmarks<M: Measurement>(c: &mut Criterion<M>) {
 fn bench_fixed_mz<S: StabilizerSimulator, M: Measurement>(c: &mut Criterion<M>, backend: &str) {
     let mut group = c.benchmark_group(format!("{backend} fixed MZ"));
     for n in [64, 129, 320, 1024] {
-        for (case, controls) in [("one", 0), ("two", 1), ("all", n - 1)] {
+        for (case, factors) in [("one", 1), ("two", 2), ("all", n)] {
             let mut sim = S::with_seed(n, 42);
             let target = QubitId(n - 1);
             sim.x(&[target]);
-            for i in 0..controls {
+            for i in 0..factors - 1 {
                 // CX adds one factor without flipping the target. Rotate
                 // the control afterwards to exercise the product phases.
                 let q = QubitId(i);
                 sim.cx(&[(q, target)]).h(&[q]).sz(&[q]).z(&[q]);
             }
+            // The target stays in |1> even if a CX is missing. Check how many
+            // destabilizers select a factor before timing the measurement.
+            let selected = sim
+                .destab_tableau()
+                .lines()
+                .filter(|line| matches!(tableau_ops(line, n)[target.index()], b'X' | b'Y'))
+                .count();
+            assert_eq!(selected, factors, "{backend} fixed MZ/{case}/{n}");
             let check = sim.mz_forced(target.index(), false);
             assert!(check.is_deterministic && check.outcome);
             group.bench_function(BenchmarkId::new(case, n), |b| {
@@ -74,13 +82,18 @@ fn bench_fixed_mz<S: StabilizerSimulator, M: Measurement>(c: &mut Criterion<M>, 
     group.finish();
 }
 
+fn tableau_ops(line: &str, n: usize) -> &[u8] {
+    let ops = line.trim_start_matches(['+', '-', 'i']).as_bytes();
+    assert_eq!(ops.len(), n);
+    ops
+}
+
 /// Collect (row, X-plus-Z score) for each target from the public tableau.
 fn mz_candidates(sim: &DenseStabColOnly, targets: &[usize]) -> Vec<Vec<(usize, usize)>> {
     let n = sim.num_qubits();
     let mut candidates = vec![Vec::new(); targets.len()];
     for (row, line) in sim.stab_tableau().lines().enumerate() {
-        let ops = line.trim_start_matches(['+', '-', 'i']).as_bytes();
-        assert_eq!(ops.len(), n);
+        let ops = tableau_ops(line, n);
         let score: usize = ops
             .iter()
             .map(|op| match op {

@@ -401,6 +401,10 @@ impl DemSupport {
 
     /// Explain a reduced decoder's parity rejection when the bias caused it.
     /// Call only after `bias_syndrome` has validated and transformed the shot.
+    ///
+    /// # Panics
+    /// Panics if `rules` index a detector beyond `syndrome`, which cannot happen
+    /// when `rules` belong to the decoder that rejected this `syndrome`.
     #[must_use]
     pub fn explain_rejection(
         &self,
@@ -417,13 +421,19 @@ impl DemSupport {
     /// Append an explanation to `message` only if the bias changed the parity
     /// of the first violated rule. Call only after `bias_syndrome` has transformed
     /// the shot, using the checked syndrome and the rejecting decoder's rules.
+    ///
+    /// # Panics
+    /// Panics if `rules` index a detector beyond `syndrome`, which cannot happen
+    /// when `rules` belong to the decoder that rejected this `syndrome`.
     pub fn append_bias_explanation(
         &self,
         message: &mut String,
         syndrome: &ndarray::Array1<u8>,
         rules: Option<&ParityRules>,
     ) {
-        // Inner decoders check untouched rows before checking parity.
+        // Inner decoders check untouched rows before checking parity. With a
+        // matching support, `bias_syndrome` has already rejected any fired
+        // untouched row, so this guard is defensive.
         if !self.syndrome_bias.is_empty()
             && let Some(rules) = rules
             && !rules.untouched().iter().any(|&d| syndrome[d] != 0)

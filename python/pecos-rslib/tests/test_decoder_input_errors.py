@@ -1058,6 +1058,16 @@ def test_dem_aware_unrelated_bias(family, mechanisms, shot, detail):
 
 
 @pytest.mark.timeout(15, method="thread")
+@pytest.mark.parametrize("family", ["bp_lsd", "bp_osd", "union_find", "relay_bp", "min_sum_bp"])
+def test_dem_aware_later_dead_detector_bias(family):
+    # D2 fires first with no fixed flip; D3 fires only because of its fixed flip.
+    decoder = DemAwareDecoder.from_dem("error(0.1) D0 D1\nerror(1) D3", family)
+    with pytest.raises(ValueError, match=r"detector 2 fired.*\(2 dead detectors fired\)") as rejection:
+        decoder.decode_syndrome([0, 0, 1, 0])
+    assert "shot XOR" in str(rejection.value)
+
+
+@pytest.mark.timeout(15, method="thread")
 @pytest.mark.parametrize("inner", ["union_find", "bp_osd"])
 def test_edgeless_first_logical_subgraph_keeps_observable_slots(inner):
     dem, coords = _EDGELESS_DEM, _EDGELESS_COORDS

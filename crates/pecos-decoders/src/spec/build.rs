@@ -3657,20 +3657,31 @@ mod unflippable_tests {
         }
     }
 
-    fn assert_unrelated_bias(dem: &str, shot: &[u8], detail: &str) {
+    fn assert_bias_rejection(dem: &str, shot: &[u8], details: &[&str], explained: bool) {
         for &name in SUPPORT_REDUCING_SPECS {
-            let mut decoder = DecoderSpec::parse(name)
-                .unwrap()
-                .build(&DecodeModel::SingleDem(dem.into()))
-                .unwrap();
-            let error = decoder.decode_obs(shot).unwrap_err();
-            assert!(
-                matches!(error, DecoderError::InvalidSyndrome(_)),
-                "{name}: {error}"
-            );
-            assert!(error.to_string().contains(detail), "{name}: {error}");
-            assert!(!error.to_string().contains("shot XOR"), "{name}: {error}");
+            let (dem, shot) = (dem.to_owned(), shot.to_vec());
+            let details: Vec<String> = details.iter().map(|&d| d.to_owned()).collect();
+            with_timeout(move || {
+                let mut decoder = DecoderSpec::parse(name)
+                    .unwrap()
+                    .build(&DecodeModel::SingleDem(dem))
+                    .unwrap();
+                let error = decoder.decode_obs(&shot).unwrap_err();
+                assert!(
+                    matches!(error, DecoderError::InvalidSyndrome(_)),
+                    "{name}: {error}"
+                );
+                let message = error.to_string();
+                for detail in &details {
+                    assert!(message.contains(detail.as_str()), "{name}: {message}");
+                }
+                assert_eq!(message.contains("shot XOR"), explained, "{name}: {message}");
+            });
         }
+    }
+
+    fn assert_unrelated_bias(dem: &str, shot: &[u8], detail: &str) {
+        assert_bias_rejection(dem, shot, &[detail], false);
     }
 
     #[test]
@@ -3700,6 +3711,17 @@ mod unflippable_tests {
             "error(0.1) D0 D1\nerror(1) D3",
             &[0, 0, 1, 1],
             "detector 2 fired",
+        );
+    }
+
+    #[test]
+    fn later_dead_detector_bias_explains() {
+        // D2 fires first with no fixed flip; D3 fires only because of its fixed flip.
+        assert_bias_rejection(
+            "error(0.1) D0 D1\nerror(1) D3",
+            &[0, 0, 1, 0],
+            &["detector 2 fired", "(2 dead detectors fired)"],
+            true,
         );
     }
 

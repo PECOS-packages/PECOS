@@ -99,7 +99,7 @@ pub trait Decoder {
     /// - Internal decoder errors occur
     fn decode(&mut self, input: &ArrayView1<u8>) -> Result<Self::Result, Self::Error>;
 
-    /// Prepared syndrome rules, if used, in the order checked by `decode`.
+    /// Prepared rules that `decode` checks syndrome inputs against, in its order.
     /// Support-reducing wrappers consult them only to explain a rejection.
     fn parity_rules(&self) -> Option<&feasibility::ParityRules> {
         None

@@ -177,7 +177,7 @@ impl BivariateTricycleCode {
                 }
             }
         }
-        if hx.mul(&hz.transpose()) != F2Matrix::zeros(size, n) {
+        if hx.first_odd_overlap(&hz).is_some() {
             return Err(BivariateTricycleError::NonCommutingChecks);
         }
         let parity = |matrix: F2Matrix| {

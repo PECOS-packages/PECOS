@@ -101,8 +101,8 @@ impl HypergraphProductCode {
             }
         }
         assert_eq!(
-            hx.mul(&hz.transpose()),
-            F2Matrix::zeros(r1 * n2, n1 * r2),
+            hx.first_odd_overlap(&hz),
+            None,
             "hypergraph-product orthogonality is guaranteed by construction",
         );
 

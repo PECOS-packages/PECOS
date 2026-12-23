@@ -3,7 +3,7 @@
 
 //! Packed matrix kernels shared with the Verus driver in verification/packed.rs.
 //! Each row has ceil(width / 64) words. Only logical bits of the inputs
-//! matter. Both operations return rows with unused high bits cleared.
+//! matter. Matrix results have zero padding.
 
 use super::words::word_count;
 #[cfg(verus_keep_ghost)]
@@ -242,4 +242,77 @@ pub(super) fn multiply(a: &[Vec<u64>], n: usize, b: &[Vec<u64>], p: usize) -> Ve
     #[cfg(verus_keep_ghost)]
     proof! { finish(out@, m as int, p as int, product(a@, b@)); }
     out
+}
+
+// Both inputs may have arbitrary high padding.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires a.len() == b.len(), a.len() == (width + 63) / 64,
+    ensures r == dot(a@, b@, width as int),
+))]
+fn odd_overlap(a: &[u64], b: &[u64], width: usize) -> bool {
+    let full = width / 64;
+    // Share the fold_word proof with packed_dot, but keep its full-slice loop
+    // separate. Passing an explicit word count slows down matrix multiplication.
+    let mut folded = 0u64;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= full, full == width / 64,
+            a.len() == b.len(), b.len() == (width + 63) / 64,
+            odd(folded) == dot(a@, b@, 64 * i),
+    ))]
+    for i in 0..full {
+        #[cfg(verus_keep_ghost)]
+        proof! { fold_word(a@, b@, i as int, folded); }
+        folded ^= a[i] & b[i];
+    }
+    let tail_bits = width % 64;
+    if tail_bits != 0 {
+        let tail = logical_bits(a[full] & b[full], tail_bits);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            partial_word(a@, b@, full as int, width as int, tail, 0);
+            assert(tail >> 0u32 == tail) by (bit_vector);
+            parity_xor(folded, tail);
+        }
+        folded ^= tail;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let x = folded.count_ones();
+        assert(x & 1 == x % 2) by (bit_vector);
+    }
+    folded.count_ones() & 1 != 0
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires shape(a@, a.len() as int, width as int), shape(b@, b.len() as int, width as int),
+    ensures first_odd_pair(a@, b@, width as int, r),
+))]
+#[expect(
+    clippy::needless_range_loop,
+    reason = "Verus tracks the completed prefix by row index"
+)]
+pub(super) fn first_odd_overlap(
+    a: &[Vec<u64>],
+    b: &[Vec<u64>],
+    width: usize,
+) -> Option<(usize, usize)> {
+    if width == 0 || b.is_empty() {
+        return None;
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= a.len(), shape(a@, a.len() as int, width as int),
+            shape(b@, b.len() as int, width as int), no_hit(a@, b@, width as int, i as int, 0),
+    ))]
+    for i in 0..a.len() {
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant i < a.len(), j <= b.len(), shape(a@, a.len() as int, width as int),
+                shape(b@, b.len() as int, width as int), no_hit(a@, b@, width as int, i as int, j as int),
+        ))]
+        for j in 0..b.len() {
+            if odd_overlap(&a[i], &b[j], width) {
+                return Some((i, j));
+            }
+        }
+    }
+    None
 }

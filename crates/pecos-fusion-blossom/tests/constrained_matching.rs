@@ -201,14 +201,14 @@ fn exclusion_bound_and_sum_overflow() {
 }
 
 #[test]
-fn floored_cost_edges_and_empty_syndrome() {
+fn zero_cost_edges_and_empty_syndrome() {
     let mut decoder = FusionBlossomDecoder::new(FusionBlossomConfig {
         num_nodes: Some(1),
         ..Default::default()
     })
     .unwrap();
     decoder.add_boundary_edge(0, &[0], Some(0.0)).unwrap();
-    assert_eq!(decoder.edge_cost(0).unwrap(), 2);
+    assert_eq!(decoder.edge_cost(0).unwrap(), 0);
     assert_eq!(decoder.cost_unit().to_bits(), 0.001f64.to_bits());
     assert_eq!(
         decoder.decode_constrained(&[0], &[], &[0]).unwrap(),
@@ -220,7 +220,7 @@ fn floored_cost_edges_and_empty_syndrome() {
 }
 
 #[test]
-fn floored_cost_exclusion_selects_feasible_alternative() {
+fn zero_cost_exclusion_selects_feasible_alternative() {
     let mut decoder = FusionBlossomDecoder::new(FusionBlossomConfig {
         num_nodes: Some(2),
         ..Default::default()
@@ -229,7 +229,7 @@ fn floored_cost_exclusion_selects_feasible_alternative() {
     decoder.add_boundary_edge(0, &[0], Some(0.0)).unwrap();
     decoder.add_edge(0, 1, &[], Some(0.0)).unwrap();
     decoder.add_boundary_edge(1, &[], Some(0.0)).unwrap();
-    assert_eq!(decoder.edge_cost(2).unwrap(), 2);
+    assert_eq!(decoder.edge_cost(2).unwrap(), 0);
     assert_eq!(
         decoder.decode_constrained(&[1, 0], &[], &[0]).unwrap(),
         Some(vec![1, 2])
@@ -587,7 +587,7 @@ fn minimum_static_weight_requires_safe_bound() {
     })
     .unwrap();
     assert!(
-        matches!(decoder.add_edge(0,1,&[],Some(0.0)),Err(pecos_fusion_blossom::FusionBlossomError::InvalidGraph(message)) if message.contains("minimum static weight 2"))
+        matches!(decoder.add_edge(0,1,&[],Some(0.0)),Err(pecos_fusion_blossom::FusionBlossomError::InvalidGraph(message)) if message.contains("no valid stub weight exists") && message.contains("reduce num_nodes"))
     );
 }
 
@@ -622,4 +622,85 @@ fn invalid_edge_cost_reports_index_and_count() {
         matches!(decoder.edge_cost(7), Err(DecoderError::InvalidEdge(message))
         if message.contains("index 7") && message.contains("num_edges 1"))
     );
+}
+
+#[test]
+fn randomized_zero_weight_t_joins() {
+    use pecos_fusion_blossom::SyndromeData;
+
+    let mut seed = 1908;
+    for case in 0..50_000 {
+        // Random tree, optionally with a boundary and up to three extra edges.
+        let n = 2 + random(&mut seed, 6);
+        let vertices = n + random(&mut seed, 2);
+        let mut pairs: Vec<_> = (1..vertices).map(|v| (random(&mut seed, v), v)).collect();
+        for _ in 0..random(&mut seed, 4) {
+            let b = 1 + random(&mut seed, vertices - 1);
+            let pair = (random(&mut seed, b), b);
+            if !pairs.contains(&pair) {
+                pairs.push(pair);
+            }
+        }
+        let zero = random(&mut seed, pairs.len());
+        let mut brute = Brute { n, edges: vec![] };
+        let mut zeros = vec![];
+        let mut syndrome = vec![0; n];
+        let config = FusionBlossomConfig {
+            num_nodes: Some(n),
+            ..Default::default()
+        };
+        let mut plain = FusionBlossomDecoder::new(config).unwrap();
+        let mut modified = FusionBlossomDecoder::new(config).unwrap();
+        for (i, (a, b)) in pairs.into_iter().enumerate() {
+            let w = if i == zero {
+                0
+            } else {
+                2 * u32::try_from(random(&mut seed, 5)).unwrap()
+            };
+            if w == 0 {
+                zeros.push(i);
+            }
+            brute.edges.push((a, b, u64::from(w), 0));
+            for (decoder, weight) in [
+                (&mut plain, w),
+                (&mut modified, if w == 0 { 10 } else { w }),
+            ] {
+                let cost = Some(f64::from(weight) / 1000.0);
+                if b == n {
+                    decoder.add_boundary_edge(a, &[], cost).unwrap();
+                } else {
+                    decoder.add_edge(a, b, &[], cost).unwrap();
+                }
+            }
+            // Sampling a subset of edges guarantees a feasible syndrome.
+            if random(&mut seed, 2) == 1 {
+                syndrome[a] ^= 1;
+                if b < n {
+                    syndrome[b] ^= 1;
+                }
+            }
+        }
+        let corrections = brute.corrections(&syndrome);
+        let defects: Vec<_> = (0..n).filter(|&v| syndrome[v] != 0).collect();
+        let shot = SyndromeData::from_defects(defects.clone());
+        let erased = SyndromeData::with_erasures(defects, zeros.clone());
+        let dynamic = SyndromeData {
+            dynamic_weights: Some(zeros.into_iter().map(|i| (i, 0)).collect()),
+            ..shot.clone()
+        };
+        for result in [
+            plain.decode_advanced(shot),
+            modified.decode_advanced(erased),
+            modified.decode_advanced(dynamic),
+        ] {
+            let mut edges = result.unwrap().matched_edges;
+            edges.sort_unstable();
+            let cost: u64 = edges.iter().map(|&i| brute.edges[i].2).sum();
+            assert_eq!(cost, corrections[0].0, "case {case}: {edges:?}");
+            assert!(
+                corrections.iter().any(|c| c.2 == edges),
+                "case {case}: {edges:?}"
+            );
+        }
+    }
 }

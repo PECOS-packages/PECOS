@@ -7,6 +7,9 @@ use pecos_fusion_blossom::{
     FusionBlossomConfig, FusionBlossomDecoder, FusionBlossomError, PartitionConfig, SolverType,
     SyndromeData, VertexRange,
 };
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
 
 struct Graph {
     n: usize,
@@ -245,10 +248,27 @@ fn parallel_r3() {
     .two_leaves(4, 6);
 }
 
-// Unstubbed R2 can hang. Always use a timeout for mutation runs.
-
 #[test]
 fn parallel_r2() {
+    // Without stubs the library loops forever on R2, so bound the decode and
+    // fail instead of hanging the test run.
+    let (done, finished) = mpsc::channel();
+    thread::spawn(move || {
+        r2().two_leaves(1, 3);
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(Duration::from_secs(60)) {
+        Ok(()) => {}
+        Err(RecvTimeoutError::Timeout) => {
+            panic!(
+                "R2 did not finish within 60 s; the stub layout no longer prevents the library loop"
+            )
+        }
+        Err(RecvTimeoutError::Disconnected) => panic!("R2 decode panicked; see the message above"),
+    }
+}
+
+fn r2() -> Graph {
     Graph {
         n: 10,
         virtuals: &[0],
@@ -266,7 +286,6 @@ fn parallel_r2() {
         defects: &[1, 5, 9],
         optimum: 24,
     }
-    .two_leaves(1, 3);
 }
 
 // R4 and R5 guard layout and stub weight on positive-weight graphs.

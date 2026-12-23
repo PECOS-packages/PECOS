@@ -288,6 +288,21 @@ pivot needs no phase update. The other layouts compute the parity in
 their own row loops.
 The `random_mz_` tests exercise that wiring and the exported Y phase.
 
+In `DenseStab`, both column planes use the verified `xor_support`
+helper. The stabilizer mask includes the pivot, so its support XORs
+with itself and disappears. The paired destabilizer is excluded during
+phase and row multiplication. After its old columns are cleared, adding
+its bit to the column mask copies the old pivot into the empty lane.
+The Z sites from the phase calculation are reused before collecting X.
+
+The Verus caller `check_pivot_support` proves this cancellation and copy
+for any site and pivot lane, assuming the masks include the pivot, the
+site list describes its support without duplicates and the paired lane
+has been cleared. The Rust test `random_mz_replaces_pivot_in_both_views`
+checks the wiring across three words, including stale Y support, both
+forced outcomes and repeat measurement. Site collection, clearing the old
+paired support and the full collapse sequence remain outside this proof.
+
 For `DenseStabColOnly`, Verus also checks the
 [pivot selector](src/dense_stab_variants/mz_pivot.rs) against its
 [selection rule](verification/mz_pivot.rs). Given a valid site, correctly
@@ -324,8 +339,7 @@ test checks both outcomes with selected rows spanning three words.
 The caller still supplies the planes, measured column and old pivot
 phase. The proofs do not cover the full call sequence, replacement of
 the pivot support with Z, tableau validity after collapse or outcome
-probabilities. Support updates in other layouts are also outside this
-proof.
+probabilities. The dual layout shares the column XOR proof described above.
 
 ### Benchmarking deterministic Z measurement
 

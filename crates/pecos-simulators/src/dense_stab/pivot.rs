@@ -197,7 +197,7 @@ pub(crate) fn multiply_selected(
         sites@.no_duplicates(),
     ensures support_updated(old(plane)@, final(plane)@, selected@, sites@, sites@.len() as int, 0)
 ))]
-fn xor_support(plane: &mut [u64], selected: &[u64], sites: &[usize]) {
+pub(super) fn xor_support(plane: &mut [u64], selected: &[u64], sites: &[usize]) {
     let width = selected.len();
     #[cfg(verus_keep_ghost)]
     proof! { assert(plane@.len() == plane.len()); }

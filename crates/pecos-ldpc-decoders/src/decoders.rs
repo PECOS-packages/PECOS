@@ -1181,7 +1181,7 @@ impl pecos_decoder_core::ObservableDecoder for WeightedUnionFindDecoder {
         let result = self
             .decoder
             .decode(&syndrome.view(), &self.llrs, 1)
-            .map_err(pecos_decoder_core::DecoderError::from)?;
+            .map_err(|error| self.support.explain_rejection(error.into()))?;
         let mut observables = self
             .dem
             .observables_obsmask_from_correction(result.decoding.as_slice().unwrap_or(&[]));

@@ -11,11 +11,15 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   BP+OSD, BeliefFind, native Relay BP and Min-Sum BP, mwpf, and PyMatching now
   reject syndromes outside their own model's span before decoding (#1868).
   They return `InvalidSyndrome` (`ValueError` in Python), naming the fired
-  detectors in a violated even-parity rule. BP+LSD, BP+OSD, BeliefFind, Relay BP
-  and Min-Sum BP also reject a fired check that no column touches, with the
-  unflippable-detector wording of the #1266 entry below. BP+LSD, BP+OSD and
-  BeliefFind syndrome inputs also check length (`InvalidDimensions`) and reject
-  non-binary bytes; BP+OSD received vectors retain their existing interpretation.
+  detectors in a violated even-parity rule. Building the rules once per model
+  adds little cost per shot and takes about 1.4 ms for a 1,008-detector circuit
+  DEM, but setup grows roughly cubically for hyperedge-only matrices (about
+  0.37, 3.3 and 45 seconds for 4,000, 8,000 and 16,000 checks in release builds).
+  BP+LSD, BP+OSD, BeliefFind, Relay BP and Min-Sum BP also reject a fired
+  check that no column touches, with the unflippable-detector wording of the
+  #1266 entry below. BP+LSD, BP+OSD and BeliefFind syndrome inputs also check
+  length (`InvalidDimensions`) and reject non-binary bytes. BP+OSD received
+  vectors retain their existing interpretation.
   `LogicalSubgraphDecoder`, its parallel variant, and `LogicalCircuitDecoder`
   with any budget report parity violations with global detector indices.
   `beamsearch`, which always has a phase 2, skips a phase-1 window if its
@@ -23,8 +27,16 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   decides feasibility on the residual syndrome and its decoder family
   determines the error wording. A Rust `BeamSearchWindowedDecoder` built
   without phase 2 reports such violations with global detector indices before
-  decoding. CSS UF checks each sector and names sector or concatenated indices
-  as appropriate. Other inner errors retain their indices.
+  decoding. Beam search requires a buffer of at least `core_extend` plus the
+  longest detector time span of any positive-probability error component,
+  rounded up, and refuses to build otherwise: a smaller buffer can commit a
+  truncated column, which rejected sampled shots and accepted out-of-span ones.
+  `UfDecoder::from_matching_graph` now returns `InvalidGraph` for an endpoint
+  above the boundary node, which previously caused an indexing panic. A
+  self-loop no longer counts as touching its detector, so firing a detector
+  touched only by self-loops is rejected. CSS UF checks each sector and names
+  sector or concatenated indices as appropriate. Other inner errors retain
+  their indices.
   `WindowedLogicalSubgraphDecoder` retains its window-solvability check: edgeless
   and boundaryless-pair observing regions can fail construction with a local row
   index, before a shot can be decoded. It has no global composite parity check.
@@ -42,8 +54,10 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   The randomized fault-distance upper bound treats a rejected sample as having
   no witness.
 
-- **Changed:** `WindowedLogicalSubgraphStrategy::new` takes a `CheckedWindowPlan`,
-  returned by `LogicalSubgraphDecoder::window_plan`; `PlanEntry` gains `edgeless`.
+- **Changed:** `LogicalSubgraphDecoder::window_plan` now returns a
+  `CheckedWindowPlan`, which `WindowedLogicalSubgraphStrategy::new` now takes.
+  Call `.plan()` to access the underlying `LogicalSubgraphWindowPlan`.
+  `PlanEntry` gains `edgeless`.
   Rust and Python `from_membership` reject repeated detector IDs within a membership.
   `LogicalCircuitDecoder.actual_num_windows` reports 0 for edgeless entries (#1868).
 

@@ -394,6 +394,23 @@ impl DemSupport {
         Ok(())
     }
 
+    /// Give a rejection from the reduced decoder in the caller's shot coordinates.
+    /// Call only after `bias_syndrome` has validated and transformed the shot.
+    #[must_use]
+    pub fn explain_rejection(&self, error: DecoderError) -> DecoderError {
+        match error {
+            DecoderError::InvalidSyndrome(mut message) if !self.syndrome_bias.is_empty() => {
+                message.push_str(
+                    ". The checked syndrome is the shot XOR the detector flips of the model's \
+                     certain (p=1) mechanisms. The shot may be inconsistent with mechanisms the \
+                     model marks certain. Check the DEM's p=1 lines or the error_rate override.",
+                );
+                DecoderError::InvalidSyndrome(message)
+            }
+            other => other,
+        }
+    }
+
     /// Validate caller input, apply the fixed syndrome bias, and reject dead rows.
     ///
     /// # Errors
@@ -424,9 +441,9 @@ impl DemSupport {
         if let Some(index) = fired.next() {
             let count = 1 + fired.count();
             let noun = if count == 1 { "detector" } else { "detectors" };
-            return Err(DecoderError::InvalidSyndrome(format!(
+            return Err(self.explain_rejection(DecoderError::InvalidSyndrome(format!(
                 "detector {index} fired but no uncertain error mechanism can flip it ({count} dead {noun} fired)"
-            )));
+            ))));
         }
         Ok(())
     }
@@ -1085,7 +1102,7 @@ where
         let result = self
             .decoder
             .decode(&self.syndrome_arr.view())
-            .map_err(Into::into)?;
+            .map_err(|error| self.support.explain_rejection(error.into()))?;
 
         let correction = result.correction();
         let mut observables = self.dem.observables_obsmask_from_correction(correction);

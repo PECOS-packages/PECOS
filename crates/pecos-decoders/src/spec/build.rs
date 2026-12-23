@@ -3395,26 +3395,27 @@ mod projection_tests {
         }
     }
 
-    // contract: graphlike phase-1 slices can leave raw hyperedges for phase 2 to project.
     #[cfg(feature = "uf")]
     #[test]
     fn beam_phase_two_projects_and_names_typed_policy() {
-        let coords = "detector(0,0,0) D0\ndetector(0,0,3) D1\ndetector(0,0,6) D2\n";
+        // A sufficient buffer exposes every raw hyperedge to phase 1, which
+        // rejects it. Exercise the phase-2 factory's projection context directly.
         let mut spec = DecoderSpec::parse("beamsearch:k=1,step=1,buf=1").unwrap();
         let DecoderSpec::BeamSearch(config) = &mut spec else {
             unreachable!()
         };
         *config.phase2 = DecoderSpec::parse("astar").unwrap();
-        let mut decoder = spec
-            .build(&DecodeModel::SingleDem(format!("{RAW}{coords}")))
-            .unwrap();
+        let phase2 = |text| {
+            let model = DecodeModel::StructuredDem(StructuredDem::from_dem_str(text).unwrap());
+            build_in_context(
+                &config.phase2,
+                &model,
+                &ProjectionContext::default().phase2(),
+            )
+        };
+        let mut decoder = phase2(RAW).unwrap();
         assert!(decoder.decode_obs(&[0, 0, 0]).unwrap().is_zero());
-        let text = format!("{IRREDUCIBLE}{coords}");
-        let error = spec
-            .build(&DecodeModel::SingleDem(text.clone()))
-            .err()
-            .unwrap()
-            .to_string();
+        let error = phase2(IRREDUCIBLE).err().unwrap().to_string();
         for part in [
             "astar",
             "beamsearch phase-2 decoder",
@@ -3426,12 +3427,16 @@ mod projection_tests {
         ] {
             assert!(error.contains(part), "{error}");
         }
+        let mut beam = spec
+            .build(&DecodeModel::SingleDem(DECOMPOSED.into()))
+            .unwrap();
+        assert!(beam.decode_obs(&[0, 0, 0]).unwrap().is_zero());
         let DecoderSpec::BeamSearch(config) = &mut spec else {
             unreachable!()
         };
         *config.phase2 = with_drop("astar");
         let error = spec
-            .build(&DecodeModel::SingleDem(text))
+            .build(&DecodeModel::SingleDem(IRREDUCIBLE.into()))
             .err()
             .unwrap()
             .to_string();
@@ -3591,11 +3596,11 @@ mod unflippable_tests {
                 let mut decoder = DecoderSpec::parse(name)
                     .unwrap()
                     .build(&DecodeModel::SingleDem(
-                        "error(1) D0\nerror(0.1) D0 D1".into(),
+                        "error(1) D0 D2\nerror(0.1) D0 D1".into(),
                     ))
                     .unwrap();
-                decoder.decode_obs(&[1, 0]).unwrap();
-                let error = decoder.decode_obs(&[0, 0]).unwrap_err();
+                decoder.decode_obs(&[1, 0, 1]).unwrap();
+                let error = decoder.decode_obs(&[0, 0, 1]).unwrap_err();
                 assert!(
                     matches!(error, DecoderError::InvalidSyndrome(_)),
                     "{name}: {error}"
@@ -3604,6 +3609,23 @@ mod unflippable_tests {
                     error.to_string().contains("must have even parity"),
                     "{name}: {error}"
                 );
+                let inner = pecos_decoder_core::errors::parity_rule_message(&[0], 2);
+                assert!(error.to_string().contains(&inner), "{name}: {error}");
+                let dead = decoder.decode_obs(&[1, 0, 0]).unwrap_err();
+                assert!(matches!(dead, DecoderError::InvalidSyndrome(_)));
+                assert!(dead.to_string().contains("detector 2 fired"), "{dead}");
+                for rejection in [error, dead] {
+                    let message = rejection.to_string();
+                    for part in [
+                        "shot XOR",
+                        "certain (p=1) mechanisms",
+                        "may be inconsistent",
+                        "DEM's p=1 lines",
+                        "error_rate override",
+                    ] {
+                        assert!(message.contains(part), "{name}: {message}");
+                    }
+                }
             });
         }
     }
@@ -3702,6 +3724,49 @@ mod unflippable_tests {
                     .contains("index 1 must be 0 or 1")
             );
         });
+    }
+
+    #[cfg(feature = "pymatching")]
+    #[test]
+    fn beam_refuses_truncated_core_column() {
+        let model = DecodeModel::SingleDem(
+            "error(0.1) D5 L0
+             error(0.1) D0 D4 L0
+             error(0.1) D1 D3 L1
+             detector(0,0,0) D0
+             detector(1,0,0) D1
+             detector(2,0,1) D2
+             detector(3,0,1) D3
+             detector(4,0,2) D4
+             detector(5,0,2) D5"
+                .into(),
+        );
+        for name in [
+            "beamsearch:step=1,buffer=1",
+            "beamsearch:step=1",
+            "beamsearch:step=1,buffer=0",
+        ] {
+            let result = DecoderSpec::parse(name).unwrap().build(&model);
+            let Err(DecoderError::InvalidConfiguration(message)) = result else {
+                panic!("{name} must refuse a truncated core column");
+            };
+            assert!(message.contains("buffer 1"), "{message}");
+            assert!(message.contains("longest component span 2"), "{message}");
+            assert!(message.contains("core_extend 0"), "{message}");
+            assert!(message.contains("raise buffer to at least 2"), "{message}");
+        }
+        let mut decoder = DecoderSpec::parse("beamsearch:step=1,buffer=2")
+            .unwrap()
+            .build(&model)
+            .unwrap();
+        assert_eq!(
+            decoder.decode_to_observables(&[1, 0, 0, 0, 1, 0]).unwrap(),
+            1
+        );
+        assert!(matches!(
+            decoder.decode_obs(&[1, 0, 0, 0, 0, 0]),
+            Err(DecoderError::InvalidSyndrome(_))
+        ));
     }
 
     #[cfg(feature = "pymatching")]

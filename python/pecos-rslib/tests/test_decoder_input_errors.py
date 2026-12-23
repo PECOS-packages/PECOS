@@ -1007,6 +1007,20 @@ def test_dem_aware_parity(family):
 
 
 @pytest.mark.timeout(15, method="thread")
+@pytest.mark.parametrize("family", ["bp_lsd", "bp_osd", "union_find", "relay_bp", "min_sum_bp"])
+def test_dem_aware_explains_certain_mechanism_bias(family):
+    decoder = DemAwareDecoder.from_dem("error(1) D0 D2\nerror(0.1) D0 D1", family)
+    for shot, detail in [([0, 0, 1], "detector 0 is set.*even parity"), ([1, 0, 0], "detector 2 fired")]:
+        with pytest.raises(ValueError, match=detail) as exc:
+            decoder.decode_syndrome(shot)
+        message = str(exc.value)
+        assert "shot XOR" in message
+        assert "certain (p=1) mechanisms" in message
+        assert "may be inconsistent" in message
+        assert "DEM's p=1 lines or the error_rate override" in message
+
+
+@pytest.mark.timeout(15, method="thread")
 @pytest.mark.parametrize("inner", ["union_find", "bp_osd"])
 def test_edgeless_first_logical_subgraph_keeps_observable_slots(inner):
     dem, coords = _EDGELESS_DEM, _EDGELESS_COORDS

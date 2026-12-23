@@ -215,6 +215,23 @@ decode errors as outcomes. `DemAwareDecoder.from_dem(..., "union_find", ...)`
 has no prior override: passing `error_rate` raises `ValueError`, even for a
 valid probability. The spec `union_find` uses DEM priors as edge weights.
 
+A syndrome outside the model's span raises `ValueError` on parity-checking
+routes. The message names the fired detectors in a violated even-parity rule.
+For Tesseract and Tesseract Trellis this applies to decoder specs, including
+`SampleBatch.decode`. The raw Python `TesseractDecoder` and
+`TesseractTrellisDecoder` methods `decode_syndrome`, `decode_from_defects` and
+`decode_batch` keep their `low_confidence` result contract and do not raise for
+a parity violation.
+
+A*, PECOS UF, PyMatching, both Tesseract decoders, mwpf, the six
+support-reducing families above, beam windows and logical subgraphs build
+parity rules once at construction. Per-shot checks are inexpensive. Setup is
+typically negligible for circuit-level DEMs (about 1.4 ms for 1,008 detectors).
+For hyperedge-only matrices it grows roughly cubically with the number of
+checks. In a local release build, random weight-4 columns at three columns per
+check took about 0.37, 3.3 and 45 seconds for 4,000, 8,000 and 16,000 checks,
+respectively.
+
 Raw BP-OSD, BP-LSD, soft-information BP and BeliefFind builders require finite
 priors strictly in `(0, 1)`. MBP requires a finite error rate in `(0, 1)` and
 positive XYZ weights whose normalized Pauli probabilities have finite `(1-p)/p`

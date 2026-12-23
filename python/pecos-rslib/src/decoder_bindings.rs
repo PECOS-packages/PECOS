@@ -3838,27 +3838,40 @@ impl PyDemAwareDecoder {
             .bias_syndrome(&mut syndrome, self.dem_check_matrix.num_detectors)
             .map_err(decoder_runtime_error_to_py)?;
         let arr = Array1::from_vec(syndrome);
+        // Preserve each backend's Python error mapping unless the syndrome
+        // that reached the decoder includes a certain-mechanism bias.
+        let biased = !self.support.syndrome_bias().is_empty();
+        let ldpc_error = |error| match error {
+            pecos_decoders::LdpcError::InvalidSyndrome(_) if biased => {
+                decoder_runtime_error_to_py(self.support.explain_rejection(error.into()))
+            }
+            other => decoder_runtime_error_to_py(other),
+        };
+        let relay_error = |error| match error {
+            pecos_decoders::RelayBpError::InvalidSyndrome(_) if biased => {
+                decoder_runtime_error_to_py(self.support.explain_rejection(error.into()))
+            }
+            other => relay_error_to_py(other),
+        };
         let (decoding, converged, iterations) = match &mut self.inner {
             InnerDecoder::BpOsd(d) => {
-                let r = d.decode(&arr.view()).map_err(decoder_runtime_error_to_py)?;
+                let r = d.decode(&arr.view()).map_err(ldpc_error)?;
                 (r.decoding.to_vec(), r.converged, r.iterations)
             }
             InnerDecoder::BpLsd(d) => {
-                let r = d.decode(&arr.view()).map_err(decoder_runtime_error_to_py)?;
+                let r = d.decode(&arr.view()).map_err(ldpc_error)?;
                 (r.decoding.to_vec(), r.converged, r.iterations)
             }
             InnerDecoder::UnionFind(d) => {
-                let r = d
-                    .decode(&arr.view(), &[], 0)
-                    .map_err(decoder_runtime_error_to_py)?;
+                let r = d.decode(&arr.view(), &[], 0).map_err(ldpc_error)?;
                 (r.decoding.to_vec(), r.converged, r.iterations)
             }
             InnerDecoder::RelayBp(d) => {
-                let r = d.decode(&arr.view()).map_err(relay_error_to_py)?;
+                let r = d.decode(&arr.view()).map_err(relay_error)?;
                 (r.decoding.to_vec(), r.converged, r.iterations)
             }
             InnerDecoder::MinSumBp(d) => {
-                let r = d.decode(&arr.view()).map_err(relay_error_to_py)?;
+                let r = d.decode(&arr.view()).map_err(relay_error)?;
                 (r.decoding.to_vec(), r.converged, r.iterations)
             }
         };

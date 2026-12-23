@@ -962,7 +962,7 @@ impl ParallelLogicalSubgraphDecoder {
             .zip(self.decoders.par_iter())
             .map(|(sg, dec_mutex)| {
                 let n = sg.detector_map.len();
-                let mut guard = dec_mutex.lock().unwrap();
+                let mut guard = dec_mutex.lock().expect("the decoder mutex is poisoned only if another decode panicked while holding it");
                 let Some(dec) = guard.as_mut() else {
                     return Ok(false);
                 };

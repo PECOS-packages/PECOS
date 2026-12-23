@@ -16,23 +16,24 @@ use pecos_decoder_core::ObservableDecoder;
 use pecos_decoder_core::correlated_decoder::EdgeTrackingDecoder;
 use pecos_decoder_core::errors::{DecoderError, check_syndrome_length};
 use pecos_decoder_core::window::{DemBoundaryKind, StructuredDem};
+use std::ops::Range;
 
 /// Configuration for the windowed decoder.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BeamWindowConfig {
     /// Commit rounds per window (step size). 0 = auto (code distance).
     pub step_size: usize,
-    /// Buffer rounds on each side of the core. 0 = non-overlapping.
-    /// Recommended: set equal to code distance for near-zero penalty.
-    /// With zero buffer, a truncated committed edge can leave an out-of-span
-    /// phase-2 residual. Edges must span no more rounds than the buffer.
+    /// Buffer rounds on each side of the core. Must be at least `core_extend`
+    /// plus the longest detector time span of any positive-probability error
+    /// component, rounded up. A component must not mix negative and
+    /// non-negative detector times.
+    /// Zero here means no buffer. The `beamsearch` spec resolves zero automatically.
     pub buffer_size: usize,
     /// Half-width of Type-2 seam windows in rounds. 0 = auto (step/2).
     pub seam_half_width: usize,
     /// Extend core by this many layers into the buffer on each side.
     /// Committed edges can touch the extended core, capturing more
     /// boundary corrections. 0 = strict core only (default).
-    /// Extending beyond the buffer can similarly produce an out-of-span residual.
     pub core_extend: usize,
     /// Maximum edge weight for Phase-1 commit. Only correction edges
     /// with weight below this are committed (high-confidence corrections).
@@ -65,6 +66,82 @@ fn window_parameters(
     let total_t = num_rounds as f64;
 
     Ok((det_times, num_detectors, step_size, total_t))
+}
+
+/// The same half-open time ranges drive projection and commit.
+struct BeamRanges {
+    core: Range<f64>,
+    window: Range<f64>,
+}
+
+fn beam_ranges(
+    step: f64,
+    total: f64,
+    extend: f64,
+    buffer: usize,
+) -> impl Iterator<Item = BeamRanges> {
+    let buffer = buffer as f64;
+    std::iter::successors(Some(0.0), move |start| Some(start + step))
+        .take_while(move |&start| start < total)
+        .map(move |start| {
+            let last = start + 2.0 * step > total;
+            let end = if last { total + 1.0 } else { start + step };
+            let window_end = if last { end } else { end + buffer };
+            BeamRanges {
+                core: start - extend..end + extend,
+                window: (start - buffer).max(0.0)..window_end,
+            }
+        })
+}
+
+// For t in the extended core [s-X, E+X), every detector in its component
+// lies in [t-span, t+span], inside [s-B, E+B) when B >= X + span. The
+// left edge clamps to zero and the last window ends past every detector.
+fn check_beam_buffer(
+    dem: &StructuredDem,
+    times: &[f64],
+    config: &BeamWindowConfig,
+) -> Result<(), DecoderError> {
+    let buffer = config.buffer_size;
+    let extend = config.core_extend;
+    let mut longest = 0.0_f64;
+    for error in dem.errors.iter().filter(|error| error.probability > 0.0) {
+        for part in &error.components {
+            let mut first = f64::INFINITY;
+            let mut last = f64::NEG_INFINITY;
+            let mut negative = None;
+            for &d in &part.detectors {
+                let &t = times.get(d as usize).ok_or_else(|| {
+                    DecoderError::InvalidConfiguration(format!("missing time for detector {d}"))
+                })?;
+                if t < 0.0 {
+                    negative = Some((d, t));
+                }
+                first = first.min(t);
+                last = last.max(t);
+            }
+            // No window reaches below zero, so a wholly negative component is never
+            // committed. One that also reaches zero or later can be cut at zero.
+            if let Some((d, t)) = negative {
+                if last >= 0.0 {
+                    return Err(DecoderError::InvalidConfiguration(format!(
+                        "beamsearch buffer {buffer} cannot cover detector {d} at negative time {t}, which shares an error component with a detector at time {last}; no window extends below zero, so use non-negative detector times"
+                    )));
+                }
+                continue;
+            }
+            if first <= last {
+                longest = longest.max(last - first);
+            }
+        }
+    }
+    let minimum = (longest.ceil() as u128).saturating_add(extend as u128);
+    if (buffer as u128) < minimum {
+        return Err(DecoderError::InvalidConfiguration(format!(
+            "beamsearch buffer {buffer} is too small for longest component span {longest} and core_extend {extend}; raise buffer to at least {minimum}"
+        )));
+    }
+    Ok(())
 }
 
 /// Extract a soft-boundary window from the shared structured DEM.
@@ -153,7 +230,7 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
     ///
     /// Returns `DecoderError` if the DEM is outside
     /// [`StructuredDem::from_dem_str`]'s strict flattened grammar, the beam width
-    /// is zero, or a factory fails.
+    /// is zero, the buffer is insufficient, or a factory fails.
     pub fn from_dem<F1, F2>(
         dem: &str,
         config: BeamSearchConfig,
@@ -174,8 +251,8 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
     ///
     /// # Errors
     ///
-    /// Returns `DecoderError` if the beam width is zero, the model is incompatible,
-    /// or a factory fails.
+    /// Returns `DecoderError` if the beam width is zero, the buffer is
+    /// insufficient, the model is incompatible, or a factory fails.
     pub fn from_structured_dem<F1, F2>(
         dem: &StructuredDem,
         config: BeamSearchConfig,
@@ -194,27 +271,19 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
         }
         let (det_times, num_detectors, step_size, total_t) =
             window_parameters(dem, &config.window)?;
-        let buffer_size = config.window.buffer_size;
+        let step = step_size as f64;
+        check_beam_buffer(dem, &det_times, &config.window)?;
 
         let mut windows = Vec::new();
         let mut unflippable = Vec::new();
-        let mut t_start = 0.0f64;
-
-        while t_start < total_t {
-            let is_last = t_start + 2.0 * step_size as f64 > total_t;
-            let t_core_end = if is_last {
-                total_t + 1.0
-            } else {
-                t_start + step_size as f64
-            };
-            let t_win_start = (t_start - buffer_size as f64).max(0.0);
-            let t_win_end = if is_last {
-                total_t + 1.0
-            } else {
-                t_core_end + buffer_size as f64
-            };
-
-            let (local_to_global, window_dem) = render_soft_window(dem, t_win_start, t_win_end)?;
+        for ranges in beam_ranges(
+            step,
+            total_t,
+            config.window.core_extend as f64,
+            config.window.buffer_size,
+        ) {
+            let (local_to_global, window_dem) =
+                render_soft_window(dem, ranges.window.start, ranges.window.end)?;
 
             let graph = pecos_decoder_core::DemMatchingGraph::from_dem_str(&window_dem)?;
             let parity_rules = pecos_decoder_core::feasibility::ParityRules::new(
@@ -229,13 +298,9 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
                     .iter()
                     .map(|&d| local_to_global[d] as usize),
             );
-            let ext = config.window.core_extend as f64;
             let is_core: Vec<bool> = local_to_global
                 .iter()
-                .map(|&gid| {
-                    let t = det_times[gid as usize];
-                    t >= (t_start - ext) && t < (t_core_end + ext)
-                })
+                .map(|&gid| ranges.core.contains(&det_times[gid as usize]))
                 .collect();
 
             let num_local = local_to_global.len();
@@ -269,8 +334,6 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
                     num_local,
                 });
             }
-
-            t_start += step_size as f64;
         }
 
         let residual_decoder = if let Some(ref mut f2) = phase2_factory {
@@ -683,7 +746,81 @@ mod tests {
     }
 
     #[test]
-    fn beamsearch_accepts_components_that_coincide_after_projection() {
+    fn beam_buffer_tracks_fractional_boundaries_and_extended_cores() {
+        let build = |dem: &str, step_size, buffer_size, core_extend| {
+            let config = BeamSearchConfig {
+                window: BeamWindowConfig {
+                    step_size,
+                    buffer_size,
+                    core_extend,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            BeamSearchWindowedDecoder::from_dem(
+                dem,
+                config,
+                |text| UfDecoder::from_dem(text, UfDecoderConfig::windowed()),
+                None::<fn(&str) -> Result<Box<dyn ObservableDecoder>, DecoderError>>,
+            )
+        };
+        let fractional = "error(0.1) D0 D1\ndetector(0,0,1.75) D0\ndetector(0,0,4.5) D1";
+        // Even a pair wholly inside one core needs a buffer covering its span.
+        let aligned = "error(0.1) D0 D1\ndetector(0,0,2) D0\ndetector(0,0,3) D1";
+        for (dem, step, span, rounded) in [(fractional, 3, 2.75, 3), (aligned, 2, 1.0, 1)] {
+            for extend in [0, 2] {
+                let minimum = rounded + extend;
+                let error = build(dem, step, minimum - 1, extend).err().unwrap();
+                let message = error.to_string();
+                assert!(matches!(error, DecoderError::InvalidConfiguration(_)));
+                assert!(
+                    message.contains(&format!("component span {span}")),
+                    "{message}"
+                );
+                assert!(
+                    message.contains(&format!("core_extend {extend}")),
+                    "{message}"
+                );
+                assert!(
+                    message.contains(&format!("raise buffer to at least {minimum}")),
+                    "{message}"
+                );
+                assert!(build(dem, step, minimum, extend).is_ok());
+            }
+        }
+        // Measure each component separately, even when their joint effect cancels.
+        let split = "error(0.1) D0 ^ D1\ndetector(0,0,1) D1";
+        assert!(build(split, 1, 0, 0).is_ok());
+        let cancelled = "error(0.1) D0 D1 ^ D0 ^ D1\ndetector(0,0,1) D1";
+        assert!(matches!(
+            build(cancelled, 1, 0, 0),
+            Err(DecoderError::InvalidConfiguration(_))
+        ));
+        let negative = "error(0.1) D0 D1\ndetector(0,0,-0.5) D0";
+        assert!(matches!(
+            build(negative, 1, 10, 0),
+            Err(DecoderError::InvalidConfiguration(message))
+                if message.contains("buffer 10") && message.contains("negative time -0.5")
+        ));
+        // A wholly negative component is never inside a window, so it cannot be cut.
+        let separate = "error(0.1) D0\nerror(0.1) D1\ndetector(0,0,-1) D0\ndetector(0,0,0) D1";
+        assert!(build(separate, 1, 0, 0).is_ok());
+    }
+
+    #[test]
+    fn beam_buffer_ignores_zero_priors() {
+        let dem = "error(0) D0 D1
+                   error(0.1) D0 L0
+                   error(0.1) D1 L1
+                   detector(0,0,1) D1";
+        let residuals = Residuals::default();
+        let mut decoder = recording_beam(dem, two_window_config(), &residuals);
+        assert_eq!(decoder.decode_to_observables(&[1, 1]).unwrap(), 1);
+        assert_eq!(*residuals.borrow(), [[0, 0]]);
+    }
+
+    #[test]
+    fn beamsearch_requires_complete_committed_components() {
         // The split mechanism carries the only observable, so a wrong projection
         // of it shows up in the predictions rather than only in construction.
         let dem = "error(0.1) D0 D2 L0 ^ D0 D3\nerror(0.01) D0\nerror(0.01) D1\nerror(0.01) D2\nerror(0.01) D3\ndetector(0,0,0) D0\ndetector(0,0,1) D1\ndetector(0,0,2) D2\ndetector(0,0,3) D3";
@@ -703,23 +840,25 @@ mod tests {
                     UfDecoderConfig::fast(),
                 )?))
             };
-            let mut decoder =
-                BeamSearchWindowedDecoder::from_dem(dem, config, factory, Some(full_factory))
-                    .unwrap();
-            // A window that does not see D0 treats the projected component as a
-            // boundary edge carrying L0, so only the buffer wide enough to hold
-            // the whole mechanism is expected to agree with the full decoder.
+            let result =
+                BeamSearchWindowedDecoder::from_dem(dem, config, factory, Some(full_factory));
+            if buffer_size < 3 {
+                assert!(
+                    matches!(result, Err(DecoderError::InvalidConfiguration(message))
+                    if message.contains("raise buffer to at least 3"))
+                );
+                continue;
+            }
+            let mut decoder = result.unwrap();
             let mut reference = UfDecoder::from_dem(dem, UfDecoderConfig::fast()).unwrap();
             for bits in 0_u8..16 {
                 let syndrome: Vec<_> = (0..4).map(|bit| (bits >> bit) & 1).collect();
                 let predicted = decoder.decode_to_observables(&syndrome).unwrap();
-                if buffer_size == 3 {
-                    assert_eq!(
-                        predicted,
-                        reference.decode_to_observables(&syndrome).unwrap(),
-                        "syndrome {syndrome:?}"
-                    );
-                }
+                assert_eq!(
+                    predicted,
+                    reference.decode_to_observables(&syndrome).unwrap(),
+                    "syndrome {syndrome:?}"
+                );
             }
         }
     }

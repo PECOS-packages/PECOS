@@ -9,7 +9,7 @@
     feature = "mwpf"
 ))]
 use pecos_decoders::{DecodeModel, DecoderError, DecoderSpec};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 fn with_timeout(test: impl FnOnce() + Send + 'static) {
     let (send, receive) = std::sync::mpsc::channel();
@@ -242,9 +242,10 @@ fn assert_prediction_counts(mut counts: BTreeMap<&str, usize>) {
     for name in ["perturbed", "k_mwpm", "beamsearch"] {
         counts.remove(name);
     }
-    // mwpf answers wrongly for priors above 0.5 (#1905). Its negative-weight path
-    // collects defects from a randomly seeded hash set, and the tied solution it
-    // picks decides the mask, so the count is not pinned.
+    // Above p=0.5 (#1905), mwpf's primal_module.rs weight_preprocessing
+    // collects flipped defects in a randomly seeded hashbrown::HashSet.
+    // Iteration order can affect ties. The count was stable locally (131),
+    // but is not guaranteed across platforms or mwpf versions.
     counts.remove("mwpf");
 
     // Pin every remaining spec on this population, including zero counts.
@@ -311,7 +312,7 @@ fn randomized_decoder_span_differential() {
     // belief_matching_hybrid requires HybridDem; windowed requires explicit window/inner configuration.
     let mut findings = Vec::new();
     let mut prediction_failures = BTreeMap::new();
-    let mut coverage = BTreeMap::<String, (usize, usize)>::new();
+    let mut coverage = BTreeMap::<&str, (usize, usize)>::new();
     let mut dem_count = 0;
     let mut case_count = 0;
     let mut rng = pecos_random::PecosRng::seed_from_u64(1868);
@@ -402,6 +403,7 @@ fn randomized_decoder_span_differential() {
                         })
                         .collect()
                 };
+                let mut counted = BTreeSet::new();
                 for (name, family) in specs {
                     // Trellis documents a one-observable limit; keep the same
                     // detector model but restrict its observable population.
@@ -442,14 +444,16 @@ fn randomized_decoder_span_differential() {
                                 && shifted & !usize::from(touched) == 0
                         })
                         .count();
-                    let category = if family == "graph" || family == "pymatching_graph" {
-                        family
+                    // Count this DEM once for each independently derived model.
+                    // Trellis masks observables before merging, which can change
+                    // the detector span even though it uses the Tesseract model.
+                    let key = if name == "tesseract_trellis" {
+                        name
                     } else {
-                        "matrix"
+                        family
                     };
-                    // Count DEMs once per family, not once per spec.
-                    if matches!(name, "astar" | "pymatching" | "astar_full") {
-                        let count = coverage.entry(category.into()).or_default();
+                    if counted.insert(key) {
+                        let count = coverage.entry(key).or_default();
                         count.0 += usize::from(parity_only > 0);
                         count.1 += parity_only;
                     }
@@ -523,12 +527,27 @@ fn randomized_decoder_span_differential() {
         graph_specs.len() + matrix_specs.len(),
         start.elapsed()
     );
-    for family in ["graph", "pymatching_graph", "matrix"] {
-        let (dems, shots) = coverage
-            .get(family)
-            .expect("every oracle family is covered");
-        assert!(*dems >= 10);
-        assert!(*shots >= 100);
+    for family in [
+        "graph",
+        "pymatching_graph",
+        "pcm",
+        "reduce",
+        "merged_reduce",
+        "tesseract",
+        "tesseract_trellis",
+        "mwpf",
+    ] {
+        assert!(
+            coverage.contains_key(family),
+            "missing coverage for {family}"
+        );
+    }
+    for (family, (dems, shots)) in coverage {
+        assert!(
+            dems >= 10,
+            "{family}: {dems} DEMs with parity-only rejections"
+        );
+        assert!(shots >= 100, "{family}: {shots} parity-only rejections");
     }
     assert!(start.elapsed().as_secs() < 60);
     assert!(findings.is_empty(), "differential findings: {findings:#?}");
@@ -565,6 +584,11 @@ fn composite_nonbinary_global_parity() {
     assert!(error.contains("detector 3 is set"));
 }
 
+// Check end-to-end span acceptance across multiple windows. These windows
+// cannot distinguish an early parity rejection from deferral to phase 2.
+// See beam_phase_two_span_and_nonbinary_bytes for the residual diagnostic,
+// randomized_decoder_span_differential for differing models, and the
+// beam_windowed.rs unit tests for window skips and committed corrections.
 #[test]
 fn randomized_multiwindow_beam_span() {
     let start = std::time::Instant::now();

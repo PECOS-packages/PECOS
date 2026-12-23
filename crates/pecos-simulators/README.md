@@ -299,9 +299,10 @@ The Verus caller `check_pivot_support` proves this cancellation and copy
 for any site and pivot lane, assuming the masks include the pivot, the
 site list describes its support without duplicates and the paired lane
 has been cleared. The Rust test `random_mz_replaces_pivot_in_both_views`
-checks the wiring across three words, including stale Y support, both
-forced outcomes and repeat measurement. Site collection, clearing the old
-paired support and the full collapse sequence remain outside this proof.
+checks pivot rows 127 and 128 on either side of a packed word boundary.
+It checks removal of stale Y support, both forced outcomes and repeat
+measurement. Site collection, clearing the old paired support and the
+full collapse sequence remain outside this proof.
 
 For `DenseStabColOnly`, Verus also checks the
 [pivot selector](src/dense_stab_variants/mz_pivot.rs) against its

@@ -1375,6 +1375,7 @@ mod tests {
         assert_transpose(rows, cols, n);
     }
 
+    #[track_caller]
     fn assert_transpose(rows: &[u64], cols: &[u64], n: usize) {
         let width = n.div_ceil(64);
         let mut transposed = vec![0; n * width];
@@ -1389,11 +1390,17 @@ mod tests {
 
     #[test]
     fn random_mz_replaces_pivot_in_both_views() {
-        // Row 128 pivots at qubit 64. Its old paired row overlaps the
-        // pivot and has a Y at site 1 that must disappear from both planes.
+        // Clear the last bit of one column word and the first bit of the next.
+        check_random_mz_pivot(127);
+        check_random_mz_pivot(128);
+    }
+
+    #[track_caller]
+    fn check_random_mz_pivot(p: usize) {
+        // The old paired row overlaps the pivot and has a Y at site 1
+        // that must disappear from both planes.
         let mut initial = DenseStab::with_seed(129, 7);
         let q = QubitId(64);
-        let p = 128;
         initial
             .swap(&[(QubitId(p), q)])
             .sz(&[q])

@@ -12,6 +12,8 @@ use vstd::prelude::*;
 mod packed;
 #[path = "../../pecos-simulators/verification/set_bits.rs"]
 mod set_bits;
+#[path = "../src/pauli_sequence/words.rs"]
+mod words;
 
 verus! {
 

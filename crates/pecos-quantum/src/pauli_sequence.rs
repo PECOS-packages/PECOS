@@ -63,6 +63,8 @@ pub struct F2Matrix {
     num_cols: usize,
 }
 
+mod words;
+
 impl F2Matrix {
     const WORD_BITS: usize = u64::BITS as usize;
 
@@ -70,7 +72,7 @@ impl F2Matrix {
     #[must_use]
     pub fn zeros(num_rows: usize, num_cols: usize) -> Self {
         Self {
-            rows: vec![vec![0; Self::num_words(num_cols)]; num_rows],
+            rows: vec![vec![0; words::word_count(num_cols)]; num_rows],
             num_cols,
         }
     }
@@ -197,10 +199,6 @@ impl F2Matrix {
     /// Swaps two rows.
     fn swap_rows(&mut self, a: usize, b: usize) {
         self.rows.swap(a, b);
-    }
-
-    fn num_words(num_cols: usize) -> usize {
-        num_cols.div_ceil(Self::WORD_BITS)
     }
 
     fn word_mask(col: usize) -> (usize, u64) {

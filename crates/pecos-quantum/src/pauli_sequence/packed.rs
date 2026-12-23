@@ -5,6 +5,7 @@
 //! Each row has ceil(width / 64) words. Only logical bits of the inputs
 //! matter. Both operations return rows with unused high bits cleared.
 
+use super::words::word_count;
 #[cfg(verus_keep_ghost)]
 use super::*;
 
@@ -34,13 +35,6 @@ fn packed_dot(a: &[u64], b: &[u64], _width: usize) -> u32 {
         assert((count & 1) == count % 2) by (bit_vector);
     }
     folded.count_ones() & 1
-}
-
-#[cfg_attr(verus_keep_ghost, verus_spec(count =>
-    ensures count == (bits + 63) / 64,
-))]
-fn word_count(bits: usize) -> usize {
-    if bits == 0 { 0 } else { (bits - 1) / 64 + 1 }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>

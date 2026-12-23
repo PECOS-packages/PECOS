@@ -399,45 +399,30 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
     }
 
     #[inline(always)]
-    fn apply_h_group(&mut self, group: &[QubitId]) {
-        let word = group[0].index() / 64;
-        let mut mask = 0u64;
-        for &q in group {
+    fn apply_h_batch(&mut self, qubits: &[QubitId]) {
+        for &q in qubits {
             self.check_qubit(q.index());
-            mask = h::toggle(mask, q.index());
         }
-        for &q in group {
-            h::column(
+        // SAFETY: the operands are in range. Each plane has n complete
+        // rows and each sign vector has one word per 64 generators.
+        unsafe {
+            h::batch(
+                &mut self.stab_row_x,
+                &mut self.stab_row_z,
                 &mut self.stab_col_x,
                 &mut self.stab_col_z,
                 &mut self.stab_signs_minus,
-                q.index(),
+                self.num_qubits,
+                qubits,
             );
-            h::column(
+            h::batch(
+                &mut self.destab_row_x,
+                &mut self.destab_row_z,
                 &mut self.destab_col_x,
                 &mut self.destab_col_z,
                 &mut self.destab_signs_minus,
-                q.index(),
-            );
-        }
-        // SAFETY: every target is in range, so its word is inside
-        // every row. All four planes have num_qubits complete rows.
-        unsafe {
-            h::rows(
-                &mut self.stab_row_x,
-                &mut self.stab_row_z,
                 self.num_qubits,
-                self.words_per_row,
-                word,
-                mask,
-            );
-            h::rows(
-                &mut self.destab_row_x,
-                &mut self.destab_row_z,
-                self.num_qubits,
-                self.words_per_row,
-                word,
-                mask,
+                qubits,
             );
         }
     }
@@ -936,14 +921,11 @@ impl<R: SeedableRng + Rng + Debug + Clone> QuantumSimulator for DenseStab<R> {
 
 impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
-        // Keep single gates on the direct path. Targets in the same packed
-        // word can share a row traversal, with repeated H gates cancelling.
-        if qubits.len() == 1 {
-            self.apply_h_group(qubits);
-        } else {
-            for group in qubits.chunk_by(|a, b| a.index() / 64 == b.index() / 64) {
-                self.apply_h_group(group);
-            }
+        // Give the compiler constant trip counts for short batches.
+        match qubits {
+            [q] => self.apply_h_batch(std::slice::from_ref(q)),
+            [a, b] => self.apply_h_batch(&[*a, *b]),
+            _ => self.apply_h_batch(qubits),
         }
         self
     }
@@ -1521,7 +1503,7 @@ mod tests {
 
     #[test]
     fn h_preserves_dual_views_and_signed_paulis() {
-        for n in [1, 2, 63, 64, 65, 127, 128, 129, 241, 577] {
+        for n in [1, 2, 63, 64, 65, 66, 127, 128, 129, 241, 577] {
             let mut sim = DenseStab::with_seed(n, 42);
             fill_plane(&mut sim.stab_row_x, &mut sim.stab_col_x, n, 0);
             fill_plane(&mut sim.stab_row_z, &mut sim.stab_col_z, n, 2);
@@ -1538,12 +1520,13 @@ mod tests {
             }
             // Derive the conjugation from the original rows, including Y -> -Y.
             // Check complete allocations so untouched sites and padding count too.
-            let mut sites = vec![QubitId(0), QubitId(n / 2), QubitId(n - 1)];
-            sites.dedup();
-            if n > 64 {
-                // Revisit a word after another group and cancel a repeated H.
-                sites.extend([QubitId(63), QubitId(2), QubitId(2), QubitId(64)]);
-            }
+            // Visit several lanes per word and return to earlier words.
+            // The checked API requires distinct targets, even for H.
+            let sites: Vec<_> = [63, 0, 65, 127, 64, 2, 128, 129, 1, 576, 126, 240, 239, 575]
+                .into_iter()
+                .filter(|&q| q < n)
+                .map(QubitId)
+                .collect();
             let mut expected = sim.clone();
             let width = n.div_ceil(64);
             let conjugate = |rx: &mut [u64],
@@ -1583,7 +1566,7 @@ mod tests {
                 &mut expected.destab_col_z,
                 &mut expected.destab_signs_minus,
             );
-            sim.h(&sites);
+            crate::try_apply_gate(&mut sim, &pecos_core::Gate::h(&sites), &mut Vec::new()).unwrap();
             assert_eq!(sim.stab_row_x, expected.stab_row_x);
             assert_eq!(sim.stab_row_z, expected.stab_row_z);
             assert_eq!(sim.stab_col_x, expected.stab_col_x);
@@ -1597,6 +1580,21 @@ mod tests {
             assert_eq!(sim.destab_signs_minus, expected.destab_signs_minus);
             assert_eq!(sim.destab_signs_i, expected.destab_signs_i);
         }
+    }
+
+    #[test]
+    fn h_checks_all_words_before_writing() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let mut sim = DenseStab::with_seed(65, 42);
+        let before = sim.clone();
+        sim.h(&[]);
+        let invalid = [QubitId(63), QubitId(64), QubitId(65)];
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            sim.h(&invalid);
+        }));
+        assert!(result.is_err());
+        assert_eq!(sim.gens_data(true), before.gens_data(true));
+        assert_eq!(sim.gens_data(false), before.gens_data(false));
     }
 
     #[test]

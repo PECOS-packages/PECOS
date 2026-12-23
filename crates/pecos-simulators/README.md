@@ -97,21 +97,35 @@ the [column update](src/dense_stab/h.rs) swaps the X and Z columns and
 toggles the minus bit on precisely the generators with both bits set.
 The imaginary phase bit stays unchanged.
 
+The public API requires distinct targets. Use `try_apply_gate` to check
+a batch before dispatch. `DenseStab` runs its existing register bounds
+checks before writing either generator set. It preserves input order and
+needs no sorting or scratch allocation.
+
 Consecutive targets in the same 64-qubit word share one pass over the
-generator rows. A mask selects the sites appearing an odd number of
-times in the group. Each selected site exchanges its X and Z bits.
-The implementation preserves input order and reuses the existing
-register check. It needs no sorting or scratch allocation.
+generator rows. During the batch, the mask identifies swaps already made
+in the columns but still pending in the rows. The kernel writes those
+rows when the next target changes words or the batch ends.
 
 Run `just verus` to check the [Hadamard proof](verification/dense_h.rs)
-through the dense CX driver. Verus verifies the mask update, the full
-column and sign update, and the row update for any mask, including
-bounds on the unchecked row accesses. A verified caller composes them
-for one site in either generator set, assuming matching input bits,
-correct buffer sizes and a valid qubit. The Rust test
-`h_preserves_dual_views_and_signed_paulis` exercises the public batch
-grouping and field selection, including repeated targets, word boundaries
-and untouched padding.
+through the dense CX driver. Verus checks the production batch loop for
+one generator set, including mask accumulation, word boundaries, sign
+updates and bounds on unchecked row accesses. The reference rule swaps a
+site if it occurs an odd number of times and flips the sign once for each
+target with Y in the original generator. This also covers cancellation
+inside the kernel if a target repeats.
+
+The proof assumes valid targets and correctly sized buffers. It models
+`QubitId` by its single `usize` field. For any site where the input row
+and column agree, the two outputs agree. The Rust test
+`h_preserves_dual_views_and_signed_paulis` checks public dispatch and
+field selection for both generator sets with distinct unsorted targets,
+including returns to earlier words, untouched sites and padding.
+
+To compare individual gates and pairs within and across packed words, run
+`cargo bench --locked -p benchmarks --bench benchmarks -- 'DenseStab H/'`.
+Each iteration applies one batch. The same-word pair uses sites 0 and 1,
+and the cross-word pair uses 63 and 64 for registers of at least 65 qubits.
 
 For a circuit-level comparison that includes X preparation and readout, run
 `cargo bench --locked -p benchmarks --bench benchmarks -- 'CPU Stabilizer Comparison/DenseStab/rotated_x_d'`.

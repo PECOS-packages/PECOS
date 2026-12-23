@@ -111,16 +111,311 @@ proof fn exchange(a: u64, b: u64, mask: u64)
     assert(b ^ ((a ^ b) & mask) == (b & !mask) | (a & mask)) by (bit_vector);
 }
 
-// For any generator, relate one H target to the local Pauli rule.
-// The mask contract and the row postcondition above also cover arbitrary
-// combinations of target bits. Grouping IDs is tested through DenseStab.
-fn check_site(
+// Stand-in for the transparent pecos_core tuple struct. The production
+// loop only reads the field, with no calls to an unverified conversion.
+#[derive(Copy, Clone)]
+struct QubitId(usize);
+
+fn snapshot(a: &[u64]) -> (s: Ghost<Seq<u64>>)
+    ensures
+        s@ == a@,
+{
+    Ghost(a@)
+}
+
+// Reference semantics of the first i targets. A repeated site cancels.
+// H preserves X & Z, so every Y sign can be read from the input columns.
+spec fn odd(t: Seq<QubitId>, i: int, q: int) -> bool
+    decreases i,
+{
+    i > 0 && (odd(t, i - 1, q) != (t[i - 1].0 == q))
+}
+
+spec fn signs(x: Seq<u64>, z: Seq<u64>, m: Seq<u64>, t: Seq<QubitId>, i: int, j: int) -> u64
+    decreases i,
+{
+    if i <= 0 {
+        m[j]
+    } else {
+        let a = t[i - 1].0 * m.len() + j;
+        signs(x, z, m, t, i - 1, j) ^ (x[a] & z[a])
+    }
+}
+
+spec fn columns_at(
+    x: Seq<u64>,
+    z: Seq<u64>,
+    a: Seq<u64>,
+    t: Seq<QubitId>,
+    i: int,
+    n: usize,
+    w: usize,
+) -> bool {
+    &&& a.len() == x.len()
+    &&& forall|q: int, j: int|
+        0 <= q < n && 0 <= j < w ==> #[trigger] a[q * w + j] == if odd(t, i, q) {
+            z[q * w + j]
+        } else {
+            x[q * w + j]
+        }
+}
+
+spec fn signs_at(
+    x: Seq<u64>,
+    z: Seq<u64>,
+    m: Seq<u64>,
+    a: Seq<u64>,
+    t: Seq<QubitId>,
+    i: int,
+) -> bool {
+    &&& a.len() == m.len()
+    &&& forall|j: int| 0 <= j < m.len() ==> #[trigger] a[j] == signs(x, z, m, t, i, j)
+}
+
+proof fn advance_column(
+    x: Seq<u64>,
+    z: Seq<u64>,
+    a: Seq<u64>,
+    b: Seq<u64>,
+    next: Seq<u64>,
+    t: Seq<QubitId>,
+    i: int,
+    n: usize,
+    w: usize,
+)
+    requires
+        0 <= i < t.len(),
+        t[i].0 < n,
+        x.len() == z.len() == n * w,
+        columns_at(x, z, a, t, i, n, w),
+        columns_at(z, x, b, t, i, n, w),
+        exchanged(a, b, next, t[i].0 * w, w as int),
+    ensures
+        columns_at(x, z, next, t, i + 1, n, w),
+{
+    assert forall|q: int, j: int| 0 <= q < n && 0 <= j < w implies #[trigger] next[q * w + j]
+        == if odd(t, i + 1, q) {
+        z[q * w + j]
+    } else {
+        x[q * w + j]
+    } by {
+        let p = t[i].0;
+        assert(0 <= q * w + j < n * w && (p * w <= q * w + j < p * w + w) == (q == p))
+            by (nonlinear_arith)
+            requires
+                0 <= q < n,
+                0 <= j < w,
+        ;
+        assert(odd(t, i + 1, q) == (odd(t, i, q) != (p == q)));
+    }
+}
+
+proof fn advance_signs(
+    x: Seq<u64>,
+    z: Seq<u64>,
+    m: Seq<u64>,
+    a: Seq<u64>,
+    b: Seq<u64>,
+    prev: Seq<u64>,
+    next: Seq<u64>,
+    t: Seq<QubitId>,
+    i: int,
+    n: usize,
+    w: usize,
+)
+    requires
+        0 <= i < t.len(),
+        t[i].0 < n,
+        m.len() == w,
+        columns_at(x, z, a, t, i, n, w),
+        columns_at(z, x, b, t, i, n, w),
+        signs_at(x, z, m, prev, t, i),
+        signed(a, b, prev, next, t[i].0 * w, w as int),
+    ensures
+        signs_at(x, z, m, next, t, i + 1),
+{
+    assert forall|j: int| 0 <= j < m.len() implies #[trigger] next[j] == signs(
+        x,
+        z,
+        m,
+        t,
+        i + 1,
+        j,
+    ) by {
+        let idx = t[i].0 * w + j;
+        assert(a[idx] & b[idx] == x[idx] & z[idx]) by {
+            let u = x[idx];
+            let v = z[idx];
+            assert(u & v == v & u) by (bit_vector);
+        }
+        assert(next[j] == prev[j] ^ (a[idx] & b[idx]));
+    }
+}
+
+// A set bit in the pending word accounts for a column swap that has
+// not yet reached the rows. Quantify over all lanes, including padding.
+spec fn rows_at(
+    x: Seq<u64>,
+    z: Seq<u64>,
+    a: Seq<u64>,
+    t: Seq<QubitId>,
+    i: int,
+    n: usize,
+    w: usize,
+    word: int,
+    mask: u64,
+) -> bool {
+    &&& a.len() == x.len()
+    &&& forall|g: int, j: int, k: u32|
+        0 <= g < n && 0 <= j < w && k < 64 ==> #[trigger] bit(a[g * w + j], k) == if odd(
+            t,
+            i,
+            64 * j + k,
+        ) != (j == word && bit(mask, k)) {
+            bit(z[g * w + j], k)
+        } else {
+            bit(x[g * w + j], k)
+        }
+}
+
+proof fn defer(
+    x: Seq<u64>,
+    z: Seq<u64>,
+    a: Seq<u64>,
+    t: Seq<QubitId>,
+    i: int,
+    n: usize,
+    w: usize,
+    word: usize,
+    mask: u64,
+    next: u64,
+)
+    requires
+        0 <= i < t.len(),
+        word == t[i].0 / 64,
+        rows_at(x, z, a, t, i, n, w, word as int, mask),
+        forall|k: u32| k < 64 ==> #[trigger] bit(next, k) == (bit(mask, k) != (k == t[i].0 % 64)),
+    ensures
+        rows_at(x, z, a, t, i + 1, n, w, word as int, next),
+{
+    assert forall|g: int, j: int, k: u32| 0 <= g < n && 0 <= j < w && k < 64 implies #[trigger] bit(
+        a[g * w + j],
+        k,
+    ) == if odd(t, i + 1, 64 * j + k) != (j == word && bit(next, k)) {
+        bit(z[g * w + j], k)
+    } else {
+        bit(x[g * w + j], k)
+    } by {
+        assert((t[i].0 == 64 * j + k) == (j == word && k == t[i].0 % 64));
+    }
+}
+
+proof fn flush(
+    x: Seq<u64>,
+    z: Seq<u64>,
+    a: Seq<u64>,
+    b: Seq<u64>,
+    next: Seq<u64>,
+    t: Seq<QubitId>,
+    i: int,
+    n: usize,
+    w: usize,
+    word: usize,
+    mask: u64,
+    next_word: int,
+)
+    requires
+        rows_at(x, z, a, t, i, n, w, word as int, mask),
+        rows_at(z, x, b, t, i, n, w, word as int, mask),
+        swapped(a, b, next, n, w, word, mask, n as int),
+    ensures
+        rows_at(x, z, next, t, i, n, w, next_word, 0),
+{
+    assert forall|g: int, j: int, k: u32| 0 <= g < n && 0 <= j < w && k < 64 implies #[trigger] bit(
+        next[g * w + j],
+        k,
+    ) == if odd(t, i, 64 * j + k) != (j == next_word && bit(0, k)) {
+        bit(z[g * w + j], k)
+    } else {
+        bit(x[g * w + j], k)
+    } by {
+        assert(!bit(0, k)) by (bit_vector)
+            requires
+                k < 64,
+        ;
+        let u = a[g * w + j];
+        let v = b[g * w + j];
+        assert(bit((u & !mask) | (v & mask), k) == if bit(mask, k) {
+            bit(v, k)
+        } else {
+            bit(u, k)
+        }) by (bit_vector)
+            requires
+                k < 64,
+        ;
+    }
+}
+
+spec fn current(t: Seq<QubitId>, i: int) -> int {
+    if i < t.len() {
+        t[i].0 as int / 64
+    } else {
+        0
+    }
+}
+
+// Relate the packed sign calculation to one generator. Each occurrence
+// of Y contributes a minus, independently of every other site.
+spec fn y_parity(x: Seq<u64>, z: Seq<u64>, t: Seq<QubitId>, i: int, w: int, g: usize) -> bool
+    decreases i,
+{
+    if i <= 0 {
+        false
+    } else {
+        let index = t[i - 1].0 * w + g as int / 64;
+        let lane = (g % 64) as u32;
+        y_parity(x, z, t, i - 1, w, g) != (bit(x[index], lane) && bit(z[index], lane))
+    }
+}
+
+proof fn sign_parity(x: Seq<u64>, z: Seq<u64>, m: Seq<u64>, t: Seq<QubitId>, i: int, g: usize)
+    requires
+        0 <= i <= t.len(),
+        g as int / 64 < m.len(),
+    ensures
+        bit(signs(x, z, m, t, i, g as int / 64), (g % 64) as u32) == (bit(
+            m[g as int / 64],
+            (g % 64) as u32,
+        ) != y_parity(x, z, t, i, m.len() as int, g)),
+    decreases i,
+{
+    if i > 0 {
+        sign_parity(x, z, m, t, i - 1, g);
+        let index = t[i - 1].0 * m.len() + g as int / 64;
+        let a = x[index];
+        let b = z[index];
+        let k = (g % 64) as u32;
+        super::xor_bit(signs(x, z, m, t, i - 1, g as int / 64), a & b, k);
+        assert(bit(a & b, k) == (bit(a, k) && bit(b, k))) by (bit_vector)
+            requires
+                k < 64,
+        ;
+    }
+}
+
+spec fn site(plane: Seq<u64>, n: usize, r: usize, q: usize) -> bool {
+    bit(plane[r * ((n + 63) / 64) + q / 64], (q % 64) as u32)
+}
+
+// Check agreement at any site, including sites outside the batch.
+fn check_batch(
     rx: &mut [u64],
     rz: &mut [u64],
     cx: &mut [u64],
     cz: &mut [u64],
     minus: &mut [u64],
     n: usize,
+    targets: &[QubitId],
     q: usize,
     g: usize,
 )
@@ -131,60 +426,35 @@ fn check_site(
         old(rx)@.len() == old(rz)@.len() == old(cx)@.len() == old(cz)@.len() == n * old(
             minus,
         )@.len(),
+        forall|i: int| 0 <= i < targets@.len() ==> #[trigger] targets@[i].0 < n,
         site(old(rx)@, n, g, q) == site(old(cx)@, n, q, g),
         site(old(rz)@, n, g, q) == site(old(cz)@, n, q, g),
     ensures
         site(final(rx)@, n, g, q) == site(final(cx)@, n, q, g),
-        site(final(cx)@, n, q, g) == site(old(rz)@, n, g, q),
         site(final(rz)@, n, g, q) == site(final(cz)@, n, q, g),
-        site(final(cz)@, n, q, g) == site(old(rx)@, n, g, q),
         bit(final(minus)@[g as int / 64], (g % 64) as u32) == (bit(
             old(minus)@[g as int / 64],
             (g % 64) as u32,
-        ) != (site(old(rx)@, n, g, q) && site(old(rz)@, n, g, q))),
+        ) != y_parity(
+            old(cx)@,
+            old(cz)@,
+            targets@,
+            targets@.len() as int,
+            old(minus)@.len() as int,
+            g,
+        )),
 {
-    let w = minus.len();
-    let mask = h::toggle(0, q);
-    proof {
-        assert(q * w + w <= n * w) by (nonlinear_arith)
-            requires
-                q < n,
-        ;
-    }
-    h::column(cx, cz, minus, q);
     unsafe {
-        h::rows(rx, rz, n, w, q / 64, mask);
+        h::batch(rx, rz, cx, cz, minus, n, targets);
     }
     proof {
         let lane = (q % 64) as u32;
-        assert(((0u64 >> lane) & 1) == 0) by (bit_vector);
-        assert(bit(mask, lane));
-        selected(old(rx)@[g * w + q / 64], old(rz)@[g * w + q / 64], mask, lane);
-        selected(old(rz)@[g * w + q / 64], old(rx)@[g * w + q / 64], mask, lane);
-        let a = old(cx)@[q * w + g / 64];
-        let b = old(cz)@[q * w + g / 64];
-        let k = (g % 64) as u32;
-        super::xor_bit(old(minus)@[g as int / 64], a & b, k);
-        assert((((a & b) >> k) & 1 != 0) == (((a >> k) & 1 != 0) && ((b >> k) & 1 != 0)))
-            by (bit_vector);
+        assert(!bit(0, lane)) by (bit_vector)
+            requires
+                lane < 64,
+        ;
+        sign_parity(old(cx)@, old(cz)@, old(minus)@, targets@, targets@.len() as int, g);
     }
-}
-
-spec fn site(plane: Seq<u64>, n: usize, r: usize, q: usize) -> bool {
-    bit(plane[r * ((n + 63) / 64) + q / 64], (q % 64) as u32)
-}
-
-proof fn selected(a: u64, b: u64, mask: u64, k: u32)
-    requires
-        k < 64,
-        bit(mask, k),
-    ensures
-        bit((a & !mask) | (b & mask), k) == bit(b, k),
-{
-    assert(((((a & !mask) | (b & mask)) >> k) & 1) == ((b >> k) & 1)) by (bit_vector)
-        requires
-            ((mask >> k) & 1) != 0,
-    ;
 }
 
 } // verus!

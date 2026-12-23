@@ -43,6 +43,7 @@ pub fn benchmarks<M: Measurement>(c: &mut Criterion<M>) {
     bench_col_only_fixed_mz(c);
     bench_col_only_random_mz(c);
     bench_col_only_mixed_mz(c);
+    bench_dense_h(c);
     bench_dense_cx::<DenseStabColOnly, _>(c, "DenseStabColOnly");
     bench_dense_cx::<DenseStab, _>(c, "DenseStab");
 }
@@ -243,6 +244,33 @@ fn bench_col_only_mixed_mz<M: Measurement>(c: &mut Criterion<M>) {
                     },
                     BatchSize::PerIteration,
                 );
+            });
+        }
+    }
+    group.finish();
+}
+
+/// Separate grouping overhead from the saving when two targets share a word.
+/// Each call alternates between two tableaux, with no timed reset.
+fn bench_dense_h<M: Measurement>(c: &mut Criterion<M>) {
+    let mut group = c.benchmark_group("DenseStab H");
+    for n in [8, 64, 65, 128, 129, 241, 577] {
+        for (case, targets) in [
+            ("single", &[0][..]),
+            ("same-word", &[0, 1]),
+            ("cross-word", &[63, 64]),
+        ] {
+            if targets.iter().any(|&q| q >= n) {
+                continue;
+            }
+            let sites: Vec<_> = targets.iter().copied().map(QubitId).collect();
+            let mut sim = DenseStab::with_seed(n, 42);
+            group.throughput(Throughput::Elements(sites.len() as u64));
+            group.bench_function(BenchmarkId::new(case, n), |b| {
+                b.iter(|| {
+                    sim.h(black_box(&sites));
+                    black_box(&sim);
+                });
             });
         }
     }

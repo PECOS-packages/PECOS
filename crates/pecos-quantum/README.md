@@ -74,6 +74,28 @@ validate gate payloads. `Gate` fields remain public: these checks do not make
 malformed states unrepresentable. Full encapsulation of both the gate type and
 angles is separate work.
 
+## Binary row reduction and right kernels
+
+`F2Matrix::row_reduce()` and `F2Matrix::kernel()` share a
+[packed GF(2) reducer](src/pauli_sequence/elimination.rs). To compute the
+right kernel of A, reduce `[Aᵀ | I]` once. Rows with pivots in the right
+block have a zero left block. Their right halves form a basis in increasing
+pivot order. For a matrix with zero rows and n columns this gives the n
+rows of the identity. A matrix with zero columns has an empty basis.
+
+Run `just verus` from the repository root to check the
+[proof](verification/elimination.rs). It covers the production reducer and
+kernel extraction for rows of exactly `ceil(width / 64)` words and an
+augmented width that fits in `usize`. It also proves that if unused bits
+are initially zero, row reduction keeps them zero. This matters because
+`is_zero_row()` and equality compare entire words.
+
+The basis contract identifies a unit pivot column for each output vector
+and proves that a vector solves `A v = 0` exactly when its pivot coordinates
+reconstruct it from the basis.
+Run `cargo test --locked -p pecos-quantum --test f2_kernel` to exercise the
+public methods independently.
+
 ## Circuit diagrams
 
 Both circuit types provide `to_svg()`, `to_tikz()`, `to_dot()`, `to_ascii()`, and

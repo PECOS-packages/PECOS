@@ -12,6 +12,7 @@
 
 """PECOS Mast plugin for Selene."""
 
+import numbers
 import operator
 import platform
 from dataclasses import dataclass
@@ -49,14 +50,11 @@ class MastPlugin(Simulator):
         capacity = self.max_non_clifford
         if capacity is None:
             return
-        msg = f"max_non_clifford must be an integer, got {capacity!r}"
-        if isinstance(capacity, bool):
+        # numbers.Integral covers int and NumPy integers, but not NumPy booleans, floats or strings.
+        if isinstance(capacity, bool) or not isinstance(capacity, numbers.Integral):
+            msg = f"max_non_clifford must be an integer, got {capacity!r}"
             raise TypeError(msg)
-        try:
-            # operator.index accepts int subclasses and NumPy integers, but not floats or strings.
-            capacity = operator.index(capacity)
-        except TypeError:
-            raise TypeError(msg) from None
+        capacity = operator.index(capacity)
         if capacity < 0:
             msg = f"max_non_clifford must be non-negative, got {capacity!r}"
             raise ValueError(msg)

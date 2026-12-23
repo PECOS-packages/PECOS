@@ -14,6 +14,7 @@
 
 import re
 
+import numpy as np
 import pytest
 from guppylang import guppy
 from guppylang.std.angles import pi
@@ -32,29 +33,26 @@ def test_mast_init_args() -> None:
     assert MastPlugin(random_seed=42, max_non_clifford=7).get_init_args() == ["7"]
 
 
-@pytest.mark.parametrize("value", [True, False, 1.5, "7"])
+@pytest.mark.parametrize("value", [True, False, np.bool_(True), 1.5, np.float64(7.0), "7"])
 def test_mast_rejects_non_integer_capacity(value: object) -> None:
     """Reject booleans and other non-integers before starting Selene."""
     with pytest.raises(TypeError, match=rf"max_non_clifford must be an integer, got {re.escape(repr(value))}"):
         MastPlugin(max_non_clifford=value)
 
 
-def test_mast_accepts_index_integers() -> None:
-    """Integer-like values such as NumPy integers are normalized to int."""
-
-    class IndexInteger:
-        def __index__(self) -> int:
-            return 7
-
-    plugin = MastPlugin(max_non_clifford=IndexInteger())
+@pytest.mark.parametrize("value", [np.int64(7), np.uint8(7)])
+def test_mast_accepts_numpy_integers(value: object) -> None:
+    """NumPy integers are normalized to int."""
+    plugin = MastPlugin(max_non_clifford=value)
     assert type(plugin.max_non_clifford) is int
     assert plugin.get_init_args() == ["7"]
 
 
-def test_mast_rejects_negative_capacity() -> None:
+@pytest.mark.parametrize("value", [-1, np.int64(-1)])
+def test_mast_rejects_negative_capacity(value: object) -> None:
     """The injection budget cannot be negative."""
     with pytest.raises(ValueError, match="max_non_clifford must be non-negative, got -1"):
-        MastPlugin(max_non_clifford=-1)
+        MastPlugin(max_non_clifford=value)
 
 
 def test_mast_injection_capacity_through_selene() -> None:

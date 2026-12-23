@@ -343,11 +343,10 @@ mod tests {
     fn factory_rejects_invalid_injection_capacity() {
         use selene_core::simulator::interface::SimulatorInterfaceFactory;
         let too_large = (u128::from(u64::MAX) + 1).to_string();
-        for (value, reason) in [
-            ("-1", "invalid digit found in string"),
-            ("1.5", "invalid digit found in string"),
-            (too_large.as_str(), "number too large to fit in target type"),
-        ] {
+        for value in ["-1", "1.5", too_large.as_str()] {
+            let reason = value
+                .parse::<usize>()
+                .expect_err("each fixture is not a valid usize");
             let error = Arc::new(MastSimulatorFactory)
                 .init(1, &["", value])
                 .err()

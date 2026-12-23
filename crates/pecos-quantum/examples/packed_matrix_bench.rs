@@ -23,7 +23,7 @@ fn matrix(rows: usize, cols: usize, sparse: bool, seed: &mut u64) -> F2Matrix {
     a
 }
 
-fn median_ns(run: impl Fn() -> F2Matrix) -> u128 {
+fn median_ns(run: impl Fn() -> F2Matrix) -> f64 {
     let batch = |iterations| {
         let start = Instant::now();
         for _ in 0..iterations {
@@ -41,7 +41,7 @@ fn median_ns(run: impl Fn() -> F2Matrix) -> u128 {
         *time = batch(iterations);
     }
     times.sort_unstable();
-    times[times.len() / 2].as_nanos() / u128::from(iterations)
+    times[times.len() / 2].as_secs_f64() * 1e9 / f64::from(iterations)
 }
 
 fn main() {
@@ -68,7 +68,7 @@ fn main() {
         ] {
             let a = matrix(m, n, sparse, &mut seed);
             let ns = median_ns(|| black_box(&a).transpose());
-            println!("transpose,{density},{m}x{n},{ns}");
+            println!("transpose,{density},{m}x{n},{ns:.3}");
         }
         for (m, n, p) in [
             (8, 8, 8),
@@ -88,7 +88,7 @@ fn main() {
             let a = matrix(m, n, sparse, &mut seed);
             let b = matrix(n, p, sparse, &mut seed);
             let ns = median_ns(|| black_box(&a).mul(black_box(&b)));
-            println!("multiply,{density},{m}x{n}x{p},{ns}");
+            println!("multiply,{density},{m}x{n}x{p},{ns:.3}");
         }
     }
 
@@ -96,14 +96,35 @@ fn main() {
     for n in [1024, 2048, 4096] {
         let a = F2Matrix::from_rows(vec![vec![1; n]; n]);
         let ns = median_ns(|| black_box(&a).transpose());
-        println!("transpose,ones,{n}x{n},{ns}");
+        println!("transpose,ones,{n}x{n},{ns:.3}");
     }
     for x in [0, 1] {
         for y in [0, 1] {
             let a = F2Matrix::from_rows(vec![vec![x]]);
             let b = F2Matrix::from_rows(vec![vec![y]]);
             let ns = median_ns(|| black_box(&a).mul(black_box(&b)));
-            println!("multiply,bits-{x}{y},1x1x1,{ns}");
+            println!("multiply,bits-{x}{y},1x1x1,{ns:.3}");
+        }
+    }
+
+    let n = 65_536;
+    let wide = F2Matrix::zeros(0, n);
+    let tall = F2Matrix::zeros(n, 0);
+    let empty = F2Matrix::zeros(0, 0);
+    let ns = median_ns(|| black_box(&wide).transpose());
+    println!("transpose,empty,0x{n},{ns:.3}");
+    let ns = median_ns(|| black_box(&empty).mul(black_box(&wide)));
+    println!("multiply,empty,0x0x{n},{ns:.3}");
+    let ns = median_ns(|| black_box(&tall).mul(black_box(&empty)));
+    println!("multiply,empty,{n}x0x0,{ns:.3}");
+
+    // Narrow products spend most of their time in long dot products.
+    for n in [2048, 4096] {
+        let a = matrix(n, n, false, &mut seed);
+        for p in [2, 3] {
+            let b = matrix(n, p, false, &mut seed);
+            let ns = median_ns(|| black_box(&a).mul(black_box(&b)));
+            println!("multiply,dense,{n}x{n}x{p},{ns:.3}");
         }
     }
 }

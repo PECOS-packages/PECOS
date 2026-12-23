@@ -96,22 +96,38 @@ proof fn lanes(a: Seq<u64>, b: Seq<u64>, w: int, k: u64, x: u64, y: u64)
     }
 }
 
-proof fn fold_word(a: Seq<u64>, b: Seq<u64>, w: int, p: u32)
+// XOR combines lane parities even when contributions cancel across words.
+proof fn parity_xor(x: u64, y: u64)
+    ensures
+        odd(x ^ y) == (odd(x) != odd(y)),
+    decreases (x as int) + (y as int),
+{
+    if x == 0 && y == 0 {
+        assert(0u64.count_ones() == 0) by (compute);
+        assert(0u64 ^ 0u64 == 0) by (bit_vector);
+    } else {
+        parity_step(x);
+        parity_step(y);
+        parity_step(x ^ y);
+        assert(((x ^ y) & 1 != 0) == ((x & 1 != 0) != (y & 1 != 0))) by (bit_vector);
+        assert((x ^ y) / 2 == (x / 2) ^ (y / 2)) by (bit_vector);
+        parity_xor(x / 2, y / 2);
+    }
+}
+
+proof fn fold_word(a: Seq<u64>, b: Seq<u64>, w: int, folded: u64)
     requires
         0 <= w < a.len(),
         w < b.len(),
-        p == dot(a, b, 64 * w) as u32,
+        odd(folded) == dot(a, b, 64 * w),
     ensures
-        p ^ ((a[w] & b[w]).count_ones() & 1) == dot(a, b, 64 * (w + 1)) as u32,
+        odd(folded ^ (a[w] & b[w])) == dot(a, b, 64 * (w + 1)),
 {
     let x = a[w];
     let y = b[w];
-    let count = (x & y).count_ones();
     lanes(a, b, w, 0, x, y);
     assert(((x & y) >> 0u64) == (x & y)) by (bit_vector);
-    assert((count & 1) == count % 2) by (bit_vector);
-    assert(0u32 ^ 0u32 == 0 && 0u32 ^ 1u32 == 1 && 1u32 ^ 0u32 == 1 && 1u32 ^ 1u32 == 0)
-        by (bit_vector);
+    parity_xor(folded, x & y);
 }
 
 proof fn trim(a: Seq<u64>, b: Seq<u64>, width: int, n: int)
@@ -311,15 +327,16 @@ proof fn next_row(r: Rows, h: int, w: int, f: Grid, i: int)
 {
 }
 
-proof fn mark_bit(x: u64, j: u64, v: u64)
+proof fn mark_bit(x: u64, j: u64, v: u64, value: bool)
     requires
         j < 64,
         v < 64,
     ensures
-        ((x | (1u64 << j)) & (1u64 << v) != 0) == (v == j || (x & (1u64 << v) != 0)),
+        ((x | ((value as u64) << j)) & (1u64 << v) != 0) == ((v == j && value) || (x & (1u64 << v)
+            != 0)),
 {
-    assert(((x | (1u64 << j)) & (1u64 << v) != 0) == (v == j || (x & (1u64 << v) != 0)))
-        by (bit_vector)
+    assert(((x | ((value as u64) << j)) & (1u64 << v) != 0) == ((v == j && value) || (x & (1u64
+        << v) != 0))) by (bit_vector)
         requires
             j < 64,
             v < 64,

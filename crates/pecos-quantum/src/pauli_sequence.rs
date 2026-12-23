@@ -1861,6 +1861,27 @@ mod tests {
     }
 
     #[test]
+    fn narrow_product_folds_both_matching_and_distinct_bit_positions() {
+        let mut a = F2Matrix::zeros(1, 193);
+        let mut b = F2Matrix::zeros(193, 3);
+        for k in [0, 64, 127, 129, 192] {
+            a.set(0, k, 1);
+        }
+        // Two contributions at the same bit position cancel during XOR.
+        // Two at distinct positions cancel only when computing final parity.
+        for k in [0, 64] {
+            b.set(k, 0, 1);
+        }
+        for k in [127, 129] {
+            b.set(k, 1, 1);
+        }
+        for k in [0, 64, 127, 129, 192] {
+            b.set(k, 2, 1);
+        }
+        assert_eq!(a.mul(&b), F2Matrix::from_rows(vec![vec![0, 0, 1]]));
+    }
+
+    #[test]
     fn sparse_transpose_skips_empty_words_and_dirty_padding() {
         // Cross input and output word boundaries, including a completely
         // empty middle word and multiple set bits in a single word.
@@ -1922,6 +1943,9 @@ mod tests {
     fn empty_axes_keep_their_dimensions() {
         let a = F2Matrix::zeros(3, 0);
         let b = F2Matrix::zeros(0, 65);
+        let empty = F2Matrix::zeros(0, 0);
+        assert_eq!(empty.mul(&b), b);
+        assert_eq!(a.mul(&empty), a);
         assert_eq!(a.mul(&b), F2Matrix::zeros(3, 65));
         assert_eq!(b.transpose(), F2Matrix::zeros(65, 0));
         assert_eq!(b.transpose().transpose(), b);
@@ -1934,6 +1958,12 @@ mod tests {
     #[should_panic(expected = "assertion `left == right` failed")]
     fn packed_product_rejects_mismatched_inner_dimensions() {
         let _ = F2Matrix::zeros(1, 63).mul(&F2Matrix::zeros(64, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn empty_product_still_checks_inner_dimensions() {
+        let _ = F2Matrix::zeros(0, 1).mul(&F2Matrix::zeros(0, 0));
     }
 
     #[test]

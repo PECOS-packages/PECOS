@@ -15,19 +15,25 @@ use super::*;
     ensures out == dot(a@, b@, _width as int) as u32,
 ))]
 fn packed_dot(a: &[u64], b: &[u64], _width: usize) -> u32 {
-    let mut parity = 0u32;
+    // Parity distributes over XOR. Fold the words first so each dot
+    // product needs only one population count.
+    let mut folded = 0u64;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= a.len(), a.len() == b.len(),
-            parity == dot(a@, b@, 64 * i) as u32,
+            odd(folded) == dot(a@, b@, 64 * i),
     ))]
     for i in 0..a.len() {
         #[cfg(verus_keep_ghost)]
-        proof! { fold_word(a@, b@, i as int, parity); }
-        parity ^= (a[i] & b[i]).count_ones() & 1;
+        proof! { fold_word(a@, b@, i as int, folded); }
+        folded ^= a[i] & b[i];
     }
     #[cfg(verus_keep_ghost)]
-    proof! { trim(a@, b@, _width as int, 64 * b.len()); }
-    parity
+    proof! {
+        trim(a@, b@, _width as int, 64 * b.len());
+        let count = folded.count_ones();
+        assert((count & 1) == count % 2) by (bit_vector);
+    }
+    folded.count_ones() & 1
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(count =>
@@ -42,6 +48,9 @@ fn word_count(bits: usize) -> usize {
         forall|i: int, j: int| 0 <= i < h && 0 <= j < 64*((w + 63) / 64) ==> !cell(r@, i, j),
 ))]
 fn zeros(h: usize, w: usize) -> Vec<Vec<u64>> {
+    if w == 0 {
+        return vec![Vec::<u64>::new(); h];
+    }
     let words = word_count(w);
     let mut r = Vec::with_capacity(h);
     #[cfg_attr(verus_keep_ghost, verus_spec(
@@ -80,16 +89,20 @@ fn zeros(h: usize, w: usize) -> Vec<Vec<u64>> {
     requires i < old(r).len(), j / 64 < old(r)@[i as int]@.len(),
     ensures wrote(old(r)@, final(r)@, i as int, j as int, value),
 ))]
+#[expect(
+    clippy::cast_lossless,
+    reason = "Verus models the bool cast but lacks a spec for u64::from(bool)"
+)]
 fn put(r: &mut [Vec<u64>], i: usize, j: usize, value: bool) {
-    if value {
-        r[i][j / 64] |= 1u64 << (j % 64);
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            assert forall|u: int, v: int| 0 <= u < r.len() && 0 <= v < 64 * old(r)@[u]@.len() implies
-                cell(r@, u, v) == (cell(old(r)@, u, v) || (u == i && v == j)) by {
-                if u == i && v / 64 == j / 64 {
-                    mark_bit(old(r)@[u]@[v / 64], (j % 64) as u64, (v % 64) as u64);
-                }
+    // The output starts at zero. Avoid a data-dependent branch for
+    // dense products where successive parities can be unpredictable.
+    r[i][j / 64] |= (value as u64) << (j % 64);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall|u: int, v: int| 0 <= u < r.len() && 0 <= v < 64 * old(r)@[u]@.len() implies
+            cell(r@, u, v) == (cell(old(r)@, u, v) || (u == i && v == j && value)) by {
+            if u == i && v / 64 == j / 64 {
+                mark_bit(old(r)@[u]@[v / 64], (j % 64) as u64, (v % 64) as u64, value);
             }
         }
     }
@@ -193,6 +206,12 @@ pub(super) fn multiply(a: &[Vec<u64>], n: usize, b: &[Vec<u64>], p: usize) -> Ve
     assert_eq!(n, b.len());
     let m = a.len();
     let mut out = zeros(m, p);
+    // An empty output or an empty sum is already complete.
+    if m == 0 || p == 0 || n == 0 {
+        #[cfg(verus_keep_ghost)]
+        proof! { finish(out@, m as int, p as int, product(a@, b@)); }
+        return out;
+    }
     // A canonical scalar is already its own zero-padded transpose.
     let t: &[Vec<u64>] = if n == 1 && p == 1 && b[0][0] <= 1 {
         #[cfg(verus_keep_ghost)]

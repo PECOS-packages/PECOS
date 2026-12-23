@@ -9,25 +9,6 @@ use super::words::word_count;
 #[cfg(verus_keep_ghost)]
 use super::*;
 
-// Parity distributes over XOR. Combine the full words before counting bits.
-#[cfg_attr(verus_keep_ghost, verus_spec(folded =>
-    requires words <= a.len(), words <= b.len(),
-    ensures odd(folded) == dot(a@, b@, 64 * words),
-))]
-fn fold_words(a: &[u64], b: &[u64], words: usize) -> u64 {
-    let mut folded = 0u64;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= words, words <= a.len(), words <= b.len(),
-            odd(folded) == dot(a@, b@, 64 * i),
-    ))]
-    for i in 0..words {
-        #[cfg(verus_keep_ghost)]
-        proof! { fold_word(a@, b@, i as int, folded); }
-        folded ^= a[i] & b[i];
-    }
-    folded
-}
-
 // The transpose supplies zero padding on the right. Left padding is unconstrained.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
     requires a.len() == b.len(), b.len() == (_width + 63) / 64,
@@ -35,7 +16,18 @@ fn fold_words(a: &[u64], b: &[u64], words: usize) -> u64 {
     ensures out == dot(a@, b@, _width as int) as u32,
 ))]
 fn packed_dot(a: &[u64], b: &[u64], _width: usize) -> u32 {
-    let folded = fold_words(a, b, a.len());
+    // Parity distributes over XOR. Fold the words first so each dot
+    // product needs only one population count.
+    let mut folded = 0u64;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= a.len(), a.len() == b.len(),
+            odd(folded) == dot(a@, b@, 64 * i),
+    ))]
+    for i in 0..a.len() {
+        #[cfg(verus_keep_ghost)]
+        proof! { fold_word(a@, b@, i as int, folded); }
+        folded ^= a[i] & b[i];
+    }
     #[cfg(verus_keep_ghost)]
     proof! {
         trim(a@, b@, _width as int, 64 * b.len());
@@ -257,15 +249,24 @@ pub(super) fn multiply(a: &[Vec<u64>], n: usize, b: &[Vec<u64>], p: usize) -> Ve
     requires a.len() == b.len(), a.len() == (width + 63) / 64,
     ensures r == dot(a@, b@, width as int),
 ))]
-#[expect(
-    clippy::manual_is_multiple_of,
-    reason = "Verus uses the same remainder to mask the last word"
-)]
 fn odd_overlap(a: &[u64], b: &[u64], width: usize) -> bool {
     let full = width / 64;
-    let mut folded = fold_words(a, b, full);
-    if width % 64 != 0 {
-        let tail = logical_bits(a[full] & b[full], width % 64);
+    // Share the fold_word proof with packed_dot, but keep its full-slice loop
+    // separate. Passing an explicit word count slows down matrix multiplication.
+    let mut folded = 0u64;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= full, full == width / 64,
+            a.len() == b.len(), b.len() == (width + 63) / 64,
+            odd(folded) == dot(a@, b@, 64 * i),
+    ))]
+    for i in 0..full {
+        #[cfg(verus_keep_ghost)]
+        proof! { fold_word(a@, b@, i as int, folded); }
+        folded ^= a[i] & b[i];
+    }
+    let tail_bits = width % 64;
+    if tail_bits != 0 {
+        let tail = logical_bits(a[full] & b[full], tail_bits);
         #[cfg(verus_keep_ghost)]
         proof! {
             partial_word(a@, b@, full as int, width as int, tail, 0);

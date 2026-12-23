@@ -1872,7 +1872,11 @@ mod tests {
                     .find(|&(i, j)| {
                         (0..width).fold(0, |v, k| v ^ (a.get(i, k) & b.get(j, k))) == 1
                     });
-                assert_eq!(a.first_odd_overlap(&b), expected);
+                assert_eq!(
+                    a.first_odd_overlap(&b),
+                    expected,
+                    "width={width}, bits={bits:#b}"
+                );
             }
         }
     }
@@ -1881,6 +1885,21 @@ mod tests {
     #[should_panic(expected = "row widths must match")]
     fn first_odd_overlap_checks_width_before_empty_rows() {
         let _ = F2Matrix::zeros(2, 0).first_odd_overlap(&F2Matrix::zeros(0, 1));
+    }
+
+    #[test]
+    fn first_odd_overlap_detects_each_logical_bit() {
+        for width in [1, 63, 64, 65, 127, 128, 129] {
+            for col in 0..width {
+                let mut a = F2Matrix::zeros(1, width);
+                a.set(0, col, 1);
+                assert_eq!(
+                    a.first_odd_overlap(&a),
+                    Some((0, 0)),
+                    "width={width}, col={col}"
+                );
+            }
+        }
     }
 
     #[test]

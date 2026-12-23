@@ -33,7 +33,56 @@ pub struct MastSimulator {
     max_non_clifford: usize,
 }
 
+enum Rotation {
+    Rxy(QubitId, Angle64, Angle64),
+    Rz(QubitId, Angle64),
+    Rzz(QubitId, QubitId, Angle64),
+    Rxyxy2q(QubitId, QubitId, Angle64, Angle64),
+}
+
+impl Rotation {
+    fn apply(&self, sim: &mut impl ArbitraryRotationGateable) {
+        match *self {
+            Self::Rxy(q, theta, phi) => sim.rz(-phi, &[q]).rx(theta, &[q]).rz(phi, &[q]),
+            Self::Rz(q, theta) => sim.rz(theta, &[q]),
+            Self::Rzz(a, b, theta) => sim.rzz(theta, &[(a, b)]),
+            Self::Rxyxy2q(a, b, theta, phi) => sim.rxyxy2q(theta, phi, &[(a, b)]),
+        };
+    }
+}
+
 impl MastSimulator {
+    fn check_capacity(&self, symbol: &str, needed: usize) -> Result<()> {
+        let remaining = self.simulator.remaining_injections();
+        if needed > remaining {
+            bail!(
+                "{symbol} exceeds injection capacity (needed {needed}, remaining {remaining}, max_non_clifford={}). Raise the plugin's optional max_non_clifford argument.",
+                self.max_non_clifford
+            );
+        }
+        Ok(())
+    }
+
+    fn rotate(&mut self, symbol: &str, rotation: &Rotation) -> Result<()> {
+        let mut counter = self.simulator.injection_counter();
+        rotation.apply(&mut counter);
+        self.check_capacity(symbol, counter.injections())?;
+        rotation.apply(&mut self.simulator);
+        Ok(())
+    }
+
+    fn measure_checked(&mut self, symbol: &str, q: QubitId, reset: bool) -> Result<bool> {
+        fn apply(sim: &mut impl CliffordGateable, q: QubitId, reset: bool) -> bool {
+            let results = if reset { sim.mpz(&[q]) } else { sim.mz(&[q]) };
+            results[0].outcome
+        }
+
+        let mut counter = self.simulator.injection_counter();
+        apply(&mut counter, q, reset);
+        self.check_capacity(symbol, counter.injections())?;
+        Ok(apply(&mut self.simulator, q, reset))
+    }
+
     #[allow(clippy::cast_possible_truncation)]
     #[inline]
     const fn to_usize(value: u64) -> usize {
@@ -63,11 +112,7 @@ impl MastSimulator {
             ));
         }
         let q = QubitId(Self::to_usize(qubit));
-        self.simulator
-            .rz(Angle64::try_from_radians(-phi)?, &[q])
-            .rx(theta_angle, &[q])
-            .rz(phi_angle, &[q]);
-        Ok(())
+        self.rotate("RXY", &Rotation::Rxy(q, theta_angle, phi_angle))
     }
 
     fn rz(&mut self, qubit: u64, theta: f64) -> Result<()> {
@@ -78,9 +123,10 @@ impl MastSimulator {
                 self.n_qubits
             ));
         }
-        self.simulator
-            .rz(theta_angle, &[QubitId(Self::to_usize(qubit))]);
-        Ok(())
+        self.rotate(
+            "RZ",
+            &Rotation::Rz(QubitId(Self::to_usize(qubit)), theta_angle),
+        )
     }
 
     fn rzz(&mut self, qubit1: u64, qubit2: u64, theta: f64) -> Result<()> {
@@ -96,14 +142,9 @@ impl MastSimulator {
                 self.n_qubits
             ));
         }
-        self.simulator.rzz(
-            theta_angle,
-            &[(
-                QubitId(Self::to_usize(qubit1)),
-                QubitId(Self::to_usize(qubit2)),
-            )],
-        );
-        Ok(())
+        let a = QubitId(Self::to_usize(qubit1));
+        let b = QubitId(Self::to_usize(qubit2));
+        self.rotate("RZZ", &Rotation::Rzz(a, b, theta_angle))
     }
 
     fn rxyxy2q(&mut self, qubit1: u64, qubit2: u64, theta: f64, phi: f64) -> Result<()> {
@@ -115,15 +156,9 @@ impl MastSimulator {
                 self.n_qubits
             ));
         }
-        self.simulator.rxyxy2q(
-            theta_angle,
-            phi_angle,
-            &[(
-                QubitId(Self::to_usize(qubit1)),
-                QubitId(Self::to_usize(qubit2)),
-            )],
-        );
-        Ok(())
+        let a = QubitId(Self::to_usize(qubit1));
+        let b = QubitId(Self::to_usize(qubit2));
+        self.rotate("RXYXY2Q", &Rotation::Rxyxy2q(a, b, theta_angle, phi_angle))
     }
 
     fn measure(&mut self, qubit: u64) -> Result<bool> {
@@ -133,8 +168,7 @@ impl MastSimulator {
                 self.n_qubits
             ));
         }
-        let results = self.simulator.mz(&[QubitId(Self::to_usize(qubit))]);
-        Ok(results[0].outcome)
+        self.measure_checked("Measure", QubitId(Self::to_usize(qubit)), false)
     }
 
     fn postselect(&mut self, qubit: u64, target_value: bool) -> Result<()> {
@@ -144,12 +178,9 @@ impl MastSimulator {
                 self.n_qubits
             ));
         }
-        let results = self.simulator.mz(&[QubitId(Self::to_usize(qubit))]);
-        if results[0].outcome != target_value {
-            return Err(anyhow!(
-                "Postselect(qubit={qubit}, target={target_value}) failed: got {}",
-                results[0].outcome
-            ));
+        let outcome = self.measure_checked("Postselect", QubitId(Self::to_usize(qubit)), false)?;
+        if outcome != target_value {
+            bail!("Postselect(qubit={qubit}, target={target_value}) failed: got {outcome}");
         }
         Ok(())
     }
@@ -161,11 +192,7 @@ impl MastSimulator {
                 self.n_qubits
             ));
         }
-        let q = QubitId(Self::to_usize(qubit));
-        let results = self.simulator.mz(&[q]);
-        if results[0].outcome {
-            self.simulator.x(&[q]);
-        }
+        self.measure_checked("Reset", QubitId(Self::to_usize(qubit)), true)?;
         Ok(())
     }
 
@@ -304,6 +331,67 @@ mod tests {
     use super::MastSimulatorFactory;
     use selene_core::simulator::conformance_testing::run_basic_tests;
     use std::sync::Arc;
+
+    #[test]
+    fn capacity_errors_precede_every_injection_in_an_operation() -> anyhow::Result<()> {
+        use selene_core::simulator::interface::SimulatorInterfaceFactory;
+        let mut sim = Arc::new(MastSimulatorFactory).init(2, &["", "1"])?;
+        sim.shot_start(0, 17)?;
+
+        // The first RZ in RXY would fit, but the full operation needs three.
+        let error = sim
+            .rxy(0, 0.37, 0.23)
+            .expect_err("RXY must fail before the first RZ");
+        assert_eq!(
+            error.to_string(),
+            "RXY exceeds injection capacity (needed 3, remaining 1, max_non_clifford=1). Raise the plugin's optional max_non_clifford argument."
+        );
+        assert_eq!(sim.simulator.num_ancillas_used(), 0);
+
+        sim.rz(1, 0.37)?;
+        for (symbol, needed, result) in [
+            ("RZ", 1, sim.rz(0, 0.37)),
+            ("RXY", 3, sim.rxy(0, 0.37, 0.23)),
+            ("RZZ", 1, sim.rzz(0, 1, 0.37)),
+            ("RXYXY2Q", 5, sim.rxyxy2q(0, 1, 0.37, 0.23)),
+        ] {
+            let error = result.expect_err("no injection slots remain");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "{symbol} exceeds injection capacity (needed {needed}, remaining 0, max_non_clifford=1). Raise the plugin's optional max_non_clifford argument."
+                )
+            );
+        }
+        assert_eq!(sim.simulator.num_ancillas_used(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn measurement_handlers_check_pending_rotations_before_projection() -> anyhow::Result<()> {
+        use selene_core::simulator::interface::SimulatorInterfaceFactory;
+        let mut sim = Arc::new(MastSimulatorFactory).init(1, &["", "0"])?;
+        // The plugin normally uses immediate injection. Exercise the same
+        // handlers with a pending angle that would be flushed by measurement.
+        sim.simulator = super::Mast::with_seed(1, 0, 17).with_merge_rz(true);
+        sim.rz(0, 0.37)?;
+        for (symbol, result) in [
+            ("Measure", sim.measure(0).map(drop)),
+            ("Postselect", sim.postselect(0, false)),
+            ("Reset", sim.reset(0)),
+        ] {
+            let error = result.expect_err("measurement must reject a pending injection");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "{symbol} exceeds injection capacity (needed 1, remaining 0, max_non_clifford=0). Raise the plugin's optional max_non_clifford argument."
+                )
+            );
+        }
+        sim.rz(0, -0.37)?;
+        assert!(!sim.measure(0)?);
+        Ok(())
+    }
 
     #[test]
     fn two_qubit_operations_reject_repeated_operands() {

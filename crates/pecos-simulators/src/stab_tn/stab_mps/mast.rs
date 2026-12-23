@@ -39,10 +39,33 @@ use crate::stab_tn::mps::{Mps, MpsConfig};
 use crate::{
     ArbitraryRotationGateable, CliffordGateable, MeasurementResult, QuantumSimulator, SparseStabY,
 };
-use pecos_core::{Angle64, QubitId};
+use pecos_core::gate_type::GateType;
+use pecos_core::{Angle64, QubitId, try_simplify_rotation};
 use pecos_random::PecosRng;
 
 use super::non_clifford;
+
+mod injection_counter;
+pub use injection_counter::MastInjectionCounter;
+
+fn clifford_rz(theta: Angle64) -> Option<GateType> {
+    try_simplify_rotation(GateType::RZ, theta)
+}
+
+/// Return the angle to apply now, or leave the merged rotation pending.
+fn merge_pending_rz(slot: &mut Option<Angle64>, theta: Angle64) -> Option<Angle64> {
+    // Clifford rotations commute with any pending rotation.
+    if clifford_rz(theta).is_some() {
+        return Some(theta);
+    }
+    let merged = slot.take().unwrap_or(Angle64::ZERO) + theta;
+    if clifford_rz(merged).is_some() {
+        Some(merged)
+    } else {
+        *slot = Some(merged);
+        None
+    }
+}
 
 /// Order used to collapse deferred magic-state ancillas.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -167,8 +190,9 @@ impl Mast {
     ///
     /// # Panics
     ///
-    /// Applying more injections than `max_non_clifford` panics. Use
-    /// [`Self::remaining_injections`] to inspect capacity; compile-only
+    /// Applying more injections than `max_non_clifford` panics. To check a call
+    /// first, run it on [`Self::injection_counter`] and compare the count with
+    /// [`Self::remaining_injections`]. The compile-only analyzer
     /// [`super::compile::StabMpsCompile::advise`] reports the required deferred
     /// ancilla capacity for an analyzed circuit.
     #[must_use]
@@ -208,8 +232,9 @@ impl Mast {
     ///
     /// # Panics
     ///
-    /// Applying more injections than `max_non_clifford` panics. See
-    /// [`Self::new`] for capacity-planning details.
+    /// Applying more injections than `max_non_clifford` panics. To check a call
+    /// first, run it on [`Self::injection_counter`] and compare the count with
+    /// [`Self::remaining_injections`].
     #[must_use]
     pub fn with_seed(num_qubits: usize, max_non_clifford: usize, seed: u64) -> Self {
         let total = num_qubits + max_non_clifford;
@@ -295,23 +320,21 @@ impl Mast {
     /// Apply `rz(theta)` on qubit `q` directly (without the merge buffer).
     /// Handles Clifford-angle shortcuts and MAST magic-state injection.
     fn rz_apply_direct(&mut self, theta: Angle64, q: usize) {
-        if theta == Angle64::ZERO {
-            return;
+        if !self.apply_clifford_rz(theta, q) {
+            self.inject_magic_state(theta, q);
         }
-        let qid = QubitId(q);
-        if theta == Angle64::HALF_TURN {
-            self.tableau.z(&[qid]);
-            return;
-        }
-        if theta == Angle64::QUARTER_TURN {
-            self.tableau.sz(&[qid]);
-            return;
-        }
-        if theta == Angle64::THREE_QUARTERS_TURN {
-            self.tableau.szdg(&[qid]);
-            return;
-        }
-        self.inject_magic_state(theta, q);
+    }
+
+    fn apply_clifford_rz(&mut self, theta: Angle64, q: usize) -> bool {
+        let qubits = &[QubitId(q)];
+        match clifford_rz(theta) {
+            Some(GateType::I) => return true,
+            Some(GateType::Z) => self.tableau.z(qubits),
+            Some(GateType::SZ) => self.tableau.sz(qubits),
+            Some(GateType::SZdg) => self.tableau.szdg(qubits),
+            _ => return false,
+        };
+        true
     }
 
     /// Apply RZ through the full tableau-to-MPS Pauli decomposition, including
@@ -536,19 +559,7 @@ impl Mast {
 
     /// Apply a predetermined magic-state-injection correction immediately.
     fn apply_injection_correction(&mut self, correction_angle: Angle64, target: usize) {
-        let tgt = QubitId(target);
-
-        if correction_angle == Angle64::ZERO {
-            // No correction needed.
-        } else if correction_angle == Angle64::HALF_TURN {
-            // RZ(pi) = -iZ.
-            self.tableau.z(&[tgt]);
-        } else if correction_angle == Angle64::QUARTER_TURN {
-            // RZ(pi/2) = e^{-i*pi/4} S -- the T-gate correction.
-            self.tableau.sz(&[tgt]);
-        } else if correction_angle == Angle64::THREE_QUARTERS_TURN {
-            self.tableau.szdg(&[tgt]);
-        } else {
+        if !self.apply_clifford_rz(correction_angle, target) {
             // Non-Clifford correction: apply via the STN protocol.
             let (sin_half, cos_half) = correction_angle.half_angle_sin_cos();
             super::expect_mps_operation(
@@ -718,6 +729,7 @@ impl Mast {
     }
 }
 
+// MastInjectionCounter mirrors these injection decisions. Keep both impls in sync.
 impl QuantumSimulator for Mast {
     /// Reset data, ancillas, capacity use, and diagnostics as if newly
     /// constructed with the retained configuration.
@@ -751,6 +763,7 @@ impl QuantumSimulator for Mast {
     }
 }
 
+// MastInjectionCounter mirrors these injection decisions. Keep both impls in sync.
 impl CliffordGateable for Mast {
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.tableau.sz(qubits);
@@ -802,6 +815,7 @@ impl CliffordGateable for Mast {
     }
 }
 
+// MastInjectionCounter mirrors these injection decisions. Keep both impls in sync.
 impl ArbitraryRotationGateable for Mast {
     fn rx(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
         self.h(qubits);
@@ -817,27 +831,8 @@ impl ArbitraryRotationGateable for Mast {
                 self.rz_apply_direct(theta, q_idx);
                 continue;
             }
-            let is_clifford_angle = theta == Angle64::ZERO
-                || theta == Angle64::HALF_TURN
-                || theta == Angle64::QUARTER_TURN
-                || theta == Angle64::THREE_QUARTERS_TURN;
-            if is_clifford_angle {
-                // Clifford-angle RZ commutes with pending non-Clifford RZ;
-                // no flush needed, apply directly.
-                self.rz_apply_direct(theta, q_idx);
-            } else {
-                let prev = self.pending_rz[q_idx].unwrap_or(Angle64::ZERO);
-                let merged = prev + theta;
-                if merged == Angle64::ZERO
-                    || merged == Angle64::HALF_TURN
-                    || merged == Angle64::QUARTER_TURN
-                    || merged == Angle64::THREE_QUARTERS_TURN
-                {
-                    self.pending_rz[q_idx] = None;
-                    self.rz_apply_direct(merged, q_idx);
-                } else {
-                    self.pending_rz[q_idx] = Some(merged);
-                }
+            if let Some(angle) = merge_pending_rz(&mut self.pending_rz[q_idx], theta) {
+                self.rz_apply_direct(angle, q_idx);
             }
         }
         self

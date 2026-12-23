@@ -6,6 +6,10 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- **Fixed:** The Mast Python bindings and the Selene MAST plugin now report an
+  error before applying any gate in a call that would exceed `max_non_clifford`,
+  instead of panicking partway through.
+
 - **Fixed:** Python `run_gate` on `Mast`, `StabMps`, and `StabMpsCompile` now
   validates all locations before applying any gate. Overlapping locations and
   mixed one- and two-qubit locations raise `ValueError`.

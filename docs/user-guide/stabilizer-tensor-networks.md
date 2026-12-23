@@ -77,7 +77,7 @@ Enable the classical Pauli frame with `pauli_frame_tracking=True` in Python or `
 
 ## `Mast` quickstart
 
-`max_non_clifford` reserves one fresh ancilla for each deferred non-Clifford RZ. Exceeding it raises `PanicException`, so use compile advice to size the simulator and inspect `remaining_injections` while building a circuit. Prefer MAST for T-like gates whose injection corrections are Clifford and when the extra ancillas fit; prefer `StabMps` for direct arbitrary rotations, limited ancillary memory, or amplitude, probability, and bulk-sampling reads.
+`max_non_clifford` reserves one fresh ancilla for each deferred non-Clifford RZ. If a gate call or `flush()` would exceed this capacity, Python raises `ValueError` before applying any part of the call. Use compile advice to size the simulator and inspect `remaining_injections` while building a circuit. Prefer MAST for T-like gates whose injection corrections are Clifford and when the extra ancillas fit; prefer `StabMps` for direct arbitrary rotations, limited ancillary memory, or amplitude, probability, and bulk-sampling reads.
 
 ```python
 import pecos_rslib_exp as exp

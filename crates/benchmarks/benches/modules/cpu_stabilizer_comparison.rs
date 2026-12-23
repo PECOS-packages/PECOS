@@ -40,7 +40,8 @@ use std::hint::black_box;
 
 pub fn benchmarks<M: Measurement>(c: &mut Criterion<M>) {
     bench_cpu_stabilizer_surface_code(c);
-    bench_col_only_fixed_mz(c);
+    bench_fixed_mz::<DenseStabColOnly, _>(c, "DenseStabColOnly");
+    bench_fixed_mz::<DenseStab, _>(c, "DenseStab");
     bench_col_only_random_mz(c);
     bench_col_only_mixed_mz(c);
     bench_dense_h(c);
@@ -50,11 +51,11 @@ pub fn benchmarks<M: Measurement>(c: &mut Criterion<M>) {
 
 /// Compare the single selected generator with sparse and dense products.
 /// A deterministic measurement leaves the state unchanged between iterations.
-fn bench_col_only_fixed_mz<M: Measurement>(c: &mut Criterion<M>) {
-    let mut group = c.benchmark_group("DenseStabColOnly fixed MZ");
+fn bench_fixed_mz<S: StabilizerSimulator, M: Measurement>(c: &mut Criterion<M>, backend: &str) {
+    let mut group = c.benchmark_group(format!("{backend} fixed MZ"));
     for n in [64, 129, 320, 1024] {
         for (case, controls) in [("one", 0), ("two", 1), ("all", n - 1)] {
-            let mut sim = DenseStabColOnly::with_seed(n, 42);
+            let mut sim = S::with_seed(n, 42);
             let target = QubitId(n - 1);
             sim.x(&[target]);
             for i in 0..controls {

@@ -1,15 +1,16 @@
 // Copyright 2026 The PECOS Developers
 //
 // Licensed under the Apache License, Version 2.0
-//! Check the production DenseStab and DenseStabColOnly CX kernels with `just verus`.
-//! The caller supplies the allocated plane lengths and distinct qubits
-//! inside the register. The same proof applies to stabilizer and
-//! destabilizer planes. No sign storage is passed into the kernel.
+//! Check DenseStab H and both dense CX kernels with `just verus`.
+//! The caller supplies the allocated plane lengths and valid operands
+//! (distinct for CX). The same proofs apply to stabilizer and
+//! destabilizer planes. Only H changes signs.
 #![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
 #[path = "../src/dense_stab_variants/cx.rs"]
 mod cx;
+mod dense_h;
 mod dense_rows;
 mod set_bits;
 use set_bits::bit;

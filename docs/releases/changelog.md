@@ -27,10 +27,12 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   decides feasibility on the residual syndrome and its decoder family
   determines the error wording. A Rust `BeamSearchWindowedDecoder` built
   without phase 2 reports such violations with global detector indices before
-  decoding. Beam search requires a buffer of at least `core_extend` plus the
-  longest detector time span of any positive-probability error component,
-  rounded up, and refuses to build otherwise: a smaller buffer can commit a
-  truncated column, which rejected sampled shots and accepted out-of-span ones.
+  decoding. Beam search rejects a positive-probability component that mixes
+  negative and non-negative detector times. For multiple windows and a
+  positive span, the buffer must cover `core_extend` plus the longest
+  non-negative-time component span rounded up, ignoring zero priors.
+  Committing truncated columns could reject sampled shots and accept
+  out-of-span ones.
   `UfDecoder::from_matching_graph` now returns `InvalidGraph` for an endpoint
   above the boundary node, which previously caused an indexing panic. A
   self-loop no longer counts as touching its detector, so firing a detector
@@ -46,7 +48,10 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   As for the other five support-reducing families, construction fails if no
   uncertain mechanism remains, and a biased shot firing a detector untouched by
   uncertain mechanisms raises the `DemSupport` input error (`InvalidSyndrome`,
-  Python `ValueError`). In `LogicalSubgraphDecoder`, its parallel variant, and
+  Python `ValueError`). When certain mechanisms change the syndrome, all six
+  families now explain the fixed detector flips in dead-detector and parity
+  errors and suggest checking the DEM's p=1 lines or the `error_rate` override.
+  In `LogicalSubgraphDecoder`, its parallel variant, and
   `LogicalCircuitDecoder` (including bounded budgets), edgeless projections
   predict zero without constructing an inner decoder. This fixes construction
   failures when an observable's region has no edges and the inner spec is

@@ -3398,8 +3398,7 @@ mod projection_tests {
     #[cfg(feature = "uf")]
     #[test]
     fn beam_phase_two_projects_and_names_typed_policy() {
-        // A sufficient buffer exposes every raw hyperedge to phase 1, which
-        // rejects it. Exercise the phase-2 factory's projection context directly.
+        // Check projection directly and through both beam construction paths.
         let mut spec = DecoderSpec::parse("beamsearch:k=1,step=1,buf=1").unwrap();
         let DecoderSpec::BeamSearch(config) = &mut spec else {
             unreachable!()
@@ -3426,6 +3425,19 @@ mod projection_tests {
             "1 irreducible errors",
         ] {
             assert!(error.contains(part), "{error}");
+        }
+        // Only phase 2 sees the all-negative hyperedge. D3 gives phase 1
+        // a graphlike window to build.
+        let text = format!(
+            "{IRREDUCIBLE}detector(0,0,-1) D0\ndetector(0,0,-1) D1\ndetector(0,0,-1) D2\nerror(0.1) D3"
+        );
+        for model in [
+            DecodeModel::SingleDem(text.clone()),
+            DecodeModel::StructuredDem(StructuredDem::from_dem_str(&text).unwrap()),
+        ] {
+            let error = spec.build(&model).err().unwrap().to_string();
+            assert!(error.contains("1 irreducible errors"), "{error}");
+            assert!(error.contains("beamsearch phase-2 decoder"), "{error}");
         }
         let mut beam = spec
             .build(&DecodeModel::SingleDem(DECOMPOSED.into()))
@@ -3593,6 +3605,21 @@ mod unflippable_tests {
             "min_sum_bp",
         ] {
             with_timeout(move || {
+                let plain = pecos_decoder_core::errors::parity_rule_message(&[0], 2);
+                for certain in ["", "error(1) L0\n", "error(1) D0\nerror(1) D0 L0\n"] {
+                    let mut decoder = DecoderSpec::parse(name)
+                        .unwrap()
+                        .build(&DecodeModel::SingleDem(format!(
+                            "{certain}error(0.1) D0 D1"
+                        )))
+                        .unwrap();
+                    let error = decoder.decode_obs(&[1, 0]).unwrap_err();
+                    assert!(!error.to_string().contains("shot XOR"), "{name}: {error}");
+                    assert!(
+                        matches!(error, DecoderError::InvalidSyndrome(ref message) if message == &plain),
+                        "{name}: {error}"
+                    );
+                }
                 let mut decoder = DecoderSpec::parse(name)
                     .unwrap()
                     .build(&DecodeModel::SingleDem(
@@ -3609,8 +3636,7 @@ mod unflippable_tests {
                     error.to_string().contains("must have even parity"),
                     "{name}: {error}"
                 );
-                let inner = pecos_decoder_core::errors::parity_rule_message(&[0], 2);
-                assert!(error.to_string().contains(&inner), "{name}: {error}");
+                assert!(error.to_string().contains(&plain), "{name}: {error}");
                 let dead = decoder.decode_obs(&[1, 0, 0]).unwrap_err();
                 assert!(matches!(dead, DecoderError::InvalidSyndrome(_)));
                 assert!(dead.to_string().contains("detector 2 fired"), "{dead}");
@@ -3752,6 +3778,11 @@ mod unflippable_tests {
             };
             assert!(message.contains("buffer 1"), "{message}");
             assert!(message.contains("longest component span 2"), "{message}");
+            assert!(message.contains("D0 at time 0, D4 at time 2"), "{message}");
+            assert!(
+                message.contains("without a time coordinate has time 0"),
+                "{message}"
+            );
             assert!(message.contains("core_extend 0"), "{message}");
             assert!(message.contains("raise buffer to at least 2"), "{message}");
         }

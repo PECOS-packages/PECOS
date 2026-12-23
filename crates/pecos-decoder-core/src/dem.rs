@@ -394,20 +394,24 @@ impl DemSupport {
         Ok(())
     }
 
-    /// Give a rejection from the reduced decoder in the caller's shot coordinates.
+    /// Append the bias explanation to a reduced decoder's syndrome rejection.
     /// Call only after `bias_syndrome` has validated and transformed the shot.
     #[must_use]
-    pub fn explain_rejection(&self, error: DecoderError) -> DecoderError {
-        match error {
-            DecoderError::InvalidSyndrome(mut message) if !self.syndrome_bias.is_empty() => {
-                message.push_str(
-                    ". The checked syndrome is the shot XOR the detector flips of the model's \
-                     certain (p=1) mechanisms. The shot may be inconsistent with mechanisms the \
-                     model marks certain. Check the DEM's p=1 lines or the error_rate override.",
-                );
-                DecoderError::InvalidSyndrome(message)
-            }
-            other => other,
+    pub fn explain_rejection(&self, mut error: DecoderError) -> DecoderError {
+        if let DecoderError::InvalidSyndrome(message) = &mut error {
+            self.append_bias_explanation(message);
+        }
+        error
+    }
+
+    /// Preserve backend-specific wording and explain only a nonzero net detector flip.
+    pub fn append_bias_explanation(&self, message: &mut String) {
+        if self.syndrome_bias.contains(&1) {
+            message.push_str(
+                ". The checked syndrome is the shot XOR the detector flips of the model's \
+                 certain (p=1) mechanisms. The shot may be inconsistent with mechanisms the \
+                 model marks certain. Check the DEM's p=1 lines or the error_rate override.",
+            );
         }
     }
 

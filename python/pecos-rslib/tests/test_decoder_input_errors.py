@@ -1009,12 +1009,31 @@ def test_dem_aware_parity(family):
 @pytest.mark.timeout(15, method="thread")
 @pytest.mark.parametrize("family", ["bp_lsd", "bp_osd", "union_find", "relay_bp", "min_sum_bp"])
 def test_dem_aware_explains_certain_mechanism_bias(family):
+    plain = DemAwareDecoder.from_dem("error(0.1) D0 D1\ndetector D2", family)
+    with pytest.raises(ValueError, match="must have even parity") as rejection:
+        plain.decode_syndrome([1, 0, 0])
+    parity = str(rejection.value)
+    assert "shot XOR" not in parity
+    with pytest.raises(ValueError, match="detector 2 fired") as rejection:
+        plain.decode_syndrome([0, 0, 1])
+    dead = str(rejection.value)
+    assert "shot XOR" not in dead
+
+    for certain in ["error(1) L0", "error(1) D0\nerror(1) D0 L0"]:
+        unchanged = DemAwareDecoder.from_dem(f"{certain}\nerror(0.1) D0 D1\ndetector D2", family)
+        with pytest.raises(ValueError, match="must have even parity") as rejection:
+            unchanged.decode_syndrome([1, 0, 0])
+        assert str(rejection.value) == parity
+
     decoder = DemAwareDecoder.from_dem("error(1) D0 D2\nerror(0.1) D0 D1", family)
-    for shot, detail in [([0, 0, 1], "detector 0 is set.*even parity"), ([1, 0, 0], "detector 2 fired")]:
+    for shot, original, detail in [
+        ([0, 0, 1], parity, "must have even parity"),
+        ([1, 0, 0], dead, "detector 2 fired"),
+    ]:
         with pytest.raises(ValueError, match=detail) as exc:
             decoder.decode_syndrome(shot)
         message = str(exc.value)
-        assert "shot XOR" in message
+        assert message.startswith(f"{original}. The checked syndrome is the shot XOR")
         assert "certain (p=1) mechanisms" in message
         assert "may be inconsistent" in message
         assert "DEM's p=1 lines or the error_rate override" in message

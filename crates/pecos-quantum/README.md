@@ -19,12 +19,32 @@ Provides quantum circuit representation data structures for PECOS, including DAG
 Run `just verus` from the repository root to check their [proofs](verification/packed.rs).
 Each input row must contain exactly enough 64-bit words for its declared
 width. The kernels ignore unused high bits and clear them in the output.
+Transpose reads each input word once and visits only its set bits.
 Multiplication computes the XOR of pairwise bit products over the shared
 dimension. The transpose supplies zero padding for the right operand of
 each dot product.
 
 The proofs cover the kernels for compatible dimensions. Rust tests exercise
 the public methods, including the panic on incompatible dimensions.
+
+### Benchmarking
+
+Run the [benchmark](examples/packed_matrix_bench.rs) from the repository root.
+Use the same nonzero seed and build profile for both revisions. To compare
+with a revision that predates the example, copy the example into the same
+path in a separate checkout of that revision.
+
+```sh
+cargo run --locked --release -p pecos-quantum --example packed_matrix_bench -- 42
+RUSTFLAGS="-Ctarget-cpu=native" cargo run --locked --profile native -p pecos-quantum --example packed_matrix_bench -- 42
+```
+
+The CSV reports median nanoseconds per call across seven timed batches.
+Input construction and warmup are excluded. Each call includes output
+allocation and destruction, plus the right-hand transpose for multiplication.
+A shape of `m×n×p` multiplies an `m×n` matrix by an `n×p` matrix. Dense and
+sparse inputs use bit probabilities of 1/2 and 1/64, respectively. Compare
+individual shapes, especially the tiny and tall cases, as well as any averages.
 
 ## Usage
 

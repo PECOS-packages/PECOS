@@ -10,6 +10,8 @@ use vstd::bits::nat_count_ones;
 use vstd::prelude::*;
 #[path = "../src/pauli_sequence/packed.rs"]
 mod packed;
+#[path = "../../pecos-simulators/verification/set_bits.rs"]
+mod set_bits;
 
 verus! {
 
@@ -141,6 +143,85 @@ spec fn cell(a: Rows, i: int, j: int) -> bool {
 
 spec fn transposed(a: Rows) -> Grid {
     |i: int, j: int| cell(a, j, i)
+}
+
+// The first `end` words in input row `row` have been read. Some set
+// bits of the last word still await their write to the output column.
+spec fn pending(row: int, end: int, mask: u64, u: int, v: int) -> bool {
+    v == row && u / 64 == end - 1 && set_bits::bit(mask, (u % 64) as u32)
+}
+
+spec fn scanned(row: int, end: int, u: int, v: int) -> bool {
+    v < row || (v == row && u / 64 < end)
+}
+
+// Each scanned one is either in the output or still pending. Unscanned
+// cells and output padding remain zero, even with dirty input padding.
+spec fn copied(r: Rows, a: Rows, width: int, row: int, end: int, mask: u64) -> bool {
+    &&& shape(r, width, a.len() as int)
+    &&& forall|u: int, v: int|
+        0 <= u < width && 0 <= v < 64 * ((a.len() + 63) / 64) ==> (#[trigger] cell(r, u, v)
+            || pending(row, end, mask, u, v)) == (scanned(row, end, u, v) && cell(a, v, u))
+}
+
+proof fn start_word(r: Rows, a: Rows, width: int, row: int, word: int)
+    requires
+        0 <= row < a.len(),
+        0 <= word < a[row]@.len(),
+        copied(r, a, width, row, word, 0),
+    ensures
+        copied(r, a, width, row, word + 1, a[row]@[word]),
+{
+    let x = a[row]@[word];
+    empty_mask();
+    assert forall|k: u32| k < 64 implies #[trigger] set_bits::bit(x, k) == (x & (1u64 << k)
+        != 0) by {
+        assert(((x >> k) & 1 != 0) == (x & (1u64 << k) != 0)) by (bit_vector);
+    }
+}
+
+proof fn copy_bit(
+    before: Rows,
+    after: Rows,
+    a: Rows,
+    width: int,
+    row: int,
+    word: int,
+    mask: u64,
+    lane: u32,
+)
+    requires
+        0 <= row < a.len(),
+        0 <= word,
+        mask != 0,
+        lane == mask.trailing_zeros(),
+        copied(before, a, width, row, word + 1, mask),
+        wrote(before, after, word * 64 + lane, row, true),
+    ensures
+        copied(after, a, width, row, word + 1, mask & ((mask - 1) as u64)),
+        (mask & ((mask - 1) as u64)) < mask,
+{
+    set_bits::clear_lowest(mask, lane);
+    let rest = mask & ((mask - 1) as u64);
+    assert forall|u: int, v: int| 0 <= u < width && 0 <= v < 64 * ((a.len() + 63) / 64) implies (
+    cell(after, u, v) || pending(row, word + 1, rest, u, v)) == (cell(before, u, v) || pending(
+        row,
+        word + 1,
+        mask,
+        u,
+        v,
+    )) by {
+        assert(cell(after, u, v) == (cell(before, u, v) || (u == word * 64 + lane && v == row)));
+    }
+}
+
+proof fn empty_mask()
+    ensures
+        forall|k: u32| k < 64 ==> !set_bits::bit(0, k),
+{
+    assert forall|k: u32| k < 64 implies !set_bits::bit(0, k) by {
+        assert((0u64 >> k) & 1 == 0) by (bit_vector);
+    }
 }
 
 // A partially filled matrix, including the high bits in its last word.

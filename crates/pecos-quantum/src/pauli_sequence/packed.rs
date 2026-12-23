@@ -42,7 +42,13 @@ fn zeros(h: usize, w: usize) -> Vec<Vec<u64>> {
             forall|u: int, v: int| 0 <= u<_i && 0 <= v < 64 * words ==> !cell(r@, u, v),
     ))]
     for _i in 0..h {
-        let row = vec![0u64; words];
+        // For short rows, store the single zero directly instead of
+        // requesting a dynamically sized zero-filled allocation.
+        let row = if words == 1 {
+            vec![0u64]
+        } else {
+            vec![0u64; words]
+        };
         #[cfg(verus_keep_ghost)]
         proof! {
             assert forall|v: int| 0 <= v < 64 * words implies !bit(row@, v) by {
@@ -88,30 +94,50 @@ fn put(r: &mut [Vec<u64>], i: usize, j: usize, value: bool) {
 ))]
 #[expect(
     clippy::needless_range_loop,
-    reason = "Verus tracks the completed output prefix by row and column index"
+    reason = "Verus tracks pending bits by input row and word index"
 )]
 pub(super) fn transpose(a: &[Vec<u64>], width: usize) -> Vec<Vec<u64>> {
     let height = a.len();
     let mut out = zeros(width, height);
+    // Visit each input word once. Only set bits require a write to the
+    // zero-initialized transpose. The final word may include dirty padding.
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= width, height == a.len(), shape(a@, height as int, width as int),
-           progress(out@, width as int, height as int, transposed(a@), i as int, 0),
+        invariant row <= height, height == a.len(), shape(a@, height as int, width as int),
+            copied(out@, a@, width as int, row as int, 0, 0),
     ))]
-    for i in 0..width {
+    for row in 0..height {
         #[cfg_attr(verus_keep_ghost, verus_spec(
-            invariant i < width, j <= height, height == a.len(), shape(a@, height as int, width as int),
-                progress(out@, width as int, height as int, transposed(a@), i as int, j as int),
+            invariant row < height, height == a.len(), shape(a@, height as int, width as int),
+                word <= a@[row as int]@.len(),
+                copied(out@, a@, width as int, row as int, word as int, 0),
         ))]
-        for j in 0..height {
-            let value = (a[j][i / 64] & (1u64 << (i % 64))) != 0;
+        for word in 0..a[row].len() {
+            let mut mask = a[row][word];
             #[cfg(verus_keep_ghost)]
-            proof_decl! { let ghost before = out@; }
-            put(&mut out, i, j, value);
-            #[cfg(verus_keep_ghost)]
-            proof! { advance(before, out@, width as int, height as int, transposed(a@), i as int, j as int); }
+            proof! { start_word(out@, a@, width as int, row as int, word as int); }
+            #[cfg_attr(verus_keep_ghost, verus_spec(
+                invariant row < height, height == a.len(), shape(a@, height as int, width as int),
+                    word < a@[row as int]@.len(),
+                    copied(out@, a@, width as int, row as int, word + 1, mask),
+                decreases mask,
+            ))]
+            while mask != 0 {
+                #[cfg(verus_keep_ghost)]
+                proof_decl! { let ghost before = out@; }
+                let lane = mask.trailing_zeros();
+                #[cfg(verus_keep_ghost)]
+                proof! { assert(usize::MAX % 64 == 63) by (compute); }
+                let col = word * 64 + lane as usize;
+                if col < width {
+                    put(&mut out, col, row, true);
+                }
+                #[cfg(verus_keep_ghost)]
+                proof! { copy_bit(before, out@, a@, width as int, row as int, word as int, mask, lane); }
+                mask &= mask - 1;
+            }
         }
         #[cfg(verus_keep_ghost)]
-        proof! { next_row(out@, width as int, height as int, transposed(a@), i as int); }
+        proof! { empty_mask(); }
     }
     #[cfg(verus_keep_ghost)]
     proof! { finish(out@, width as int, height as int, transposed(a@)); }

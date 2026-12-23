@@ -1861,12 +1861,39 @@ mod tests {
     }
 
     #[test]
+    fn sparse_transpose_skips_empty_words_and_dirty_padding() {
+        // Cross input and output word boundaries, including a completely
+        // empty middle word and multiple set bits in a single word.
+        let mut a = F2Matrix::zeros(4097, 130);
+        let mut expected = F2Matrix::zeros(130, 4097);
+        for (row, col) in [
+            (0, 0),
+            (0, 63),
+            (63, 128),
+            (64, 129),
+            (4096, 63),
+            (4096, 129),
+        ] {
+            a.set(row, col, 1);
+            expected.set(col, row, 1);
+        }
+        let clean = a.clone();
+        a.rows[4096][2] |= u64::MAX << 2;
+        a.rows[1][2] = u64::MAX << 2;
+        let t = a.transpose();
+        assert_eq!(t, expected);
+        assert_eq!(t.transpose(), clean);
+    }
+
+    #[test]
     fn empty_axes_keep_their_dimensions() {
         let a = F2Matrix::zeros(3, 0);
         let b = F2Matrix::zeros(0, 65);
         assert_eq!(a.mul(&b), F2Matrix::zeros(3, 65));
         assert_eq!(b.transpose(), F2Matrix::zeros(65, 0));
         assert_eq!(b.transpose().transpose(), b);
+        assert_eq!(a.transpose(), F2Matrix::zeros(0, 3));
+        assert_eq!(F2Matrix::zeros(2, 3).mul(&a), F2Matrix::zeros(2, 0));
         assert_eq!(b.mul(&F2Matrix::zeros(65, 4)), F2Matrix::zeros(0, 4));
     }
 

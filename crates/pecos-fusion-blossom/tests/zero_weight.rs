@@ -493,6 +493,12 @@ fn invalid_partition_configs() {
             vec![],
             "incomplete partition",
         ),
+        (
+            "partial cover",
+            vec![[0, 2]],
+            vec![],
+            "incomplete partition",
+        ),
         ("empty", vec![], vec![], "incomplete partition"),
     ];
     for (name, ranges, fusions, expected) in cases {
@@ -539,7 +545,7 @@ fn independent_partitions_report_public_edge_and_vertices() {
     };
     for text in [
         "edge index 1 (1, 2)",
-        "independent partitions 0 and 1",
+        "independent units 0 and 1",
         "interface",
         "ancestor",
     ] {

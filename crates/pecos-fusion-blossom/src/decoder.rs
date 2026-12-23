@@ -248,8 +248,8 @@ impl SolverLayout {
                     (b, left)
                 } else {
                     return Err(FusionBlossomError::Configuration(format!(
-                        "edge index {index} ({a}, {b}) crosses independent partitions {left} and {right}; \
-                         place an endpoint in a shared interface or change the fusion tree so one owning unit is an ancestor of the other"
+                        "edge index {index} ({a}, {b}) crosses independent units {left} and {right} (partitions first, then fusions); \
+                         place an endpoint in an interface owned by a common ancestor or change the fusion tree so one owning unit is an ancestor of the other"
                     )));
                 };
                 if !is_virtual[vertex] {
@@ -418,7 +418,8 @@ pub struct FusionBlossomDecoder {
     boundary_node: Option<VertexIndex>,
     /// Edges to be added to the initializer
     weighted_edges: Vec<(VertexIndex, VertexIndex, Weight)>,
-    /// Virtual vertices
+    /// Virtual vertices. An out-of-range entry makes decoding return
+    /// [`FusionBlossomError::InvalidGraph`] when the graph is initialized.
     pub virtual_vertices: Vec<VertexIndex>,
     /// Cached solver instance for reuse
     solver: Option<CachedSolver>,
@@ -1444,16 +1445,16 @@ impl FusionBlossomDecoder {
 
     /// Set partition config for parallel solving.
     ///
+    /// The partition config splits the matching graph across threads for
+    /// intra-shot parallelism. This switches the solver type to Parallel and
+    /// rebuilds the solver on the next decode.
+    ///
     /// When building the solver, decoding returns [`FusionBlossomError::Configuration`]
     /// for invalid partitions instead of panicking. `vertex_num` must include every
     /// vertex, including an appended boundary and any isolated trailing vertices.
-    /// Previously, a partition could omit an isolated trailing vertex. Edges between
-    /// independent units require an interface or a fusion that makes one owner
-    /// an ancestor of the other. With multiple leaves, erasures and dynamic weights
-    /// also return `Configuration`. Use the Serial solver for those shots.
-    ///
-    /// An out-of-range entry in `virtual_vertices` returns
-    /// [`FusionBlossomError::InvalidGraph`] during graph initialization.
+    /// Edges between independent units require an interface or a fusion that makes
+    /// one owner an ancestor of the other. With multiple leaves, erasures and dynamic
+    /// weights also return `Configuration`. Use the Serial solver for those shots.
     pub fn set_partition_config(&mut self, config: PartitionConfig) {
         self.partition_config = Some(config);
         self.config.solver_type = SolverType::Parallel;

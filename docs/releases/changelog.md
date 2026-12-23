@@ -16,7 +16,7 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   partitions now return `Configuration` at solver construction instead of
   panicking. Partition `vertex_num` must equal the full vertex count, including
   the appended boundary. Omitting an isolated trailing vertex is no longer
-  accepted. Edges between independent partitions return `Configuration` unless
+  accepted. Edges between independent partition units return `Configuration` unless
   an interface or fusion makes one endpoint's owner an ancestor of the other.
   Multiple partitions also reject erasures and dynamic weights with
   `Configuration`. Use the Serial solver for those shots. Out-of-range

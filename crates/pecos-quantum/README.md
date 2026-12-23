@@ -13,6 +13,49 @@ Provides quantum circuit representation data structures for PECOS, including DAG
 - `Circuit`, `CircuitMut` - Circuit traits
 - `Gate`, `GateType` - Gate representations
 
+## Packed binary matrices
+
+`F2Matrix::mul` and `F2Matrix::transpose` use [packed kernels](src/pauli_sequence/packed.rs).
+Run `just verus` from the repository root to check their [proofs](verification/packed.rs).
+Each input row must contain exactly enough 64-bit words for its declared
+width. The kernels ignore unused high bits and clear them in the output.
+Transpose reads each input word once in tiles of up to 64 rows and 64
+columns. It masks off padding before visiting the set bits of a word.
+Multiplication combines pairwise word products (bitwise AND) with XOR,
+then counts set bits once per dot product to obtain its parity. Empty
+products return the zero matrix with the requested dimensions. The
+transpose supplies zero padding for the right operand of each dot
+product. A 1×1 right operand with clear padding is already its
+own transpose, so multiplication can borrow it directly.
+
+The proofs cover the kernels for compatible dimensions. Rust tests exercise
+the public methods, including the panic on incompatible dimensions.
+
+### Benchmarking
+
+Run the [benchmark](examples/packed_matrix_bench.rs) from the repository root.
+Use the same nonzero seed and build profile for both revisions. To compare
+with a revision that predates the example, copy the example into the same
+path in a separate checkout of that revision.
+
+```sh
+cargo run --locked --release -p pecos-quantum --example packed_matrix_bench -- 42
+RUSTFLAGS="-Ctarget-cpu=native" cargo run --locked --profile native -p pecos-quantum --example packed_matrix_bench -- 42
+```
+
+The CSV reports median nanoseconds per call across seven timed batches,
+rounded to three decimal places after dividing by the batch size.
+Input construction and warmup are excluded. Each call includes output
+allocation and destruction. Multiplication includes the cost of transposing
+the right operand when needed.
+A shape of `m×n×p` multiplies an `m×n` matrix by an `n×p` matrix. Dense and
+sparse inputs use bit probabilities of 1/2 and 1/64, respectively. The
+`ones` cases exercise transposes with every bit set. The `bits-xy` cases
+multiply the one-bit values `x` and `y` in 1×1 matrices. The `empty` cases
+measure operations with a zero dimension. Dense products with two or three
+output columns exercise long dot products. Compare individual shapes as
+well as any averages.
+
 ## Usage
 
 ```rust

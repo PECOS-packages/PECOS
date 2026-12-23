@@ -50,6 +50,8 @@ use pecos_core::{ParsePauliStringError, PauliOperator, PauliString, Phase, Quart
 use std::fmt;
 use std::str::FromStr;
 
+mod packed;
+
 /// A binary matrix over GF(2), represented row-major as packed `u64` words.
 ///
 /// Each row is a 2n-bit vector representing a Pauli string in the binary
@@ -61,6 +63,8 @@ pub struct F2Matrix {
     num_cols: usize,
 }
 
+mod words;
+
 impl F2Matrix {
     const WORD_BITS: usize = u64::BITS as usize;
 
@@ -68,7 +72,7 @@ impl F2Matrix {
     #[must_use]
     pub fn zeros(num_rows: usize, num_cols: usize) -> Self {
         Self {
-            rows: vec![vec![0; Self::num_words(num_cols)]; num_rows],
+            rows: vec![vec![0; words::word_count(num_cols)]; num_rows],
             num_cols,
         }
     }
@@ -111,12 +115,6 @@ impl F2Matrix {
     #[must_use]
     pub fn row(&self, i: usize) -> Vec<u8> {
         (0..self.num_cols).map(|col| self.get(i, col)).collect()
-    }
-
-    /// Returns the packed words for a row.
-    #[must_use]
-    pub(crate) fn row_words(&self, i: usize) -> &[u64] {
-        &self.rows[i]
     }
 
     /// Returns a single matrix entry.
@@ -201,10 +199,6 @@ impl F2Matrix {
     /// Swaps two rows.
     fn swap_rows(&mut self, a: usize, b: usize) {
         self.rows.swap(a, b);
-    }
-
-    fn num_words(num_cols: usize) -> usize {
-        num_cols.div_ceil(Self::WORD_BITS)
     }
 
     fn word_mask(col: usize) -> (usize, u64) {
@@ -350,37 +344,19 @@ impl F2Matrix {
     /// Panics if `self.num_cols() != other.num_rows()`.
     #[must_use]
     pub fn mul(&self, other: &Self) -> Self {
-        assert_eq!(self.num_cols, other.num_rows());
-        let m = self.num_rows();
-        let p = other.num_cols;
-        let mut result = Self::zeros(m, p);
-        let other_t = other.transpose();
-        for (i, row) in self.rows.iter().enumerate().take(m) {
-            for j in 0..p {
-                let mut parity = 0u32;
-                for (a, b) in row.iter().zip(other_t.row_words(j)) {
-                    parity ^= (a & b).count_ones() & 1;
-                }
-                if parity != 0 {
-                    result.set(i, j, 1);
-                }
-            }
+        Self {
+            rows: packed::multiply(&self.rows, self.num_cols, &other.rows, other.num_cols),
+            num_cols: other.num_cols,
         }
-        result
     }
 
     /// Transposes the matrix.
     #[must_use]
     pub fn transpose(&self) -> Self {
-        let m = self.num_rows();
-        let n = self.num_cols;
-        let mut result = Self::zeros(n, m);
-        for i in 0..m {
-            for j in 0..n {
-                result.set(j, i, self.get(i, j));
-            }
+        Self {
+            rows: packed::transpose(&self.rows, self.num_cols),
+            num_cols: self.num_rows(),
         }
-        result
     }
 
     /// Computes the Kronecker (tensor) product of two GF(2) matrices.
@@ -1862,6 +1838,130 @@ mod tests {
 
         let packed = F2Matrix::from_rows(a_rows.clone()).mul(&F2Matrix::from_rows(b_rows.clone()));
         assert_eq!(packed.rows(), dense_reference(&a_rows, &b_rows));
+    }
+
+    #[test]
+    fn packed_product_uses_all_words_and_clears_padding() {
+        // The first and last bits land in separate words. A last-word-only
+        // accumulator loses the first contribution in both outputs.
+        let mut a = F2Matrix::zeros(1, 65);
+        let mut b = F2Matrix::zeros(65, 2);
+        a.set(0, 0, 1);
+        a.set(0, 64, 1);
+        b.set(0, 0, 1);
+        b.set(0, 1, 1);
+        b.set(64, 1, 1);
+        a.rows[0][1] = u64::MAX;
+        b.rows[0][0] = u64::MAX;
+        let transposed = b.transpose();
+        assert_eq!(transposed.rows, [vec![1, 0], vec![1, 1]]);
+        assert_eq!(a.mul(&b), F2Matrix::from_rows(vec![vec![1, 0]]));
+    }
+
+    #[test]
+    fn narrow_product_folds_both_matching_and_distinct_bit_positions() {
+        let mut a = F2Matrix::zeros(1, 193);
+        let mut b = F2Matrix::zeros(193, 3);
+        for k in [0, 64, 127, 129, 192] {
+            a.set(0, k, 1);
+        }
+        // Two contributions at the same bit position cancel during XOR.
+        // Two at distinct positions cancel only when computing final parity.
+        for k in [0, 64] {
+            b.set(k, 0, 1);
+        }
+        for k in [127, 129] {
+            b.set(k, 1, 1);
+        }
+        for k in [0, 64, 127, 129, 192] {
+            b.set(k, 2, 1);
+        }
+        assert_eq!(a.mul(&b), F2Matrix::from_rows(vec![vec![0, 0, 1]]));
+    }
+
+    #[test]
+    fn sparse_transpose_skips_empty_words_and_dirty_padding() {
+        // Cross input and output word boundaries, including a completely
+        // empty middle word and multiple set bits in a single word.
+        let mut a = F2Matrix::zeros(4097, 130);
+        let mut expected = F2Matrix::zeros(130, 4097);
+        for (row, col) in [
+            (0, 0),
+            (0, 63),
+            (63, 128),
+            (64, 129),
+            (4096, 63),
+            (4096, 129),
+        ] {
+            a.set(row, col, 1);
+            expected.set(col, row, 1);
+        }
+        let clean = a.clone();
+        a.rows[4096][2] |= u64::MAX << 2;
+        a.rows[1][2] = u64::MAX << 2;
+        let t = a.transpose();
+        assert_eq!(t, expected);
+        assert_eq!(t.transpose(), clean);
+    }
+
+    #[test]
+    fn transpose_full_and_partial_tiles() {
+        let mut a = F2Matrix::from_rows(vec![vec![1; 130]; 129]);
+        let mut expected = F2Matrix::from_rows(vec![vec![1; 129]; 130]);
+        assert_eq!(a.transpose(), expected);
+        // Distinguish neighbouring tiles and both partial edges.
+        for (row, col) in [(0, 64), (63, 128), (64, 63), (127, 129), (128, 0)] {
+            a.set(row, col, 0);
+            expected.set(col, row, 0);
+        }
+        assert_eq!(a.transpose(), expected);
+        assert_eq!(expected.transpose(), a);
+    }
+
+    #[test]
+    fn scalar_rhs_ignores_padding_on_both_sides() {
+        for x in [0, 1] {
+            for y in [0, 1] {
+                let mut a = F2Matrix::from_rows(vec![vec![x]]);
+                let mut b = F2Matrix::from_rows(vec![vec![y]]);
+                let expected = F2Matrix::from_rows(vec![vec![x & y]]);
+                assert_eq!(a.mul(&b), expected);
+                a.rows[0][0] |= 1 << 63;
+                assert_eq!(a.mul(&b), expected);
+                b.rows[0][0] |= 1 << 63;
+                assert_eq!(a.mul(&b), expected);
+            }
+        }
+        let column = F2Matrix::from_rows(vec![vec![1], vec![0], vec![1]]);
+        assert_eq!(column.mul(&F2Matrix::identity(1)), column);
+        assert_eq!(column.mul(&F2Matrix::zeros(1, 1)), F2Matrix::zeros(3, 1));
+    }
+
+    #[test]
+    fn empty_axes_keep_their_dimensions() {
+        let a = F2Matrix::zeros(3, 0);
+        let b = F2Matrix::zeros(0, 65);
+        let empty = F2Matrix::zeros(0, 0);
+        assert_eq!(empty.mul(&b), b);
+        assert_eq!(a.mul(&empty), a);
+        assert_eq!(a.mul(&b), F2Matrix::zeros(3, 65));
+        assert_eq!(b.transpose(), F2Matrix::zeros(65, 0));
+        assert_eq!(b.transpose().transpose(), b);
+        assert_eq!(a.transpose(), F2Matrix::zeros(0, 3));
+        assert_eq!(F2Matrix::zeros(2, 3).mul(&a), F2Matrix::zeros(2, 0));
+        assert_eq!(b.mul(&F2Matrix::zeros(65, 4)), F2Matrix::zeros(0, 4));
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn packed_product_rejects_mismatched_inner_dimensions() {
+        let _ = F2Matrix::zeros(1, 63).mul(&F2Matrix::zeros(64, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn empty_product_still_checks_inner_dimensions() {
+        let _ = F2Matrix::zeros(0, 1).mul(&F2Matrix::zeros(0, 0));
     }
 
     #[test]

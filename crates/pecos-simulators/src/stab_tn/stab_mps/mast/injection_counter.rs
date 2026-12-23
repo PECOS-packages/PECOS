@@ -27,7 +27,6 @@ pub struct MastInjectionCounter {
     merge_rz: bool,
     pending_rz: Vec<Option<Angle64>>,
     injections: usize,
-    flushed_injections: usize,
 }
 
 impl Mast {
@@ -48,7 +47,6 @@ impl Mast {
                 Vec::new()
             },
             injections: 0,
-            flushed_injections: 0,
         }
     }
 }
@@ -60,10 +58,10 @@ impl MastInjectionCounter {
         self.injections
     }
 
-    /// How many of [`Self::injections`] come from flushing pending merged RZ rotations.
+    /// Whether the snapshot defers and merges non-Clifford RZ rotations.
     #[must_use]
-    pub fn flushed_injections(&self) -> usize {
-        self.flushed_injections
+    pub fn merge_rz(&self) -> bool {
+        self.merge_rz
     }
 
     fn flush_pending_rz(&mut self, q: usize) {
@@ -72,7 +70,6 @@ impl MastInjectionCounter {
             && clifford_rz(theta).is_none()
         {
             self.injections += 1;
-            self.flushed_injections += 1;
         }
     }
 
@@ -90,7 +87,6 @@ impl QuantumSimulator for MastInjectionCounter {
     fn reset(&mut self) -> &mut Self {
         self.pending_rz.fill(None);
         self.injections = 0;
-        self.flushed_injections = 0;
         self
     }
 
@@ -304,6 +300,24 @@ mod tests {
     }
 
     #[test]
+    fn counter_reset_clears_injections_and_pending_rotations() {
+        let q = &[QubitId(0)];
+        let mast = Mast::with_seed(1, 4, 42).with_merge_rz(true);
+        let mut counter = mast.injection_counter();
+        counter.t(q).h(q).t(q);
+        assert_eq!(counter.injections(), 1);
+        assert!(counter.pending_rz[0].is_some());
+
+        counter.reset();
+        assert_eq!(counter.injections(), 0);
+        assert!(counter.pending_rz.iter().all(Option::is_none));
+        counter.t(q);
+        assert_eq!(counter.injections(), 0);
+        counter.flush();
+        assert_eq!(counter.injections(), 1);
+    }
+
+    #[test]
     fn counter_tracks_cumulative_injections() {
         let a = &[QubitId(0)];
         let b = &[QubitId(1)];
@@ -320,9 +334,6 @@ mod tests {
                     assert_eq!(counter.injections(), mast.num_ancillas_used(), "{}", stringify!($($gate)+));
                     if merge {
                         assert_eq!(counter.pending_rz, mast.pending_rz);
-                        assert_eq!(counter.flushed_injections(), counter.injections());
-                    } else {
-                        assert_eq!(counter.flushed_injections(), 0);
                     }
                 }};
             }

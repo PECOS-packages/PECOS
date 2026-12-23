@@ -8,7 +8,8 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 - **Fixed:** The Mast Python bindings and the Selene MAST plugin now report an
   error before applying any gate in a call that would exceed `max_non_clifford`,
-  instead of panicking partway through.
+  instead of panicking partway through. Set the Selene plugin's per-shot
+  injection capacity with `MastPlugin(max_non_clifford=...)` (default 100).
 
 - **Fixed:** Python `run_gate` on `Mast`, `StabMps`, and `StabMpsCompile` now
   validates all locations before applying any gate. Overlapping locations and

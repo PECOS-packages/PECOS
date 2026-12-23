@@ -6,12 +6,16 @@ import pecos_rslib_exp as exp
 import pytest
 
 
-def capacity_error(symbol, needed, remaining, capacity, *, flushed=0):
-    detail = f", {flushed} from flushing pending merged RZ rotations" if flushed else ""
+def capacity_error(symbol, needed, remaining, capacity, *, merge_rz=False):
     message = (
-        f"{symbol} exceeds injection capacity (needed {needed}{detail}, remaining {remaining}, "
+        f"{symbol} exceeds injection capacity (needed {needed}, remaining {remaining}, "
         f"max_non_clifford={capacity}). Construct Mast with a larger max_non_clifford."
     )
+    if merge_rz:
+        message += (
+            " With merge_rz, each deferred RZ rotation that remains non-Clifford uses a slot "
+            "when H, CX, a measurement, or flush applies it."
+        )
     return pytest.raises(ValueError, match=f"^{re.escape(message)}$")
 
 
@@ -60,6 +64,13 @@ def test_rotation_costs_one_injection(symbol):
     assert sim.num_ancillas_used == 1
 
 
+def test_rx_with_merging_explains_capacity_without_prior_pending_rotations():
+    sim = exp.Mast(1, 0, merge_rz=True)
+    with capacity_error("RX", 1, 0, 0, merge_rz=True):
+        sim.run_1q_gate("RX", 0, {"angle": 0.37})
+    assert sim.num_ancillas_used == 0
+
+
 @pytest.mark.parametrize("symbol", ["H", "MZ", "PZ", "PX", "SZZ"])
 def test_pending_rotation_only_costs_capacity_when_materialized(symbol):
     sim = exp.Mast(2, 1, merge_rz=True)
@@ -73,7 +84,7 @@ def test_pending_rotation_only_costs_capacity_when_materialized(symbol):
     sim.run_gate("Z", {0})
     sim.run_gate("CZ", {(0, 1)})
     before = snapshot(sim)
-    with capacity_error(symbol, 1, 0, 1, flushed=1):
+    with capacity_error(symbol, 1, 0, 1, merge_rz=True):
         sim.run_gate(symbol, {(0, 1)} if symbol == "SZZ" else {0})
     assert snapshot(sim) == before
     # The rejected call must leave the pending T available for cancellation.
@@ -90,7 +101,7 @@ def test_zero_capacity_allows_merging_through_s():
     assert sim.num_ancillas_used == 0
 
     sim.run_1q_gate("T", 0)
-    with capacity_error("H", 1, 0, 0, flushed=1):
+    with capacity_error("H", 1, 0, 0, merge_rz=True):
         sim.run_1q_gate("H", 0)
 
 
@@ -100,7 +111,7 @@ def test_flush_rejects_all_pending_rotations_together():
     sim.run_gate("T", {0, 1})
     assert sim.num_ancillas_used == 0
     before = snapshot(sim)
-    with capacity_error("flush", 2, 1, 1, flushed=2):
+    with capacity_error("flush", 2, 1, 1, merge_rz=True):
         sim.flush()
     assert snapshot(sim) == before
     sim.run_gate("Tdg", {0, 1})

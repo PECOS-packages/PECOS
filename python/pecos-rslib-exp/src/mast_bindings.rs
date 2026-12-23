@@ -14,7 +14,7 @@ use pecos_core::{Angle64, QubitId};
 use pecos_simulators::stab_tn::mps::MpsConfig;
 use pecos_simulators::stab_tn::stab_mps::mast::{Mast, MastInjectionCounter, ProjectionOrder};
 use pecos_simulators::{ArbitraryRotationGateable, QuantumSimulator};
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{IntoPyDict, PyDict, PyTuple};
 
@@ -157,15 +157,14 @@ impl PyMast {
         let remaining = self.inner.remaining_injections();
         let needed = counter.injections();
         if needed > remaining {
-            let flushed = counter.flushed_injections();
-            let detail = if flushed == 0 {
-                String::new()
+            let explanation = if counter.merge_rz() {
+                " With merge_rz, each deferred RZ rotation that remains non-Clifford uses a slot when H, CX, a measurement, or flush applies it."
             } else {
-                format!(", {flushed} from flushing pending merged RZ rotations")
+                ""
             };
             let capacity = self.inner.num_ancillas_used() + remaining;
             return Err(PyValueError::new_err(format!(
-                "{symbol} exceeds injection capacity (needed {needed}{detail}, remaining {remaining}, max_non_clifford={capacity}). Construct Mast with a larger max_non_clifford."
+                "{symbol} exceeds injection capacity (needed {needed}, remaining {remaining}, max_non_clifford={capacity}). Construct Mast with a larger max_non_clifford.{explanation}"
             )));
         }
         Ok(())
@@ -181,12 +180,12 @@ impl PyMast {
     fn check_qubit(&self, q: isize, method: &str) -> PyResult<usize> {
         let num_qubits = self.inner.num_qubits();
         let Ok(q) = usize::try_from(q) else {
-            return Err(PyErr::new::<pyo3::exceptions::PyIndexError, _>(format!(
+            return Err(PyIndexError::new_err(format!(
                 "{method}: qubit {q} out of bounds (num_qubits={num_qubits}); use an index in 0..{num_qubits}"
             )));
         };
         if q >= num_qubits {
-            return Err(PyErr::new::<pyo3::exceptions::PyIndexError, _>(format!(
+            return Err(PyIndexError::new_err(format!(
                 "{method}: qubit {q} out of bounds (num_qubits={num_qubits}); use an index in 0..{num_qubits}"
             )));
         }

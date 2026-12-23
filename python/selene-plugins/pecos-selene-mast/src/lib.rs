@@ -17,7 +17,7 @@
 
 use anyhow::{Result, anyhow, bail};
 use pecos_core::{Angle64, QubitId};
-use pecos_simulators::stab_tn::stab_mps::mast::{Mast, MastInjectionCounter};
+use pecos_simulators::stab_tn::stab_mps::mast::Mast;
 use pecos_simulators::{ArbitraryRotationGateable, CliffordGateable};
 use selene_core::error_model::BatchResult;
 use selene_core::export_simulator_plugin;
@@ -26,6 +26,8 @@ use selene_core::simulator::SimulatorInterface;
 use selene_core::simulator::interface::SimulatorInterfaceFactory;
 use selene_core::utils::MetricValue;
 use std::sync::Arc;
+
+const DEFAULT_MAX_NON_CLIFFORD: usize = 100;
 
 pub struct MastSimulator {
     simulator: Mast,
@@ -52,18 +54,11 @@ impl Rotation {
 }
 
 impl MastSimulator {
-    fn check_capacity(&self, symbol: &str, counter: &MastInjectionCounter) -> Result<()> {
+    fn check_capacity(&self, symbol: &str, needed: usize) -> Result<()> {
         let remaining = self.simulator.remaining_injections();
-        let needed = counter.injections();
         if needed > remaining {
-            let flushed = counter.flushed_injections();
-            let detail = if flushed == 0 {
-                String::new()
-            } else {
-                format!(", {flushed} from flushing pending merged RZ rotations")
-            };
             bail!(
-                "{symbol} exceeds injection capacity (needed {needed}{detail}, remaining {remaining}, max_non_clifford={}). Pass a larger max_non_clifford to MastPlugin (default 100).",
+                "{symbol} exceeds injection capacity (needed {needed}, remaining {remaining}, max_non_clifford={}). Pass a larger max_non_clifford to MastPlugin (default {DEFAULT_MAX_NON_CLIFFORD}).",
                 self.max_non_clifford
             );
         }
@@ -73,7 +68,7 @@ impl MastSimulator {
     fn rotate(&mut self, symbol: &str, rotation: &Rotation) -> Result<()> {
         let mut counter = self.simulator.injection_counter();
         rotation.apply(&mut counter);
-        self.check_capacity(symbol, &counter)?;
+        self.check_capacity(symbol, counter.injections())?;
         rotation.apply(&mut self.simulator);
         Ok(())
     }
@@ -86,7 +81,7 @@ impl MastSimulator {
 
         let mut counter = self.simulator.injection_counter();
         apply(&mut counter, q, reset);
-        self.check_capacity(symbol, &counter)?;
+        self.check_capacity(symbol, counter.injections())?;
         Ok(apply(&mut self.simulator, q, reset))
     }
 
@@ -308,22 +303,23 @@ impl SimulatorInterfaceFactory for MastSimulatorFactory {
         n_qubits: u64,
         args: &[impl AsRef<str>],
     ) -> Result<Box<Self::Interface>> {
-        let args: Vec<String> = args.iter().map(|s| s.as_ref().to_string()).collect();
-        // Optional arg: max_non_clifford (default 100)
-        let max_nc = if args.len() > 1 {
-            args[1].parse::<usize>().map_err(|_| {
+        // Selene supplies the program name at index zero.
+        let max_nc = if let Some(arg) = args.get(1) {
+            let value = arg.as_ref();
+            value.parse::<usize>().map_err(|_| {
                 anyhow!(
-                    "Mast plugin expects optional integer argument max_non_clifford, got '{}'",
-                    args[1]
+                    "Mast plugin expects a non-negative integer for max_non_clifford, got '{value}'"
                 )
             })?
         } else {
-            100
+            DEFAULT_MAX_NON_CLIFFORD
         };
         if n_qubits == 0 {
             bail!("Number of qubits must be greater than 0");
         }
-        let num_qubits = usize::try_from(n_qubits)?;
+        let num_qubits = usize::try_from(n_qubits).map_err(|_| {
+            anyhow!("n_qubits={n_qubits} exceeds this platform's index range. Use fewer qubits.")
+        })?;
         if num_qubits.checked_add(max_nc).is_none() {
             bail!("n_qubits + max_non_clifford exceeds platform capacity");
         }
@@ -339,9 +335,26 @@ export_simulator_plugin!(crate::MastSimulatorFactory);
 
 #[cfg(test)]
 mod tests {
-    use super::MastSimulatorFactory;
+    use super::{DEFAULT_MAX_NON_CLIFFORD, MastSimulatorFactory};
     use selene_core::simulator::conformance_testing::run_basic_tests;
     use std::sync::Arc;
+
+    #[test]
+    fn factory_rejects_invalid_injection_capacity() {
+        use selene_core::simulator::interface::SimulatorInterfaceFactory;
+        for value in ["-1", "1.5"] {
+            let error = Arc::new(MastSimulatorFactory)
+                .init(1, &["", value])
+                .err()
+                .expect("invalid capacity must fail before constructing Mast");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Mast plugin expects a non-negative integer for max_non_clifford, got '{value}'"
+                )
+            );
+        }
+    }
 
     #[test]
     fn factory_rejects_overflowing_injection_capacity() {
@@ -368,7 +381,9 @@ mod tests {
             .expect_err("RXY must fail before the first RZ");
         assert_eq!(
             error.to_string(),
-            "RXY exceeds injection capacity (needed 3, remaining 1, max_non_clifford=1). Pass a larger max_non_clifford to MastPlugin (default 100)."
+            format!(
+                "RXY exceeds injection capacity (needed 3, remaining 1, max_non_clifford=1). Pass a larger max_non_clifford to MastPlugin (default {DEFAULT_MAX_NON_CLIFFORD})."
+            )
         );
         assert_eq!(sim.simulator.num_ancillas_used(), 0);
 
@@ -383,7 +398,7 @@ mod tests {
             assert_eq!(
                 error.to_string(),
                 format!(
-                    "{symbol} exceeds injection capacity (needed {needed}, remaining 0, max_non_clifford=1). Pass a larger max_non_clifford to MastPlugin (default 100)."
+                    "{symbol} exceeds injection capacity (needed {needed}, remaining 0, max_non_clifford=1). Pass a larger max_non_clifford to MastPlugin (default {DEFAULT_MAX_NON_CLIFFORD})."
                 )
             );
         }
@@ -408,7 +423,7 @@ mod tests {
             assert_eq!(
                 error.to_string(),
                 format!(
-                    "{symbol} exceeds injection capacity (needed 1, 1 from flushing pending merged RZ rotations, remaining 0, max_non_clifford=0). Pass a larger max_non_clifford to MastPlugin (default 100)."
+                    "{symbol} exceeds injection capacity (needed 1, remaining 0, max_non_clifford=0). Pass a larger max_non_clifford to MastPlugin (default {DEFAULT_MAX_NON_CLIFFORD})."
                 )
             );
         }

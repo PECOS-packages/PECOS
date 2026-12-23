@@ -36,12 +36,24 @@ class MastPlugin(Simulator):
         Seed for the random number generator. If not provided, the seed
         will be determined by Selene's shot management.
     max_non_clifford : int, optional
-        Number of magic-state injection slots reserved per shot. The Rust
+        Non-negative number of magic-state injection slots per shot. The Rust
         plugin defaults to 100 when this is unset.
     """
 
     random_seed: int | None = None
     max_non_clifford: int | None = None
+
+    def __post_init__(self) -> None:
+        """Validate the optional per-shot injection capacity."""
+        capacity = self.max_non_clifford
+        if capacity is None:
+            return
+        if isinstance(capacity, bool) or not isinstance(capacity, int):
+            msg = f"max_non_clifford must be an integer, got {capacity!r}"
+            raise TypeError(msg)
+        if capacity < 0:
+            msg = f"max_non_clifford must be non-negative, got {capacity!r}"
+            raise ValueError(msg)
 
     def get_init_args(self) -> list[str]:
         """Return the initialization arguments for the Rust plugin.

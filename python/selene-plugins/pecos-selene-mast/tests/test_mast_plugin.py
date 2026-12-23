@@ -12,6 +12,8 @@
 
 """Tests for the PECOS Mast Selene plugin."""
 
+import re
+
 import pytest
 from guppylang import guppy
 from guppylang.std.angles import pi
@@ -30,6 +32,19 @@ def test_mast_init_args() -> None:
     assert MastPlugin(random_seed=42, max_non_clifford=7).get_init_args() == ["7"]
 
 
+@pytest.mark.parametrize("value", [True, False, 1.5, "7"])
+def test_mast_rejects_non_integer_capacity(value: object) -> None:
+    """Reject booleans and other non-integers before starting Selene."""
+    with pytest.raises(TypeError, match=rf"max_non_clifford must be an integer, got {re.escape(repr(value))}"):
+        MastPlugin(max_non_clifford=value)
+
+
+def test_mast_rejects_negative_capacity() -> None:
+    """The injection budget cannot be negative."""
+    with pytest.raises(ValueError, match="max_non_clifford must be non-negative, got -1"):
+        MastPlugin(max_non_clifford=-1)
+
+
 def test_mast_injection_capacity_through_selene() -> None:
     """A single non-Clifford RZ needs one injection slot."""
 
@@ -44,6 +59,7 @@ def test_mast_injection_capacity_through_selene() -> None:
     runner = build(main.compile())
     results = dict(runner.run(MastPlugin(max_non_clifford=1), n_qubits=1))
     assert results["outcome"] in (0, 1)
-    # Selene reports a failed operation through its shot error channel.
+    # The plugin prints the capacity error to stderr. SelenePanicError.__str__
+    # appends that captured stderr to the exception message.
     with pytest.raises(SelenePanicError, match=r"RZ exceeds injection capacity .*max_non_clifford=0.*MastPlugin"):
         list(runner.run(MastPlugin(max_non_clifford=0), n_qubits=1))

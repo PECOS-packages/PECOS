@@ -1,7 +1,7 @@
 // Copyright 2026 The PECOS Developers
 // Licensed under the Apache License, Version 2.0.
 
-//! Public API checks for the reduced right-kernel basis of a binary matrix.
+//! Public API checks for binary row reduction and right-kernel extraction.
 
 use pecos_quantum::F2Matrix;
 
@@ -66,4 +66,22 @@ fn small_kernels_span_exactly_the_solutions() {
             }
         }
     }
+}
+
+#[test]
+fn row_reduction_swaps_rows_and_clears_pivots_across_words() {
+    let mut a = F2Matrix::zeros(3, 129);
+    for (row, col) in [(0, 64), (0, 128), (1, 0), (1, 64), (2, 0), (2, 128)] {
+        a.set(row, col, 1);
+    }
+    // The third row is the sum of the first two. The first pivot requires a
+    // swap and the second must be cleared both above and below its row.
+    let (reduced, pivots) = a.row_reduce();
+    assert_eq!(pivots, [0, 64]);
+    let mut expected = F2Matrix::zeros(3, 129);
+    expected.set(0, 0, 1);
+    expected.set(0, 128, 1);
+    expected.set(1, 64, 1);
+    expected.set(1, 128, 1);
+    assert_eq!(reduced, expected);
 }

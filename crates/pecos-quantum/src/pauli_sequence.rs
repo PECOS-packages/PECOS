@@ -46,6 +46,8 @@
 //! assert!(!paulis.contains(&X(0)));
 //! ```
 
+mod elimination;
+
 use pecos_core::{ParsePauliStringError, PauliOperator, PauliString, Phase, QuarterPhase};
 use std::fmt;
 use std::str::FromStr;
@@ -176,11 +178,7 @@ impl F2Matrix {
             self.rows[dst].fill(0);
             return;
         }
-        let src_row = self.rows[src].clone();
-        for (dst_word, src_word) in self.rows[dst].iter_mut().zip(src_row) {
-            *dst_word ^= src_word;
-        }
-        self.clear_unused_bits(dst);
+        elimination::xor_row(&mut self.rows, dst, src, self.num_cols);
     }
 
     fn xor_row_into_dense(&self, row: usize, dense: &mut [u8]) {
@@ -213,69 +211,18 @@ impl F2Matrix {
         (word, 1u64 << bit)
     }
 
-    fn last_word_mask(&self) -> u64 {
-        let rem = self.num_cols % Self::WORD_BITS;
-        if rem == 0 {
-            u64::MAX
-        } else {
-            (1u64 << rem) - 1
-        }
-    }
-
-    fn clear_unused_bits(&mut self, row: usize) {
-        if self.num_cols == 0 {
-            return;
-        }
-        let mask = self.last_word_mask();
-        if let Some(last) = self.rows[row].last_mut() {
-            *last &= mask;
-        }
-    }
-
     fn row_has_bit(&self, row: usize, col: usize) -> bool {
-        let (word, mask) = Self::word_mask(col);
-        (self.rows[row][word] & mask) != 0
+        elimination::has_bit(&self.rows, row, col)
     }
 
-    /// Performs Gaussian elimination over GF(2), returning the row echelon form
-    /// and the pivot column positions.
+    /// Returns the reduced row echelon form and its pivot columns.
     ///
-    /// Returns `(reduced_matrix, pivot_columns)` where `pivot_columns[i]` is the
-    /// column of the pivot in row `i`.
+    /// The pivot in row `i` is in column `pivot_columns[i]`. Pivot columns
+    /// are strictly increasing.
     #[must_use]
     pub fn row_reduce(&self) -> (Self, Vec<usize>) {
         let mut mat = self.clone();
-        let mut pivots = Vec::new();
-        let mut pivot_row = 0;
-
-        for col in 0..mat.num_cols {
-            // Find a row with a 1 in this column at or below pivot_row
-            let mut found = None;
-            for row in pivot_row..mat.num_rows() {
-                if mat.row_has_bit(row, col) {
-                    found = Some(row);
-                    break;
-                }
-            }
-
-            let Some(found_row) = found else {
-                continue;
-            };
-
-            // Swap to pivot position
-            mat.swap_rows(pivot_row, found_row);
-
-            // Eliminate all other rows with a 1 in this column
-            for row in 0..mat.num_rows() {
-                if row != pivot_row && mat.row_has_bit(row, col) {
-                    mat.xor_row(row, pivot_row);
-                }
-            }
-
-            pivots.push(col);
-            pivot_row += 1;
-        }
-
+        let pivots = elimination::reduce(&mut mat.rows, mat.num_cols);
         (mat, pivots)
     }
 
@@ -409,70 +356,20 @@ impl F2Matrix {
         result
     }
 
-    /// Computes the (right) null space of this matrix over GF(2).
+    /// Returns the reduced row basis of the right null space over GF(2).
     ///
-    /// Returns a set of column vectors `v` such that `self * v = 0` (mod 2).
-    /// Each returned vector has length `num_cols`.
+    /// Each vector `v` has length `num_cols` and satisfies `self * v = 0`.
+    /// Vectors are ordered by the position of their first set bit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the augmented width cannot be represented by a `usize`.
     #[must_use]
     pub fn kernel(&self) -> Vec<Vec<u8>> {
-        // Augment with identity: [A | I_cols]
-        let m = self.num_rows();
-        let n = self.num_cols;
-        let mut aug = Self::zeros(m, n + n);
-        for i in 0..m {
-            for j in 0..n {
-                aug.set(i, j, self.get(i, j));
-            }
-        }
-        // We actually need to work with the transpose to find the right kernel.
-        // kernel(A) = { v : A * v = 0 } = kernel of rows of A^T.
-        // Equivalently, row-reduce A^T augmented with identity, and null rows
-        // give the kernel vectors.
-
-        // Build A^T (n x m)
-        let mut at = Self::zeros(n, m + n);
-        for i in 0..m {
-            for j in 0..n {
-                at.set(j, i, self.get(i, j));
-            }
-        }
-        // Augment with identity in the right block
-        for j in 0..n {
-            at.set(j, m + j, 1);
-        }
-
-        // Row-reduce A^T
-        let (reduced, _pivots) = at.row_reduce();
-
-        // Rows that are zero in the A^T part (columns 0..m) give kernel vectors
-        // from the identity part (columns m..m+n).
-        let mut basis: Vec<Vec<u8>> = Vec::new();
-        for i in 0..n {
-            if (0..m).all(|col| reduced.get(i, col) == 0) {
-                // This row's right block is a kernel vector
-                basis.push((m..m + n).map(|col| reduced.get(i, col)).collect());
-            }
-        }
-
-        // Only include non-zero vectors
-        basis.retain(|v| v.iter().any(|&b| b != 0));
-        // Remove duplicates (shouldn't happen with RREF but be safe)
-        basis.sort();
-        basis.dedup();
-
-        // Handle overcounting: only keep linearly independent vectors
-        if basis.len() > 1 {
-            let check = Self::from_rows(basis.clone());
-            let (_, _ind_pivots) = check.row_reduce();
-            // The first ind_pivots.len() rows of the reduced form are independent
-            // but we want the original basis vectors. Since we sorted, just take
-            // the independent count. Actually, let's re-reduce properly.
-            let (reduced_basis, _) = check.row_reduce();
-            basis = reduced_basis.rows();
-            basis.retain(|r| r.iter().any(|&b| b != 0));
-        }
-
-        basis
+        self.num_rows()
+            .checked_add(self.num_cols)
+            .expect("augmented width overflow");
+        elimination::kernel(&self.rows, self.num_cols)
     }
 }
 

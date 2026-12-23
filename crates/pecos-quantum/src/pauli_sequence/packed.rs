@@ -30,12 +30,19 @@ fn packed_dot(a: &[u64], b: &[u64], _width: usize) -> u32 {
     parity
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(count =>
+    ensures count == (bits + 63) / 64,
+))]
+fn word_count(bits: usize) -> usize {
+    if bits == 0 { 0 } else { (bits - 1) / 64 + 1 }
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     ensures shape(r@, h as int, w as int),
         forall|i: int, j: int| 0 <= i < h && 0 <= j < 64*((w + 63) / 64) ==> !cell(r@, i, j),
 ))]
 fn zeros(h: usize, w: usize) -> Vec<Vec<u64>> {
-    let words = if w == 0 { 0 } else { (w - 1) / 64 + 1 };
+    let words = word_count(w);
     let mut r = Vec::with_capacity(h);
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant _i <= h, words == (w + 63) / 64, shape(r@, _i as int, w as int),
@@ -88,6 +95,20 @@ fn put(r: &mut [Vec<u64>], i: usize, j: usize, value: bool) {
     }
 }
 
+// Restrict the set-bit loop to logical columns, even with dirty padding.
+#[cfg_attr(verus_keep_ghost, verus_spec(mask =>
+    ensures forall|k: u32| k < 64 ==> #[trigger] set_bits::bit(mask, k)
+        == (k < remaining && set_bits::bit(x, k)),
+))]
+fn logical_bits(x: u64, remaining: usize) -> u64 {
+    if remaining >= 64 {
+        return x;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! { mask_prefix(x, remaining as u32); }
+    x & ((1u64 << remaining) - 1)
+}
+
 #[cfg_attr(verus_keep_ghost, verus_spec(r =>
     requires shape(a@, a.len() as int, width as int),
     ensures represents(r@, width as int, a.len() as int, transposed(a@)),
@@ -99,48 +120,63 @@ fn put(r: &mut [Vec<u64>], i: usize, j: usize, value: bool) {
 pub(super) fn transpose(a: &[Vec<u64>], width: usize) -> Vec<Vec<u64>> {
     let height = a.len();
     let mut out = zeros(width, height);
-    // Visit each input word once. Only set bits require a write to the
-    // zero-initialized transpose. The final word may include dirty padding.
+    // Each 64-row block contributes one output word per column. Processing
+    // one 64-by-64 tile at a time keeps those writes close together.
+    let blocks = word_count(height);
+    let words = word_count(width);
     #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant row <= height, height == a.len(), shape(a@, height as int, width as int),
-            copied(out@, a@, width as int, row as int, 0, 0),
+        invariant height == a.len(), blocks == (height + 63) / 64, block <= blocks,
+            words == (width + 63) / 64, shape(a@, height as int, width as int),
+            copied(out@, a@, width as int, block as int, 0, 64 * block, 0),
     ))]
-    for row in 0..height {
+    for block in 0..blocks {
+        let start = block * 64;
+        let end = start + (height - start).min(64);
         #[cfg_attr(verus_keep_ghost, verus_spec(
-            invariant row < height, height == a.len(), shape(a@, height as int, width as int),
-                word <= a@[row as int]@.len(),
-                copied(out@, a@, width as int, row as int, word as int, 0),
+            invariant height == a.len(), start == block * 64, start < end <= height,
+                end <= start + 64, end == height || end == start + 64,
+                word <= words, words == (width + 63) / 64, shape(a@, height as int, width as int),
+                copied(out@, a@, width as int, block as int, word as int, start as int, 0),
         ))]
-        for word in 0..a[row].len() {
-            let mut mask = a[row][word];
-            #[cfg(verus_keep_ghost)]
-            proof! { start_word(out@, a@, width as int, row as int, word as int); }
+        for word in 0..words {
+            let base = word * 64;
             #[cfg_attr(verus_keep_ghost, verus_spec(
-                invariant row < height, height == a.len(), shape(a@, height as int, width as int),
-                    word < a@[row as int]@.len(),
-                    copied(out@, a@, width as int, row as int, word + 1, mask),
-                decreases mask,
+                invariant height == a.len(), start == block * 64, start <= row <= end <= height,
+                    end <= start + 64, end == height || end == start + 64,
+                    base == word * 64, base < width, shape(a@, height as int, width as int),
+                    copied(out@, a@, width as int, block as int, word as int, row as int, 0),
             ))]
-            while mask != 0 {
+            for row in start..end {
+                let mut mask = logical_bits(a[row][word], width - base);
                 #[cfg(verus_keep_ghost)]
-                proof_decl! { let ghost before = out@; }
-                let lane = mask.trailing_zeros();
-                #[cfg(verus_keep_ghost)]
-                proof! { assert(usize::MAX % 64 == 63) by (compute); }
-                let col = word * 64 + lane as usize;
-                if col < width {
-                    put(&mut out, col, row, true);
+                proof! { start_word(out@, a@, width as int, row as int, word as int, mask); }
+                #[cfg_attr(verus_keep_ghost, verus_spec(
+                    invariant height == a.len(), row < height, block == row / 64,
+                        base == word * 64, base < width,
+                        forall|k: u32| k < 64 && #[trigger] set_bits::bit(mask, k) ==> base + k < width,
+                        copied(out@, a@, width as int, block as int, word as int, row + 1, mask),
+                    decreases mask,
+                ))]
+                while mask != 0 {
+                    #[cfg(verus_keep_ghost)]
+                    proof_decl! { let ghost before = out@; }
+                    let lane = mask.trailing_zeros();
+                    #[cfg(verus_keep_ghost)]
+                    proof! { set_bits::clear_lowest(mask, lane); }
+                    put(&mut out, base + lane as usize, row, true);
+                    #[cfg(verus_keep_ghost)]
+                    proof! { copy_bit(before, out@, a@, width as int, row as int, word as int, mask, lane); }
+                    mask &= mask - 1;
                 }
-                #[cfg(verus_keep_ghost)]
-                proof! { copy_bit(before, out@, a@, width as int, row as int, word as int, mask, lane); }
-                mask &= mask - 1;
             }
+            #[cfg(verus_keep_ghost)]
+            proof! { empty_mask(); }
         }
         #[cfg(verus_keep_ghost)]
         proof! { empty_mask(); }
     }
     #[cfg(verus_keep_ghost)]
-    proof! { finish(out@, width as int, height as int, transposed(a@)); }
+    proof! { empty_mask(); finish(out@, width as int, height as int, transposed(a@)); }
     out
 }
 
@@ -157,8 +193,14 @@ pub(super) fn multiply(a: &[Vec<u64>], n: usize, b: &[Vec<u64>], p: usize) -> Ve
     assert_eq!(n, b.len());
     let m = a.len();
     let mut out = zeros(m, p);
-    // Every row of this transpose meets the padding requirement of packed_dot.
-    let t = transpose(b, p);
+    // A canonical scalar is already its own zero-padded transpose.
+    let t: &[Vec<u64>] = if n == 1 && p == 1 && b[0][0] <= 1 {
+        #[cfg(verus_keep_ghost)]
+        proof! { scalar_transpose(b@); }
+        b
+    } else {
+        &transpose(b, p)
+    };
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant i <= m, m == a.len(), n == b.len(), shape(a@, m as int, n as int),
             represents(t@, p as int, n as int, transposed(b@)),

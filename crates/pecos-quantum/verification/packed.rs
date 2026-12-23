@@ -145,32 +145,83 @@ spec fn transposed(a: Rows) -> Grid {
     |i: int, j: int| cell(a, j, i)
 }
 
-// The first `end` words in input row `row` have been read. Some set
-// bits of the last word still await their write to the output column.
-spec fn pending(row: int, end: int, mask: u64, u: int, v: int) -> bool {
-    v == row && u / 64 == end - 1 && set_bits::bit(mask, (u % 64) as u32)
+proof fn scalar_transpose(b: Rows)
+    requires
+        shape(b, 1, 1),
+        b[0]@[0] <= 1,
+    ensures
+        represents(b, 1, 1, transposed(b)),
+{
+    let x = b[0]@[0];
+    assert forall|k: int| 1 <= k < 64 implies !bit(b[0]@, k) by {
+        let lane = k as u64;
+        assert(x & (1u64 << lane) == 0) by (bit_vector)
+            requires
+                x <= 1,
+                1 <= lane < 64,
+        ;
+    }
+    assert(clear_tail(b[0]@, 1));
 }
 
-spec fn scanned(row: int, end: int, u: int, v: int) -> bool {
-    v < row || (v == row && u / 64 < end)
+proof fn mask_prefix(x: u64, len: u32)
+    requires
+        len < 64,
+    ensures
+        1u64 << len > 0,
+        forall|k: u32|
+            k < 64 ==> #[trigger] set_bits::bit(x & (((1u64 << len) - 1) as u64), k) == (k < len
+                && set_bits::bit(x, k)),
+{
+    assert(1u64 << len > 0) by (bit_vector)
+        requires
+            len < 64,
+    ;
+    assert forall|k: u32| k < 64 implies #[trigger] set_bits::bit(
+        x & (((1u64 << len) - 1) as u64),
+        k,
+    ) == (k < len && set_bits::bit(x, k)) by {
+        assert((((x & (((1u64 << len) - 1) as u64)) >> k) & 1 != 0) == (k < len && (x >> k) & 1
+            != 0)) by (bit_vector)
+            requires
+                k < 64,
+                len < 64,
+        ;
+    }
 }
 
-// Each scanned one is either in the output or still pending. Unscanned
-// cells and output padding remain zero, even with dirty input padding.
-spec fn copied(r: Rows, a: Rows, width: int, row: int, end: int, mask: u64) -> bool {
+// Input (v, u) is read in order of row block, word within the block,
+// then row within the tile. The last row read can still have pending bits.
+spec fn pending(word: int, end: int, mask: u64, u: int, v: int) -> bool {
+    v == end - 1 && u / 64 == word && set_bits::bit(mask, (u % 64) as u32)
+}
+
+spec fn scanned(block: int, word: int, end: int, u: int, v: int) -> bool {
+    v / 64 < block || (v / 64 == block && (u / 64 < word || (u / 64 == word && v < end)))
+}
+
+// Count pending writes together with the output. Cells outside the
+// scanned prefix, including output padding, must still be zero.
+spec fn copied(r: Rows, a: Rows, width: int, block: int, word: int, end: int, mask: u64) -> bool {
     &&& shape(r, width, a.len() as int)
     &&& forall|u: int, v: int|
         0 <= u < width && 0 <= v < 64 * ((a.len() + 63) / 64) ==> (#[trigger] cell(r, u, v)
-            || pending(row, end, mask, u, v)) == (scanned(row, end, u, v) && cell(a, v, u))
+            || pending(word, end, mask, u, v)) == (v < a.len() && scanned(block, word, end, u, v)
+            && cell(a, v, u))
 }
 
-proof fn start_word(r: Rows, a: Rows, width: int, row: int, word: int)
+proof fn start_word(r: Rows, a: Rows, width: int, row: int, word: int, mask: u64)
     requires
         0 <= row < a.len(),
         0 <= word < a[row]@.len(),
-        copied(r, a, width, row, word, 0),
+        copied(r, a, width, row / 64, word, row, 0),
+        forall|k: u32|
+            k < 64 ==> #[trigger] set_bits::bit(mask, k) == (64 * word + k < width && set_bits::bit(
+                a[row]@[word],
+                k,
+            )),
     ensures
-        copied(r, a, width, row, word + 1, a[row]@[word]),
+        copied(r, a, width, row / 64, word, row + 1, mask),
 {
     let x = a[row]@[word];
     empty_mask();
@@ -195,18 +246,18 @@ proof fn copy_bit(
         0 <= word,
         mask != 0,
         lane == mask.trailing_zeros(),
-        copied(before, a, width, row, word + 1, mask),
+        copied(before, a, width, row / 64, word, row + 1, mask),
         wrote(before, after, word * 64 + lane, row, true),
     ensures
-        copied(after, a, width, row, word + 1, mask & ((mask - 1) as u64)),
+        copied(after, a, width, row / 64, word, row + 1, mask & ((mask - 1) as u64)),
         (mask & ((mask - 1) as u64)) < mask,
 {
     set_bits::clear_lowest(mask, lane);
     let rest = mask & ((mask - 1) as u64);
     assert forall|u: int, v: int| 0 <= u < width && 0 <= v < 64 * ((a.len() + 63) / 64) implies (
-    cell(after, u, v) || pending(row, word + 1, rest, u, v)) == (cell(before, u, v) || pending(
-        row,
-        word + 1,
+    cell(after, u, v) || pending(word, row + 1, rest, u, v)) == (cell(before, u, v) || pending(
+        word,
+        row + 1,
         mask,
         u,
         v,

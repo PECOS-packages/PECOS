@@ -1886,6 +1886,39 @@ mod tests {
     }
 
     #[test]
+    fn transpose_full_and_partial_tiles() {
+        let mut a = F2Matrix::from_rows(vec![vec![1; 130]; 129]);
+        let mut expected = F2Matrix::from_rows(vec![vec![1; 129]; 130]);
+        assert_eq!(a.transpose(), expected);
+        // Distinguish neighbouring tiles and both partial edges.
+        for (row, col) in [(0, 64), (63, 128), (64, 63), (127, 129), (128, 0)] {
+            a.set(row, col, 0);
+            expected.set(col, row, 0);
+        }
+        assert_eq!(a.transpose(), expected);
+        assert_eq!(expected.transpose(), a);
+    }
+
+    #[test]
+    fn scalar_rhs_ignores_padding_on_both_sides() {
+        for x in [0, 1] {
+            for y in [0, 1] {
+                let mut a = F2Matrix::from_rows(vec![vec![x]]);
+                let mut b = F2Matrix::from_rows(vec![vec![y]]);
+                let expected = F2Matrix::from_rows(vec![vec![x & y]]);
+                assert_eq!(a.mul(&b), expected);
+                a.rows[0][0] |= 1 << 63;
+                assert_eq!(a.mul(&b), expected);
+                b.rows[0][0] |= 1 << 63;
+                assert_eq!(a.mul(&b), expected);
+            }
+        }
+        let column = F2Matrix::from_rows(vec![vec![1], vec![0], vec![1]]);
+        assert_eq!(column.mul(&F2Matrix::identity(1)), column);
+        assert_eq!(column.mul(&F2Matrix::zeros(1, 1)), F2Matrix::zeros(3, 1));
+    }
+
+    #[test]
     fn empty_axes_keep_their_dimensions() {
         let a = F2Matrix::zeros(3, 0);
         let b = F2Matrix::zeros(0, 65);

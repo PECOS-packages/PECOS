@@ -91,4 +91,19 @@ fn main() {
             println!("multiply,{density},{m}x{n}x{p},{ns}");
         }
     }
+
+    // Keep the random stream above identical across benchmark revisions.
+    for n in [1024, 2048, 4096] {
+        let a = F2Matrix::from_rows(vec![vec![1; n]; n]);
+        let ns = median_ns(|| black_box(&a).transpose());
+        println!("transpose,ones,{n}x{n},{ns}");
+    }
+    for x in [0, 1] {
+        for y in [0, 1] {
+            let a = F2Matrix::from_rows(vec![vec![x]]);
+            let b = F2Matrix::from_rows(vec![vec![y]]);
+            let ns = median_ns(|| black_box(&a).mul(black_box(&b)));
+            println!("multiply,bits-{x}{y},1x1x1,{ns}");
+        }
+    }
 }

@@ -298,6 +298,21 @@ impl F2Matrix {
         }
     }
 
+    /// Returns the first pair of rows whose GF(2) dot product is one.
+    ///
+    /// This finds the first set entry of `self * otherᵀ` in row-major order
+    /// without allocating the product or transpose. Returns `None` when
+    /// every pair is orthogonal, including when either matrix has no rows.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the matrices have different column counts.
+    #[must_use]
+    pub fn first_odd_overlap(&self, other: &Self) -> Option<(usize, usize)> {
+        assert_eq!(self.num_cols, other.num_cols, "row widths must match");
+        packed::first_odd_overlap(&self.rows, &other.rows, self.num_cols)
+    }
+
     /// Transposes the matrix.
     #[must_use]
     pub fn transpose(&self) -> Self {
@@ -1833,6 +1848,74 @@ mod tests {
         let column = F2Matrix::from_rows(vec![vec![1], vec![0], vec![1]]);
         assert_eq!(column.mul(&F2Matrix::identity(1)), column);
         assert_eq!(column.mul(&F2Matrix::zeros(1, 1)), F2Matrix::zeros(3, 1));
+    }
+
+    #[test]
+    fn first_odd_overlap_matches_scalar_scan() {
+        // Exhaust all pairs of two-row and three-row matrices up to width three.
+        for width in 0..=3 {
+            for bits in 0..(1_u16 << (5 * width)) {
+                let matrix = |start, rows| {
+                    let mut m = F2Matrix::zeros(rows, width);
+                    for i in 0..rows {
+                        for j in 0..width {
+                            let k = (start + i) * width + j;
+                            m.set(i, j, u8::from(bits & (1_u16 << k) != 0));
+                        }
+                    }
+                    m
+                };
+                let a = matrix(0_usize, 2);
+                let b = matrix(2, 3);
+                let expected = (0..2)
+                    .flat_map(|i| (0..3).map(move |j| (i, j)))
+                    .find(|&(i, j)| {
+                        (0..width).fold(0, |v, k| v ^ (a.get(i, k) & b.get(j, k))) == 1
+                    });
+                assert_eq!(a.first_odd_overlap(&b), expected);
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "row widths must match")]
+    fn first_odd_overlap_checks_width_before_empty_rows() {
+        let _ = F2Matrix::zeros(2, 0).first_odd_overlap(&F2Matrix::zeros(0, 1));
+    }
+
+    #[test]
+    fn first_odd_overlap_cancels_across_words() {
+        for last in [64, 127, 128] {
+            let mut a = F2Matrix::zeros(1, last + 1);
+            a.set(0, 0, 1);
+            a.set(0, last, 1);
+            assert_eq!(a.first_odd_overlap(&a), None);
+        }
+    }
+
+    #[test]
+    fn first_odd_overlap_ignores_dirty_padding() {
+        for width in [0, 1, 63, 64, 65, 127, 128, 129] {
+            let mut x = F2Matrix::zeros(3, width);
+            let mut z = F2Matrix::zeros(5, width);
+            if width % 64 != 0 {
+                x.rows[0][width / 64] = 1 << 63;
+                z.rows[0][width / 64] = 1 << 63;
+            }
+            assert_eq!(x.first_odd_overlap(&z), None);
+            if width > 0 {
+                x.set(1, width - 1, 1);
+                z.set(4, width - 1, 1);
+                if width > 1 {
+                    x.set(2, 0, 1);
+                    z.set(0, 0, 1);
+                }
+                assert_eq!(x.first_odd_overlap(&z), Some((1, 4)));
+            }
+            let empty = F2Matrix::zeros(0, width);
+            assert_eq!(x.first_odd_overlap(&empty), None);
+            assert_eq!(empty.first_odd_overlap(&x), None);
+        }
     }
 
     #[test]

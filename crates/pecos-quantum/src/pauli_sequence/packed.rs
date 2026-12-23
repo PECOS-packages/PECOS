@@ -3,11 +3,30 @@
 
 //! Packed matrix kernels shared with the Verus driver in verification/packed.rs.
 //! Each row has ceil(width / 64) words. Only logical bits of the inputs
-//! matter. Both operations return rows with unused high bits cleared.
+//! matter. Matrix results have zero padding.
 
 use super::words::word_count;
 #[cfg(verus_keep_ghost)]
 use super::*;
+
+// Parity distributes over XOR. Combine the full words before counting bits.
+#[cfg_attr(verus_keep_ghost, verus_spec(folded =>
+    requires words <= a.len(), words <= b.len(),
+    ensures odd(folded) == dot(a@, b@, 64 * words),
+))]
+fn fold_words(a: &[u64], b: &[u64], words: usize) -> u64 {
+    let mut folded = 0u64;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= words, words <= a.len(), words <= b.len(),
+            odd(folded) == dot(a@, b@, 64 * i),
+    ))]
+    for i in 0..words {
+        #[cfg(verus_keep_ghost)]
+        proof! { fold_word(a@, b@, i as int, folded); }
+        folded ^= a[i] & b[i];
+    }
+    folded
+}
 
 // The transpose supplies zero padding on the right. Left padding is unconstrained.
 #[cfg_attr(verus_keep_ghost, verus_spec(out =>
@@ -16,18 +35,7 @@ use super::*;
     ensures out == dot(a@, b@, _width as int) as u32,
 ))]
 fn packed_dot(a: &[u64], b: &[u64], _width: usize) -> u32 {
-    // Parity distributes over XOR. Fold the words first so each dot
-    // product needs only one population count.
-    let mut folded = 0u64;
-    #[cfg_attr(verus_keep_ghost, verus_spec(
-        invariant i <= a.len(), a.len() == b.len(),
-            odd(folded) == dot(a@, b@, 64 * i),
-    ))]
-    for i in 0..a.len() {
-        #[cfg(verus_keep_ghost)]
-        proof! { fold_word(a@, b@, i as int, folded); }
-        folded ^= a[i] & b[i];
-    }
+    let folded = fold_words(a, b, a.len());
     #[cfg(verus_keep_ghost)]
     proof! {
         trim(a@, b@, _width as int, 64 * b.len());
@@ -242,4 +250,68 @@ pub(super) fn multiply(a: &[Vec<u64>], n: usize, b: &[Vec<u64>], p: usize) -> Ve
     #[cfg(verus_keep_ghost)]
     proof! { finish(out@, m as int, p as int, product(a@, b@)); }
     out
+}
+
+// Both inputs may have arbitrary high padding.
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires a.len() == b.len(), a.len() == (width + 63) / 64,
+    ensures r == dot(a@, b@, width as int),
+))]
+#[expect(
+    clippy::manual_is_multiple_of,
+    reason = "Verus uses the same remainder to mask the last word"
+)]
+fn odd_overlap(a: &[u64], b: &[u64], width: usize) -> bool {
+    let full = width / 64;
+    let mut folded = fold_words(a, b, full);
+    if width % 64 != 0 {
+        let tail = logical_bits(a[full] & b[full], width % 64);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            partial_word(a@, b@, full as int, width as int, tail, 0);
+            assert(tail >> 0u32 == tail) by (bit_vector);
+            parity_xor(folded, tail);
+        }
+        folded ^= tail;
+    }
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        let x = folded.count_ones();
+        assert(x & 1 == x % 2) by (bit_vector);
+    }
+    folded.count_ones() & 1 != 0
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(r =>
+    requires shape(a@, a.len() as int, width as int), shape(b@, b.len() as int, width as int),
+    ensures first_odd_pair(a@, b@, width as int, r),
+))]
+#[expect(
+    clippy::needless_range_loop,
+    reason = "Verus tracks the completed prefix by row index"
+)]
+pub(super) fn first_odd_overlap(
+    a: &[Vec<u64>],
+    b: &[Vec<u64>],
+    width: usize,
+) -> Option<(usize, usize)> {
+    if width == 0 || b.is_empty() {
+        return None;
+    }
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant i <= a.len(), shape(a@, a.len() as int, width as int),
+            shape(b@, b.len() as int, width as int), no_hit(a@, b@, width as int, i as int, 0),
+    ))]
+    for i in 0..a.len() {
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant i < a.len(), j <= b.len(), shape(a@, a.len() as int, width as int),
+                shape(b@, b.len() as int, width as int), no_hit(a@, b@, width as int, i as int, j as int),
+        ))]
+        for j in 0..b.len() {
+            if odd_overlap(&a[i], &b[j], width) {
+                return Some((i, j));
+            }
+        }
+    }
+    None
 }

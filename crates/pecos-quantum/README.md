@@ -28,6 +28,12 @@ transpose supplies zero padding for the right operand of each dot
 product. A 1×1 right operand with clear padding is already its
 own transpose, so multiplication can borrow it directly.
 
+`F2Matrix::first_odd_overlap` checks whether every row of one matrix is
+orthogonal to every row of a second matrix of the same width. It stops
+at the first odd dot product in row-major order and returns the two row
+indices. CSS checks use this to report the first offending X/Z pair
+without building a transpose or product matrix.
+
 The proofs cover the kernels for compatible dimensions. Rust tests exercise
 the public methods, including the panic on incompatible dimensions.
 

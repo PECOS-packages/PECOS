@@ -1,8 +1,8 @@
 // Copyright 2026 The PECOS Developers
 // Licensed under the Apache License, Version 2.0.
-//! Verify the Rust kernels used by F2Matrix::mul and F2Matrix::transpose.
+//! Verify matrix multiplication, transpose and the first odd row overlap.
 //! Inputs have one row per matrix row and exactly ceil(width / 64) words
-//! per row. High padding bits may be arbitrary. Outputs have zero padding.
+//! per row. High padding bits may be arbitrary. Matrix outputs have zero padding.
 //! The independent scalar definition folds AND with XOR over logical bits.
 //! Rust callers still supply the dimensions and maintain the packed shape.
 #![feature(proc_macro_hygiene)]
@@ -422,6 +422,81 @@ fn check_transpose(a: &[Vec<u64>], n: usize) -> (r: Vec<Vec<u64>>)
         represents(r@, n as int, a.len() as int, transposed(a@)),
 {
     packed::transpose(a, n)
+}
+
+fn check_first_odd_overlap(a: &[Vec<u64>], b: &[Vec<u64>], n: usize) -> (r: Option<(usize, usize)>)
+    requires
+        shape(a@, a.len() as int, n as int),
+        shape(b@, b.len() as int, n as int),
+    ensures
+        first_odd_pair(a@, b@, n as int, r),
+{
+    packed::first_odd_overlap(a, b, n)
+}
+
+// Relate masked final-word parity to the logical scalar dot product.
+proof fn partial_word(a: Seq<u64>, b: Seq<u64>, w: int, n: int, z: u64, k: u32)
+    requires
+        0 <= w < a.len(),
+        w < b.len(),
+        64 * w < n < 64 * w + 64,
+        k < 64,
+        forall|i: u32|
+            i < 64 ==> #[trigger] set_bits::bit(z, i) == (64 * w + i < n && set_bits::bit(
+                a[w] & b[w],
+                i,
+            )),
+    ensures
+        dot(a, b, n) == (dot(
+            a,
+            b,
+            if 64 * w + k < n {
+                64 * w + k
+            } else {
+                n
+            },
+        ) != odd(z >> k)),
+    decreases 64 - k,
+{
+    let x = a[w];
+    let y = b[w];
+    assert(set_bits::bit(z, k) == (64 * w + k < n && set_bits::bit(x & y, k)));
+    assert(((x & y) >> k & 1 != 0) == ((x & (1u64 << k) != 0) && (y & (1u64 << k) != 0)))
+        by (bit_vector);
+    assert(low(z >> k) == (64 * w + k < n && bit(a, 64 * w + k) && bit(b, 64 * w + k)));
+    parity_step(z >> k);
+    if k == 63 {
+        assert((z >> 63u32) / 2 == 0) by (bit_vector);
+        assert(0u64.count_ones() == 0) by (compute);
+    } else {
+        assert((z >> k) / 2 == z >> add(k, 1u32)) by (bit_vector)
+            requires
+                k < 63,
+        ;
+        partial_word(a, b, w, n, z, (k + 1) as u32);
+    }
+}
+
+spec fn no_hit(a: Rows, b: Rows, n: int, i: int, j: int) -> bool {
+    forall|u: int, v: int|
+        0 <= u < a.len() && 0 <= v < b.len() && (u < i || (u == i && v < j)) ==> !#[trigger] dot(
+            a[u]@,
+            b[v]@,
+            n,
+        )
+}
+
+spec fn first_odd_pair(a: Rows, b: Rows, n: int, r: Option<(usize, usize)>) -> bool {
+    match r {
+        None => no_hit(a, b, n, a.len() as int, 0),
+        Some((i, j)) => i < a.len() && j < b.len() && dot(a[i as int]@, b[j as int]@, n) && no_hit(
+            a,
+            b,
+            n,
+            i as int,
+            j as int,
+        ),
+    }
 }
 
 } // verus!

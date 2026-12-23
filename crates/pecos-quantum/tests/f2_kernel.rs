@@ -30,6 +30,30 @@ fn kernel_preserves_pivot_order_across_word_boundaries() {
     }
 }
 
+// A different basis can span the same space. Check the reduced form
+// directly, independently of F2Matrix::row_reduce.
+fn assert_reduced_basis(basis: &[Vec<u8>]) {
+    let mut previous = None;
+    for (i, row) in basis.iter().enumerate() {
+        let pivot = row
+            .iter()
+            .position(|&bit| bit == 1)
+            .expect("zero basis row");
+        assert!(
+            previous.is_none_or(|p| p < pivot),
+            "unordered pivots in {basis:?}"
+        );
+        for (j, other) in basis.iter().enumerate() {
+            assert_eq!(
+                other[pivot],
+                u8::from(i == j),
+                "non-unit pivot in {basis:?}"
+            );
+        }
+        previous = Some(pivot);
+    }
+}
+
 #[test]
 fn small_kernels_span_exactly_the_solutions() {
     // Exhaust all matrices through 3 x 3. Enumerate solutions directly from
@@ -48,8 +72,10 @@ fn small_kernels_span_exactly_the_solutions() {
                         (0..m).all(|i| ((bits >> (i * n)) & v).count_ones().is_multiple_of(2))
                     })
                     .collect();
+                let basis = a.kernel();
+                assert_reduced_basis(&basis);
                 let mut span = vec![0_u16];
-                for row in a.kernel() {
+                for row in basis {
                     assert_eq!(row.len(), n);
                     let mut v = 0_u16;
                     for (j, bit) in row.into_iter().enumerate() {
@@ -84,4 +110,22 @@ fn row_reduction_swaps_rows_and_clears_pivots_across_words() {
     expected.set(1, 64, 1);
     expected.set(1, 128, 1);
     assert_eq!(reduced, expected);
+}
+
+#[test]
+fn row_reduction_keeps_padding_zero() {
+    for width in [1, 63, 64, 65, 127, 128, 129] {
+        // Swap the first nonzero row to the top, then cancel its duplicate.
+        // Both equality and is_zero_row inspect the entire last word.
+        let mut a = F2Matrix::zeros(3, width);
+        a.set(1, width - 1, 1);
+        a.set(2, width - 1, 1);
+        let (reduced, pivots) = a.row_reduce();
+        let mut expected = F2Matrix::zeros(3, width);
+        expected.set(0, width - 1, 1);
+        assert_eq!(pivots, [width - 1]);
+        assert_eq!(reduced, expected);
+        assert!(reduced.is_zero_row(1));
+        assert!(reduced.is_zero_row(2));
+    }
 }

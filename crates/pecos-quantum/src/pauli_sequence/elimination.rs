@@ -4,6 +4,7 @@
 //! Packed GF(2) elimination shared by the normal crate and the standalone
 //! Verus driver in `verification/elimination.rs`. Rust builds omit the contracts and proofs.
 
+use super::words::word_count;
 #[cfg(verus_keep_ghost)]
 use super::*;
 
@@ -21,6 +22,7 @@ pub(super) fn has_bit(a: &[Vec<u64>], i: usize, j: usize) -> bool {
     ensures
         shape(final(a)@, _width as int), final(a).len() == old(a).len(),
         equivalent(old(a)@, final(a)@, _width as int),
+        zero_padding(old(a)@, _width as int) ==> zero_padding(final(a)@, _width as int),
         forall|k: int, c: int| 0 <= k < old(a).len() && 0 <= c < _width ==>
             bit(final(a)@, k, c) == (bit(old(a)@, k, c) != (k == i && bit(old(a)@, j as int, c)))
 ))]
@@ -115,12 +117,6 @@ fn mark(row: &mut [u64], j: usize) {
             set_bit(old(row)@[c / 64], (j % 64) as u64, (c % 64) as u64);
         }
     }
-}
-
-// Overflow-safe ceil(width / 64). Verus lacks a contract for div_ceil.
-#[cfg_attr(verus_keep_ghost, verus_spec(words => ensures words == (width + 63) / 64))]
-fn word_count(width: usize) -> usize {
-    if width == 0 { 0 } else { (width - 1) / 64 + 1 }
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(v =>

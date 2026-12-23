@@ -43,9 +43,13 @@ rows of the identity. A matrix with zero columns has an empty basis.
 Run `just verus` from the repository root to check the
 [proof](verification/elimination.rs). It covers the production reducer and
 kernel extraction for rows of exactly `ceil(width / 64)` words and an
-augmented width that fits in `usize`. The basis contract identifies a unit
-pivot column for each output vector and proves that a vector solves
-`A v = 0` exactly when its pivot coordinates reconstruct it from the basis.
+augmented width that fits in `usize`. It also proves that if unused bits
+are initially zero, row reduction keeps them zero. This matters because
+`is_zero_row()` and equality compare entire words.
+
+The basis contract identifies a unit pivot column for each output vector
+and proves that a vector solves `A v = 0` exactly when its pivot coordinates
+reconstruct it from the basis.
 Run `cargo test --locked -p pecos-quantum --test f2_kernel` to exercise the
 public methods independently.
 

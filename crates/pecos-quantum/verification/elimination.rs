@@ -3,7 +3,7 @@
 //! Verify the production GF(2) reducer and right-kernel extraction.
 //! Run `just verus` from the repository root.
 //!
-//! 1. Prove that elementary row operations preserve the generated subspace.
+//! 1. Prove that row operations preserve the generated subspace and zero padding.
 //! 2. Use pivot columns to recover the coefficients of any row combination.
 //! 3. Apply this to [Aᵀ | I]. A vector [0 | v] is in its span exactly
 //!    when A v = 0. After reduction, only right-block pivots contribute to
@@ -12,6 +12,8 @@
 use vstd::prelude::*;
 #[path = "../src/pauli_sequence/elimination.rs"]
 mod elimination;
+#[path = "../src/pauli_sequence/words.rs"]
+mod words;
 
 verus! {
 
@@ -27,6 +29,12 @@ spec fn test_bit(r: Seq<u64>, c: int) -> bool {
 
 spec fn bit(a: Rows, i: int, j: int) -> bool {
     (a[i]@[j / 64] & (1u64 << (j % 64))) != 0
+}
+
+// The public matrix keeps unused bits zero. Equality and is_zero_row
+// observe whole words, even when the logical width ends inside a word.
+spec fn zero_padding(a: Rows, w: int) -> bool {
+    forall|i: int, c: int| 0 <= i < a.len() && w <= c < 64 * a[i]@.len() ==> !bit(a, i, c)
 }
 
 spec fn row(a: Rows, i: int, w: int) -> Seq<bool> {
@@ -73,6 +81,7 @@ proof fn xor_preserves(a: Rows, b: Rows, i: int, j: int, w: int)
     ensures
         shape(b, w),
         equivalent(a, b, w),
+        zero_padding(a, w) ==> zero_padding(b, w),
         forall|k: int, c: int|
             0 <= k < a.len() && 0 <= c < w ==> bit(b, k, c) == (bit(a, k, c) != (k == i && bit(
                 a,
@@ -80,8 +89,24 @@ proof fn xor_preserves(a: Rows, b: Rows, i: int, j: int, w: int)
                 c,
             ))),
 {
-    assert forall|c: int| 0 <= c < w implies bit(b, i, c) == (bit(a, i, c) != bit(a, j, c)) by {
+    assert forall|c: int| 0 <= c < 64 * a[i]@.len() implies bit(b, i, c) == (bit(a, i, c) != bit(
+        a,
+        j,
+        c,
+    )) by {
         xor_bit(a[i]@[c / 64], a[j]@[c / 64], (c % 64) as u64);
+    }
+    if zero_padding(a, w) {
+        assert forall|r: int, c: int| 0 <= r < b.len() && w <= c < 64 * b[r]@.len() implies !bit(
+            b,
+            r,
+            c,
+        ) by {
+            if r == i {
+                assert(!bit(a, j, c));
+            }
+            assert(!bit(a, r, c));
+        }
     }
     assert(row(b, i, w) =~= sum(row(a, i, w), row(a, j, w)));
     assert(row(a, i, w) =~= sum(row(b, i, w), row(b, j, w)));
@@ -113,6 +138,7 @@ spec fn stage(a: Rows, b: Rows, w: int, p: Seq<usize>, c: int) -> bool {
     &&& shape(b, w)
     &&& a.len() == b.len()
     &&& equivalent(a, b, w)
+    &&& (zero_padding(a, w) ==> zero_padding(b, w))
     &&& reduced(b, p, c)
 }
 
@@ -125,6 +151,7 @@ proof fn swapped(a: Rows, b: Rows, i: int, j: int, w: int)
     ensures
         shape(b, w),
         equivalent(a, b, w),
+        zero_padding(a, w) ==> zero_padding(b, w),
         forall|k: int, c: int|
             0 <= k < a.len() && 0 <= c < w ==> bit(b, k, c) == bit(
                 a,
@@ -138,6 +165,23 @@ proof fn swapped(a: Rows, b: Rows, i: int, j: int, w: int)
                 c,
             ),
 {
+    if zero_padding(a, w) {
+        assert forall|r: int, c: int| 0 <= r < b.len() && w <= c < 64 * b[r]@.len() implies !bit(
+            b,
+            r,
+            c,
+        ) by {
+            let src = if r == i {
+                j
+            } else if r == j {
+                i
+            } else {
+                r
+            };
+            assert(b[r] == a[src]);
+            assert(!bit(a, src, c));
+        }
+    }
     assert forall|k: int| 0 <= k < a.len() implies row(b, k, w) == row(
         a,
         if k == i {

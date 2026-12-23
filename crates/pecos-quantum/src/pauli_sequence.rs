@@ -54,14 +54,17 @@ use std::str::FromStr;
 
 /// A binary matrix over GF(2), represented row-major as packed `u64` words.
 ///
-/// Each row is a 2n-bit vector representing a Pauli string in the binary
-/// symplectic representation: `(x_0, ..., x_{n-1} | z_0, ..., z_{n-1})`
-/// where `x_q = 1` if qubit q has X or Y, and `z_q = 1` if qubit q has Z or Y.
+/// Rows can have any width, including zero. Unused high bits in each row
+/// are zero. In the binary symplectic representation of an n-qubit Pauli
+/// string, a row has 2n bits `(x_0, ..., x_{n-1} | z_0, ..., z_{n-1})`.
+/// Bit `x_q` is set for X or Y, and `z_q` is set for Z or Y.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct F2Matrix {
     rows: Vec<Vec<u64>>,
     num_cols: usize,
 }
+
+mod words;
 
 impl F2Matrix {
     const WORD_BITS: usize = u64::BITS as usize;
@@ -70,7 +73,7 @@ impl F2Matrix {
     #[must_use]
     pub fn zeros(num_rows: usize, num_cols: usize) -> Self {
         Self {
-            rows: vec![vec![0; Self::num_words(num_cols)]; num_rows],
+            rows: vec![vec![0; words::word_count(num_cols)]; num_rows],
             num_cols,
         }
     }
@@ -199,10 +202,6 @@ impl F2Matrix {
     /// Swaps two rows.
     fn swap_rows(&mut self, a: usize, b: usize) {
         self.rows.swap(a, b);
-    }
-
-    fn num_words(num_cols: usize) -> usize {
-        num_cols.div_ceil(Self::WORD_BITS)
     }
 
     fn word_mask(col: usize) -> (usize, u64) {

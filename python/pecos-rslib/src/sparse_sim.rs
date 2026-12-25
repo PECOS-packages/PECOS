@@ -12,7 +12,7 @@
 
 use crate::prelude::*;
 use crate::simulator_utils::{
-    SymbolEntry, extract_forced_outcome, supports_exact, validate_gate_locations,
+    GateParams, GateTarget, SymbolEntry, supports_exact, validate_gate_locations,
 };
 use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
@@ -273,7 +273,6 @@ impl SparseSim {
         self.inner.num_qubits()
     }
 
-    #[allow(clippy::too_many_lines)]
     #[pyo3(signature = (symbol, location, params=None))]
     fn run_1q_gate(
         &mut self,
@@ -282,165 +281,7 @@ impl SparseSim {
         params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Option<u8>> {
         crate::simulator_utils::validate_qubit(symbol, location, self.inner.qubit_capacity())?;
-        let q = &[QubitId(location)];
-        match symbol {
-            "X" => {
-                self.inner.x(q);
-                Ok(None)
-            }
-            "Y" => {
-                self.inner.y(q);
-                Ok(None)
-            }
-            "Z" => {
-                self.inner.z(q);
-                Ok(None)
-            }
-            "H" => {
-                self.inner.h(q);
-                Ok(None)
-            }
-            "H2" => {
-                self.inner.h2(q);
-                Ok(None)
-            }
-            "H3" => {
-                self.inner.h3(q);
-                Ok(None)
-            }
-            "H4" => {
-                self.inner.h4(q);
-                Ok(None)
-            }
-            "H5" => {
-                self.inner.h5(q);
-                Ok(None)
-            }
-            "H6" => {
-                self.inner.h6(q);
-                Ok(None)
-            }
-            "F" => {
-                self.inner.f(q);
-                Ok(None)
-            }
-            "Fdg" => {
-                self.inner.fdg(q);
-                Ok(None)
-            }
-            "F2" => {
-                self.inner.f2(q);
-                Ok(None)
-            }
-            "F2dg" => {
-                self.inner.f2dg(q);
-                Ok(None)
-            }
-            "F3" => {
-                self.inner.f3(q);
-                Ok(None)
-            }
-            "F3dg" => {
-                self.inner.f3dg(q);
-                Ok(None)
-            }
-            "F4" => {
-                self.inner.f4(q);
-                Ok(None)
-            }
-            "F4dg" => {
-                self.inner.f4dg(q);
-                Ok(None)
-            }
-            "SX" => {
-                self.inner.sx(q);
-                Ok(None)
-            }
-            "SXdg" => {
-                self.inner.sxdg(q);
-                Ok(None)
-            }
-            "SY" => {
-                self.inner.sy(q);
-                Ok(None)
-            }
-            "SYdg" => {
-                self.inner.sydg(q);
-                Ok(None)
-            }
-            "SZ" => {
-                self.inner.sz(q);
-                Ok(None)
-            }
-            "SZdg" => {
-                self.inner.szdg(q);
-                Ok(None)
-            }
-            "PZ" | "PZForced" => {
-                if let Some(forced_value) =
-                    extract_forced_outcome(params, symbol, symbol == "PZForced")?
-                {
-                    self.inner.pz_forced(location, forced_value);
-                    return Ok(None);
-                }
-                self.inner.pz(q);
-                Ok(None)
-            }
-            "PX" => {
-                self.inner.px(q);
-                Ok(None)
-            }
-            "PY" => {
-                self.inner.py(q);
-                Ok(None)
-            }
-            "PNZ" => {
-                self.inner.pnz(q);
-                Ok(None)
-            }
-            "PNX" => {
-                self.inner.pnx(q);
-                Ok(None)
-            }
-            "PNY" => {
-                self.inner.pny(q);
-                Ok(None)
-            }
-            "MZ" | "MX" | "MY" | "MZForced" => {
-                let result = match symbol {
-                    "MZ" | "MZForced" => {
-                        if let Some(forced_value) =
-                            extract_forced_outcome(params, symbol, symbol == "MZForced")?
-                        {
-                            self.inner.mz_forced(location, forced_value)
-                        } else {
-                            self.inner
-                                .mz(q)
-                                .into_iter()
-                                .next()
-                                .expect("measurement returned no results")
-                        }
-                    }
-                    "MX" => self
-                        .inner
-                        .mx(q)
-                        .into_iter()
-                        .next()
-                        .expect("measurement returned no results"),
-                    "MY" => self
-                        .inner
-                        .my(q)
-                        .into_iter()
-                        .next()
-                        .expect("measurement returned no results"),
-                    _ => unreachable!(),
-                };
-                Ok(Some(u8::from(result.outcome)))
-            }
-            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "Unsupported single-qubit gate",
-            )),
-        }
+        self.dispatch_1q_gate(symbol, location, &GateParams::new(params))
     }
 
     #[pyo3(signature = (symbol, location, _params))]
@@ -457,7 +298,7 @@ impl SparseSim {
             pair.1.0,
             self.inner.qubit_capacity(),
         )?;
-        self.dispatch_2q_gate(symbol, pair, None)
+        self.dispatch_2q_gate(symbol, pair)
     }
 
     /// Internal gate dispatcher (tuple-based) - for internal use
@@ -554,7 +395,7 @@ impl SparseSim {
     ) -> PyResult<Py<PyDict>> {
         let output = PyDict::new(py);
         let locations_set: Bound<PySet> = locations.clone().cast_into()?;
-        let crate::simulator_utils::ValidatedLocations { qubits, pairs } = validate_gate_locations(
+        let locations = validate_gate_locations(
             symbol,
             &locations_set,
             supports,
@@ -569,24 +410,11 @@ impl SparseSim {
             return Ok(output.into());
         }
 
-        if let Some(pairs) = pairs {
-            for pair in pairs {
-                if let Some(value) = self.dispatch_2q_gate(symbol, pair, params)? {
-                    output.set_item((pair.0.0, pair.1.0), value)?;
-                }
-            }
-            return Ok(output.into());
-        }
-
-        for (&qubit, location) in qubits.iter().zip(locations_set.iter()) {
-            let result = self.run_1q_gate(symbol, qubit, params)?;
-
-            if let Some(value) = result {
-                output.set_item(location, value)?;
-            }
-        }
-
-        Ok(output.into())
+        let params = GateParams::new(params);
+        locations.apply_all(py, |target| match target {
+            GateTarget::Single(qubit) => self.dispatch_1q_gate(symbol, qubit, &params),
+            GateTarget::Pair(pair) => self.dispatch_2q_gate(symbol, pair),
+        })
     }
 
     /// Execute a quantum circuit
@@ -674,12 +502,178 @@ impl SparseSim {
 }
 
 impl SparseSim {
+    // The location has already been validated for the entire batch.
+    #[allow(clippy::too_many_lines)]
+    fn dispatch_1q_gate(
+        &mut self,
+        symbol: &str,
+        location: usize,
+        params: &GateParams<'_, '_>,
+    ) -> PyResult<Option<u8>> {
+        let q = &[QubitId(location)];
+        match symbol {
+            "X" => {
+                self.inner.x(q);
+                Ok(None)
+            }
+            "Y" => {
+                self.inner.y(q);
+                Ok(None)
+            }
+            "Z" => {
+                self.inner.z(q);
+                Ok(None)
+            }
+            "H" => {
+                self.inner.h(q);
+                Ok(None)
+            }
+            "H2" => {
+                self.inner.h2(q);
+                Ok(None)
+            }
+            "H3" => {
+                self.inner.h3(q);
+                Ok(None)
+            }
+            "H4" => {
+                self.inner.h4(q);
+                Ok(None)
+            }
+            "H5" => {
+                self.inner.h5(q);
+                Ok(None)
+            }
+            "H6" => {
+                self.inner.h6(q);
+                Ok(None)
+            }
+            "F" => {
+                self.inner.f(q);
+                Ok(None)
+            }
+            "Fdg" => {
+                self.inner.fdg(q);
+                Ok(None)
+            }
+            "F2" => {
+                self.inner.f2(q);
+                Ok(None)
+            }
+            "F2dg" => {
+                self.inner.f2dg(q);
+                Ok(None)
+            }
+            "F3" => {
+                self.inner.f3(q);
+                Ok(None)
+            }
+            "F3dg" => {
+                self.inner.f3dg(q);
+                Ok(None)
+            }
+            "F4" => {
+                self.inner.f4(q);
+                Ok(None)
+            }
+            "F4dg" => {
+                self.inner.f4dg(q);
+                Ok(None)
+            }
+            "SX" => {
+                self.inner.sx(q);
+                Ok(None)
+            }
+            "SXdg" => {
+                self.inner.sxdg(q);
+                Ok(None)
+            }
+            "SY" => {
+                self.inner.sy(q);
+                Ok(None)
+            }
+            "SYdg" => {
+                self.inner.sydg(q);
+                Ok(None)
+            }
+            "SZ" => {
+                self.inner.sz(q);
+                Ok(None)
+            }
+            "SZdg" => {
+                self.inner.szdg(q);
+                Ok(None)
+            }
+            "PZ" | "PZForced" => {
+                if let Some(forced_value) = params.forced_outcome(symbol, symbol == "PZForced")? {
+                    self.inner.pz_forced(location, forced_value);
+                    return Ok(None);
+                }
+                self.inner.pz(q);
+                Ok(None)
+            }
+            "PX" => {
+                self.inner.px(q);
+                Ok(None)
+            }
+            "PY" => {
+                self.inner.py(q);
+                Ok(None)
+            }
+            "PNZ" => {
+                self.inner.pnz(q);
+                Ok(None)
+            }
+            "PNX" => {
+                self.inner.pnx(q);
+                Ok(None)
+            }
+            "PNY" => {
+                self.inner.pny(q);
+                Ok(None)
+            }
+            "MZ" | "MX" | "MY" | "MZForced" => {
+                let result = match symbol {
+                    "MZ" | "MZForced" => {
+                        if let Some(forced_value) =
+                            params.forced_outcome(symbol, symbol == "MZForced")?
+                        {
+                            self.inner.mz_forced(location, forced_value)
+                        } else {
+                            self.inner
+                                .mz(q)
+                                .into_iter()
+                                .next()
+                                .expect("measurement returned no results")
+                        }
+                    }
+                    "MX" => self
+                        .inner
+                        .mx(q)
+                        .into_iter()
+                        .next()
+                        .expect("measurement returned no results"),
+                    "MY" => self
+                        .inner
+                        .my(q)
+                        .into_iter()
+                        .next()
+                        .expect("measurement returned no results"),
+                    _ => unreachable!(),
+                };
+                Ok(Some(u8::from(result.outcome)))
+            }
+            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "Unsupported single-qubit gate",
+            )),
+        }
+    }
+
     // Operands have already been extracted and validated for the entire batch.
     fn dispatch_2q_gate(
         &mut self,
         symbol: &str,
         operands: (QubitId, QubitId),
-        _params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Option<u8>> {
         let pair = &[operands];
         match symbol {

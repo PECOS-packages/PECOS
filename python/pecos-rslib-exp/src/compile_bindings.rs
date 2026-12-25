@@ -61,6 +61,176 @@ impl PyStabMpsCompile {
         }
         Ok(q)
     }
+
+    // Locations have already been validated for the entire batch.
+    fn apply_1q_gate(
+        &mut self,
+        symbol: &str,
+        location: usize,
+        params: &crate::GateParams<'_, '_>,
+    ) -> PyResult<Option<u8>> {
+        let q = &[QubitId(location)];
+        match symbol {
+            "I" => Ok(None),
+            "X" => {
+                self.inner.x(q);
+                Ok(None)
+            }
+            "Y" => {
+                self.inner.y(q);
+                Ok(None)
+            }
+            "Z" => {
+                self.inner.z(q);
+                Ok(None)
+            }
+            "H" | "H1" | "H+z+x" => {
+                self.inner.h(q);
+                Ok(None)
+            }
+            "F" | "F1" => {
+                self.inner.f(q);
+                Ok(None)
+            }
+            "Fdg" | "F1d" | "F1dg" => {
+                self.inner.fdg(q);
+                Ok(None)
+            }
+            "SX" | "SqrtX" | "Q" => {
+                self.inner.sx(q);
+                Ok(None)
+            }
+            "SXdg" | "SqrtXdg" | "SqrtXd" | "Qd" => {
+                self.inner.sxdg(q);
+                Ok(None)
+            }
+            "SY" | "SqrtY" | "R" => {
+                self.inner.sy(q);
+                Ok(None)
+            }
+            "SYdg" | "SqrtYdg" | "SqrtYd" | "Rd" => {
+                self.inner.sydg(q);
+                Ok(None)
+            }
+            "S" | "SZ" | "SqrtZ" => {
+                self.inner.sz(q);
+                Ok(None)
+            }
+            "Sd" | "SZdg" | "SqrtZdg" | "SqrtZd" => {
+                self.inner.szdg(q);
+                Ok(None)
+            }
+            "RX" => {
+                let angle = params.angle("RX")?;
+                self.inner.rx(angle, q);
+                Ok(None)
+            }
+            "RY" => {
+                let angle = params.angle("RY")?;
+                self.inner.ry(angle, q);
+                Ok(None)
+            }
+            "RZ" => {
+                let angle = params.angle("RZ")?;
+                self.inner.rz(angle, q);
+                Ok(None)
+            }
+            "T" => {
+                self.inner.rz(Angle64::QUARTER_TURN / 2u64, q);
+                Ok(None)
+            }
+            "Tdg" => {
+                self.inner.rz(-(Angle64::QUARTER_TURN / 2u64), q);
+                Ok(None)
+            }
+            "PZ" | "Init" | "init |0>" => {
+                let results = self.inner.mz(q);
+                if results[0].outcome {
+                    self.inner.x(q);
+                }
+                Ok(None)
+            }
+            "PX" | "Init +X" | "init |+>" => {
+                let results = self.inner.mz(q);
+                if results[0].outcome {
+                    self.inner.x(q);
+                }
+                self.inner.h(q);
+                Ok(None)
+            }
+            "MZ" | "Measure" | "measure Z" => {
+                let result = self
+                    .inner
+                    .mz(q)
+                    .into_iter()
+                    .next()
+                    .expect("measurement returned no results");
+                Ok(Some(u8::from(result.outcome)))
+            }
+            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "Unsupported single-qubit gate: {symbol}"
+            ))),
+        }
+    }
+
+    fn apply_2q_gate(
+        &mut self,
+        symbol: &str,
+        (q1, q2): (usize, usize),
+        params: &crate::GateParams<'_, '_>,
+    ) -> PyResult<Option<u8>> {
+        let pair = &[(QubitId(q1), QubitId(q2))];
+        match symbol {
+            "CX" | "CNOT" => {
+                self.inner.cx(pair);
+                Ok(None)
+            }
+            "CY" => {
+                self.inner.cy(pair);
+                Ok(None)
+            }
+            "CZ" => {
+                self.inner.cz(pair);
+                Ok(None)
+            }
+            "SXX" => {
+                self.inner.sxx(pair);
+                Ok(None)
+            }
+            "SXXdg" => {
+                self.inner.sxxdg(pair);
+                Ok(None)
+            }
+            "SYY" => {
+                self.inner.syy(pair);
+                Ok(None)
+            }
+            "SYYdg" => {
+                self.inner.syydg(pair);
+                Ok(None)
+            }
+            "SZZ" => {
+                self.inner.szz(pair);
+                Ok(None)
+            }
+            "SZZdg" => {
+                self.inner.szzdg(pair);
+                Ok(None)
+            }
+            "SWAP" => {
+                self.inner.swap(pair);
+                Ok(None)
+            }
+            "RZZ" => {
+                let angle = params.angle("RZZ")?;
+                self.inner.rzz(angle, pair);
+                Ok(None)
+            }
+            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "Unsupported two-qubit gate: {symbol}"
+            ))),
+        }
+    }
 }
 
 fn simulator_name(kind: SimulatorKind) -> &'static str {
@@ -220,108 +390,7 @@ impl PyStabMpsCompile {
         params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Option<u8>> {
         let location = self.check_qubit(location, symbol)?;
-        let q = &[QubitId(location)];
-        match symbol {
-            "I" => Ok(None),
-            "X" => {
-                self.inner.x(q);
-                Ok(None)
-            }
-            "Y" => {
-                self.inner.y(q);
-                Ok(None)
-            }
-            "Z" => {
-                self.inner.z(q);
-                Ok(None)
-            }
-            "H" | "H1" | "H+z+x" => {
-                self.inner.h(q);
-                Ok(None)
-            }
-            "F" | "F1" => {
-                self.inner.f(q);
-                Ok(None)
-            }
-            "Fdg" | "F1d" | "F1dg" => {
-                self.inner.fdg(q);
-                Ok(None)
-            }
-            "SX" | "SqrtX" | "Q" => {
-                self.inner.sx(q);
-                Ok(None)
-            }
-            "SXdg" | "SqrtXdg" | "SqrtXd" | "Qd" => {
-                self.inner.sxdg(q);
-                Ok(None)
-            }
-            "SY" | "SqrtY" | "R" => {
-                self.inner.sy(q);
-                Ok(None)
-            }
-            "SYdg" | "SqrtYdg" | "SqrtYd" | "Rd" => {
-                self.inner.sydg(q);
-                Ok(None)
-            }
-            "S" | "SZ" | "SqrtZ" => {
-                self.inner.sz(q);
-                Ok(None)
-            }
-            "Sd" | "SZdg" | "SqrtZdg" | "SqrtZd" => {
-                self.inner.szdg(q);
-                Ok(None)
-            }
-            "RX" => {
-                let angle = crate::extract_angle(params, "RX")?;
-                self.inner.rx(angle, q);
-                Ok(None)
-            }
-            "RY" => {
-                let angle = crate::extract_angle(params, "RY")?;
-                self.inner.ry(angle, q);
-                Ok(None)
-            }
-            "RZ" => {
-                let angle = crate::extract_angle(params, "RZ")?;
-                self.inner.rz(angle, q);
-                Ok(None)
-            }
-            "T" => {
-                self.inner.rz(Angle64::QUARTER_TURN / 2u64, q);
-                Ok(None)
-            }
-            "Tdg" => {
-                self.inner.rz(-(Angle64::QUARTER_TURN / 2u64), q);
-                Ok(None)
-            }
-            "PZ" | "Init" | "init |0>" => {
-                let results = self.inner.mz(q);
-                if results[0].outcome {
-                    self.inner.x(q);
-                }
-                Ok(None)
-            }
-            "PX" | "Init +X" | "init |+>" => {
-                let results = self.inner.mz(q);
-                if results[0].outcome {
-                    self.inner.x(q);
-                }
-                self.inner.h(q);
-                Ok(None)
-            }
-            "MZ" | "Measure" | "measure Z" => {
-                let result = self
-                    .inner
-                    .mz(q)
-                    .into_iter()
-                    .next()
-                    .expect("measurement returned no results");
-                Ok(Some(u8::from(result.outcome)))
-            }
-            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                "Unsupported single-qubit gate: {symbol}"
-            ))),
-        }
+        self.apply_1q_gate(symbol, location, &crate::GateParams::new(params))
     }
 
     /// Replay one accepted two-qubit gate on an ordered qubit pair.
@@ -349,57 +418,7 @@ impl PyStabMpsCompile {
                 "Two-qubit gate requires distinct qubit locations",
             ));
         }
-        let pair = &[(QubitId(q1), QubitId(q2))];
-        match symbol {
-            "CX" | "CNOT" => {
-                self.inner.cx(pair);
-                Ok(None)
-            }
-            "CY" => {
-                self.inner.cy(pair);
-                Ok(None)
-            }
-            "CZ" => {
-                self.inner.cz(pair);
-                Ok(None)
-            }
-            "SXX" => {
-                self.inner.sxx(pair);
-                Ok(None)
-            }
-            "SXXdg" => {
-                self.inner.sxxdg(pair);
-                Ok(None)
-            }
-            "SYY" => {
-                self.inner.syy(pair);
-                Ok(None)
-            }
-            "SYYdg" => {
-                self.inner.syydg(pair);
-                Ok(None)
-            }
-            "SZZ" => {
-                self.inner.szz(pair);
-                Ok(None)
-            }
-            "SZZdg" => {
-                self.inner.szzdg(pair);
-                Ok(None)
-            }
-            "SWAP" => {
-                self.inner.swap(pair);
-                Ok(None)
-            }
-            "RZZ" => {
-                let angle = crate::extract_angle(params, "RZZ")?;
-                self.inner.rzz(angle, pair);
-                Ok(None)
-            }
-            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                "Unsupported two-qubit gate: {symbol}"
-            ))),
-        }
+        self.apply_2q_gate(symbol, (q1, q2), &crate::GateParams::new(params))
     }
 
     /// Replay a gate on a set of one- or two-qubit locations.
@@ -407,8 +426,10 @@ impl PyStabMpsCompile {
     /// `locations` must be a `set`; each item is either a zero-based qubit
     /// integer, a 1-tuple, or an ordered two-integer tuple. Rotation keyword `angle` is in
     /// radians. The returned dictionary contains entries only for measurement
-    /// locations, mapped to integer outcomes. Bit-bearing results use the
-    /// shared convention `bits[q] == qubit q` wherever represented as rows.
+    /// locations, mapped to integer outcomes. Each key is a plain `int` or
+    /// tuple of `int`s in the shape of its location, built after every location
+    /// is applied. Bit-bearing results use the shared convention
+    /// `bits[q] == qubit q` wherever represented as rows.
     ///
     /// # Gate symbols
     ///
@@ -426,7 +447,8 @@ impl PyStabMpsCompile {
     /// | 2 | `CX`, `CNOT`; `CY`; `CZ`; `SXX`; `SXXdg`; `SYY`; `SYYdg`; `SZZ`; `SZZdg`; `SWAP` | none |
     /// | 2 | `RZZ` | `angle` in radians |
     ///
-    /// All locations are validated before any gate is applied.
+    /// All locations are validated, and the `angle` keyword is read once,
+    /// before any gate is applied.
     /// Raises `TypeError` for the wrong Python shape, `IndexError` for an
     /// out-of-range qubit, and `ValueError` for bad or mixed arity, repeated
     /// pair members, overlapping locations, an unsupported symbol, or an invalid angle.
@@ -438,18 +460,12 @@ impl PyStabMpsCompile {
         params: Option<&Bound<'_, PyDict>>,
         py: Python<'_>,
     ) -> PyResult<Py<PyDict>> {
-        let output = PyDict::new(py);
         let validated =
             crate::validate_gate_locations(symbol, locations, |q| self.check_qubit(q, symbol))?;
-        for (location, target) in validated {
-            let result = match target {
-                crate::GateTarget::Single(q) => self.run_1q_gate(symbol, q, params)?,
-                crate::GateTarget::Pair(pair) => self.run_2q_gate(symbol, &pair, params)?,
-            };
-            if let Some(value) = result {
-                output.set_item(location, value)?;
-            }
-        }
-        Ok(output.unbind())
+        let params = crate::GateParams::new(params);
+        crate::apply_all(py, &validated, |target| match target {
+            crate::GateTarget::Single(q) => self.apply_1q_gate(symbol, q, &params),
+            crate::GateTarget::Pair(a, b) => self.apply_2q_gate(symbol, (a, b), &params),
+        })
     }
 }

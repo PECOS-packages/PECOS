@@ -47,6 +47,7 @@ use pecos_simulators::stab_tn::stab_mps::{MeasurementMode, StabMpsStats};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PySet, PyTuple};
+use std::cell::OnceCell;
 
 pub(crate) fn stab_mps_stats_to_dict(py: Python<'_>, stats: &StabMpsStats) -> PyResult<Py<PyDict>> {
     let result = PyDict::new(py);
@@ -82,10 +83,28 @@ pub(crate) fn parse_measurement_mode(value: &str) -> PyResult<MeasurementMode> {
     }
 }
 
-/// One normalized `run_gate` location, ready for per-location dispatch.
-pub(crate) enum GateTarget<'py> {
-    Single(isize),
-    Pair(Bound<'py, PyTuple>),
+/// One validated `run_gate` operand, as native qubit indices.
+#[derive(Clone, Copy)]
+pub(crate) enum GateTarget {
+    Single(usize),
+    Pair(usize, usize),
+}
+
+/// A validated `run_gate` location: its target and whether the caller wrote a
+/// single qubit as a 1-tuple, so the result key keeps the caller's shape.
+#[derive(Clone, Copy)]
+pub(crate) struct ValidatedLocation {
+    pub(crate) target: GateTarget,
+    one_tuple: bool,
+}
+
+impl ValidatedLocation {
+    fn single(qubit: usize, one_tuple: bool) -> Self {
+        Self {
+            target: GateTarget::Single(qubit),
+            one_tuple,
+        }
+    }
 }
 
 /// Validate every `run_gate` location before any gate is applied.
@@ -93,23 +112,23 @@ pub(crate) enum GateTarget<'py> {
 /// Normalizes each location (an integer or 1-tuple is a single qubit, a
 /// 2-tuple is a pair), checks bounds with `check_qubit` and pair distinctness,
 /// and rejects sets that mix singles with pairs or use a qubit in more than one
-/// location. Returns each original location, kept as the measurement-result
-/// key, with its normalized target.
-pub(crate) fn validate_gate_locations<'py>(
+/// location. Returns native targets; nothing after validation touches the
+/// caller's set or location objects again.
+pub(crate) fn validate_gate_locations(
     symbol: &str,
-    locations: &Bound<'py, PyAny>,
+    locations: &Bound<'_, PyAny>,
     check_qubit: impl Fn(isize) -> PyResult<usize>,
-) -> PyResult<Vec<(Bound<'py, PyAny>, GateTarget<'py>)>> {
+) -> PyResult<Vec<ValidatedLocation>> {
     let locations = locations.cast::<PySet>()?;
     let mut validated = Vec::with_capacity(locations.len());
     let mut qubits = Vec::with_capacity(2 * locations.len());
     for location in locations.iter() {
-        let target = if let Ok(tuple) = location.cast::<PyTuple>() {
+        let location = if let Ok(tuple) = location.cast::<PyTuple>() {
             match tuple.len() {
                 1 => {
-                    let qubit: isize = tuple.get_item(0)?.extract()?;
-                    qubits.push(check_qubit(qubit)?);
-                    GateTarget::Single(qubit)
+                    let qubit = check_qubit(tuple.get_item(0)?.extract()?)?;
+                    qubits.push(qubit);
+                    ValidatedLocation::single(qubit, true)
                 }
                 2 => {
                     let first = check_qubit(tuple.get_item(0)?.extract()?)?;
@@ -120,23 +139,24 @@ pub(crate) fn validate_gate_locations<'py>(
                         ));
                     }
                     qubits.extend([first, second]);
-                    // Dispatch the checked indices, not the caller's tuple, so
-                    // user `__index__` code cannot run again after validation.
-                    GateTarget::Pair(PyTuple::new(location.py(), [first, second])?)
+                    ValidatedLocation {
+                        target: GateTarget::Pair(first, second),
+                        one_tuple: false,
+                    }
                 }
                 _ => return Err(PyValueError::new_err("Gate location must be 1 or 2 qubits")),
             }
         } else {
-            let qubit: isize = location.extract()?;
-            qubits.push(check_qubit(qubit)?);
-            GateTarget::Single(qubit)
+            let qubit = check_qubit(location.extract()?)?;
+            qubits.push(qubit);
+            ValidatedLocation::single(qubit, false)
         };
-        validated.push((location, target));
+        validated.push(location);
     }
 
     let pairs = validated
         .iter()
-        .filter(|(_, target)| matches!(target, GateTarget::Pair(_)))
+        .filter(|location| matches!(location.target, GateTarget::Pair(..)))
         .count();
     if pairs != 0 && pairs != validated.len() {
         return Err(PyValueError::new_err(format!(
@@ -152,10 +172,64 @@ pub(crate) fn validate_gate_locations<'py>(
     Ok(validated)
 }
 
-pub(crate) fn extract_angle(
-    params: Option<&Bound<'_, PyDict>>,
-    gate_name: &str,
-) -> PyResult<Angle64> {
+/// Apply `apply` to every validated target in order, then build the result dict.
+///
+/// Each value is keyed by a native copy of its location in the caller's shape
+/// (an int, a 1-tuple, or a pair of ints). These keys hash and compare equal to
+/// the caller's locations without calling their `__hash__` or `__eq__`, so after
+/// the first mutation only `apply` itself can fail.
+pub(crate) fn apply_all(
+    py: Python<'_>,
+    locations: &[ValidatedLocation],
+    mut apply: impl FnMut(GateTarget) -> PyResult<Option<u8>>,
+) -> PyResult<Py<PyDict>> {
+    let values = locations
+        .iter()
+        .map(|location| apply(location.target))
+        .collect::<PyResult<Vec<_>>>()?;
+    let output = PyDict::new(py);
+    for (location, value) in locations.iter().zip(values) {
+        let Some(value) = value else { continue };
+        match (location.target, location.one_tuple) {
+            (GateTarget::Single(qubit), true) => output.set_item((qubit,), value)?,
+            (GateTarget::Single(qubit), false) => output.set_item(qubit, value)?,
+            (GateTarget::Pair(a, b), _) => output.set_item((a, b), value)?,
+        }
+    }
+    Ok(output.unbind())
+}
+
+/// Caller parameters of one gate call, each read from Python at most once.
+///
+/// Every location in a batch dispatches the same symbol through the same arm,
+/// and each arm reads its parameters before it mutates the simulator. The first
+/// location therefore converts (or rejects) the angle before any mutation, and
+/// later locations reuse the native value, so a caller `__float__` cannot fail
+/// or change its answer partway through a batch.
+pub(crate) struct GateParams<'a, 'py> {
+    params: Option<&'a Bound<'py, PyDict>>,
+    angle: OnceCell<Angle64>,
+}
+
+impl<'a, 'py> GateParams<'a, 'py> {
+    pub(crate) fn new(params: Option<&'a Bound<'py, PyDict>>) -> Self {
+        Self {
+            params,
+            angle: OnceCell::new(),
+        }
+    }
+
+    /// The `"angle"` parameter, in radians.
+    pub(crate) fn angle(&self, gate_name: &str) -> PyResult<Angle64> {
+        if let Some(&angle) = self.angle.get() {
+            return Ok(angle);
+        }
+        let angle = extract_angle(self.params, gate_name)?;
+        Ok(*self.angle.get_or_init(|| angle))
+    }
+}
+
+fn extract_angle(params: Option<&Bound<'_, PyDict>>, gate_name: &str) -> PyResult<Angle64> {
     let params = params.ok_or_else(|| {
         PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
             "{gate_name} requires params with 'angle'"

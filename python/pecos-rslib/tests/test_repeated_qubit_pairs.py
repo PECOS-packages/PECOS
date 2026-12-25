@@ -368,3 +368,179 @@ def test_pauli_prop_list_overlap_is_atomic(gate):
         getattr(simulator, gate)(qubits)
     assert str(error.value) == f"{gate.upper()} requires distinct qubits; duplicated qubits: [1]"
     assert _snapshot(simulator) == before
+
+
+# `run_gate` reads parameters once, applies only validated native targets, and
+# builds its result from native keys after every location has been applied.
+
+NUM_QUBITS = 4
+
+
+def _state(simulator):
+    if isinstance(simulator, PauliProp):
+        return simulator.to_dense_string(NUM_QUBITS)
+    return _snapshot(simulator)
+
+
+def _superposed(simulator_class):
+    """Z rotations change the state of every qubit."""
+    if simulator_class is PauliProp:
+        simulator = PauliProp()
+        simulator.add_paulis({"X": set(range(NUM_QUBITS))})
+    else:
+        simulator = simulator_class(NUM_QUBITS)
+        simulator.run_gate("H", set(range(NUM_QUBITS)))
+    return simulator
+
+
+def _all_ones(simulator_class):
+    """Every qubit measures 1 in Z, so every outcome appears in every result."""
+    if simulator_class is PauliProp:
+        simulator = PauliProp()
+        simulator.add_paulis({"X": set(range(NUM_QUBITS))})
+    else:
+        simulator = simulator_class(NUM_QUBITS)
+        simulator.run_gate("X", set(range(NUM_QUBITS)))
+    return simulator
+
+
+class _ConvertsOnce:
+    """A parameter whose conversion succeeds once and raises on any later call."""
+
+    def __init__(self, value):
+        self.value = value
+        self.calls = 0
+
+    def _convert(self):
+        self.calls += 1
+        if self.calls > 1:
+            msg = "parameter converted more than once"
+            raise RuntimeError(msg)
+        return self.value
+
+    def __float__(self):
+        return float(self._convert())
+
+    def __index__(self):
+        return int(self._convert())
+
+
+def _assert_plain_keys(results):
+    for key in results:
+        assert type(key) is int or (type(key) is tuple and all(type(qubit) is int for qubit in key)), key
+
+
+PATHS = {"batch": {}, "per_location": {"simulate_gate": True}}
+
+
+@pytest.mark.parametrize("simulator_class", BATCH_CLASSES)
+@pytest.mark.parametrize(
+    ("gate", "locations", "params"),
+    [
+        ("RZ", {0, 1, 2}, {"angle": math.pi / 2}),
+        ("RZZ", {(0, 1), (2, 3)}, {"angle": math.pi / 2}),
+        ("RXY1Q", {0, (1,), 2}, {"angles": [math.pi / 2, 0.0]}),
+    ],
+)
+def test_run_gate_converts_each_parameter_once(simulator_class, gate, locations, params):
+    simulator = _superposed(simulator_class)
+    expected = _superposed(simulator_class)
+    expected.run_gate(gate, locations, **params)
+    converting = {
+        key: [_ConvertsOnce(v) for v in value] if isinstance(value, list) else _ConvertsOnce(value)
+        for key, value in params.items()
+    }
+    assert simulator.run_gate(gate, locations, **converting) == {}
+    for value in converting.values():
+        for parameter in value if isinstance(value, list) else [value]:
+            assert parameter.calls == 1
+    assert _state(simulator) == _state(expected)
+
+
+@pytest.mark.parametrize("simulator_class", [SparseStab, Stabilizer])
+@pytest.mark.parametrize("gate", ["MZ", "MZForced", "Measure"])
+def test_run_gate_converts_forced_outcome_once(simulator_class, gate):
+    simulator = _superposed(simulator_class)
+    forced = _ConvertsOnce(1)
+    results = simulator.run_gate(gate, {0, (1,), 2}, forced_outcome=forced)
+    assert forced.calls == 1
+    assert results == {0: 1, (1,): 1, 2: 1}
+    assert simulator.run_gate("MZ", {0, 1, 2}, simulate_gate=True) == {0: 1, 1: 1, 2: 1}
+
+
+@pytest.mark.parametrize("simulator_class", BATCH_CLASSES)
+@pytest.mark.parametrize("path", PATHS)
+def test_run_gate_result_keys_never_hash_caller_locations(simulator_class, path):
+    class Location(int):
+        fail = False
+
+        def __hash__(self):
+            if Location.fail:
+                msg = "location hashed after validation"
+                raise RuntimeError(msg)
+            return super().__hash__()
+
+    simulator = _all_ones(simulator_class)
+    locations = {Location(0), Location(1), (Location(2),)}
+    Location.fail = True
+    results = simulator.run_gate("MZ", locations, **PATHS[path])
+    assert results == {0: 1, 1: 1, (2,): 1}
+    _assert_plain_keys(results)
+
+
+@pytest.mark.parametrize("simulator_class", BATCH_CLASSES)
+@pytest.mark.parametrize("path", PATHS)
+@pytest.mark.parametrize("gate", ["MZ", "MX", "Measure"])
+def test_run_gate_result_keys_keep_location_shape(simulator_class, path, gate):
+    simulator = _all_ones(simulator_class)
+    if gate == "MX":
+        simulator.run_gate("H", set(range(NUM_QUBITS)))
+    singleton = (1,)
+    results = simulator.run_gate(gate, {0, singleton, 2}, **PATHS[path])
+    assert results == {0: 1, singleton: 1, 2: 1}
+    _assert_plain_keys(results)
+    assert results[singleton] == 1
+
+
+@pytest.mark.parametrize("simulator_class", BATCH_CLASSES)
+def test_run_gate_ignores_location_set_mutated_by_a_parameter(simulator_class):
+    locations = {0, 1}
+
+    class GrowingAngle:
+        def __float__(self):
+            locations.add(3)
+            return math.pi / 2
+
+    simulator = _superposed(simulator_class)
+    expected = _superposed(simulator_class)
+    expected.run_gate("RZ", {0, 1}, angle=math.pi / 2)
+    assert simulator.run_gate("RZ", locations, angle=GrowingAngle()) == {}
+    assert locations == {0, 1, 3}
+    assert _state(simulator) == _state(expected)
+
+
+def _failing_qubits():
+    yield 1
+    msg = "qubit iteration failed"
+    raise RuntimeError(msg)
+
+
+@pytest.mark.parametrize(
+    ("invalid", "error"),
+    [
+        ({"Z": {1, "bad"}}, TypeError),
+        ({"X": [2, None]}, TypeError),
+        ({3: {1}}, TypeError),
+        ({"Y": 4}, TypeError),
+        ({"Y": _failing_qubits()}, RuntimeError),
+    ],
+)
+def test_pauli_prop_set_faults_keeps_faults_when_mapping_is_invalid(invalid, error):
+    simulator = PauliProp()
+    simulator.set_faults({"X": {0}, "Z": {2}})
+    before = simulator.faults
+    with pytest.raises(error):
+        simulator.set_faults(invalid)
+    assert simulator.faults == before
+    simulator.set_faults({"Y": {1}})
+    assert simulator.faults == {"X": set(), "Y": {1}, "Z": set()}

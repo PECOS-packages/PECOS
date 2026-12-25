@@ -65,9 +65,71 @@ def test_invalid_locations_leave_state_unchanged(sim, other, error, message):
     assert snapshot(sim) != before
 
 
+def assert_plain_keys(results):
+    for key in results:
+        assert type(key) is int or (type(key) is tuple and all(type(qubit) is int for qubit in key)), key
+
+
 def test_measurement_preserves_location_keys(sim):
     sim.run_gate("X", {0, (2,)})
     singleton = (1,)
     results = sim.run_gate("MZ", {0, singleton, 2})
     assert results == {0: 1, singleton: 0, 2: 1}
-    assert any(key is singleton for key in results)
+    assert results[singleton] == 0
+    assert_plain_keys(results)
+
+
+def test_result_keys_never_hash_caller_locations(sim):
+    class Location(int):
+        fail = False
+
+        def __hash__(self):
+            if Location.fail:
+                msg = "location hashed after validation"
+                raise RuntimeError(msg)
+            return super().__hash__()
+
+    sim.run_gate("X", {0, 2})
+    locations = {Location(0), Location(1), (Location(2),)}
+    Location.fail = True
+    results = sim.run_gate("MZ", locations)
+    assert results == {0: 1, 1: 0, (2,): 1}
+    assert_plain_keys(results)
+
+
+def test_rotation_converts_angle_once(sim):
+    class Angle:
+        calls = 0
+
+        def __float__(self):
+            self.calls += 1
+            if self.calls > 1:
+                msg = "angle converted more than once"
+                raise RuntimeError(msg)
+            return 0.37
+
+    expected = type(sim)(3, 3, merge_rz=False) if isinstance(sim, exp.Mast) else type(sim)(3)
+    for simulator in (sim, expected):
+        simulator.run_gate("H", {0, 1, 2})
+    expected.run_gate("RZ", {0, 1, 2}, angle=0.37)
+    angle = Angle()
+    assert sim.run_gate("RZ", {0, (1,), 2}, angle=angle) == {}
+    assert angle.calls == 1
+    assert snapshot(sim) == snapshot(expected)
+
+
+def test_rotation_ignores_location_set_mutated_by_angle(sim):
+    locations = {0, 1}
+
+    class GrowingAngle:
+        def __float__(self):
+            locations.add(2)
+            return 0.37
+
+    expected = type(sim)(3, 3, merge_rz=False) if isinstance(sim, exp.Mast) else type(sim)(3)
+    for simulator in (sim, expected):
+        simulator.run_gate("H", {0, 1, 2})
+    expected.run_gate("RZ", {0, 1}, angle=0.37)
+    assert sim.run_gate("RZ", locations, angle=GrowingAngle()) == {}
+    assert locations == {0, 1, 2}
+    assert snapshot(sim) == snapshot(expected)

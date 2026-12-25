@@ -630,13 +630,21 @@ impl PyPauliProp {
 fn convert_paulis(paulis: &Bound<'_, PyDict>) -> PyResult<BTreeMap<String, VecSet<usize>>> {
     let mut btree_map = BTreeMap::new();
 
-    // Convert Python dict to BTreeMap<String, VecSet<usize>>. Iteration errors
-    // propagate, so a failing iterable never yields a truncated mapping.
-    for (key, value) in paulis.iter() {
+    // Iterate a snapshot of the items: iterating a qubit collection can run
+    // caller code that mutates the mapping, and PyO3's dict iterator panics on
+    // a size change. Iteration errors propagate, so a failing iterable never
+    // yields a truncated mapping.
+    for item in paulis.items() {
+        let (key, value): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item.extract()?;
         let key_str: String = key.extract()?;
+        if !matches!(key_str.as_str(), "X" | "Y" | "Z") {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unsupported Pauli key {key_str:?}; use \"X\", \"Y\", or \"Z\""
+            )));
+        }
         let mut vec_set = VecSet::new();
-        for item in value.try_iter()? {
-            let qubit: usize = item?.extract()?;
+        for qubit in value.try_iter()? {
+            let qubit: usize = qubit?.extract()?;
             vec_set.insert(qubit);
         }
         btree_map.insert(key_str, vec_set);

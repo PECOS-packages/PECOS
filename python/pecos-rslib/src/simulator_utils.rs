@@ -100,17 +100,6 @@ pub(crate) fn extract_pair(
     Ok((QubitId(a), QubitId(b)))
 }
 
-fn named_locations_iter<'py>(
-    symbol: &str,
-    locations: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, pyo3::types::PyIterator>> {
-    locations.try_iter().map_err(|_| {
-        pyo3::exceptions::PyValueError::new_err(format!(
-            "{symbol}: expected an iterable of locations, got {locations:?}"
-        ))
-    })
-}
-
 /// Return the qubit and whether the caller wrote it as a 1-tuple.
 fn extract_validated_single(
     symbol: &str,
@@ -140,12 +129,13 @@ fn extract_validated_single(
 
 fn collect_validated_pairs(
     symbol: &str,
-    locations: &Bound<'_, PyAny>,
+    locations: &Bound<'_, PyList>,
     capacity: Option<usize>,
 ) -> PyResult<Vec<(QubitId, QubitId)>> {
-    let pairs = named_locations_iter(symbol, locations)?
+    let pairs = locations
+        .iter()
         .map(|location| {
-            let (a, b) = extract_pair(symbol, &location?)?;
+            let (a, b) = extract_pair(symbol, &location)?;
             validate_pair(symbol, a.0, b.0, capacity)?;
             Ok((a, b))
         })
@@ -995,8 +985,6 @@ def make_gate_lambda(sim, gate_name, is_measurement):
         result_dict = sim.run_gate(gate_name, loc_set, **params)
 
         if result_dict:
-            if len(loc_tuple) == 1 and loc_tuple[0] in result_dict:
-                return result_dict[loc_tuple[0]]
             return result_dict.get(loc_tuple)
         # run_gate returns {} both for a measured 0 and for execution disabled via
         # simulate_gate=False; only the former is an outcome.
@@ -1164,17 +1152,17 @@ pub fn register_simulator_utils(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 use pecos_core::{Angle64, QubitId};
 use pecos_simulators::{CliffordGateable, MeasurementResult};
-use pyo3::types::{PySet, PyTuple};
+use pyo3::types::{PyList, PySet, PyTuple};
 
 /// Extracted operands retained through both dispatch paths.
 ///
 /// After validation, dispatch and result keys use only these native values,
 /// never the caller's set or location objects.
 pub(crate) struct ValidatedLocations {
-    pub qubits: Vec<usize>,
+    qubits: Vec<usize>,
     /// Parallel to `qubits`: whether the caller wrote that location as a 1-tuple.
-    pub tuple_qubits: Vec<bool>,
-    pub pairs: Option<Vec<(QubitId, QubitId)>>,
+    tuple_qubits: Vec<bool>,
+    pairs: Option<Vec<(QubitId, QubitId)>>,
 }
 
 /// One validated operand of a per-location dispatch.
@@ -1218,12 +1206,23 @@ impl ValidatedLocations {
     fn results(&self, py: Python<'_>, values: &[Option<u8>]) -> PyResult<Py<PyDict>> {
         let output = PyDict::new(py);
         if let Some(pairs) = &self.pairs {
+            debug_assert_eq!(pairs.len(), values.len(), "one result per validated pair");
             for (&(a, b), value) in pairs.iter().zip(values) {
                 if let Some(value) = value {
                     output.set_item((a.0, b.0), value)?;
                 }
             }
         } else {
+            debug_assert_eq!(
+                self.qubits.len(),
+                self.tuple_qubits.len(),
+                "one key shape per validated qubit"
+            );
+            debug_assert_eq!(
+                self.qubits.len(),
+                values.len(),
+                "one result per validated qubit"
+            );
             for ((&qubit, &tuple), value) in self.qubits.iter().zip(&self.tuple_qubits).zip(values)
             {
                 match (value, tuple) {
@@ -1270,10 +1269,15 @@ impl<'a, 'py> GateParams<'a, 'py> {
 
     /// Exactly `count` angles from the `"angles"` parameter.
     pub(crate) fn angles(&self, gate_name: &str, count: usize) -> PyResult<&[Angle64]> {
-        cached(&self.angles, || {
+        let angles = cached(&self.angles, || {
             extract_angles(self.params, gate_name, count)
-        })
-        .map(Vec::as_slice)
+        })?;
+        debug_assert_eq!(
+            angles.len(),
+            count,
+            "every location of one call reads the same angle count"
+        );
+        Ok(angles)
     }
 
     /// The `"angle"` parameter as finite radians, for controlled-rotation lowering.
@@ -1308,12 +1312,16 @@ pub(crate) fn validate_gate_locations(
     supports: fn(&SymbolEntry) -> bool,
     capacity: Option<usize>,
 ) -> PyResult<ValidatedLocations> {
+    // Converting a location can run caller code (`__index__`) that mutates the
+    // set, and PyO3's set iterator panics on a size change. Copying the members
+    // runs no caller code, so validation iterates this snapshot instead.
+    let locations = PyList::new(locations.py(), locations.iter())?;
     if let Some(entry) = resolve_symbol(symbol).filter(|entry| supports(entry)) {
         if entry.qubit_count() == 2 {
             return Ok(ValidatedLocations {
                 qubits: Vec::new(),
                 tuple_qubits: Vec::new(),
-                pairs: Some(collect_validated_pairs(symbol, locations, capacity)?),
+                pairs: Some(collect_validated_pairs(symbol, &locations, capacity)?),
             });
         }
         let (qubits, tuple_qubits): (Vec<_>, Vec<_>) = locations

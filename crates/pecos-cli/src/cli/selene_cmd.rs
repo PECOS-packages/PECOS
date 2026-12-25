@@ -2,8 +2,8 @@
 
 use pecos_build::Result;
 use pecos_build::errors::Error;
-use std::fs;
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 /// Selene plugin definition
 struct SelenePlugin {
@@ -109,8 +109,49 @@ fn get_target_dir(repo_root: &Path, profile: &str) -> PathBuf {
     repo_root.join("target").join(dir_name)
 }
 
+/// Replace the installed library without truncating a linked or loaded library.
+fn install_library(src: &Path, dest: &Path, crate_name: &str) -> io::Result<u64> {
+    let mut source = fs::File::open(src)?;
+    let metadata = source.metadata()?;
+    if !metadata.is_file() || metadata.len() == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} is empty or not a regular library file. Delete it, then rebuild with `cargo build -p {crate_name}` or `just build-selene`",
+                src.display()
+            ),
+        ));
+    }
+
+    // Inspect the directory entry itself so dangling symlinks are removed too.
+    match fs::symlink_metadata(dest) {
+        Ok(_) => fs::remove_file(dest).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!(
+                    "cannot remove {}: {error}. Check permissions and close any process using the library",
+                    dest.display()
+                ),
+            )
+        })?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    // Refuse to follow a link even if it appears between removal and creation.
+    let mut installed = fs::File::create_new(dest)?;
+    let bytes = io::copy(&mut source, &mut installed)?;
+    if bytes != metadata.len() {
+        return Err(io::Error::other(format!(
+            "{} changed size during installation. Finish rebuilding the library and retry",
+            src.display()
+        )));
+    }
+    installed.set_permissions(metadata.permissions())?;
+    Ok(bytes)
+}
+
 /// Install Selene plugins by copying compiled libraries to Python package directories
-#[allow(clippy::collapsible_if, clippy::too_many_lines)]
 fn run_install(plugin: Option<String>, profile: &str, dry_run: bool) -> Result<()> {
     let repo_root = get_repo_root()?;
     let target_dir = get_target_dir(&repo_root, profile);
@@ -125,15 +166,15 @@ fn run_install(plugin: Option<String>, profile: &str, dry_run: bool) -> Result<(
         None => all_plugins.iter().collect(),
     };
 
-    if plugins.is_empty() {
-        if let Some(name) = plugin {
-            eprintln!("Unknown plugin: {name}");
-            eprintln!("Available plugins:");
-            for p in &all_plugins {
-                eprintln!("  {}", p.crate_name);
-            }
-            return Err(Error::Selene(format!("Plugin '{name}' not found")));
+    if plugins.is_empty()
+        && let Some(name) = plugin
+    {
+        eprintln!("Unknown plugin: {name}");
+        eprintln!("Available plugins:");
+        for p in &all_plugins {
+            eprintln!("  {}", p.crate_name);
         }
+        return Err(Error::Selene(format!("Plugin '{name}' not found")));
     }
 
     let mut installed = 0;
@@ -170,7 +211,7 @@ fn run_install(plugin: Option<String>, profile: &str, dry_run: bool) -> Result<(
         }
 
         // Copy the main library
-        match fs::copy(&src, &dest) {
+        match install_library(&src, &dest, &p.crate_name) {
             Ok(bytes) => {
                 println!(
                     "Installed {}: {} ({} bytes)",
@@ -406,4 +447,101 @@ fn run_list() -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLUGIN: &str = "pecos-selene-test";
+    const LIBRARY: &[u8] = b"compiled library";
+
+    fn library_paths() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let directory = tempfile::tempdir().expect("test directory");
+        let src = directory.path().join("built");
+        let dest = directory.path().join("installed");
+        fs::write(&src, LIBRARY).expect("write source library");
+        (directory, src, dest)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaces_symlink_without_truncating_source() {
+        let (_directory, src, dest) = library_paths();
+        std::os::unix::fs::symlink(&src, &dest).expect("link to source");
+
+        install_library(&src, &dest, PLUGIN).expect("install over symlink");
+
+        assert_eq!(fs::read(src).expect("read source"), LIBRARY);
+        assert!(
+            fs::symlink_metadata(&dest)
+                .expect("installed entry")
+                .is_file()
+        );
+        assert_eq!(fs::read(dest).expect("read installed library"), LIBRARY);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replaces_dangling_symlink() {
+        let (directory, src, dest) = library_paths();
+        let missing = directory.path().join("missing");
+        std::os::unix::fs::symlink(&missing, &dest).expect("dangling link");
+
+        install_library(&src, &dest, PLUGIN).expect("install over dangling link");
+
+        assert!(!missing.exists());
+        assert_eq!(fs::read(dest).expect("read installed library"), LIBRARY);
+    }
+
+    #[test]
+    fn replaces_hard_link_with_independent_copy() {
+        let (_directory, src, dest) = library_paths();
+        fs::hard_link(&src, &dest).expect("link to source");
+
+        install_library(&src, &dest, PLUGIN).expect("install over hard link");
+
+        assert_eq!(fs::read(&dest).expect("read installed library"), LIBRARY);
+        fs::write(dest, b"changed").expect("modify installed library");
+        assert_eq!(fs::read(src).expect("read source"), LIBRARY);
+    }
+
+    #[test]
+    fn empty_source_preserves_installed_library() {
+        let (_directory, src, dest) = library_paths();
+        fs::write(&src, b"").expect("empty source");
+        fs::write(&dest, LIBRARY).expect("existing installation");
+
+        let error = install_library(&src, &dest, PLUGIN)
+            .expect_err("empty source")
+            .to_string();
+
+        assert!(error.contains(&src.display().to_string()));
+        assert!(error.contains("rebuild"));
+        assert_eq!(fs::read(dest).expect("read existing installation"), LIBRARY);
+    }
+
+    #[test]
+    fn reports_failed_removal() {
+        let (_directory, src, dest) = library_paths();
+        fs::create_dir(&dest).expect("directory in place of library");
+
+        let error = install_library(&src, &dest, PLUGIN)
+            .expect_err("cannot remove directory")
+            .to_string();
+
+        assert!(error.contains(&dest.display().to_string()));
+        assert!(error.contains("cannot remove"));
+        assert!(dest.is_dir());
+    }
+
+    #[test]
+    fn installs_missing_library() {
+        let (_directory, src, dest) = library_paths();
+
+        let bytes = install_library(&src, &dest, PLUGIN).expect("install library");
+
+        assert_eq!(bytes, LIBRARY.len() as u64);
+        assert_eq!(fs::read(dest).expect("read installed library"), LIBRARY);
+    }
 }

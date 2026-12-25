@@ -109,45 +109,68 @@ fn get_target_dir(repo_root: &Path, profile: &str) -> PathBuf {
     repo_root.join("target").join(dir_name)
 }
 
-/// Replace the installed library without truncating a linked or loaded library.
-fn install_library(src: &Path, dest: &Path, crate_name: &str) -> io::Result<u64> {
-    let mut source = fs::File::open(src)?;
-    let metadata = source.metadata()?;
+/// Commands that rebuild a plugin library from scratch for `profile`.
+///
+/// Cargo keeps a second hard link to each library and restores the uplifted
+/// copy from it, so deleting the uplifted file alone does not rebuild it.
+fn rebuild_hint(crate_name: &str, profile: &str) -> String {
+    let clean_flag = match profile {
+        "debug" | "dev" => String::new(),
+        "release" => " --release".to_string(),
+        other => format!(" --profile {other}"),
+    };
+    format!("run `cargo clean{clean_flag} -p {crate_name}`, then `just build-selene {profile}`")
+}
+
+/// Install one library through a temporary file in the destination directory.
+///
+/// The final rename replaces whatever entry `dest` names (a file, a symlink, or
+/// a hard link) without writing through it, and any failure keeps the
+/// previously installed library.
+fn install_library(src: &Path, dest: &Path, rebuild: &str) -> io::Result<u64> {
+    let with_context = |action: &str, path: &Path, error: io::Error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot {action} {}: {error}", path.display()),
+        )
+    };
+    let metadata = fs::metadata(src).map_err(|error| with_context("read", src, error))?;
     if !metadata.is_file() || metadata.len() == 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!(
-                "{} is empty or not a regular library file. Delete it, then rebuild with `cargo build -p {crate_name}` or `just build-selene`",
+                "{} is empty or not a regular library file; {rebuild}",
                 src.display()
             ),
         ));
     }
-
-    // Inspect the directory entry itself so dangling symlinks are removed too.
-    match fs::symlink_metadata(dest) {
-        Ok(_) => fs::remove_file(dest).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "cannot remove {}: {error}. Check permissions and close any process using the library",
-                    dest.display()
-                ),
-            )
-        })?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-
-    // Refuse to follow a link even if it appears between removal and creation.
-    let mut installed = fs::File::create_new(dest)?;
-    let bytes = io::copy(&mut source, &mut installed)?;
-    if bytes != metadata.len() {
-        return Err(io::Error::other(format!(
-            "{} changed size during installation. Finish rebuilding the library and retry",
-            src.display()
-        )));
-    }
-    installed.set_permissions(metadata.permissions())?;
+    let dest_dir = dest.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no parent directory", dest.display()),
+        )
+    })?;
+    let temporary = tempfile::Builder::new()
+        .prefix(".install-")
+        .tempfile_in(dest_dir)
+        .map_err(|error| with_context("create a temporary file in", dest_dir, error))?;
+    let bytes = fs::copy(src, temporary.path())
+        .map_err(|error| with_context("copy into", temporary.path(), error))?;
+    temporary.persist(dest).map_err(|error| {
+        let remedy = if cfg!(windows) {
+            "close processes that have the library loaded, then retry"
+        } else {
+            "check that the destination is not a directory and its parent is writable, then retry"
+        };
+        io::Error::new(
+            error.error.kind(),
+            format!(
+                "cannot replace {}: {}; {remedy}",
+                dest.display(),
+                error.error
+            ),
+        )
+    })?;
     Ok(bytes)
 }
 
@@ -211,7 +234,7 @@ fn run_install(plugin: Option<String>, profile: &str, dry_run: bool) -> Result<(
         }
 
         // Copy the main library
-        match install_library(&src, &dest, &p.crate_name) {
+        match install_library(&src, &dest, &rebuild_hint(&p.crate_name, profile)) {
             Ok(bytes) => {
                 println!(
                     "Installed {}: {} ({} bytes)",
@@ -250,7 +273,6 @@ fn run_install(plugin: Option<String>, profile: &str, dry_run: bool) -> Result<(
 }
 
 /// Clean Selene plugin _dist directories and optionally venv installations
-#[allow(clippy::collapsible_if)]
 fn run_clean(plugin: Option<String>, venv: bool, dry_run: bool, verbose: u8) -> Result<()> {
     let repo_root = get_repo_root()?;
     let all_plugins = discover_plugins(&repo_root);
@@ -264,10 +286,10 @@ fn run_clean(plugin: Option<String>, venv: bool, dry_run: bool, verbose: u8) -> 
         None => all_plugins.iter().collect(),
     };
 
-    if plugins.is_empty() {
-        if let Some(name) = plugin {
-            return Err(Error::Selene(format!("Plugin '{name}' not found")));
-        }
+    if plugins.is_empty()
+        && let Some(name) = plugin
+    {
+        return Err(Error::Selene(format!("Plugin '{name}' not found")));
     }
 
     let mut cleaned = 0;
@@ -453,7 +475,7 @@ fn run_list() -> Result<()> {
 mod tests {
     use super::*;
 
-    const PLUGIN: &str = "pecos-selene-test";
+    const REBUILD: &str = "run the rebuild";
     const LIBRARY: &[u8] = b"compiled library";
 
     fn library_paths() -> (tempfile::TempDir, PathBuf, PathBuf) {
@@ -464,21 +486,31 @@ mod tests {
         (directory, src, dest)
     }
 
+    /// Entries other than `src` and `dest`, such as leftover temporary files.
+    fn stray_entries(directory: &Path) -> Vec<PathBuf> {
+        fs::read_dir(directory)
+            .expect("list test directory")
+            .map(|entry| entry.expect("directory entry").path())
+            .filter(|path| !path.ends_with("built") && !path.ends_with("installed"))
+            .collect()
+    }
+
     #[cfg(unix)]
     #[test]
     fn replaces_symlink_without_truncating_source() {
-        let (_directory, src, dest) = library_paths();
+        let (directory, src, dest) = library_paths();
         std::os::unix::fs::symlink(&src, &dest).expect("link to source");
 
-        install_library(&src, &dest, PLUGIN).expect("install over symlink");
+        install_library(&src, &dest, REBUILD).expect("install over symlink");
 
-        assert_eq!(fs::read(src).expect("read source"), LIBRARY);
+        assert_eq!(fs::read(&src).expect("read source"), LIBRARY);
         assert!(
             fs::symlink_metadata(&dest)
                 .expect("installed entry")
                 .is_file()
         );
         assert_eq!(fs::read(dest).expect("read installed library"), LIBRARY);
+        assert_eq!(stray_entries(directory.path()), Vec::<PathBuf>::new());
     }
 
     #[cfg(unix)]
@@ -488,7 +520,7 @@ mod tests {
         let missing = directory.path().join("missing");
         std::os::unix::fs::symlink(&missing, &dest).expect("dangling link");
 
-        install_library(&src, &dest, PLUGIN).expect("install over dangling link");
+        install_library(&src, &dest, REBUILD).expect("install over dangling link");
 
         assert!(!missing.exists());
         assert_eq!(fs::read(dest).expect("read installed library"), LIBRARY);
@@ -499,49 +531,106 @@ mod tests {
         let (_directory, src, dest) = library_paths();
         fs::hard_link(&src, &dest).expect("link to source");
 
-        install_library(&src, &dest, PLUGIN).expect("install over hard link");
+        install_library(&src, &dest, REBUILD).expect("install over hard link");
 
         assert_eq!(fs::read(&dest).expect("read installed library"), LIBRARY);
         fs::write(dest, b"changed").expect("modify installed library");
         assert_eq!(fs::read(src).expect("read source"), LIBRARY);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn preserves_source_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_directory, src, dest) = library_paths();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o750)).expect("set source mode");
+
+        install_library(&src, &dest, REBUILD).expect("install library");
+
+        let mode = fs::metadata(dest)
+            .expect("installed metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o750);
+    }
+
     #[test]
     fn empty_source_preserves_installed_library() {
-        let (_directory, src, dest) = library_paths();
+        let (directory, src, dest) = library_paths();
         fs::write(&src, b"").expect("empty source");
         fs::write(&dest, LIBRARY).expect("existing installation");
 
-        let error = install_library(&src, &dest, PLUGIN)
+        let error = install_library(&src, &dest, REBUILD)
             .expect_err("empty source")
             .to_string();
 
         assert!(error.contains(&src.display().to_string()));
-        assert!(error.contains("rebuild"));
+        assert!(error.contains(REBUILD));
         assert_eq!(fs::read(dest).expect("read existing installation"), LIBRARY);
+        assert_eq!(stray_entries(directory.path()), Vec::<PathBuf>::new());
     }
 
     #[test]
-    fn reports_failed_removal() {
-        let (_directory, src, dest) = library_paths();
-        fs::create_dir(&dest).expect("directory in place of library");
+    fn rejects_non_file_source() {
+        let (directory, _src, dest) = library_paths();
+        let src = directory.path().join("built-dir");
+        fs::create_dir(&src).expect("directory in place of library");
 
-        let error = install_library(&src, &dest, PLUGIN)
-            .expect_err("cannot remove directory")
+        let error = install_library(&src, &dest, REBUILD)
+            .expect_err("directory source")
             .to_string();
 
-        assert!(error.contains(&dest.display().to_string()));
-        assert!(error.contains("cannot remove"));
-        assert!(dest.is_dir());
+        assert!(error.contains("not a regular library file"));
+        assert!(!dest.exists());
+    }
+
+    #[test]
+    fn failed_replace_keeps_destination_and_leaves_no_temporary_file() {
+        let (directory, src, dest) = library_paths();
+        fs::create_dir(&dest).expect("directory in place of library");
+        fs::write(dest.join("keep"), b"kept").expect("populate directory");
+
+        let error = install_library(&src, &dest, REBUILD)
+            .expect_err("cannot replace a directory")
+            .to_string();
+
+        assert!(error.contains(&format!("cannot replace {}", dest.display())));
+        assert_eq!(
+            fs::read(dest.join("keep")).expect("read kept file"),
+            b"kept"
+        );
+        assert_eq!(stray_entries(directory.path()), Vec::<PathBuf>::new());
     }
 
     #[test]
     fn installs_missing_library() {
-        let (_directory, src, dest) = library_paths();
+        let (directory, src, dest) = library_paths();
 
-        let bytes = install_library(&src, &dest, PLUGIN).expect("install library");
+        let bytes = install_library(&src, &dest, REBUILD).expect("install library");
 
         assert_eq!(bytes, LIBRARY.len() as u64);
         assert_eq!(fs::read(dest).expect("read installed library"), LIBRARY);
+        assert_eq!(stray_entries(directory.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn rebuild_hint_cleans_the_requested_profile() {
+        let hint = |profile| rebuild_hint("pecos-selene-x", profile);
+        assert_eq!(
+            hint("debug"),
+            "run `cargo clean -p pecos-selene-x`, then `just build-selene debug`"
+        );
+        assert_eq!(
+            hint("dev"),
+            "run `cargo clean -p pecos-selene-x`, then `just build-selene dev`"
+        );
+        assert_eq!(
+            hint("release"),
+            "run `cargo clean --release -p pecos-selene-x`, then `just build-selene release`"
+        );
+        assert_eq!(
+            hint("native"),
+            "run `cargo clean --profile native -p pecos-selene-x`, then `just build-selene native`"
+        );
     }
 }

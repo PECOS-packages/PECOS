@@ -24,6 +24,10 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   `destab_tableau()` could report a row with the wrong sign or without its
   factor of i. Stabilizers and measurement outcomes do not change.
 
+- **Fixed:** `pecos selene install` now replaces symlinks and hard links without
+  truncating the built library. An empty build output leaves the installed
+  library intact and reports how to rebuild it (#1936).
+
 - **Fixed:** The Mast Python bindings and the Selene MAST plugin now report an
   error before applying any gate in a call that would exceed `max_non_clifford`,
   instead of panicking partway through. Set the Selene plugin's per-shot

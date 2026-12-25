@@ -46,7 +46,7 @@ use pecos_core::Angle64;
 use pecos_simulators::stab_tn::stab_mps::{MeasurementMode, StabMpsStats};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PySet, PyTuple};
+use pyo3::types::{PyDict, PyList, PySet, PyTuple};
 use std::cell::OnceCell;
 
 pub(crate) fn stab_mps_stats_to_dict(py: Python<'_>, stats: &StabMpsStats) -> PyResult<Py<PyDict>> {
@@ -120,6 +120,10 @@ pub(crate) fn validate_gate_locations(
     check_qubit: impl Fn(isize) -> PyResult<usize>,
 ) -> PyResult<Vec<ValidatedLocation>> {
     let locations = locations.cast::<PySet>()?;
+    // Converting a location can run caller code (`__index__`) that mutates the
+    // set, and PyO3's set iterator panics on a size change. Copying the members
+    // runs no caller code, so validation iterates this snapshot instead.
+    let locations = PyList::new(locations.py(), locations.iter())?;
     let mut validated = Vec::with_capacity(locations.len());
     let mut qubits = Vec::with_capacity(2 * locations.len());
     for location in locations.iter() {

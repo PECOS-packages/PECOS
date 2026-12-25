@@ -10,6 +10,7 @@
 // express or implied. See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::GateTarget;
 use pecos_core::QubitId;
 use pecos_simulators::stab_tn::mps::MpsConfig;
 use pecos_simulators::stab_tn::stab_mps::mast::{Mast, MastInjectionCounter, ProjectionOrder};
@@ -54,21 +55,6 @@ pub struct PyMast {
     inner: Mast,
 }
 
-#[derive(Clone, Copy)]
-enum Target {
-    Single(QubitId),
-    Pair(QubitId, QubitId),
-}
-
-impl From<crate::GateTarget> for Target {
-    fn from(target: crate::GateTarget) -> Self {
-        match target {
-            crate::GateTarget::Single(q) => Self::Single(QubitId(q)),
-            crate::GateTarget::Pair(a, b) => Self::Pair(QubitId(a), QubitId(b)),
-        }
-    }
-}
-
 /// One symbol and its arguments, shared by the counter and the real simulator.
 struct GateCall<'a, 'py> {
     symbol: &'a str,
@@ -86,12 +72,12 @@ impl<'a, 'py> GateCall<'a, 'py> {
     fn apply(
         &mut self,
         sim: &mut impl ArbitraryRotationGateable,
-        target: Target,
+        target: GateTarget,
     ) -> PyResult<Option<u8>> {
         let symbol = self.symbol;
         match target {
-            Target::Single(q) => {
-                let q = &[q];
+            GateTarget::Single(q) => {
+                let q = &[QubitId(q)];
                 match symbol {
                     "I" => sim.identity(q),
                     "X" => sim.x(q),
@@ -123,8 +109,8 @@ impl<'a, 'py> GateCall<'a, 'py> {
                     }
                 }
             }
-            Target::Pair(a, b) => {
-                let pair = &[(a, b)];
+            GateTarget::Pair(a, b) => {
+                let pair = &[(QubitId(a), QubitId(b))];
                 match symbol {
                     "CX" | "CNOT" => sim.cx(pair),
                     "CY" => sim.cy(pair),
@@ -167,7 +153,11 @@ impl PyMast {
         Ok(())
     }
 
-    fn run_single(&mut self, gate: &mut GateCall<'_, '_>, target: Target) -> PyResult<Option<u8>> {
+    fn run_single(
+        &mut self,
+        gate: &mut GateCall<'_, '_>,
+        target: GateTarget,
+    ) -> PyResult<Option<u8>> {
         let mut counter = self.inner.injection_counter();
         gate.apply(&mut counter, target)?;
         self.check_capacity(gate.symbol, &counter)?;
@@ -450,7 +440,7 @@ impl PyMast {
     ) -> PyResult<Option<u8>> {
         let location = self.check_qubit(location, symbol)?;
         let mut gate = GateCall::new(symbol, params);
-        self.run_single(&mut gate, Target::Single(QubitId(location)))
+        self.run_single(&mut gate, GateTarget::Single(location))
     }
 
     /// Apply one accepted two-qubit gate to an ordered data-qubit pair.
@@ -480,7 +470,7 @@ impl PyMast {
             ));
         }
         let mut gate = GateCall::new(symbol, params);
-        self.run_single(&mut gate, Target::Pair(QubitId(q1), QubitId(q2)))
+        self.run_single(&mut gate, GateTarget::Pair(q1, q2))
     }
 
     /// Apply a gate to a set of one- or two-qubit locations.
@@ -529,11 +519,9 @@ impl PyMast {
         let mut counter = self.inner.injection_counter();
         // The counting pass converts the angle, so the real pass reads no Python.
         for location in &validated {
-            gate.apply(&mut counter, location.target.into())?;
+            gate.apply(&mut counter, location.target)?;
         }
         self.check_capacity(symbol, &counter)?;
-        crate::apply_all(py, &validated, |target| {
-            gate.apply(&mut self.inner, target.into())
-        })
+        crate::apply_all(py, &validated, |target| gate.apply(&mut self.inner, target))
     }
 }

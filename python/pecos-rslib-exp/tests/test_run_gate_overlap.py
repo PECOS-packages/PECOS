@@ -133,3 +133,85 @@ def test_rotation_ignores_location_set_mutated_by_angle(sim):
     assert sim.run_gate("RZ", locations, angle=GrowingAngle()) == {}
     assert locations == {0, 1, 2}
     assert snapshot(sim) == snapshot(expected)
+
+
+def make_sim(simulator_class, num_qubits=4):
+    if simulator_class is exp.Mast:
+        return exp.Mast(num_qubits, num_qubits, merge_rz=False)
+    return simulator_class(num_qubits)
+
+
+class MutatingIndex:
+    """A location operand whose conversion adds a junk member to the location set."""
+
+    def __init__(self, value, locations):
+        self.value = value
+        self.locations = locations
+
+    def __index__(self):
+        self.locations.add("junk")
+        return self.value
+
+
+@pytest.mark.parametrize("simulator_class", [exp.Mast, exp.StabMps, exp.StabMpsCompile])
+@pytest.mark.parametrize(
+    "make_locations",
+    [
+        lambda locations: {0, MutatingIndex(1, locations)},
+        lambda locations: {0, (MutatingIndex(1, locations),)},
+    ],
+)
+def test_validates_a_snapshot_of_the_location_set(simulator_class, make_locations):
+    sim = make_sim(simulator_class)
+    locations = set()
+    locations |= make_locations(locations)
+    assert sim.run_gate("X", locations) == {}
+    assert "junk" in locations
+    assert sim.run_gate("MZ", {0, 1, 2, 3}) == {0: 1, 1: 1, 2: 0, 3: 0}
+
+
+class ConvertsOnce:
+    def __init__(self, value):
+        self.value = value
+        self.calls = 0
+
+    def __float__(self):
+        self.calls += 1
+        if self.calls > 1:
+            msg = "angle converted more than once"
+            raise RuntimeError(msg)
+        return self.value
+
+
+class RejectsFirst:
+    def __float__(self):
+        msg = "angle rejected"
+        raise RuntimeError(msg)
+
+
+ROTATIONS = [("RX", {0, 1}), ("RY", {0, (1,)}), ("RZ", {0, 1}), ("RZZ", {(0, 1), (2, 3)})]
+
+
+@pytest.mark.parametrize("simulator_class", [exp.Mast, exp.StabMps, exp.StabMpsCompile])
+@pytest.mark.parametrize(("gate", "locations"), ROTATIONS)
+def test_every_rotation_converts_its_angle_once(simulator_class, gate, locations):
+    sim = make_sim(simulator_class)
+    expected = make_sim(simulator_class)
+    for simulator in (sim, expected):
+        simulator.run_gate("H", {0, 1, 2, 3})
+    expected.run_gate(gate, locations, angle=0.37)
+    angle = ConvertsOnce(0.37)
+    assert sim.run_gate(gate, locations, angle=angle) == {}
+    assert angle.calls == 1
+    assert snapshot(sim) == snapshot(expected)
+
+
+@pytest.mark.parametrize("simulator_class", [exp.Mast, exp.StabMps, exp.StabMpsCompile])
+@pytest.mark.parametrize(("gate", "locations"), ROTATIONS)
+def test_every_rotation_rejected_angle_changes_nothing(simulator_class, gate, locations):
+    sim = make_sim(simulator_class)
+    sim.run_gate("H", {0, 1, 2, 3})
+    before = snapshot(sim)
+    with pytest.raises(ValueError, match=f"Expected a float 'angle' parameter for {gate}"):
+        sim.run_gate(gate, locations, angle=RejectsFirst())
+    assert snapshot(sim) == before

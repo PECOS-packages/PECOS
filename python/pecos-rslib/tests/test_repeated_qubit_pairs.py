@@ -13,9 +13,10 @@
 """Caller errors must be ValueError, never a Rust PanicException."""
 
 import math
+import re
 
 import pytest
-from pecos_rslib import CoinToss, PauliProp, SparseStab, Stabilizer, StabVec, StateVec
+from pecos_rslib import CoinToss, PauliProp, SparseStab, Stabilizer, StabVec, StateVec, _gate_bindings_symbols
 
 
 @pytest.mark.parametrize("simulator_class", [SparseStab, Stabilizer, StateVec, StabVec, PauliProp])
@@ -526,21 +527,188 @@ def _failing_qubits():
 
 
 @pytest.mark.parametrize(
-    ("invalid", "error"),
+    ("make_invalid", "error"),
     [
-        ({"Z": {1, "bad"}}, TypeError),
-        ({"X": [2, None]}, TypeError),
-        ({3: {1}}, TypeError),
-        ({"Y": 4}, TypeError),
-        ({"Y": _failing_qubits()}, RuntimeError),
+        (lambda: {"Z": {1, "bad"}}, TypeError),
+        (lambda: {"X": [2, None]}, TypeError),
+        (lambda: {3: {1}}, TypeError),
+        (lambda: {"Y": 4}, TypeError),
+        (lambda: {"Y": _failing_qubits()}, RuntimeError),
+        (lambda: {"Z": {1}, "Q": {2}}, ValueError),
     ],
 )
-def test_pauli_prop_set_faults_keeps_faults_when_mapping_is_invalid(invalid, error):
+def test_pauli_prop_set_faults_keeps_faults_when_mapping_is_invalid(make_invalid, error):
     simulator = PauliProp()
     simulator.set_faults({"X": {0}, "Z": {2}})
     before = simulator.faults
     with pytest.raises(error):
-        simulator.set_faults(invalid)
+        simulator.set_faults(make_invalid())
     assert simulator.faults == before
     simulator.set_faults({"Y": {1}})
     assert simulator.faults == {"X": set(), "Y": {1}, "Z": set()}
+
+
+@pytest.mark.parametrize("method", ["set_faults", "add_paulis"])
+@pytest.mark.parametrize("key", ["Q", "x", "I", ""])
+def test_pauli_prop_rejects_unknown_pauli_keys(method, key):
+    simulator = PauliProp()
+    simulator.set_faults({"X": {0}})
+    before = simulator.faults
+    message = f'unsupported Pauli key "{key}"; use "X", "Y", or "Z"'
+    with pytest.raises(ValueError, match=re.escape(message)):
+        getattr(simulator, method)({"Z": {1}, key: {2}})
+    assert simulator.faults == before
+
+
+def test_pauli_prop_set_faults_converts_a_snapshot_of_the_mapping():
+    faults = {}
+
+    class Qubits:
+        def __iter__(self):
+            faults["Z"] = {5}
+            return iter([1])
+
+    faults["X"] = Qubits()
+    simulator = PauliProp()
+    simulator.set_faults(faults)
+    assert simulator.faults == {"X": {1}, "Y": set(), "Z": set()}
+
+
+class _MutatingIndex:
+    """A location operand whose conversion adds a junk member to the location set."""
+
+    def __init__(self, value, locations):
+        self.value = value
+        self.locations = locations
+
+    def __index__(self):
+        self.locations.add("junk")
+        return self.value
+
+
+@pytest.mark.parametrize("simulator_class", BATCH_CLASSES)
+@pytest.mark.parametrize(
+    ("gate", "make_locations", "plain"),
+    [
+        ("X", lambda locations: {0, _MutatingIndex(1, locations)}, {0, 1}),
+        ("X", lambda locations: {0, (_MutatingIndex(1, locations),)}, {0, 1}),
+        ("CX", lambda locations: {(0, 1), (_MutatingIndex(2, locations), 3)}, {(0, 1), (2, 3)}),
+    ],
+)
+def test_run_gate_validates_a_snapshot_of_the_location_set(simulator_class, gate, make_locations, plain):
+    simulator = _all_ones(simulator_class)
+    expected = _all_ones(simulator_class)
+    expected.run_gate(gate, plain)
+    locations = set()
+    locations |= make_locations(locations)
+    assert simulator.run_gate(gate, locations) == {}
+    assert "junk" in locations
+    assert _state(simulator) == _state(expected)
+
+
+# Contract A for every parametrized spelling: each parameter converts exactly
+# once per call, and a parameter that fails its first conversion changes nothing.
+
+FORCING_CLASSES = (SparseStab, Stabilizer)
+PLAIN_PARAMS = {
+    "angle": {"angle": math.pi / 2},
+    "angles:2": {"angles": [math.pi / 2, math.pi / 2]},
+    "angles:3": {"angles": [math.pi / 2, math.pi / 2, math.pi / 2]},
+    "forced_outcome": {"forced_outcome": 1},
+    "optional_forced_outcome": {"forced_outcome": 1},
+}
+
+
+def _seeded(simulator_class):
+    """A seeded superposition, so rotations and random outcomes are observable and repeatable."""
+    if simulator_class is PauliProp:
+        return _superposed(PauliProp)
+    simulator = simulator_class(NUM_QUBITS, seed=11)
+    simulator.run_gate("H", set(range(NUM_QUBITS)))
+    return simulator
+
+
+def _parametrized_cases():
+    cases = []
+    for simulator_class in BATCH_CLASSES:
+        bindings = _seeded(simulator_class).bindings
+        for spelling, _, mode, qubit_count in _gate_bindings_symbols():
+            if mode in PLAIN_PARAMS and spelling in bindings:
+                reads = not mode.endswith("forced_outcome") or simulator_class in FORCING_CLASSES
+                cases.append(
+                    pytest.param(
+                        simulator_class,
+                        spelling,
+                        mode,
+                        qubit_count,
+                        reads,
+                        id=f"{simulator_class.__name__}-{spelling}",
+                    )
+                )
+    return cases
+
+
+PARAMETRIZED_CASES = _parametrized_cases()
+
+
+def _batch(qubit_count):
+    return {0, 1} if qubit_count == 1 else {(0, 1), (2, 3)}
+
+
+def _wrap(params, wrapper):
+    return {
+        key: [wrapper(v) for v in value] if isinstance(value, list) else wrapper(value) for key, value in params.items()
+    }
+
+
+def _flat(params):
+    return [parameter for value in params.values() for parameter in (value if isinstance(value, list) else [value])]
+
+
+def test_parametrized_cases_cover_every_parameter_kind():
+    covered = {(case.values[0], case.values[1]) for case in PARAMETRIZED_CASES}
+    for spelling in ["CRX", "CRY", "CRZ", "U", "RXY1Q", "RXYXY2Q", "RXXRYYRZZ", "RZZ"]:
+        assert (StateVec, spelling) in covered
+    for simulator_class in FORCING_CLASSES:
+        for spelling in ["PZ", "PZForced", "Init", "MZ", "MZForced", "Measure"]:
+            assert (simulator_class, spelling) in covered
+
+
+@pytest.mark.parametrize(("simulator_class", "spelling", "mode", "qubit_count", "reads"), PARAMETRIZED_CASES)
+def test_parametrized_gate_converts_each_parameter_once(simulator_class, spelling, mode, qubit_count, reads):
+    plain = PLAIN_PARAMS[mode]
+    expected = _seeded(simulator_class)
+    expected_results = expected.run_gate(spelling, _batch(qubit_count), **plain)
+    simulator = _seeded(simulator_class)
+    converting = _wrap(plain, _ConvertsOnce)
+    results = simulator.run_gate(spelling, _batch(qubit_count), **converting)
+    assert [parameter.calls for parameter in _flat(converting)] == [int(reads)] * len(_flat(converting))
+    assert results == expected_results
+    assert _state(simulator) == _state(expected)
+
+
+REJECTED_PARAMETER = (
+    r"Expected (a valid angle parameter|valid angle parameters|a float radians parameter)|requires 'forced_outcome'"
+)
+
+
+class _RejectsFirst:
+    """A parameter whose first conversion fails."""
+
+    def __float__(self):
+        msg = "parameter rejected"
+        raise RuntimeError(msg)
+
+    __index__ = __float__
+
+
+@pytest.mark.parametrize(
+    ("simulator_class", "spelling", "mode", "qubit_count", "reads"),
+    [case for case in PARAMETRIZED_CASES if case.values[4]],
+)
+def test_parametrized_gate_rejected_parameter_changes_nothing(simulator_class, spelling, mode, qubit_count, reads):
+    simulator = _seeded(simulator_class)
+    before = _state(simulator)
+    with pytest.raises(ValueError, match=REJECTED_PARAMETER):
+        simulator.run_gate(spelling, _batch(qubit_count), **_wrap(PLAIN_PARAMS[mode], lambda _: _RejectsFirst()))
+    assert _state(simulator) == before

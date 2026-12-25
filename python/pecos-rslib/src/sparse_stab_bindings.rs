@@ -1,8 +1,7 @@
 // Copyright 2026 The PECOS Developers
 use crate::prelude::*;
 use crate::simulator_utils::{
-    SymbolEntry, extract_angle, extract_angles, extract_forced_outcome, supports_exact,
-    validate_gate_locations,
+    GateParams, GateTarget, SymbolEntry, supports_exact, validate_gate_locations,
 };
 use pecos_simulators::SparseStabSet;
 use pecos_simulators::clifford_rotation::CliffordRotation;
@@ -181,7 +180,6 @@ impl PySparseStab {
         self.inner.num_qubits()
     }
 
-    #[allow(clippy::too_many_lines)]
     #[pyo3(signature = (symbol, location, params=None))]
     fn run_1q_gate(
         &mut self,
@@ -190,231 +188,7 @@ impl PySparseStab {
         params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Option<u8>> {
         crate::simulator_utils::validate_qubit(symbol, location, self.inner.qubit_capacity())?;
-        let q = &[QubitId(location)];
-        match symbol {
-            // No-op gates
-            "I" => Ok(None),
-            // Pauli gates
-            "X" => {
-                self.inner.x(q);
-                Ok(None)
-            }
-            "Y" => {
-                self.inner.y(q);
-                Ok(None)
-            }
-            "Z" => {
-                self.inner.z(q);
-                Ok(None)
-            }
-            "H" | "H1" | "H+z+x" => {
-                self.inner.h(q);
-                Ok(None)
-            }
-            "H2" | "H-z-x" => {
-                self.inner.h2(q);
-                Ok(None)
-            }
-            "H3" | "H+y-z" => {
-                self.inner.h3(q);
-                Ok(None)
-            }
-            "H4" | "H-y-z" => {
-                self.inner.h4(q);
-                Ok(None)
-            }
-            "H5" | "H-x+y" => {
-                self.inner.h5(q);
-                Ok(None)
-            }
-            "H6" | "H-x-y" => {
-                self.inner.h6(q);
-                Ok(None)
-            }
-            "F" | "F1" => {
-                self.inner.f(q);
-                Ok(None)
-            }
-            "Fdg" | "F1d" | "F1dg" => {
-                self.inner.fdg(q);
-                Ok(None)
-            }
-            "F2" => {
-                self.inner.f2(q);
-                Ok(None)
-            }
-            "F2dg" | "F2d" => {
-                self.inner.f2dg(q);
-                Ok(None)
-            }
-            "F3" => {
-                self.inner.f3(q);
-                Ok(None)
-            }
-            "F3dg" | "F3d" => {
-                self.inner.f3dg(q);
-                Ok(None)
-            }
-            "F4" => {
-                self.inner.f4(q);
-                Ok(None)
-            }
-            "F4dg" | "F4d" => {
-                self.inner.f4dg(q);
-                Ok(None)
-            }
-            "MX" | "MY" => {
-                let result = match symbol {
-                    "MX" => self
-                        .inner
-                        .mx(q)
-                        .into_iter()
-                        .next()
-                        .expect("single-qubit measurement returned no result"),
-                    "MY" => self
-                        .inner
-                        .my(q)
-                        .into_iter()
-                        .next()
-                        .expect("single-qubit measurement returned no result"),
-                    _ => unreachable!(),
-                };
-                Ok(Some(u8::from(result.outcome)))
-            }
-            // Gate aliases - alternative names for common gates
-            "Q" | "SX" | "SqrtX" => {
-                self.inner.sx(q);
-                Ok(None)
-            }
-            "Qd" | "SXdg" | "SqrtXd" | "SqrtXdg" => {
-                self.inner.sxdg(q);
-                Ok(None)
-            }
-            "R" | "SY" | "SqrtY" => {
-                self.inner.sy(q);
-                Ok(None)
-            }
-            "Rd" | "SYdg" | "SqrtYd" | "SqrtYdg" => {
-                self.inner.sydg(q);
-                Ok(None)
-            }
-            "S" | "SZ" | "SqrtZ" => {
-                self.inner.sz(q);
-                Ok(None)
-            }
-            "Sd" | "SZdg" | "SqrtZd" | "SqrtZdg" => {
-                self.inner.szdg(q);
-                Ok(None)
-            }
-            "RX" => {
-                let angle = extract_angle(params, "RX")?;
-                self.inner
-                    .try_rx(angle, q)
-                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
-                Ok(None)
-            }
-            "RY" => {
-                let angle = extract_angle(params, "RY")?;
-                self.inner
-                    .try_ry(angle, q)
-                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
-                Ok(None)
-            }
-            "RZ" => {
-                let angle = extract_angle(params, "RZ")?;
-                self.inner
-                    .try_rz(angle, q)
-                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
-                Ok(None)
-            }
-            "RXY1Q" | "R1XY" => {
-                let angles = extract_angles(params, "RXY1Q", GateType::RXY1Q.angle_arity())?;
-                self.inner
-                    .try_rxy1q(angles[0], angles[1], q)
-                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
-                Ok(None)
-            }
-            "U" => {
-                let angles = extract_angles(params, "U", GateType::U.angle_arity())?;
-                self.inner
-                    .try_u(angles[0], angles[1], angles[2], q)
-                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
-                Ok(None)
-            }
-            // Initialization aliases
-            "PZ" | "PZForced" | "Init" | "Init +Z" | "init |0>" | "leak" | "leak |0>"
-            | "unleak |0>" => {
-                if let Some(forced_value) =
-                    extract_forced_outcome(params, symbol, symbol == "PZForced")?
-                {
-                    // Select the measurement branch, then prepare |0>.
-                    let result = self.inner.mz_forced(location, forced_value);
-                    if result.outcome {
-                        self.inner.x(q);
-                    }
-                    return Ok(None);
-                }
-                self.inner.pz(q);
-                Ok(None)
-            }
-            "Init -Z" | "init |1>" | "leak |1>" | "unleak |1>" | "PNZ" => {
-                self.inner.pnz(q);
-                Ok(None)
-            }
-            "Init +X" | "init |+>" | "PX" => {
-                self.inner.px(q);
-                Ok(None)
-            }
-            "Init -X" | "init |->" | "PNX" => {
-                self.inner.pnx(q);
-                Ok(None)
-            }
-            "Init +Y" | "init |+i>" | "PY" => {
-                self.inner.py(q);
-                Ok(None)
-            }
-            "Init -Y" | "init |-i>" | "PNY" => {
-                self.inner.pny(q);
-                Ok(None)
-            }
-            // Measurement aliases
-            "MZ" | "MZForced" | "Measure" | "measure Z" | "Measure +Z" => {
-                if let Some(forced_value) =
-                    extract_forced_outcome(params, symbol, symbol == "MZForced")?
-                {
-                    let result = self.inner.mz_forced(location, forced_value);
-                    return Ok(Some(u8::from(result.outcome)));
-                }
-                let result = self
-                    .inner
-                    .mz(q)
-                    .into_iter()
-                    .next()
-                    .expect("single-qubit measurement returned no result");
-                Ok(Some(u8::from(result.outcome)))
-            }
-            "Measure +X" => {
-                let result = self
-                    .inner
-                    .mx(q)
-                    .into_iter()
-                    .next()
-                    .expect("single-qubit measurement returned no result");
-                Ok(Some(u8::from(result.outcome)))
-            }
-            "Measure +Y" => {
-                let result = self
-                    .inner
-                    .my(q)
-                    .into_iter()
-                    .next()
-                    .expect("single-qubit measurement returned no result");
-                Ok(Some(u8::from(result.outcome)))
-            }
-            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "Unsupported single-qubit gate",
-            )),
-        }
+        self.dispatch_1q_gate(symbol, location, &GateParams::new(params))
     }
 
     #[pyo3(signature = (symbol, location, params))]
@@ -431,7 +205,7 @@ impl PySparseStab {
             pair.1.0,
             self.inner.qubit_capacity(),
         )?;
-        self.dispatch_2q_gate(symbol, pair, params)
+        self.dispatch_2q_gate(symbol, pair, &GateParams::new(params))
     }
 
     /// Internal gate dispatcher (tuple-based) - for internal use
@@ -554,7 +328,7 @@ impl PySparseStab {
     ) -> PyResult<Py<PyDict>> {
         let output = PyDict::new(py);
         let locations_set: Bound<PySet> = locations.clone().cast_into()?;
-        let crate::simulator_utils::ValidatedLocations { qubits, pairs } = validate_gate_locations(
+        let locations = validate_gate_locations(
             symbol,
             &locations_set,
             supports,
@@ -569,7 +343,7 @@ impl PySparseStab {
             return Ok(output.into());
         }
 
-        if locations_set.is_empty() {
+        if locations.is_empty() {
             return Ok(output.into());
         }
 
@@ -583,8 +357,7 @@ impl PySparseStab {
             && let Some(result) = crate::simulator_utils::try_clifford_batch_dispatch(
                 &mut self.inner,
                 symbol,
-                &qubits,
-                pairs.as_deref(),
+                &locations,
                 py,
             )?
         {
@@ -592,24 +365,11 @@ impl PySparseStab {
         }
 
         // Fallback: per-location dispatch for parameterized/special gates
-        if let Some(pairs) = pairs {
-            for pair in pairs {
-                if let Some(value) = self.dispatch_2q_gate(symbol, pair, params)? {
-                    output.set_item((pair.0.0, pair.1.0), value)?;
-                }
-            }
-            return Ok(output.into());
-        }
-
-        for (&qubit, location) in qubits.iter().zip(locations_set.iter()) {
-            let result = self.run_1q_gate(symbol, qubit, params)?;
-
-            if let Some(value) = result {
-                output.set_item(location, value)?;
-            }
-        }
-
-        Ok(output.into())
+        let params = GateParams::new(params);
+        locations.apply_all(py, |target| match target {
+            GateTarget::Single(qubit) => self.dispatch_1q_gate(symbol, qubit, &params),
+            GateTarget::Pair(pair) => self.dispatch_2q_gate(symbol, pair, &params),
+        })
     }
 
     // try_batch_dispatch is now shared via crate::simulator_utils::try_clifford_batch_dispatch
@@ -900,12 +660,243 @@ pub fn adjust_tableau_string(line: &str, is_stab: bool, print_y: bool) -> String
 }
 
 impl PySparseStab {
+    // The location has already been validated for the entire batch.
+    #[allow(clippy::too_many_lines)]
+    fn dispatch_1q_gate(
+        &mut self,
+        symbol: &str,
+        location: usize,
+        params: &GateParams<'_, '_>,
+    ) -> PyResult<Option<u8>> {
+        let q = &[QubitId(location)];
+        match symbol {
+            // No-op gates
+            "I" => Ok(None),
+            // Pauli gates
+            "X" => {
+                self.inner.x(q);
+                Ok(None)
+            }
+            "Y" => {
+                self.inner.y(q);
+                Ok(None)
+            }
+            "Z" => {
+                self.inner.z(q);
+                Ok(None)
+            }
+            "H" | "H1" | "H+z+x" => {
+                self.inner.h(q);
+                Ok(None)
+            }
+            "H2" | "H-z-x" => {
+                self.inner.h2(q);
+                Ok(None)
+            }
+            "H3" | "H+y-z" => {
+                self.inner.h3(q);
+                Ok(None)
+            }
+            "H4" | "H-y-z" => {
+                self.inner.h4(q);
+                Ok(None)
+            }
+            "H5" | "H-x+y" => {
+                self.inner.h5(q);
+                Ok(None)
+            }
+            "H6" | "H-x-y" => {
+                self.inner.h6(q);
+                Ok(None)
+            }
+            "F" | "F1" => {
+                self.inner.f(q);
+                Ok(None)
+            }
+            "Fdg" | "F1d" | "F1dg" => {
+                self.inner.fdg(q);
+                Ok(None)
+            }
+            "F2" => {
+                self.inner.f2(q);
+                Ok(None)
+            }
+            "F2dg" | "F2d" => {
+                self.inner.f2dg(q);
+                Ok(None)
+            }
+            "F3" => {
+                self.inner.f3(q);
+                Ok(None)
+            }
+            "F3dg" | "F3d" => {
+                self.inner.f3dg(q);
+                Ok(None)
+            }
+            "F4" => {
+                self.inner.f4(q);
+                Ok(None)
+            }
+            "F4dg" | "F4d" => {
+                self.inner.f4dg(q);
+                Ok(None)
+            }
+            "MX" | "MY" => {
+                let result = match symbol {
+                    "MX" => self
+                        .inner
+                        .mx(q)
+                        .into_iter()
+                        .next()
+                        .expect("single-qubit measurement returned no result"),
+                    "MY" => self
+                        .inner
+                        .my(q)
+                        .into_iter()
+                        .next()
+                        .expect("single-qubit measurement returned no result"),
+                    _ => unreachable!(),
+                };
+                Ok(Some(u8::from(result.outcome)))
+            }
+            // Gate aliases - alternative names for common gates
+            "Q" | "SX" | "SqrtX" => {
+                self.inner.sx(q);
+                Ok(None)
+            }
+            "Qd" | "SXdg" | "SqrtXd" | "SqrtXdg" => {
+                self.inner.sxdg(q);
+                Ok(None)
+            }
+            "R" | "SY" | "SqrtY" => {
+                self.inner.sy(q);
+                Ok(None)
+            }
+            "Rd" | "SYdg" | "SqrtYd" | "SqrtYdg" => {
+                self.inner.sydg(q);
+                Ok(None)
+            }
+            "S" | "SZ" | "SqrtZ" => {
+                self.inner.sz(q);
+                Ok(None)
+            }
+            "Sd" | "SZdg" | "SqrtZd" | "SqrtZdg" => {
+                self.inner.szdg(q);
+                Ok(None)
+            }
+            "RX" => {
+                let angle = params.angle("RX")?;
+                self.inner
+                    .try_rx(angle, q)
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                Ok(None)
+            }
+            "RY" => {
+                let angle = params.angle("RY")?;
+                self.inner
+                    .try_ry(angle, q)
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                Ok(None)
+            }
+            "RZ" => {
+                let angle = params.angle("RZ")?;
+                self.inner
+                    .try_rz(angle, q)
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                Ok(None)
+            }
+            "RXY1Q" | "R1XY" => {
+                let angles = params.angles("RXY1Q", GateType::RXY1Q.angle_arity())?;
+                self.inner
+                    .try_rxy1q(angles[0], angles[1], q)
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                Ok(None)
+            }
+            "U" => {
+                let angles = params.angles("U", GateType::U.angle_arity())?;
+                self.inner
+                    .try_u(angles[0], angles[1], angles[2], q)
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                Ok(None)
+            }
+            // Initialization aliases
+            "PZ" | "PZForced" | "Init" | "Init +Z" | "init |0>" | "leak" | "leak |0>"
+            | "unleak |0>" => {
+                if let Some(forced_value) = params.forced_outcome(symbol, symbol == "PZForced")? {
+                    // Select the measurement branch, then prepare |0>.
+                    let result = self.inner.mz_forced(location, forced_value);
+                    if result.outcome {
+                        self.inner.x(q);
+                    }
+                    return Ok(None);
+                }
+                self.inner.pz(q);
+                Ok(None)
+            }
+            "Init -Z" | "init |1>" | "leak |1>" | "unleak |1>" | "PNZ" => {
+                self.inner.pnz(q);
+                Ok(None)
+            }
+            "Init +X" | "init |+>" | "PX" => {
+                self.inner.px(q);
+                Ok(None)
+            }
+            "Init -X" | "init |->" | "PNX" => {
+                self.inner.pnx(q);
+                Ok(None)
+            }
+            "Init +Y" | "init |+i>" | "PY" => {
+                self.inner.py(q);
+                Ok(None)
+            }
+            "Init -Y" | "init |-i>" | "PNY" => {
+                self.inner.pny(q);
+                Ok(None)
+            }
+            // Measurement aliases
+            "MZ" | "MZForced" | "Measure" | "measure Z" | "Measure +Z" => {
+                if let Some(forced_value) = params.forced_outcome(symbol, symbol == "MZForced")? {
+                    let result = self.inner.mz_forced(location, forced_value);
+                    return Ok(Some(u8::from(result.outcome)));
+                }
+                let result = self
+                    .inner
+                    .mz(q)
+                    .into_iter()
+                    .next()
+                    .expect("single-qubit measurement returned no result");
+                Ok(Some(u8::from(result.outcome)))
+            }
+            "Measure +X" => {
+                let result = self
+                    .inner
+                    .mx(q)
+                    .into_iter()
+                    .next()
+                    .expect("single-qubit measurement returned no result");
+                Ok(Some(u8::from(result.outcome)))
+            }
+            "Measure +Y" => {
+                let result = self
+                    .inner
+                    .my(q)
+                    .into_iter()
+                    .next()
+                    .expect("single-qubit measurement returned no result");
+                Ok(Some(u8::from(result.outcome)))
+            }
+            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "Unsupported single-qubit gate",
+            )),
+        }
+    }
+
     // Operands have already been extracted and validated for the entire batch.
     fn dispatch_2q_gate(
         &mut self,
         symbol: &str,
         operands: (QubitId, QubitId),
-        params: Option<&Bound<'_, PyDict>>,
+        params: &GateParams<'_, '_>,
     ) -> PyResult<Option<u8>> {
         let pair = &[operands];
         match symbol {
@@ -966,36 +957,35 @@ impl PySparseStab {
                 Ok(None)
             }
             "RXX" => {
-                let angle = extract_angle(params, "RXX")?;
+                let angle = params.angle("RXX")?;
                 self.inner
                     .try_rxx(angle, pair)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;
                 Ok(None)
             }
             "RYY" => {
-                let angle = extract_angle(params, "RYY")?;
+                let angle = params.angle("RYY")?;
                 self.inner
                     .try_ryy(angle, pair)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;
                 Ok(None)
             }
             "RXYXY2Q" => {
-                let angles = extract_angles(params, "RXYXY2Q", GateType::RXYXY2Q.angle_arity())?;
+                let angles = params.angles("RXYXY2Q", GateType::RXYXY2Q.angle_arity())?;
                 self.inner
                     .try_rxyxy2q(angles[0], angles[1], pair)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;
                 Ok(None)
             }
             "RZZ" => {
-                let angle = extract_angle(params, "RZZ")?;
+                let angle = params.angle("RZZ")?;
                 self.inner
                     .try_rzz(angle, pair)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;
                 Ok(None)
             }
             "RXXRYYRZZ" | "RZZRYYRXX" | "R2XXYYZZ" | "RXXYYZZ" => {
-                let angles =
-                    extract_angles(params, "RXXRYYRZZ", GateType::RXXRYYRZZ.angle_arity())?;
+                let angles = params.angles("RXXRYYRZZ", GateType::RXXRYYRZZ.angle_arity())?;
                 self.inner
                     .try_rxxryyrzz(angles[0], angles[1], angles[2], pair)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;

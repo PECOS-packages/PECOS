@@ -22,6 +22,7 @@ use pyo3::ffi::c_str;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyModule};
+use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use crate::dtypes::AngleParam;
@@ -110,29 +111,31 @@ fn named_locations_iter<'py>(
     })
 }
 
+/// Return the qubit and whether the caller wrote it as a 1-tuple.
 fn extract_validated_single(
     symbol: &str,
     location: &Bound<'_, PyAny>,
     capacity: Option<usize>,
-) -> PyResult<usize> {
+) -> PyResult<(usize, bool)> {
     let invalid = || {
         pyo3::exceptions::PyValueError::new_err(format!(
             "{symbol}: expected a non-negative qubit index or 1-tuple, got {location:?}"
         ))
     };
-    let qubit = if let Ok(tuple) = location.cast::<PyTuple>() {
+    let (qubit, tuple) = if let Ok(tuple) = location.cast::<PyTuple>() {
         if tuple.len() != 1 {
             return Err(invalid());
         }
-        tuple
+        let qubit = tuple
             .get_item(0)?
             .extract::<usize>()
-            .map_err(|_| invalid())?
+            .map_err(|_| invalid())?;
+        (qubit, true)
     } else {
-        location.extract::<usize>().map_err(|_| invalid())?
+        (location.extract::<usize>().map_err(|_| invalid())?, false)
     };
     validate_qubit(symbol, qubit, capacity)?;
-    Ok(qubit)
+    Ok((qubit, tuple))
 }
 
 fn collect_validated_pairs(
@@ -1164,9 +1167,137 @@ use pecos_simulators::{CliffordGateable, MeasurementResult};
 use pyo3::types::{PySet, PyTuple};
 
 /// Extracted operands retained through both dispatch paths.
+///
+/// After validation, dispatch and result keys use only these native values,
+/// never the caller's set or location objects.
 pub(crate) struct ValidatedLocations {
     pub qubits: Vec<usize>,
+    /// Parallel to `qubits`: whether the caller wrote that location as a 1-tuple.
+    pub tuple_qubits: Vec<bool>,
     pub pairs: Option<Vec<(QubitId, QubitId)>>,
+}
+
+/// One validated operand of a per-location dispatch.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum GateTarget {
+    Single(usize),
+    Pair((QubitId, QubitId)),
+}
+
+impl ValidatedLocations {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.qubits.is_empty() && self.pairs.as_ref().is_none_or(Vec::is_empty)
+    }
+
+    /// Apply `apply` to every target in order, then build the result dict.
+    ///
+    /// Inserting a result never runs caller code, so after the first
+    /// mutation only `apply` itself can fail.
+    pub(crate) fn apply_all(
+        &self,
+        py: Python<'_>,
+        mut apply: impl FnMut(GateTarget) -> PyResult<Option<u8>>,
+    ) -> PyResult<Py<PyDict>> {
+        let values = if let Some(pairs) = &self.pairs {
+            pairs
+                .iter()
+                .map(|&pair| apply(GateTarget::Pair(pair)))
+                .collect::<PyResult<Vec<_>>>()?
+        } else {
+            self.qubits
+                .iter()
+                .map(|&qubit| apply(GateTarget::Single(qubit)))
+                .collect::<PyResult<Vec<_>>>()?
+        };
+        self.results(py, &values)
+    }
+
+    /// Key each value by a native copy of its location in the caller's shape:
+    /// an int, a 1-tuple, or a pair of ints. These keys hash and compare equal
+    /// to the caller's locations without calling their `__hash__` or `__eq__`.
+    fn results(&self, py: Python<'_>, values: &[Option<u8>]) -> PyResult<Py<PyDict>> {
+        let output = PyDict::new(py);
+        if let Some(pairs) = &self.pairs {
+            for (&(a, b), value) in pairs.iter().zip(values) {
+                if let Some(value) = value {
+                    output.set_item((a.0, b.0), value)?;
+                }
+            }
+        } else {
+            for ((&qubit, &tuple), value) in self.qubits.iter().zip(&self.tuple_qubits).zip(values)
+            {
+                match (value, tuple) {
+                    (Some(value), true) => output.set_item((qubit,), value)?,
+                    (Some(value), false) => output.set_item(qubit, value)?,
+                    (None, _) => {}
+                }
+            }
+        }
+        Ok(output.unbind())
+    }
+}
+
+/// Caller parameters of one gate call, each read from Python at most once.
+///
+/// Every location in a batch dispatches the same symbol through the same arm,
+/// and each arm reads its parameters before it mutates the simulator. The first
+/// location therefore converts (or rejects) every parameter before any mutation,
+/// and later locations reuse the native values, so caller `__float__` or
+/// `__index__` code cannot fail or change its answer partway through a batch.
+pub(crate) struct GateParams<'a, 'py> {
+    params: Option<&'a Bound<'py, PyDict>>,
+    angle: OnceCell<Angle64>,
+    angles: OnceCell<Vec<Angle64>>,
+    radians: OnceCell<f64>,
+    forced_outcome: OnceCell<Option<bool>>,
+}
+
+impl<'a, 'py> GateParams<'a, 'py> {
+    pub(crate) fn new(params: Option<&'a Bound<'py, PyDict>>) -> Self {
+        Self {
+            params,
+            angle: OnceCell::new(),
+            angles: OnceCell::new(),
+            radians: OnceCell::new(),
+            forced_outcome: OnceCell::new(),
+        }
+    }
+
+    /// The `"angle"` parameter.
+    pub(crate) fn angle(&self, gate_name: &str) -> PyResult<Angle64> {
+        cached(&self.angle, || extract_angle(self.params, gate_name)).copied()
+    }
+
+    /// Exactly `count` angles from the `"angles"` parameter.
+    pub(crate) fn angles(&self, gate_name: &str, count: usize) -> PyResult<&[Angle64]> {
+        cached(&self.angles, || {
+            extract_angles(self.params, gate_name, count)
+        })
+        .map(Vec::as_slice)
+    }
+
+    /// The `"angle"` parameter as finite radians, for controlled-rotation lowering.
+    pub(crate) fn radians(&self) -> PyResult<f64> {
+        cached(&self.radians, || extract_radians(self.params)).copied()
+    }
+
+    /// The `"forced_outcome"` parameter: -1 is random, 0/1 force a branch.
+    pub(crate) fn forced_outcome(&self, gate_name: &str, required: bool) -> PyResult<Option<bool>> {
+        cached(&self.forced_outcome, || {
+            extract_forced_outcome(self.params, gate_name, required)
+        })
+        .copied()
+    }
+}
+
+/// Return the cached value, converting and caching it on first use.
+/// A failed conversion caches nothing.
+fn cached<T>(cell: &OnceCell<T>, convert: impl FnOnce() -> PyResult<T>) -> PyResult<&T> {
+    if let Some(value) = cell.get() {
+        return Ok(value);
+    }
+    let value = convert()?;
+    Ok(cell.get_or_init(|| value))
 }
 
 /// Validate the symbol and its entire location set before any dispatch.
@@ -1181,16 +1312,20 @@ pub(crate) fn validate_gate_locations(
         if entry.qubit_count() == 2 {
             return Ok(ValidatedLocations {
                 qubits: Vec::new(),
+                tuple_qubits: Vec::new(),
                 pairs: Some(collect_validated_pairs(symbol, locations, capacity)?),
             });
         }
-        let qubits = locations
+        let (qubits, tuple_qubits): (Vec<_>, Vec<_>) = locations
             .iter()
             .map(|location| extract_validated_single(symbol, &location, capacity))
-            .collect::<PyResult<Vec<_>>>()?;
+            .collect::<PyResult<Vec<_>>>()?
+            .into_iter()
+            .unzip();
         validate_distinct_qubits(symbol, qubits.iter().copied())?;
         return Ok(ValidatedLocations {
             qubits,
+            tuple_qubits,
             pairs: None,
         });
     }
@@ -1208,7 +1343,7 @@ pub(crate) fn validate_gate_locations(
 
 /// Parse the shared Z measurement/preparation contract: -1 is random, 0/1 force a branch.
 /// Required spellings still need the parameter, even when its value is the random sentinel.
-pub(crate) fn extract_forced_outcome(
+fn extract_forced_outcome(
     params: Option<&Bound<'_, PyDict>>,
     gate_name: &str,
     required: bool,
@@ -1240,7 +1375,7 @@ pub(crate) fn extract_forced_outcome(
 }
 
 /// Extract one angle from the `"angle"` parameter.
-pub fn extract_angle(params: Option<&Bound<'_, PyDict>>, gate_name: &str) -> PyResult<Angle64> {
+fn extract_angle(params: Option<&Bound<'_, PyDict>>, gate_name: &str) -> PyResult<Angle64> {
     let params = params.ok_or_else(|| {
         pyo3::exceptions::PyValueError::new_err(format!("{gate_name} requires params with 'angle'"))
     })?;
@@ -1259,7 +1394,7 @@ pub fn extract_angle(params: Option<&Bound<'_, PyDict>>, gate_name: &str) -> PyR
 }
 
 /// Extract exactly `count` angles from the `"angles"` parameter.
-pub fn extract_angles(
+fn extract_angles(
     params: Option<&Bound<'_, PyDict>>,
     gate_name: &str,
     count: usize,
@@ -1289,32 +1424,52 @@ pub fn extract_angles(
     Ok(angles.into_iter().map(|angle| angle.0).collect())
 }
 
-/// Build a measurement output dict from qubit indices and results.
+/// Extract controlled-rotation radians from the `"angle"` parameter.
+fn extract_radians(params: Option<&Bound<'_, PyDict>>) -> PyResult<f64> {
+    let missing = || {
+        pyo3::exceptions::PyValueError::new_err(
+            "Angle parameter missing for controlled rotation gate",
+        )
+    };
+    let value = params
+        .ok_or_else(missing)?
+        .get_item("angle")?
+        .ok_or_else(missing)?;
+    let radians = value.extract::<f64>().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err(
+            "Expected a float radians parameter for controlled rotation gate",
+        )
+    })?;
+    Angle64::try_from_radians(radians)
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+    Ok(radians)
+}
+
+/// Build a measurement output dict, omitting zero outcomes.
 fn build_meas_output(
     py: Python<'_>,
-    qubits: &[usize],
-    results: Vec<MeasurementResult>,
+    locations: &ValidatedLocations,
+    results: &[MeasurementResult],
 ) -> PyResult<Py<PyDict>> {
-    let output = PyDict::new(py);
-    for (&q, r) in qubits.iter().zip(results) {
-        if r.outcome {
-            output.set_item(q, 1u8)?;
-        }
-    }
-    Ok(output.into())
+    let values: Vec<_> = results
+        .iter()
+        .map(|result| result.outcome.then_some(1u8))
+        .collect();
+    locations.results(py, &values)
 }
 
 /// Try to dispatch a gate in batch mode for any `CliffordGateable` simulator.
 ///
 /// Returns `Some(output_dict)` if the gate was handled, `None` to fall back to
 /// per-location dispatch (for parameterized gates, unknown symbols, etc.).
-pub fn try_clifford_batch_dispatch<S: CliffordGateable>(
+pub(crate) fn try_clifford_batch_dispatch<S: CliffordGateable>(
     sim: &mut S,
     symbol: &str,
-    qubits: &[usize],
-    pairs: Option<&[(QubitId, QubitId)]>,
+    locations: &ValidatedLocations,
     py: Python<'_>,
 ) -> PyResult<Option<Py<PyDict>>> {
+    let qubits = locations.qubits.as_slice();
+    let pairs = locations.pairs.as_deref();
     match symbol {
         // Identity
         "I" => return Ok(Some(PyDict::new(py).into())),
@@ -1431,17 +1586,17 @@ pub fn try_clifford_batch_dispatch<S: CliffordGateable>(
         "MZ" | "Measure" | "measure Z" | "Measure +Z" => {
             let qubit_ids: Vec<QubitId> = qubits.iter().map(|&q| QubitId(q)).collect();
             let results = sim.mz(&qubit_ids);
-            return Ok(Some(build_meas_output(py, qubits, results)?));
+            return Ok(Some(build_meas_output(py, locations, &results)?));
         }
         "MX" | "Measure +X" => {
             let qubit_ids: Vec<QubitId> = qubits.iter().map(|&q| QubitId(q)).collect();
             let results = sim.mx(&qubit_ids);
-            return Ok(Some(build_meas_output(py, qubits, results)?));
+            return Ok(Some(build_meas_output(py, locations, &results)?));
         }
         "MY" | "Measure +Y" => {
             let qubit_ids: Vec<QubitId> = qubits.iter().map(|&q| QubitId(q)).collect();
             let results = sim.my(&qubit_ids);
-            return Ok(Some(build_meas_output(py, qubits, results)?));
+            return Ok(Some(build_meas_output(py, locations, &results)?));
         }
 
         // Two-qubit Clifford gates (no return value)

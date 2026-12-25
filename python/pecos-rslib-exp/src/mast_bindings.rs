@@ -10,12 +10,13 @@
 // express or implied. See the License for the specific language governing permissions and
 // limitations under the License.
 
-use pecos_core::QubitId;
+use pecos_core::{Angle64, QubitId};
 use pecos_simulators::stab_tn::mps::MpsConfig;
-use pecos_simulators::stab_tn::stab_mps::mast::{Mast, ProjectionOrder};
-use pecos_simulators::{ArbitraryRotationGateable, CliffordGateable, QuantumSimulator};
+use pecos_simulators::stab_tn::stab_mps::mast::{Mast, MastInjectionCounter, ProjectionOrder};
+use pecos_simulators::{ArbitraryRotationGateable, QuantumSimulator};
+use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyTuple};
+use pyo3::types::{IntoPyDict, PyDict, PyTuple};
 
 /// Python MAST simulator.
 ///
@@ -23,7 +24,8 @@ use pyo3::types::{PyDict, PyTuple};
 /// pending merged RZ rotations. The predetermined half-probability injection
 /// outcomes are exact for the untruncated state; after MPS truncation they can
 /// differ from the truncated representation's own distribution. Exceeding the
-/// constructor's `max_non_clifford` capacity raises a `PanicException`;
+/// constructor's `max_non_clifford` capacity raises `ValueError` before any
+/// gate in the call is applied.
 /// `remaining_injections` exposes available capacity, and
 /// `StabMpsCompile.advise()` reports the required capacity for an analyzed
 /// circuit. `project_all()` completes deferred injections explicitly; any MZ
@@ -52,16 +54,138 @@ pub struct PyMast {
     inner: Mast,
 }
 
+#[derive(Clone, Copy)]
+enum Target {
+    Single(QubitId),
+    Pair(QubitId, QubitId),
+}
+
+/// One symbol and its arguments, shared by the counter and the real simulator.
+struct GateCall<'a, 'py> {
+    symbol: &'a str,
+    params: Option<&'a Bound<'py, PyDict>>,
+    angle: Option<Angle64>,
+}
+
+impl<'a, 'py> GateCall<'a, 'py> {
+    fn new(symbol: &'a str, params: Option<&'a Bound<'py, PyDict>>) -> Self {
+        Self {
+            symbol,
+            params,
+            angle: None,
+        }
+    }
+
+    // Extract only for rotations. Python's __float__ must run at most once.
+    fn angle(&mut self) -> PyResult<Angle64> {
+        if let Some(angle) = self.angle {
+            return Ok(angle);
+        }
+        let angle = crate::extract_angle(self.params, self.symbol)?;
+        self.angle = Some(angle);
+        Ok(angle)
+    }
+
+    fn apply(
+        &mut self,
+        sim: &mut impl ArbitraryRotationGateable,
+        target: Target,
+    ) -> PyResult<Option<u8>> {
+        let symbol = self.symbol;
+        match target {
+            Target::Single(q) => {
+                let q = &[q];
+                match symbol {
+                    "I" => sim.identity(q),
+                    "X" => sim.x(q),
+                    "Y" => sim.y(q),
+                    "Z" => sim.z(q),
+                    "H" | "H1" | "H+z+x" => sim.h(q),
+                    "F" | "F1" => sim.f(q),
+                    "Fdg" | "F1d" | "F1dg" => sim.fdg(q),
+                    "SX" | "SqrtX" | "Q" => sim.sx(q),
+                    "SXdg" | "SqrtXdg" | "SqrtXd" | "Qd" => sim.sxdg(q),
+                    "SY" | "SqrtY" | "R" => sim.sy(q),
+                    "SYdg" | "SqrtYdg" | "SqrtYd" | "Rd" => sim.sydg(q),
+                    "S" | "SZ" | "SqrtZ" => sim.sz(q),
+                    "Sd" | "SZdg" | "SqrtZdg" | "SqrtZd" => sim.szdg(q),
+                    "RX" => sim.rx(self.angle()?, q),
+                    "RY" => sim.ry(self.angle()?, q),
+                    "RZ" => sim.rz(self.angle()?, q),
+                    "T" => sim.t(q),
+                    "Tdg" => sim.tdg(q),
+                    "PZ" | "Init" | "init |0>" => sim.pz(q),
+                    "PX" | "Init +X" | "init |+>" => sim.pz(q).h(q),
+                    "MZ" | "Measure" | "measure Z" => {
+                        return Ok(Some(u8::from(sim.mz(q)[0].outcome)));
+                    }
+                    _ => {
+                        return Err(PyValueError::new_err(format!(
+                            "Unsupported single-qubit gate: {symbol}"
+                        )));
+                    }
+                }
+            }
+            Target::Pair(a, b) => {
+                let pair = &[(a, b)];
+                match symbol {
+                    "CX" | "CNOT" => sim.cx(pair),
+                    "CY" => sim.cy(pair),
+                    "CZ" => sim.cz(pair),
+                    "SXX" => sim.sxx(pair),
+                    "SXXdg" => sim.sxxdg(pair),
+                    "SYY" => sim.syy(pair),
+                    "SYYdg" => sim.syydg(pair),
+                    "SZZ" => sim.szz(pair),
+                    "SZZdg" => sim.szzdg(pair),
+                    "SWAP" => sim.swap(pair),
+                    "RZZ" => sim.rzz(self.angle()?, pair),
+                    _ => {
+                        return Err(PyValueError::new_err(format!(
+                            "Unsupported two-qubit gate: {symbol}"
+                        )));
+                    }
+                }
+            }
+        };
+        Ok(None)
+    }
+}
+
 impl PyMast {
+    fn check_capacity(&self, symbol: &str, counter: &MastInjectionCounter) -> PyResult<()> {
+        let remaining = self.inner.remaining_injections();
+        let needed = counter.injections();
+        if needed > remaining {
+            let explanation = if counter.merge_rz() {
+                " With merge_rz, each deferred RZ rotation that remains non-Clifford uses a slot when H, CX, a gate built from them, a measurement, or flush applies it."
+            } else {
+                ""
+            };
+            let capacity = self.inner.num_ancillas_used() + remaining;
+            return Err(PyValueError::new_err(format!(
+                "{symbol} exceeds injection capacity (needed {needed}, remaining {remaining}, max_non_clifford={capacity}). Construct Mast with a larger max_non_clifford.{explanation}"
+            )));
+        }
+        Ok(())
+    }
+
+    fn run_single(&mut self, gate: &mut GateCall<'_, '_>, target: Target) -> PyResult<Option<u8>> {
+        let mut counter = self.inner.injection_counter();
+        gate.apply(&mut counter, target)?;
+        self.check_capacity(gate.symbol, &counter)?;
+        gate.apply(&mut self.inner, target)
+    }
+
     fn check_qubit(&self, q: isize, method: &str) -> PyResult<usize> {
         let num_qubits = self.inner.num_qubits();
         let Ok(q) = usize::try_from(q) else {
-            return Err(PyErr::new::<pyo3::exceptions::PyIndexError, _>(format!(
+            return Err(PyIndexError::new_err(format!(
                 "{method}: qubit {q} out of bounds (num_qubits={num_qubits}); use an index in 0..{num_qubits}"
             )));
         };
         if q >= num_qubits {
-            return Err(PyErr::new::<pyo3::exceptions::PyIndexError, _>(format!(
+            return Err(PyIndexError::new_err(format!(
                 "{method}: qubit {q} out of bounds (num_qubits={num_qubits}); use an index in 0..{num_qubits}"
             )));
         }
@@ -81,8 +205,9 @@ impl PyMast {
     /// capacity use remains visible immediately; `StabMps` defaults it to true
     /// for throughput. `max_bond_dim` and
     /// `max_truncation_error` override the coefficient-MPS defaults; the latter
-    /// must be finite and non-negative. Exceeding `max_non_clifford` raises a
-    /// `PanicException`; inspect `remaining_injections` before adding work.
+    /// must be finite and non-negative. Calls that would exceed `max_non_clifford`
+    /// raise `ValueError` before applying any gate. See `remaining_injections` for
+    /// available capacity.
     /// `StabMpsCompile.advise()` reports the required deferred capacity for an
     /// analyzed circuit.
     ///
@@ -112,12 +237,12 @@ impl PyMast {
         numerical_flag_redetection: Option<bool>,
     ) -> PyResult<Self> {
         if num_qubits.checked_add(max_non_clifford).is_none() {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            return Err(PyValueError::new_err(
                 "num_qubits + max_non_clifford exceeds platform capacity",
             ));
         }
         if max_truncation_error.is_some_and(|error| !error.is_finite() || error < 0.0) {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            return Err(PyValueError::new_err(
                 "max_truncation_error must be finite and non-negative",
             ));
         }
@@ -147,7 +272,7 @@ impl PyMast {
                 "min_span" => ProjectionOrder::MinSpan,
                 "input" => ProjectionOrder::Input,
                 _ => {
-                    return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                    return Err(PyValueError::new_err(
                         "projection_order must be 'min_span' or 'input'",
                     ));
                 }
@@ -196,7 +321,7 @@ impl PyMast {
     ///
     /// Pending unflushed rotations are not reflected and can consume capacity
     /// when later materialized.
-    /// Exceeding capacity through a later gate raises `PanicException`.
+    /// Calls that would exceed capacity raise `ValueError` before applying any gate.
     fn remaining_injections(&self) -> usize {
         self.inner.remaining_injections()
     }
@@ -291,9 +416,14 @@ impl PyMast {
     /// Materialize pending merged RZ rotations.
     ///
     /// Flushing a non-Clifford merged rotation can consume injection capacity.
+    /// Raises `ValueError` before flushing any rotation if capacity is insufficient.
     /// This does not project already deferred injections.
-    fn flush(&mut self) {
+    fn flush(&mut self) -> PyResult<()> {
+        let mut counter = self.inner.injection_counter();
+        counter.flush();
+        self.check_capacity("flush", &counter)?;
         self.inner.flush();
+        Ok(())
     }
 
     /// Project all deferred magic-state ancillas and apply their corrections.
@@ -311,8 +441,8 @@ impl PyMast {
     /// `location` is zero-based. RX, RY, and RZ require
     /// `params={"angle": radians}`. MZ returns `0` or `1` and first completes
     /// every deferred injection; other gates return `None`. Raises `IndexError`
-    /// for an invalid qubit, `ValueError` for an unknown symbol or invalid angle,
-    /// and `PanicException` if injection capacity is exceeded. See `run_gate`
+    /// for an invalid qubit and `ValueError` for an unknown symbol, invalid angle,
+    /// or insufficient injection capacity before applying the gate. See `run_gate`
     /// for the complete symbol table.
     #[pyo3(signature = (symbol, location, params=None))]
     fn run_1q_gate(
@@ -322,117 +452,17 @@ impl PyMast {
         params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Option<u8>> {
         let location = self.check_qubit(location, symbol)?;
-        let q = &[QubitId(location)];
-        match symbol {
-            "I" => Ok(None),
-            "X" => {
-                self.inner.x(q);
-                Ok(None)
-            }
-            "Y" => {
-                self.inner.y(q);
-                Ok(None)
-            }
-            "Z" => {
-                self.inner.z(q);
-                Ok(None)
-            }
-            "H" | "H1" | "H+z+x" => {
-                self.inner.h(q);
-                Ok(None)
-            }
-            "F" | "F1" => {
-                self.inner.f(q);
-                Ok(None)
-            }
-            "Fdg" | "F1d" | "F1dg" => {
-                self.inner.fdg(q);
-                Ok(None)
-            }
-            "SX" | "SqrtX" | "Q" => {
-                self.inner.sx(q);
-                Ok(None)
-            }
-            "SXdg" | "SqrtXdg" | "SqrtXd" | "Qd" => {
-                self.inner.sxdg(q);
-                Ok(None)
-            }
-            "SY" | "SqrtY" | "R" => {
-                self.inner.sy(q);
-                Ok(None)
-            }
-            "SYdg" | "SqrtYdg" | "SqrtYd" | "Rd" => {
-                self.inner.sydg(q);
-                Ok(None)
-            }
-            "S" | "SZ" | "SqrtZ" => {
-                self.inner.sz(q);
-                Ok(None)
-            }
-            "Sd" | "SZdg" | "SqrtZdg" | "SqrtZd" => {
-                self.inner.szdg(q);
-                Ok(None)
-            }
-            "RX" => {
-                let angle = crate::extract_angle(params, "RX")?;
-                self.inner.rx(angle, q);
-                Ok(None)
-            }
-            "RY" => {
-                let angle = crate::extract_angle(params, "RY")?;
-                self.inner.ry(angle, q);
-                Ok(None)
-            }
-            "RZ" => {
-                let angle = crate::extract_angle(params, "RZ")?;
-                self.inner.rz(angle, q);
-                Ok(None)
-            }
-            "T" => {
-                self.inner.t(q);
-                Ok(None)
-            }
-            "Tdg" => {
-                self.inner.tdg(q);
-                Ok(None)
-            }
-            "PZ" | "Init" | "init |0>" => {
-                let results = self.inner.mz(q);
-                if results[0].outcome {
-                    self.inner.x(q);
-                }
-                Ok(None)
-            }
-            "PX" | "Init +X" | "init |+>" => {
-                let results = self.inner.mz(q);
-                if results[0].outcome {
-                    self.inner.x(q);
-                }
-                self.inner.h(q);
-                Ok(None)
-            }
-            "MZ" | "Measure" | "measure Z" => {
-                let result = self
-                    .inner
-                    .mz(q)
-                    .into_iter()
-                    .next()
-                    .expect("measurement returned no results");
-                Ok(Some(u8::from(result.outcome)))
-            }
-            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                "Unsupported single-qubit gate: {symbol}"
-            ))),
-        }
+        let mut gate = GateCall::new(symbol, params);
+        self.run_single(&mut gate, Target::Single(QubitId(location)))
     }
 
     /// Apply one accepted two-qubit gate to an ordered data-qubit pair.
     ///
     /// `location` must be a two-element tuple of distinct zero-based indices;
     /// the first is the control for controlled gates. RZZ requires
-    /// `params={"angle": radians}`. Raises `IndexError`, `ValueError`, or
-    /// `PanicException` for invalid indices/arguments or exhausted injection
-    /// capacity. See `run_gate` for the complete symbol table.
+    /// `params={"angle": radians}`. Raises `IndexError` for an invalid qubit and
+    /// `ValueError` for invalid arguments or insufficient injection capacity
+    /// before applying the gate. See `run_gate` for the complete symbol table.
     #[pyo3(signature = (symbol, location, params=None))]
     fn run_2q_gate(
         &mut self,
@@ -441,68 +471,19 @@ impl PyMast {
         params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Option<u8>> {
         if location.len() != 2 {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            return Err(PyValueError::new_err(
                 "Two-qubit gate requires exactly 2 qubit locations",
             ));
         }
         let q1 = self.check_qubit(location.get_item(0)?.extract::<isize>()?, symbol)?;
         let q2 = self.check_qubit(location.get_item(1)?.extract::<isize>()?, symbol)?;
         if q1 == q2 {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+            return Err(PyValueError::new_err(
                 "Two-qubit gate requires distinct qubit locations",
             ));
         }
-        let pair = &[(QubitId(q1), QubitId(q2))];
-        match symbol {
-            "CX" | "CNOT" => {
-                self.inner.cx(pair);
-                Ok(None)
-            }
-            "CY" => {
-                self.inner.cy(pair);
-                Ok(None)
-            }
-            "CZ" => {
-                self.inner.cz(pair);
-                Ok(None)
-            }
-            "SXX" => {
-                self.inner.sxx(pair);
-                Ok(None)
-            }
-            "SXXdg" => {
-                self.inner.sxxdg(pair);
-                Ok(None)
-            }
-            "SYY" => {
-                self.inner.syy(pair);
-                Ok(None)
-            }
-            "SYYdg" => {
-                self.inner.syydg(pair);
-                Ok(None)
-            }
-            "SZZ" => {
-                self.inner.szz(pair);
-                Ok(None)
-            }
-            "SZZdg" => {
-                self.inner.szzdg(pair);
-                Ok(None)
-            }
-            "SWAP" => {
-                self.inner.swap(pair);
-                Ok(None)
-            }
-            "RZZ" => {
-                let angle = crate::extract_angle(params, "RZZ")?;
-                self.inner.rzz(angle, pair);
-                Ok(None)
-            }
-            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                "Unsupported two-qubit gate: {symbol}"
-            ))),
-        }
+        let mut gate = GateCall::new(symbol, params);
+        self.run_single(&mut gate, Target::Pair(QubitId(q1), QubitId(q2)))
     }
 
     /// Apply a gate to a set of one- or two-qubit locations.
@@ -532,9 +513,8 @@ impl PyMast {
     /// All locations are validated before any gate is applied.
     /// Raises `TypeError` for the wrong Python shape, `IndexError` for an
     /// out-of-range qubit, and `ValueError` for bad or mixed arity, repeated
-    /// pair members, overlapping locations, an unsupported symbol, or an invalid angle.
-    /// Raises `PanicException` if injection capacity is exceeded; capacity is
-    /// not checked up front, so gates applied before that panic stay applied.
+    /// pair members, overlapping locations, an unsupported symbol, an invalid
+    /// angle, or insufficient injection capacity for the entire call.
     #[pyo3(signature = (symbol, locations, **params))]
     fn run_gate(
         &mut self,
@@ -543,18 +523,33 @@ impl PyMast {
         params: Option<&Bound<'_, PyDict>>,
         py: Python<'_>,
     ) -> PyResult<Py<PyDict>> {
-        let output = PyDict::new(py);
         let validated =
             crate::validate_gate_locations(symbol, locations, |q| self.check_qubit(q, symbol))?;
+        let mut gate = GateCall::new(symbol, params);
+        let mut counter = self.inner.injection_counter();
+        let mut targets = Vec::with_capacity(validated.len());
         for (location, target) in validated {
-            let result = match target {
-                crate::GateTarget::Single(q) => self.run_1q_gate(symbol, q, params)?,
-                crate::GateTarget::Pair(pair) => self.run_2q_gate(symbol, &pair, params)?,
+            // Keep only the validated indices for replay. User conversions must
+            // finish before any location is applied to Mast.
+            let target = match target {
+                crate::GateTarget::Single(q) => Target::Single(QubitId(usize::try_from(q)?)),
+                crate::GateTarget::Pair(pair) => {
+                    let (a, b) = pair.extract::<(usize, usize)>()?;
+                    Target::Pair(QubitId(a), QubitId(b))
+                }
             };
-            if let Some(value) = result {
-                output.set_item(location, value)?;
+            gate.apply(&mut counter, target)?;
+            targets.push((location, target));
+        }
+        self.check_capacity(symbol, &counter)?;
+        let mut measurements = Vec::new();
+        for (location, target) in targets {
+            if let Some(value) = gate.apply(&mut self.inner, target)? {
+                measurements.push((location, value));
             }
         }
-        Ok(output.into())
+        // Hashing or comparing the original Python keys can run user code.
+        // Finish all measurements before building the result dictionary.
+        Ok(measurements.into_py_dict(py)?.unbind())
     }
 }

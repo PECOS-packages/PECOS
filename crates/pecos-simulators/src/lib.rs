@@ -90,7 +90,7 @@ pub use gpu_stab_parallel::GpuStabParallel;
 pub use graph_state::GraphStateSim;
 pub use graph_state_repr::{GraphState, GraphStateRenderer};
 pub use stab_tn::stab_mps::StabMps;
-pub use stab_tn::stab_mps::mast::Mast;
+pub use stab_tn::stab_mps::mast::{Mast, MastInjectionCounter};
 pub use stab_vec::ch_form::{CHForm, CHFormGeneric};
 pub use stab_vec::exact_scalar::ExactScalar;
 pub use stab_vec::sparse_binary_matrix::SparseBinaryMatrix;

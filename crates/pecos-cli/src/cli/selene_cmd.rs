@@ -137,9 +137,10 @@ const INSTALL_TEMP_PREFIX: &str = ".install-";
 ///
 /// The final rename replaces whatever entry `dest` names (a file, a symlink, or
 /// a hard link) without writing through it, and any failure keeps the
-/// previously installed library. Temporary files left by an interrupted earlier
-/// install are removed first, so they cannot be mistaken for a built library or
-/// packaged into a wheel.
+/// previously installed library. Concurrent installs of the same library each
+/// rename their own complete copy into place. A process killed mid-copy can leave
+/// an `.install-*` file in the destination directory; `pecos selene clean`
+/// removes it.
 fn install_library(src: &Path, dest: &Path, rebuild: &str) -> io::Result<u64> {
     let with_context = |action: &str, path: &Path, error: io::Error| {
         io::Error::new(
@@ -163,19 +164,6 @@ fn install_library(src: &Path, dest: &Path, rebuild: &str) -> io::Result<u64> {
             format!("{} has no parent directory", dest.display()),
         )
     })?;
-    for entry in fs::read_dir(dest_dir).map_err(|error| with_context("list", dest_dir, error))? {
-        let path = entry
-            .map_err(|error| with_context("list", dest_dir, error))?
-            .path();
-        let stale = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with(INSTALL_TEMP_PREFIX));
-        if stale {
-            fs::remove_file(&path)
-                .map_err(|error| with_context("remove stale temporary file", &path, error))?;
-        }
-    }
     let temporary = tempfile::Builder::new()
         .prefix(INSTALL_TEMP_PREFIX)
         .tempfile_in(dest_dir)
@@ -279,11 +267,7 @@ fn run_install(plugin: Option<String>, profile: &str, dry_run: bool) -> Result<(
                 installed += 1;
             }
             Err(e) => {
-                eprintln!(
-                    "Failed to copy {} to {}: {e}",
-                    src.display(),
-                    dest.display()
-                );
+                eprintln!("Failed to install {}: {e}", p.crate_name);
                 failed += 1;
             }
         }
@@ -663,14 +647,20 @@ mod tests {
     }
 
     #[test]
-    fn removes_stale_temporary_files() {
+    fn concurrent_installs_of_one_library_all_succeed() {
         let (directory, src, dest) = library_paths();
-        let stale = directory.path().join(format!("{INSTALL_TEMP_PREFIX}stale"));
-        fs::write(&stale, b"partial").expect("stale temporary file");
 
-        install_library(&src, &dest, REBUILD).expect("install library");
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    for _ in 0..200 {
+                        install_library(&src, &dest, REBUILD).expect("concurrent install");
+                    }
+                });
+            }
+        });
 
-        assert!(!stale.exists());
+        assert_eq!(fs::read(&dest).expect("read installed library"), LIBRARY);
         assert_eq!(stray_entries(directory.path()), Vec::<PathBuf>::new());
     }
 

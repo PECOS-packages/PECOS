@@ -985,8 +985,8 @@ def make_gate_lambda(sim, gate_name, is_measurement):
         result_dict = sim.run_gate(gate_name, loc_set, **params)
 
         # One location yields at most one entry. Take its value rather than looking
-        # the key up: keys are native ints, while the caller's location object may
-        # hash differently from its index.
+        # the key up: keys are tuples of native ints, while the caller's location
+        # object may hash differently from its index.
         if result_dict:
             return next(iter(result_dict.values()))
         # run_gate returns {} both for a measured 0 and for execution disabled via

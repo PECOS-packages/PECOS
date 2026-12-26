@@ -1,6 +1,6 @@
 // Copyright 2026 The PECOS Developers
 // Licensed under the Apache License, Version 2.0.
-//! Verify the production GF(2) reducer and right-kernel extraction.
+//! Verify the production GF(2) reducer, right kernel and augmented-system solver.
 //! Run `just verus` from the repository root.
 //!
 //! 1. Prove that row operations preserve the generated subspace and zero padding.
@@ -8,7 +8,13 @@
 //! 3. Apply this to [Aᵀ | I]. A vector [0 | v] is in its span exactly
 //!    when A v = 0. After reduction, only right-block pivots contribute to
 //!    such vectors. The kernel contract is `basis` below.
+//! 4. For [A | b], prove inconsistency or extract a point and one direction
+//!    per free variable. See affine_spec.rs for the solution contract.
 #![feature(proc_macro_hygiene)]
+#[path = "../src/pauli_sequence/affine.rs"]
+mod affine;
+mod affine_spec;
+use affine_spec::*;
 use vstd::prelude::*;
 #[path = "../src/pauli_sequence/elimination.rs"]
 mod elimination;

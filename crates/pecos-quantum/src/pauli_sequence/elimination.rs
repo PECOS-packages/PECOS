@@ -107,7 +107,7 @@ pub(super) fn reduce(a: &mut [Vec<u64>], w: usize) -> Vec<usize> {
             test_bit(final(row)@, c) ==
             (c == j || test_bit(old(row)@, c))
 ))]
-fn mark(row: &mut [u64], j: usize) {
+pub(super) fn mark(row: &mut [u64], j: usize) {
     row[j / 64] |= 1u64 << (j % 64);
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -124,7 +124,7 @@ fn mark(row: &mut [u64], j: usize) {
     ensures v.len() == n,
         forall|j: int| 0 <= j < n ==> v@[j] == (if test_bit(packed@, start + j) { 1u8 } else { 0u8 })
 ))]
-fn dense_range(packed: &[u64], start: usize, n: usize) -> Vec<u8> {
+pub(super) fn dense_range(packed: &[u64], start: usize, n: usize) -> Vec<u8> {
     let mut v = Vec::with_capacity(n);
     let mut j = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(

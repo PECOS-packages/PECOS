@@ -26,7 +26,7 @@ pub(crate) mod ffi {
         pub error_probability: f64,
     }
 
-    /// Allocation-free query result; node2 is SIZE_MAX for a boundary edge.
+    /// Allocation-free query result; node2 is `SIZE_MAX` for a boundary edge.
     pub struct MissingProbabilityEdge {
         pub found: bool,
         pub node1: usize,

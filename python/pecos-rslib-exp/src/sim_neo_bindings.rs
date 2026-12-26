@@ -1706,7 +1706,7 @@ fn build_rust_tick_circuit_from_gates(py_tc: &Bound<'_, PyAny>) -> PyResult<Rebu
                 "TrackedPauli" | "TrackedPauliMeta" => {}
                 "CRX" | "CRY" | "CRZ" => {
                     let angle = extract_boundary_rotation_angle(gate, &gate_name)?;
-                    let (pairs, remainder) = qubit_ids.as_slice().as_chunks::<2>();
+                    let (pairs, remainder) = qubit_ids.as_chunks::<2>();
                     if !remainder.is_empty() {
                         return Err(pyo3::exceptions::PyValueError::new_err(format!(
                             "{gate_name} requires control-target qubit pairs"
@@ -2303,7 +2303,7 @@ fn extract_commands(py_tc: &Bound<'_, PyAny>) -> PyResult<pecos_neo::command::Co
                 }
                 "CRX" | "CRY" | "CRZ" => {
                     let angle = extract_boundary_rotation_angle(gate, &name)?;
-                    let (pairs, remainder) = qubits.as_slice().as_chunks::<2>();
+                    let (pairs, remainder) = qubits.as_chunks::<2>();
                     if !remainder.is_empty() {
                         return Err(pyo3::exceptions::PyValueError::new_err(format!(
                             "{name} requires control-target qubit pairs"

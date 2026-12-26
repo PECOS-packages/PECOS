@@ -265,55 +265,6 @@ impl PCG64Fast {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_pcg64_fast_generates_values() {
-        let mut rng = PCG64Fast::seed_from_u64(42);
-        let val1 = rng.next_u64();
-        let val2 = rng.next_u64();
-        assert_ne!(val1, val2);
-    }
-
-    #[test]
-    fn test_pcg64_fast_deterministic() {
-        let mut rng1 = PCG64Fast::seed_from_u64(12345);
-        let mut rng2 = PCG64Fast::seed_from_u64(12345);
-        for _ in 0..100 {
-            assert_eq!(rng1.next_u64(), rng2.next_u64());
-        }
-    }
-
-    #[test]
-    fn test_pcg64_fast_different_seeds() {
-        let mut rng1 = PCG64Fast::seed_from_u64(1);
-        let mut rng2 = PCG64Fast::seed_from_u64(2);
-        let vals1: Vec<u64> = (0..10).map(|_| rng1.next_u64()).collect();
-        let vals2: Vec<u64> = (0..10).map(|_| rng2.next_u64()).collect();
-        assert_ne!(vals1, vals2);
-    }
-
-    #[test]
-    fn test_pcg64_fast_fill_u64() {
-        let mut rng = PCG64Fast::seed_from_u64(42);
-        let mut dest = vec![0u64; 100];
-        rng.fill_u64(&mut dest);
-        let non_zero = dest.iter().filter(|&&x| x != 0).count();
-        assert!(non_zero > 95);
-    }
-
-    #[test]
-    fn test_pcg64_fast_f64_range() {
-        let mut rng = PCG64Fast::seed_from_u64(42);
-        for _ in 0..1000 {
-            let f = rng.next_f64();
-            assert!((0.0..1.0).contains(&f), "f64 out of range: {f}");
-        }
-    }
-}
-
 #[derive(Default)]
 pub struct RNGModel {
     pub rng_gen: PCGRandom,
@@ -364,5 +315,54 @@ impl RNGModel {
 
     pub fn set_bound(&mut self, ubound: u32) {
         self.curr_bound = ubound;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pcg64_fast_generates_values() {
+        let mut rng = PCG64Fast::seed_from_u64(42);
+        let val1 = rng.next_u64();
+        let val2 = rng.next_u64();
+        assert_ne!(val1, val2);
+    }
+
+    #[test]
+    fn test_pcg64_fast_deterministic() {
+        let mut rng1 = PCG64Fast::seed_from_u64(12345);
+        let mut rng2 = PCG64Fast::seed_from_u64(12345);
+        for _ in 0..100 {
+            assert_eq!(rng1.next_u64(), rng2.next_u64());
+        }
+    }
+
+    #[test]
+    fn test_pcg64_fast_different_seeds() {
+        let mut rng1 = PCG64Fast::seed_from_u64(1);
+        let mut rng2 = PCG64Fast::seed_from_u64(2);
+        let vals1: Vec<u64> = (0..10).map(|_| rng1.next_u64()).collect();
+        let vals2: Vec<u64> = (0..10).map(|_| rng2.next_u64()).collect();
+        assert_ne!(vals1, vals2);
+    }
+
+    #[test]
+    fn test_pcg64_fast_fill_u64() {
+        let mut rng = PCG64Fast::seed_from_u64(42);
+        let mut dest = vec![0u64; 100];
+        rng.fill_u64(&mut dest);
+        let non_zero = dest.iter().filter(|&&x| x != 0).count();
+        assert!(non_zero > 95);
+    }
+
+    #[test]
+    fn test_pcg64_fast_f64_range() {
+        let mut rng = PCG64Fast::seed_from_u64(42);
+        for _ in 0..1000 {
+            let f = rng.next_f64();
+            assert!((0.0..1.0).contains(&f), "f64 out of range: {f}");
+        }
     }
 }

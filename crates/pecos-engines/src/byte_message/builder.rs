@@ -695,7 +695,10 @@ impl ByteMessageBuilder {
     ///
     /// # Panics
     /// Panics if any qubit ID is too large to fit in a u32.
-    #[deprecated(note = "renamed to ByteMessageBuilder::measure_z_leaked")]
+    #[deprecated(
+        since = "0.2.0",
+        note = "renamed to ByteMessageBuilder::measure_z_leaked"
+    )]
     pub fn measure_leakages(&mut self, qubit_ids: &[usize]) -> &mut Self {
         self.measure_z_leaked(qubit_ids)
     }

@@ -46,20 +46,27 @@
 //! assert!(!paulis.contains(&X(0)));
 //! ```
 
+mod elimination;
+
 use pecos_core::{ParsePauliStringError, PauliOperator, PauliString, Phase, QuarterPhase};
 use std::fmt;
 use std::str::FromStr;
 
+mod packed;
+
 /// A binary matrix over GF(2), represented row-major as packed `u64` words.
 ///
-/// Each row is a 2n-bit vector representing a Pauli string in the binary
-/// symplectic representation: `(x_0, ..., x_{n-1} | z_0, ..., z_{n-1})`
-/// where `x_q = 1` if qubit q has X or Y, and `z_q = 1` if qubit q has Z or Y.
+/// Rows can have any width, including zero. Unused high bits in each row
+/// are zero. In the binary symplectic representation of an n-qubit Pauli
+/// string, a row has 2n bits `(x_0, ..., x_{n-1} | z_0, ..., z_{n-1})`.
+/// Bit `x_q` is set for X or Y, and `z_q` is set for Z or Y.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct F2Matrix {
     rows: Vec<Vec<u64>>,
     num_cols: usize,
 }
+
+mod words;
 
 impl F2Matrix {
     const WORD_BITS: usize = u64::BITS as usize;
@@ -68,7 +75,7 @@ impl F2Matrix {
     #[must_use]
     pub fn zeros(num_rows: usize, num_cols: usize) -> Self {
         Self {
-            rows: vec![vec![0; Self::num_words(num_cols)]; num_rows],
+            rows: vec![vec![0; words::word_count(num_cols)]; num_rows],
             num_cols,
         }
     }
@@ -111,12 +118,6 @@ impl F2Matrix {
     #[must_use]
     pub fn row(&self, i: usize) -> Vec<u8> {
         (0..self.num_cols).map(|col| self.get(i, col)).collect()
-    }
-
-    /// Returns the packed words for a row.
-    #[must_use]
-    pub(crate) fn row_words(&self, i: usize) -> &[u64] {
-        &self.rows[i]
     }
 
     /// Returns a single matrix entry.
@@ -176,11 +177,7 @@ impl F2Matrix {
             self.rows[dst].fill(0);
             return;
         }
-        let src_row = self.rows[src].clone();
-        for (dst_word, src_word) in self.rows[dst].iter_mut().zip(src_row) {
-            *dst_word ^= src_word;
-        }
-        self.clear_unused_bits(dst);
+        elimination::xor_row(&mut self.rows, dst, src, self.num_cols);
     }
 
     fn xor_row_into_dense(&self, row: usize, dense: &mut [u8]) {
@@ -203,79 +200,24 @@ impl F2Matrix {
         self.rows.swap(a, b);
     }
 
-    fn num_words(num_cols: usize) -> usize {
-        num_cols.div_ceil(Self::WORD_BITS)
-    }
-
     fn word_mask(col: usize) -> (usize, u64) {
         let word = col / Self::WORD_BITS;
         let bit = col % Self::WORD_BITS;
         (word, 1u64 << bit)
     }
 
-    fn last_word_mask(&self) -> u64 {
-        let rem = self.num_cols % Self::WORD_BITS;
-        if rem == 0 {
-            u64::MAX
-        } else {
-            (1u64 << rem) - 1
-        }
-    }
-
-    fn clear_unused_bits(&mut self, row: usize) {
-        if self.num_cols == 0 {
-            return;
-        }
-        let mask = self.last_word_mask();
-        if let Some(last) = self.rows[row].last_mut() {
-            *last &= mask;
-        }
-    }
-
     fn row_has_bit(&self, row: usize, col: usize) -> bool {
-        let (word, mask) = Self::word_mask(col);
-        (self.rows[row][word] & mask) != 0
+        elimination::has_bit(&self.rows, row, col)
     }
 
-    /// Performs Gaussian elimination over GF(2), returning the row echelon form
-    /// and the pivot column positions.
+    /// Returns the reduced row echelon form and its pivot columns.
     ///
-    /// Returns `(reduced_matrix, pivot_columns)` where `pivot_columns[i]` is the
-    /// column of the pivot in row `i`.
+    /// The pivot in row `i` is in column `pivot_columns[i]`. Pivot columns
+    /// are strictly increasing.
     #[must_use]
     pub fn row_reduce(&self) -> (Self, Vec<usize>) {
         let mut mat = self.clone();
-        let mut pivots = Vec::new();
-        let mut pivot_row = 0;
-
-        for col in 0..mat.num_cols {
-            // Find a row with a 1 in this column at or below pivot_row
-            let mut found = None;
-            for row in pivot_row..mat.num_rows() {
-                if mat.row_has_bit(row, col) {
-                    found = Some(row);
-                    break;
-                }
-            }
-
-            let Some(found_row) = found else {
-                continue;
-            };
-
-            // Swap to pivot position
-            mat.swap_rows(pivot_row, found_row);
-
-            // Eliminate all other rows with a 1 in this column
-            for row in 0..mat.num_rows() {
-                if row != pivot_row && mat.row_has_bit(row, col) {
-                    mat.xor_row(row, pivot_row);
-                }
-            }
-
-            pivots.push(col);
-            pivot_row += 1;
-        }
-
+        let pivots = elimination::reduce(&mut mat.rows, mat.num_cols);
         (mat, pivots)
     }
 
@@ -350,37 +292,34 @@ impl F2Matrix {
     /// Panics if `self.num_cols() != other.num_rows()`.
     #[must_use]
     pub fn mul(&self, other: &Self) -> Self {
-        assert_eq!(self.num_cols, other.num_rows());
-        let m = self.num_rows();
-        let p = other.num_cols;
-        let mut result = Self::zeros(m, p);
-        let other_t = other.transpose();
-        for (i, row) in self.rows.iter().enumerate().take(m) {
-            for j in 0..p {
-                let mut parity = 0u32;
-                for (a, b) in row.iter().zip(other_t.row_words(j)) {
-                    parity ^= (a & b).count_ones() & 1;
-                }
-                if parity != 0 {
-                    result.set(i, j, 1);
-                }
-            }
+        Self {
+            rows: packed::multiply(&self.rows, self.num_cols, &other.rows, other.num_cols),
+            num_cols: other.num_cols,
         }
-        result
+    }
+
+    /// Returns the first pair of rows whose GF(2) dot product is one.
+    ///
+    /// This finds the first set entry of `self * otherᵀ` in row-major order
+    /// without allocating the product or transpose. Returns `None` when
+    /// every pair is orthogonal, including when either matrix has no rows.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the matrices have different column counts.
+    #[must_use]
+    pub fn first_odd_overlap(&self, other: &Self) -> Option<(usize, usize)> {
+        assert_eq!(self.num_cols, other.num_cols, "row widths must match");
+        packed::first_odd_overlap(&self.rows, &other.rows, self.num_cols)
     }
 
     /// Transposes the matrix.
     #[must_use]
     pub fn transpose(&self) -> Self {
-        let m = self.num_rows();
-        let n = self.num_cols;
-        let mut result = Self::zeros(n, m);
-        for i in 0..m {
-            for j in 0..n {
-                result.set(j, i, self.get(i, j));
-            }
+        Self {
+            rows: packed::transpose(&self.rows, self.num_cols),
+            num_cols: self.num_rows(),
         }
-        result
     }
 
     /// Computes the Kronecker (tensor) product of two GF(2) matrices.
@@ -409,70 +348,20 @@ impl F2Matrix {
         result
     }
 
-    /// Computes the (right) null space of this matrix over GF(2).
+    /// Returns the reduced row basis of the right null space over GF(2).
     ///
-    /// Returns a set of column vectors `v` such that `self * v = 0` (mod 2).
-    /// Each returned vector has length `num_cols`.
+    /// Each vector `v` has length `num_cols` and satisfies `self * v = 0`.
+    /// Vectors are ordered by the position of their first set bit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the augmented width cannot be represented by a `usize`.
     #[must_use]
     pub fn kernel(&self) -> Vec<Vec<u8>> {
-        // Augment with identity: [A | I_cols]
-        let m = self.num_rows();
-        let n = self.num_cols;
-        let mut aug = Self::zeros(m, n + n);
-        for i in 0..m {
-            for j in 0..n {
-                aug.set(i, j, self.get(i, j));
-            }
-        }
-        // We actually need to work with the transpose to find the right kernel.
-        // kernel(A) = { v : A * v = 0 } = kernel of rows of A^T.
-        // Equivalently, row-reduce A^T augmented with identity, and null rows
-        // give the kernel vectors.
-
-        // Build A^T (n x m)
-        let mut at = Self::zeros(n, m + n);
-        for i in 0..m {
-            for j in 0..n {
-                at.set(j, i, self.get(i, j));
-            }
-        }
-        // Augment with identity in the right block
-        for j in 0..n {
-            at.set(j, m + j, 1);
-        }
-
-        // Row-reduce A^T
-        let (reduced, _pivots) = at.row_reduce();
-
-        // Rows that are zero in the A^T part (columns 0..m) give kernel vectors
-        // from the identity part (columns m..m+n).
-        let mut basis: Vec<Vec<u8>> = Vec::new();
-        for i in 0..n {
-            if (0..m).all(|col| reduced.get(i, col) == 0) {
-                // This row's right block is a kernel vector
-                basis.push((m..m + n).map(|col| reduced.get(i, col)).collect());
-            }
-        }
-
-        // Only include non-zero vectors
-        basis.retain(|v| v.iter().any(|&b| b != 0));
-        // Remove duplicates (shouldn't happen with RREF but be safe)
-        basis.sort();
-        basis.dedup();
-
-        // Handle overcounting: only keep linearly independent vectors
-        if basis.len() > 1 {
-            let check = Self::from_rows(basis.clone());
-            let (_, _ind_pivots) = check.row_reduce();
-            // The first ind_pivots.len() rows of the reduced form are independent
-            // but we want the original basis vectors. Since we sorted, just take
-            // the independent count. Actually, let's re-reduce properly.
-            let (reduced_basis, _) = check.row_reduce();
-            basis = reduced_basis.rows();
-            basis.retain(|r| r.iter().any(|&b| b != 0));
-        }
-
-        basis
+        self.num_rows()
+            .checked_add(self.num_cols)
+            .expect("augmented width overflow");
+        elimination::kernel(&self.rows, self.num_cols)
     }
 }
 
@@ -1862,6 +1751,217 @@ mod tests {
 
         let packed = F2Matrix::from_rows(a_rows.clone()).mul(&F2Matrix::from_rows(b_rows.clone()));
         assert_eq!(packed.rows(), dense_reference(&a_rows, &b_rows));
+    }
+
+    #[test]
+    fn packed_product_uses_all_words_and_clears_padding() {
+        // The first and last bits land in separate words. A last-word-only
+        // accumulator loses the first contribution in both outputs.
+        let mut a = F2Matrix::zeros(1, 65);
+        let mut b = F2Matrix::zeros(65, 2);
+        a.set(0, 0, 1);
+        a.set(0, 64, 1);
+        b.set(0, 0, 1);
+        b.set(0, 1, 1);
+        b.set(64, 1, 1);
+        a.rows[0][1] = u64::MAX;
+        b.rows[0][0] = u64::MAX;
+        let transposed = b.transpose();
+        assert_eq!(transposed.rows, [vec![1, 0], vec![1, 1]]);
+        assert_eq!(a.mul(&b), F2Matrix::from_rows(vec![vec![1, 0]]));
+    }
+
+    #[test]
+    fn narrow_product_folds_both_matching_and_distinct_bit_positions() {
+        let mut a = F2Matrix::zeros(1, 193);
+        let mut b = F2Matrix::zeros(193, 3);
+        for k in [0, 64, 127, 129, 192] {
+            a.set(0, k, 1);
+        }
+        // Two contributions at the same bit position cancel during XOR.
+        // Two at distinct positions cancel only when computing final parity.
+        for k in [0, 64] {
+            b.set(k, 0, 1);
+        }
+        for k in [127, 129] {
+            b.set(k, 1, 1);
+        }
+        for k in [0, 64, 127, 129, 192] {
+            b.set(k, 2, 1);
+        }
+        assert_eq!(a.mul(&b), F2Matrix::from_rows(vec![vec![0, 0, 1]]));
+    }
+
+    #[test]
+    fn sparse_transpose_skips_empty_words_and_dirty_padding() {
+        // Cross input and output word boundaries, including a completely
+        // empty middle word and multiple set bits in a single word.
+        let mut a = F2Matrix::zeros(4097, 130);
+        let mut expected = F2Matrix::zeros(130, 4097);
+        for (row, col) in [
+            (0, 0),
+            (0, 63),
+            (63, 128),
+            (64, 129),
+            (4096, 63),
+            (4096, 129),
+        ] {
+            a.set(row, col, 1);
+            expected.set(col, row, 1);
+        }
+        let clean = a.clone();
+        a.rows[4096][2] |= u64::MAX << 2;
+        a.rows[1][2] = u64::MAX << 2;
+        let t = a.transpose();
+        assert_eq!(t, expected);
+        assert_eq!(t.transpose(), clean);
+    }
+
+    #[test]
+    fn transpose_full_and_partial_tiles() {
+        let mut a = F2Matrix::from_rows(vec![vec![1; 130]; 129]);
+        let mut expected = F2Matrix::from_rows(vec![vec![1; 129]; 130]);
+        assert_eq!(a.transpose(), expected);
+        // Distinguish neighbouring tiles and both partial edges.
+        for (row, col) in [(0, 64), (63, 128), (64, 63), (127, 129), (128, 0)] {
+            a.set(row, col, 0);
+            expected.set(col, row, 0);
+        }
+        assert_eq!(a.transpose(), expected);
+        assert_eq!(expected.transpose(), a);
+    }
+
+    #[test]
+    fn scalar_rhs_ignores_padding_on_both_sides() {
+        for x in [0, 1] {
+            for y in [0, 1] {
+                let mut a = F2Matrix::from_rows(vec![vec![x]]);
+                let mut b = F2Matrix::from_rows(vec![vec![y]]);
+                let expected = F2Matrix::from_rows(vec![vec![x & y]]);
+                assert_eq!(a.mul(&b), expected);
+                a.rows[0][0] |= 1 << 63;
+                assert_eq!(a.mul(&b), expected);
+                b.rows[0][0] |= 1 << 63;
+                assert_eq!(a.mul(&b), expected);
+            }
+        }
+        let column = F2Matrix::from_rows(vec![vec![1], vec![0], vec![1]]);
+        assert_eq!(column.mul(&F2Matrix::identity(1)), column);
+        assert_eq!(column.mul(&F2Matrix::zeros(1, 1)), F2Matrix::zeros(3, 1));
+    }
+
+    #[test]
+    fn first_odd_overlap_matches_scalar_scan() {
+        // Exhaust all pairs of two-row and three-row matrices up to width three.
+        for width in 0..=3 {
+            for bits in 0..(1_u16 << (5 * width)) {
+                let matrix = |start, rows| {
+                    let mut m = F2Matrix::zeros(rows, width);
+                    for i in 0..rows {
+                        for j in 0..width {
+                            let k = (start + i) * width + j;
+                            m.set(i, j, u8::from(bits & (1_u16 << k) != 0));
+                        }
+                    }
+                    m
+                };
+                let a = matrix(0_usize, 2);
+                let b = matrix(2, 3);
+                let expected = (0..2)
+                    .flat_map(|i| (0..3).map(move |j| (i, j)))
+                    .find(|&(i, j)| {
+                        (0..width).fold(0, |v, k| v ^ (a.get(i, k) & b.get(j, k))) == 1
+                    });
+                assert_eq!(
+                    a.first_odd_overlap(&b),
+                    expected,
+                    "width={width}, bits={bits:#b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "row widths must match")]
+    fn first_odd_overlap_checks_width_before_empty_rows() {
+        let _ = F2Matrix::zeros(2, 0).first_odd_overlap(&F2Matrix::zeros(0, 1));
+    }
+
+    #[test]
+    fn first_odd_overlap_detects_each_logical_bit() {
+        for width in [1, 63, 64, 65, 127, 128, 129] {
+            for col in 0..width {
+                let mut a = F2Matrix::zeros(1, width);
+                a.set(0, col, 1);
+                assert_eq!(
+                    a.first_odd_overlap(&a),
+                    Some((0, 0)),
+                    "width={width}, col={col}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn first_odd_overlap_cancels_across_words() {
+        for last in [64, 127, 128] {
+            let mut a = F2Matrix::zeros(1, last + 1);
+            a.set(0, 0, 1);
+            a.set(0, last, 1);
+            assert_eq!(a.first_odd_overlap(&a), None);
+        }
+    }
+
+    #[test]
+    fn first_odd_overlap_ignores_dirty_padding() {
+        for width in [0, 1, 63, 64, 65, 127, 128, 129] {
+            let mut x = F2Matrix::zeros(3, width);
+            let mut z = F2Matrix::zeros(5, width);
+            if width % 64 != 0 {
+                x.rows[0][width / 64] = 1 << 63;
+                z.rows[0][width / 64] = 1 << 63;
+            }
+            assert_eq!(x.first_odd_overlap(&z), None);
+            if width > 0 {
+                x.set(1, width - 1, 1);
+                z.set(4, width - 1, 1);
+                if width > 1 {
+                    x.set(2, 0, 1);
+                    z.set(0, 0, 1);
+                }
+                assert_eq!(x.first_odd_overlap(&z), Some((1, 4)));
+            }
+            let empty = F2Matrix::zeros(0, width);
+            assert_eq!(x.first_odd_overlap(&empty), None);
+            assert_eq!(empty.first_odd_overlap(&x), None);
+        }
+    }
+
+    #[test]
+    fn empty_axes_keep_their_dimensions() {
+        let a = F2Matrix::zeros(3, 0);
+        let b = F2Matrix::zeros(0, 65);
+        let empty = F2Matrix::zeros(0, 0);
+        assert_eq!(empty.mul(&b), b);
+        assert_eq!(a.mul(&empty), a);
+        assert_eq!(a.mul(&b), F2Matrix::zeros(3, 65));
+        assert_eq!(b.transpose(), F2Matrix::zeros(65, 0));
+        assert_eq!(b.transpose().transpose(), b);
+        assert_eq!(a.transpose(), F2Matrix::zeros(0, 3));
+        assert_eq!(F2Matrix::zeros(2, 3).mul(&a), F2Matrix::zeros(2, 0));
+        assert_eq!(b.mul(&F2Matrix::zeros(65, 4)), F2Matrix::zeros(0, 4));
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn packed_product_rejects_mismatched_inner_dimensions() {
+        let _ = F2Matrix::zeros(1, 63).mul(&F2Matrix::zeros(64, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion `left == right` failed")]
+    fn empty_product_still_checks_inner_dimensions() {
+        let _ = F2Matrix::zeros(0, 1).mul(&F2Matrix::zeros(0, 0));
     }
 
     #[test]

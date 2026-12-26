@@ -13,3 +13,4 @@
 //! Shared helpers for benchmark workloads.
 
 pub mod color_code;
+pub mod synthetic;

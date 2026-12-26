@@ -44,8 +44,9 @@ pub mod stabmps_builder;
 
 use pecos_core::Angle64;
 use pecos_simulators::stab_tn::stab_mps::{MeasurementMode, StabMpsStats};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PySet, PyTuple};
 
 pub(crate) fn stab_mps_stats_to_dict(py: Python<'_>, stats: &StabMpsStats) -> PyResult<Py<PyDict>> {
     let result = PyDict::new(py);
@@ -79,6 +80,76 @@ pub(crate) fn parse_measurement_mode(value: &str) -> PyResult<MeasurementMode> {
             "measurement must be one of: 'exact', 'pragmatic', 'lazy'",
         )),
     }
+}
+
+/// One normalized `run_gate` location, ready for per-location dispatch.
+pub(crate) enum GateTarget<'py> {
+    Single(isize),
+    Pair(Bound<'py, PyTuple>),
+}
+
+/// Validate every `run_gate` location before any gate is applied.
+///
+/// Normalizes each location (an integer or 1-tuple is a single qubit, a
+/// 2-tuple is a pair), checks bounds with `check_qubit` and pair distinctness,
+/// and rejects sets that mix singles with pairs or use a qubit in more than one
+/// location. Returns each original location, kept as the measurement-result
+/// key, with its normalized target.
+pub(crate) fn validate_gate_locations<'py>(
+    symbol: &str,
+    locations: &Bound<'py, PyAny>,
+    check_qubit: impl Fn(isize) -> PyResult<usize>,
+) -> PyResult<Vec<(Bound<'py, PyAny>, GateTarget<'py>)>> {
+    let locations = locations.cast::<PySet>()?;
+    let mut validated = Vec::with_capacity(locations.len());
+    let mut qubits = Vec::with_capacity(2 * locations.len());
+    for location in locations.iter() {
+        let target = if let Ok(tuple) = location.cast::<PyTuple>() {
+            match tuple.len() {
+                1 => {
+                    let qubit: isize = tuple.get_item(0)?.extract()?;
+                    qubits.push(check_qubit(qubit)?);
+                    GateTarget::Single(qubit)
+                }
+                2 => {
+                    let first = check_qubit(tuple.get_item(0)?.extract()?)?;
+                    let second = check_qubit(tuple.get_item(1)?.extract()?)?;
+                    if first == second {
+                        return Err(PyValueError::new_err(
+                            "Two-qubit gate requires distinct qubit locations",
+                        ));
+                    }
+                    qubits.extend([first, second]);
+                    // Dispatch the checked indices, not the caller's tuple, so
+                    // user `__index__` code cannot run again after validation.
+                    GateTarget::Pair(PyTuple::new(location.py(), [first, second])?)
+                }
+                _ => return Err(PyValueError::new_err("Gate location must be 1 or 2 qubits")),
+            }
+        } else {
+            let qubit: isize = location.extract()?;
+            qubits.push(check_qubit(qubit)?);
+            GateTarget::Single(qubit)
+        };
+        validated.push((location, target));
+    }
+
+    let pairs = validated
+        .iter()
+        .filter(|(_, target)| matches!(target, GateTarget::Pair(_)))
+        .count();
+    if pairs != 0 && pairs != validated.len() {
+        return Err(PyValueError::new_err(format!(
+            "{symbol} locations mix 1-qubit and 2-qubit entries"
+        )));
+    }
+    let dups = pecos_core::duplicate_qubits(qubits);
+    if !dups.is_empty() {
+        return Err(PyValueError::new_err(format!(
+            "{symbol} requires distinct qubits; duplicated qubits: {dups:?}"
+        )));
+    }
+    Ok(validated)
 }
 
 pub(crate) fn extract_angle(

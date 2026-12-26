@@ -1215,15 +1215,11 @@ impl StabilizerCodeSpecBuilder {
             });
         }
 
-        let overlaps = x_stabilizers
+        if let Some((x_row, z_row)) = x_stabilizers
             .matrix()
-            .mul(&z_stabilizers.matrix().transpose());
-        for x_row in 0..overlaps.num_rows() {
-            for z_row in 0..overlaps.num_cols() {
-                if overlaps.get(x_row, z_row) == 1 {
-                    return Err(StabilizerCodeSpecError::CssRowsNotOrthogonal { x_row, z_row });
-                }
-            }
+            .first_odd_overlap(z_stabilizers.matrix())
+        {
+            return Err(StabilizerCodeSpecError::CssRowsNotOrthogonal { x_row, z_row });
         }
 
         self.stabilizers.extend(x_stabilizers.to_x_stabilizers());
@@ -1995,6 +1991,17 @@ mod tests {
             result.unwrap_err().to_string(),
             "CSS X row 0 and Z row 0 are not orthogonal"
         );
+    }
+
+    #[test]
+    fn builder_css_reports_first_error_in_x_then_z_order() {
+        // Both (1, 2) and (2, 0) fail. The earlier X row takes priority.
+        let x = ParityCheckMatrix::from_dense(vec![vec![0, 0], vec![1, 0], vec![0, 1]]).unwrap();
+        let z = ParityCheckMatrix::from_dense(vec![vec![0, 1], vec![0, 0], vec![1, 0]]).unwrap();
+        assert!(matches!(
+            StabilizerCodeSpecBuilder::new(2).checks_from_css(&x, &z),
+            Err(StabilizerCodeSpecError::CssRowsNotOrthogonal { x_row: 1, z_row: 2 })
+        ));
     }
 
     #[test]

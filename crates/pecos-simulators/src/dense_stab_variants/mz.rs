@@ -12,7 +12,7 @@ use super::*;
     requires selected@.len() == minus@.len(),
     ensures result == single(selected@, minus@)
 ))]
-pub(super) fn single_sign(selected: &[u64], minus: &[u64]) -> Option<bool> {
+pub(crate) fn single_sign(selected: &[u64], minus: &[u64]) -> Option<bool> {
     let mut sign = None;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant w <= selected.len(), selected@.len() == minus@.len(),

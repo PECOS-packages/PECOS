@@ -591,10 +591,12 @@ bench-smoke: _msvc-bootstrap
 # Verify production kernels (Verus version in .github/workflows/verus.yml)
 [group('test')]
 verus:
+    verus --crate-type=lib --no-cheating crates/pecos-quantum/verification/packed.rs
     verus --crate-type=lib --no-cheating crates/pecos-simulators/verification/dense_cx.rs
     verus --crate-type=lib --no-cheating crates/pecos-simulators/verification/dense_mz.rs
     verus --crate-type=lib --no-cheating crates/pecos-core/verification/basis_action.rs
     verus --crate-type=lib --no-cheating crates/pecos-core/verification/product_phase.rs
+    verus --crate-type=lib --no-cheating crates/pecos-quantum/verification/elimination.rs
 
 # Without -j/--jobs or --output-format, runs as many proofs in parallel as fit in
 # half the currently available memory at KANI_MEM_PER_JOB_GB (default 4) each,

@@ -138,7 +138,7 @@ impl BivariateBicycleCode {
                 hz.set(row, block_size + column, a.get(column, row));
             }
         }
-        if hx.mul(&hz.transpose()) != F2Matrix::zeros(block_size, block_size) {
+        if hx.first_odd_overlap(&hz).is_some() {
             return Err(BivariateBicycleError::NonCommutingChecks);
         }
 

@@ -16,9 +16,9 @@
 //! K counts corrections recorded on priority-queue pop, including the root MWPM
 //! correction. Nodes retain all ancestor commitments and exclusions. Priority is
 //! the exact integer cost, then creation order. Fusion Blossom costs are
-//! milliunits rounded down to even integers and floored at 2, using its exact
-//! Serial solver. Likelihoods assume ln((1-p)/p) milliunits, as `from_dem`
-//! produces (p=0.5 costs 0.002 after flooring). Standard-code graphs use the
+//! milliunits rounded down to even integers, using its exact Serial solver.
+//! Likelihoods assume ln((1-p)/p) in milliunits, as `from_dem` produces
+//! (p=0.5 costs zero). Standard-code graphs use the
 //! library's own scaling, so their scores are not probability ratios.
 //!
 //! The prediction maximises the sum of exp(-weight) for each full logical mask,

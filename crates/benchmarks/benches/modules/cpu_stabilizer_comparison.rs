@@ -27,6 +27,7 @@
 //! - `GpuStabOpt` (optimized `GpuStab` variant)
 //! - `GpuStabParallel` (parallel `GpuStab` variant)
 
+use super::rotated_memory::RotatedMemory;
 use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, measurement::Measurement};
 use pecos::prelude::*;
 use pecos::simulators::{
@@ -39,28 +40,38 @@ use std::hint::black_box;
 
 pub fn benchmarks<M: Measurement>(c: &mut Criterion<M>) {
     bench_cpu_stabilizer_surface_code(c);
-    bench_col_only_fixed_mz(c);
+    bench_fixed_mz::<DenseStabColOnly, _>(c, "DenseStabColOnly");
+    bench_fixed_mz::<DenseStab, _>(c, "DenseStab");
     bench_col_only_random_mz(c);
     bench_col_only_mixed_mz(c);
+    bench_dense_h(c);
     bench_dense_cx::<DenseStabColOnly, _>(c, "DenseStabColOnly");
     bench_dense_cx::<DenseStab, _>(c, "DenseStab");
 }
 
 /// Compare the single selected generator with sparse and dense products.
 /// A deterministic measurement leaves the state unchanged between iterations.
-fn bench_col_only_fixed_mz<M: Measurement>(c: &mut Criterion<M>) {
-    let mut group = c.benchmark_group("DenseStabColOnly fixed MZ");
+fn bench_fixed_mz<S: StabilizerSimulator, M: Measurement>(c: &mut Criterion<M>, backend: &str) {
+    let mut group = c.benchmark_group(format!("{backend} fixed MZ"));
     for n in [64, 129, 320, 1024] {
-        for (case, controls) in [("one", 0), ("two", 1), ("all", n - 1)] {
-            let mut sim = DenseStabColOnly::with_seed(n, 42);
+        for (case, factors) in [("one", 1), ("two", 2), ("all", n)] {
+            let mut sim = S::with_seed(n, 42);
             let target = QubitId(n - 1);
             sim.x(&[target]);
-            for i in 0..controls {
+            for i in 0..factors - 1 {
                 // CX adds one factor without flipping the target. Rotate
                 // the control afterwards to exercise the product phases.
                 let q = QubitId(i);
                 sim.cx(&[(q, target)]).h(&[q]).sz(&[q]).z(&[q]);
             }
+            // The target stays in |1> even if a CX is missing. Check how many
+            // destabilizers select a factor before timing the measurement.
+            let selected = sim
+                .destab_tableau()
+                .lines()
+                .filter(|line| matches!(tableau_ops(line, n)[target.index()], b'X' | b'Y'))
+                .count();
+            assert_eq!(selected, factors, "{backend} fixed MZ/{case}/{n}");
             let check = sim.mz_forced(target.index(), false);
             assert!(check.is_deterministic && check.outcome);
             group.bench_function(BenchmarkId::new(case, n), |b| {
@@ -71,13 +82,18 @@ fn bench_col_only_fixed_mz<M: Measurement>(c: &mut Criterion<M>) {
     group.finish();
 }
 
+fn tableau_ops(line: &str, n: usize) -> &[u8] {
+    let ops = line.trim_start_matches(['+', '-', 'i']).as_bytes();
+    assert_eq!(ops.len(), n);
+    ops
+}
+
 /// Collect (row, X-plus-Z score) for each target from the public tableau.
 fn mz_candidates(sim: &DenseStabColOnly, targets: &[usize]) -> Vec<Vec<(usize, usize)>> {
     let n = sim.num_qubits();
     let mut candidates = vec![Vec::new(); targets.len()];
     for (row, line) in sim.stab_tableau().lines().enumerate() {
-        let ops = line.trim_start_matches(['+', '-', 'i']).as_bytes();
-        assert_eq!(ops.len(), n);
+        let ops = tableau_ops(line, n);
         let score: usize = ops
             .iter()
             .map(|op| match op {
@@ -248,6 +264,33 @@ fn bench_col_only_mixed_mz<M: Measurement>(c: &mut Criterion<M>) {
     group.finish();
 }
 
+/// Separate grouping overhead from the saving when two targets share a word.
+/// Each call alternates between two tableaux, with no timed reset.
+fn bench_dense_h<M: Measurement>(c: &mut Criterion<M>) {
+    let mut group = c.benchmark_group("DenseStab H");
+    for n in [8, 64, 65, 128, 129, 241, 577] {
+        for (case, targets) in [
+            ("single", &[0][..]),
+            ("same-word", &[0, 1]),
+            ("cross-word", &[63, 64]),
+        ] {
+            if targets.iter().any(|&q| q >= n) {
+                continue;
+            }
+            let sites: Vec<_> = targets.iter().copied().map(QubitId).collect();
+            let mut sim = DenseStab::with_seed(n, 42);
+            group.throughput(Throughput::Elements(sites.len() as u64));
+            group.bench_function(BenchmarkId::new(case, n), |b| {
+                b.iter(|| {
+                    sim.h(black_box(&sites));
+                    black_box(&sim);
+                });
+            });
+        }
+    }
+    group.finish();
+}
+
 /// Time the same disjoint layer as one batch and as individual CX calls.
 /// Repeating a layer alternates between two tableaux without a reset.
 fn bench_dense_cx<S: StabilizerSimulator, M: Measurement>(c: &mut Criterion<M>, backend: &str) {
@@ -282,263 +325,21 @@ fn bench_dense_cx<S: StabilizerSimulator, M: Measurement>(c: &mut Criterion<M>, 
     }
 }
 
-/// Surface code parameters for a given distance.
-struct SurfaceCodeParams {
-    distance: usize,
-    num_qubits: usize,
-    num_data: usize,
-    num_ancillas: usize,
-    ancilla_start: usize,
-}
-
-impl SurfaceCodeParams {
-    fn new(distance: usize) -> Self {
-        let num_data = distance * distance;
-        let num_ancillas = num_data - 1;
-        let num_qubits = num_data + num_ancillas;
-        Self {
-            distance,
-            num_qubits,
-            num_data,
-            num_ancillas,
-            ancilla_start: num_data,
-        }
-    }
-
-    fn ancilla_neighbors(&self, ancilla_idx: usize) -> Vec<usize> {
-        let d = self.distance;
-        let ancilla_local = ancilla_idx;
-
-        let mut neighbors = Vec::with_capacity(4);
-        let base = ancilla_local % self.num_data;
-        neighbors.push(base);
-
-        if ancilla_local + 1 < self.num_data {
-            neighbors.push((base + 1) % self.num_data);
-        }
-
-        if ancilla_local < self.num_ancillas / 2 {
-            if base + d < self.num_data {
-                neighbors.push(base + d);
-            }
-            if ancilla_local > d && base >= d {
-                neighbors.push(base - d);
-            }
-        } else {
-            if base + d < self.num_data {
-                neighbors.push(base + d);
-            }
-            if base + d + 1 < self.num_data {
-                neighbors.push((base + d + 1) % self.num_data);
-            }
-        }
-
-        neighbors
-    }
-}
-
-/// Run surface code syndrome extraction on any `CliffordGateable + QuantumSimulator`.
-fn run_circuit<S: CliffordGateable + QuantumSimulator>(
-    sim: &mut S,
-    params: &SurfaceCodeParams,
-    rounds: usize,
-) {
-    // Initialize data qubits in |+> state
-    for i in 0..params.num_data {
-        sim.h(&[QubitId::from(i)]);
-    }
-
-    for _round in 0..rounds {
-        for a in 0..params.num_ancillas {
-            let ancilla = QubitId::from(params.ancilla_start + a);
-            let neighbors = params.ancilla_neighbors(a);
-
-            if a < params.num_ancillas / 2 {
-                for &data in &neighbors {
-                    sim.cx(&[(ancilla, QubitId::from(data))]);
-                }
-            } else {
-                for &data in &neighbors {
-                    sim.cx(&[(QubitId::from(data), ancilla)]);
-                }
-            }
-        }
-
-        for a in 0..params.num_ancillas {
-            let ancilla = QubitId::from(params.ancilla_start + a);
-            sim.mz(&[ancilla]);
-        }
-    }
-}
-
-/// Compare all CPU stabilizer simulators on surface code syndrome extraction.
 fn bench_cpu_stabilizer_surface_code<M: Measurement>(c: &mut Criterion<M>) {
-    use criterion::BatchSize;
-
     let mut group = c.benchmark_group("CPU Stabilizer Comparison");
-
     for distance in [5, 11, 17] {
-        let params = SurfaceCodeParams::new(distance);
-
         for rounds in [1, 5, 10] {
-            let label = format!("d{distance}_r{rounds}");
-
-            let ops_per_run = rounds * (params.num_ancillas * 3 + params.num_ancillas);
-            group.throughput(Throughput::Elements(ops_per_run as u64));
-
-            // --- DenseStab (row+col dual, what Stabilizer currently wraps) ---
-            group.bench_with_input(BenchmarkId::new("DenseStab", &label), &(), |b, ()| {
-                b.iter_batched(
-                    || {
-                        let mut sim = DenseStab::new(params.num_qubits);
-                        sim.reset();
-                        sim
-                    },
-                    |mut sim| {
-                        run_circuit(&mut sim, &params, rounds);
-                        black_box(sim)
-                    },
-                    BatchSize::SmallInput,
-                );
-            });
-
-            // --- DenseStabColOnly ---
-            group.bench_with_input(
-                BenchmarkId::new("DenseStabColOnly", &label),
-                &(),
-                |b, ()| {
-                    b.iter_batched(
-                        || {
-                            let mut sim = DenseStabColOnly::new(params.num_qubits);
-                            sim.reset();
-                            sim
-                        },
-                        |mut sim| {
-                            run_circuit(&mut sim, &params, rounds);
-                            black_box(sim)
-                        },
-                        BatchSize::SmallInput,
-                    );
-                },
-            );
-
-            // --- DenseStabRowOnly ---
-            group.bench_with_input(
-                BenchmarkId::new("DenseStabRowOnly", &label),
-                &(),
-                |b, ()| {
-                    b.iter_batched(
-                        || {
-                            let mut sim = DenseStabRowOnly::new(params.num_qubits);
-                            sim.reset();
-                            sim
-                        },
-                        |mut sim| {
-                            run_circuit(&mut sim, &params, rounds);
-                            black_box(sim)
-                        },
-                        BatchSize::SmallInput,
-                    );
-                },
-            );
-
-            // --- SparseColOnly ---
-            group.bench_with_input(BenchmarkId::new("SparseColOnly", &label), &(), |b, ()| {
-                b.iter_batched(
-                    || {
-                        let mut sim = SparseColOnly::new(params.num_qubits);
-                        sim.reset();
-                        sim
-                    },
-                    |mut sim| {
-                        run_circuit(&mut sim, &params, rounds);
-                        black_box(sim)
-                    },
-                    BatchSize::SmallInput,
-                );
-            });
-
-            // --- SparseRowOnly ---
-            group.bench_with_input(BenchmarkId::new("SparseRowOnly", &label), &(), |b, ()| {
-                b.iter_batched(
-                    || {
-                        let mut sim = SparseRowOnly::new(params.num_qubits);
-                        sim.reset();
-                        sim
-                    },
-                    |mut sim| {
-                        run_circuit(&mut sim, &params, rounds);
-                        black_box(sim)
-                    },
-                    BatchSize::SmallInput,
-                );
-            });
-
-            // --- SparseStab (adaptive, row+col) ---
-            group.bench_with_input(BenchmarkId::new("SparseStab", &label), &(), |b, ()| {
-                b.iter_batched(
-                    || {
-                        let mut sim = SparseStab::new(params.num_qubits);
-                        sim.reset();
-                        sim
-                    },
-                    |mut sim| {
-                        run_circuit(&mut sim, &params, rounds);
-                        black_box(sim)
-                    },
-                    BatchSize::SmallInput,
-                );
-            });
-
-            // --- GpuStab (column-only, u32 words) ---
-            group.bench_with_input(BenchmarkId::new("GpuStab", &label), &(), |b, ()| {
-                b.iter_batched(
-                    || {
-                        let mut sim = GpuStab::new(params.num_qubits);
-                        sim.reset();
-                        sim
-                    },
-                    |mut sim| {
-                        run_circuit(&mut sim, &params, rounds);
-                        black_box(sim)
-                    },
-                    BatchSize::SmallInput,
-                );
-            });
-
-            // --- GpuStabOpt ---
-            group.bench_with_input(BenchmarkId::new("GpuStabOpt", &label), &(), |b, ()| {
-                b.iter_batched(
-                    || {
-                        let mut sim = GpuStabOpt::new(params.num_qubits);
-                        sim.reset();
-                        sim
-                    },
-                    |mut sim| {
-                        run_circuit(&mut sim, &params, rounds);
-                        black_box(sim)
-                    },
-                    BatchSize::SmallInput,
-                );
-            });
-
-            // --- GpuStabParallel ---
-            group.bench_with_input(BenchmarkId::new("GpuStabParallel", &label), &(), |b, ()| {
-                b.iter_batched(
-                    || {
-                        let mut sim = GpuStabParallel::new(params.num_qubits);
-                        sim.reset();
-                        sim
-                    },
-                    |mut sim| {
-                        run_circuit(&mut sim, &params, rounds);
-                        black_box(sim)
-                    },
-                    BatchSize::SmallInput,
-                );
-            });
+            let memory = RotatedMemory::new(distance, rounds);
+            memory.bench(&mut group, "DenseStab", DenseStab::with_seed);
+            memory.bench(&mut group, "DenseStabColOnly", DenseStabColOnly::with_seed);
+            memory.bench(&mut group, "DenseStabRowOnly", DenseStabRowOnly::with_seed);
+            memory.bench(&mut group, "SparseColOnly", SparseColOnly::with_seed);
+            memory.bench(&mut group, "SparseRowOnly", SparseRowOnly::with_seed);
+            memory.bench(&mut group, "SparseStab", SparseStab::with_seed);
+            memory.bench(&mut group, "GpuStab", GpuStab::with_seed);
+            memory.bench(&mut group, "GpuStabOpt", GpuStabOpt::with_seed);
+            memory.bench(&mut group, "GpuStabParallel", GpuStabParallel::with_seed);
         }
     }
-
     group.finish();
 }

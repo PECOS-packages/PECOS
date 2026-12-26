@@ -227,7 +227,7 @@ impl ShotVec {
                         Value::Number(n.into())
                     } else if let Ok(n) = value_str.parse::<f64>() {
                         serde_json::Number::from_f64(n)
-                            .map_or_else(|| Value::String(value_str), Value::Number)
+                            .map_or(Value::String(value_str), Value::Number)
                     } else {
                         Value::String(value_str)
                     };

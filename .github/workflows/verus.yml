@@ -10,6 +10,9 @@ on:
     paths:
       - 'crates/pecos-core/src/pauli/**'
       - 'crates/pecos-core/verification/**'
+      - 'crates/pecos-quantum/src/pauli_sequence.rs'
+      - 'crates/pecos-quantum/src/pauli_sequence/**'
+      - 'crates/pecos-quantum/verification/**'
       - 'crates/pecos-simulators/src/dense_stab.rs'
       - 'crates/pecos-simulators/src/dense_stab/**'
       - 'crates/pecos-simulators/src/dense_stab_variants.rs'
@@ -23,6 +26,9 @@ on:
     paths:
       - 'crates/pecos-core/src/pauli/**'
       - 'crates/pecos-core/verification/**'
+      - 'crates/pecos-quantum/src/pauli_sequence.rs'
+      - 'crates/pecos-quantum/src/pauli_sequence/**'
+      - 'crates/pecos-quantum/verification/**'
       - 'crates/pecos-simulators/src/dense_stab.rs'
       - 'crates/pecos-simulators/src/dense_stab/**'
       - 'crates/pecos-simulators/src/dense_stab_variants.rs'

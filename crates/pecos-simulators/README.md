@@ -243,23 +243,32 @@ once. It counts factors of i separately because each pair adds a minus.
 The [row proof](verification/mz_rows.rs) checks the high phase bit against
 a model that counts every crossing before updating the accumulated X bits.
 It assumes the selected rows fit in the supplied planes and the caller
-zeroes the accumulator. The caller also maintains agreement between
-the row and column views.
+zeroes the accumulator.
 
 The [selection proof](verification/mz_selection.rs) connects the shared
 shortcut and column-only product to the tableau. It assumes that the
 stabilizers commute, each stabilizer anticommutes with exactly its paired
 destabilizer, and the commutation pattern against all rows distinguishes
 Pauli labels up to sign. Under these assumptions, a padded mask produces
-the label of Z on the target
-**if and only if** the stabilizer X column is zero and the mask equals
-the destabilizer X column.
+the label of Z on the target **if and only if** the stabilizer X column
+is zero and the mask equals the destabilizer X column.
 
 For Hermitian stabilizers the proof also derives that the selected
 product has real phase and that the shortcut, when applicable, gives
-the same sign as the full product. The caller supplies a valid qubit,
-the correct column slices and zero padding. Equivalence of the packed
-row and column models under transposition remains outside these proofs.
+the same sign as the full product.
+
+The [layout proof](verification/mz_layouts.rs) assumes the packed X and Z
+rows are transposes of the corresponding columns, with zero row padding.
+For the same padded selection and sign bits, it proves the two models
+agree on the accumulated X bits and phase modulo four after each word
+of generators. This includes a partially filled final word. The
+verification caller `check_layouts` combines this result with the
+selection proof and checks that both production kernels return the same
+sign for deterministic Z measurement.
+
+The simulator remains responsible for keeping the views synchronized,
+supplying the correct slices for a valid qubit, zeroing padding and
+clearing scratch before the row product.
 
 The [Kani harness](verification/dense_mz_scan.rs) checks the column-only
 [stabilizer X scan](src/dense_stab_variants/mz_scan.rs) against a

@@ -4,6 +4,7 @@ import math
 
 import pecos_rslib_exp as exp
 import pytest
+from pecos_rslib import _gate_bindings_symbols
 
 
 @pytest.fixture(params=[exp.Mast, exp.StabMps, exp.StabMpsCompile])
@@ -30,6 +31,11 @@ def test_rejects_overlapping_locations(sim, gate, locations, duplicates):
 
 
 def snapshot(sim):
+    """StabMps exposes its state; Mast and StabMpsCompile expose only counters.
+
+    The counters change whenever a non-Clifford rotation is applied, so they
+    show whether a rotation ran, but not which qubit it ran on.
+    """
     if isinstance(sim, exp.Mast):
         return sim.num_ancillas_used
     if isinstance(sim, exp.StabMpsCompile):
@@ -190,6 +196,47 @@ class RejectsFirst:
 
 
 ROTATIONS = [("RX", {0, 1}), ("RY", {0, (1,)}), ("RZ", {0, 1}), ("RZZ", {(0, 1), (2, 3)})]
+
+
+@pytest.mark.parametrize("simulator_class", [exp.Mast, exp.StabMps, exp.StabMpsCompile])
+def test_rotations_table_lists_every_angle_gate(simulator_class):
+    """Probe every registered gate spelling without an angle; the ones that ask for one must be in ROTATIONS.
+
+    The exp simulators publish no list of their gates, so the probe uses the
+    shared spelling registry and the error a missing angle raises.
+    """
+    angle_gates = set()
+    for spelling, _, _, qubit_count in _gate_bindings_symbols():
+        try:
+            make_sim(simulator_class).run_gate(spelling, {0} if qubit_count == 1 else {(0, 1)})
+        except ValueError as error:
+            if f"{spelling} requires params with 'angle'" in str(error):
+                angle_gates.add(spelling)
+    assert angle_gates == {gate for gate, _ in ROTATIONS}
+
+
+class RaisingIterSet(set):
+    def __iter__(self):
+        msg = "location iteration refused"
+        raise RuntimeError(msg)
+
+
+class FailingAfterOneSet(set):
+    def __iter__(self):
+        yield next(set.__iter__(self))
+        msg = "location iteration refused"
+        raise RuntimeError(msg)
+
+
+@pytest.mark.parametrize("simulator_class", [exp.Mast, exp.StabMps, exp.StabMpsCompile])
+@pytest.mark.parametrize("set_class", [RaisingIterSet, FailingAfterOneSet])
+@pytest.mark.parametrize(("gate", "locations"), [("X", {1, 3}), ("CX", {(0, 1), (2, 3)})])
+def test_propagates_location_set_iteration_errors(simulator_class, set_class, gate, locations):
+    sim = make_sim(simulator_class)
+    sim.run_gate("X", {0, 2})
+    with pytest.raises(RuntimeError, match="location iteration refused"):
+        sim.run_gate(gate, set_class(locations))
+    assert sim.run_gate("MZ", {0, 1, 2, 3}) == {0: 1, 1: 0, 2: 1, 3: 0}
 
 
 @pytest.mark.parametrize("simulator_class", [exp.Mast, exp.StabMps, exp.StabMpsCompile])

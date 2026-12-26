@@ -19,7 +19,8 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   a qubit collection fails instead of applying the qubits read so far, and
   reject keys other than `"X"`, `"Y"`, and `"Z"` with `ValueError` instead of
   ignoring them. Code that mutates the location set or the fault mapping while
-  it is being converted no longer raises a Rust `PanicException`.
+  it is being converted no longer raises a Rust `PanicException`, and an error
+  raised while iterating a `set` subclass of locations propagates unchanged.
 
 - **Fixed:** The Mast Python bindings and the Selene MAST plugin now report an
   error before applying any gate in a call that would exceed `max_non_clifford`,

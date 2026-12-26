@@ -137,10 +137,12 @@ const INSTALL_TEMP_PREFIX: &str = ".install-";
 ///
 /// The final rename replaces whatever entry `dest` names (a file, a symlink, or
 /// a hard link) without writing through it, and any failure keeps the
-/// previously installed library. Concurrent installs of the same library each
-/// rename their own complete copy into place. A process killed mid-copy can leave
-/// an `.install-*` file in the destination directory; `pecos selene clean`
-/// removes it.
+/// previously installed library. The temporary file's handle is closed before
+/// the rename. On Unix, concurrent installs of the same library each rename their
+/// own complete copy into place; on Windows, a rename can fail while another
+/// process holds the destination open, and the error says to retry. A process
+/// killed mid-copy can leave an `.install-*` file in the destination directory,
+/// which local wheel builds package until `pecos selene clean` removes `_dist`.
 fn install_library(src: &Path, dest: &Path, rebuild: &str) -> io::Result<u64> {
     let with_context = |action: &str, path: &Path, error: io::Error| {
         io::Error::new(
@@ -167,14 +169,15 @@ fn install_library(src: &Path, dest: &Path, rebuild: &str) -> io::Result<u64> {
     let temporary = tempfile::Builder::new()
         .prefix(INSTALL_TEMP_PREFIX)
         .tempfile_in(dest_dir)
-        .map_err(|error| with_context("create a temporary file in", dest_dir, error))?;
-    let bytes = fs::copy(src, temporary.path()).map_err(|error| {
+        .map_err(|error| with_context("create a temporary file in", dest_dir, error))?
+        .into_temp_path();
+    let bytes = fs::copy(src, &temporary).map_err(|error| {
         io::Error::new(
             error.kind(),
             format!(
                 "cannot copy {} to {}: {error}",
                 src.display(),
-                temporary.path().display()
+                temporary.display()
             ),
         )
     })?;
@@ -646,6 +649,9 @@ mod tests {
         assert_eq!(stray_entries(directory.path()), Vec::<PathBuf>::new());
     }
 
+    // Unix only: Windows can refuse a rename while another thread's rename holds
+    // the destination open, which the install reports as a retryable error.
+    #[cfg(unix)]
     #[test]
     fn concurrent_installs_of_one_library_all_succeed() {
         let (directory, src, dest) = library_paths();

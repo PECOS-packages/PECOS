@@ -1148,7 +1148,7 @@ mod proptest_tests {
             prop_assert_eq!(seq.ops.len(), 1);
         }
 
-        /// Conversion to CommandQueue works for non-conditional circuits
+        /// Conversion to `CommandQueue` works for non-conditional circuits
         #[test]
         fn command_queue_conversion_works(ops in random_ops(30)) {
             let mut builder = OpBuilder::new();

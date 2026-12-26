@@ -515,7 +515,7 @@ impl GateType {
     /// Deprecated spelling of [`GateType::MeasureZLeaked`].
     ///
     /// This associated const works in values and patterns, but cannot be `use`-imported.
-    #[deprecated(note = "renamed to GateType::MeasureZLeaked")]
+    #[deprecated(since = "0.2.0", note = "renamed to GateType::MeasureZLeaked")]
     #[allow(non_upper_case_globals)]
     pub const MeasureLeaked: GateType = GateType::MeasureZLeaked;
 

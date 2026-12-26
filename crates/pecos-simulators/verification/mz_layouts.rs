@@ -3,7 +3,8 @@
 //! Equivalence of the packed-row and column actions on the same generators.
 use super::{act, block, crossings, fixed, product, State};
 use crate::mz_selection::{
-    check_fixed, entry, fixed_input, padded, selected, support, target, width, Tableau,
+    check_fixed, column, complete, entry, fixed_input, overlap, padded, pair, paired, row,
+    selected, signatures_match, support, target, width, Label, Tableau,
 };
 use crate::set_bits::{bit, clear_lowest};
 use crate::{count_step, dot, scalar, Action};
@@ -144,13 +145,13 @@ proof fn same_action(v: Views, s: State, a: Action, i: int)
 {
     let w = width(v.n);
     count_crossings(v, s, a, i, w);
-    let next = act(v.rx, v.rz, i * w, s);
-    let next_a = crate::act(v.cx, v.cz, w, i / 64, (i % 64) as u32, a);
-    assert forall|j: int, k: u32| 0 <= j < w && k < 64 implies #[trigger] bit(next.basis[j], k) == (
-    64 * j + k < v.n && next_a.basis[64 * j + k]) by {
+    let packed_x = act(v.rx, v.rz, i * w, s).basis;
+    let scalar_x = crate::act(v.cx, v.cz, w, i / 64, (i % 64) as u32, a).basis;
+    assert forall|j: int, k: u32| 0 <= j < w && k < 64 implies #[trigger] bit(packed_x[j], k) == (64
+        * j + k < v.n && scalar_x[64 * j + k]) by {
         let x = v.rx[i * w + j];
         let b = s.basis[j];
-        assert(next.basis[j] == b ^ x);
+        assert(packed_x[j] == b ^ x);
         assert(bit(b ^ x, k) == (bit(b, k) != bit(x, k))) by (bit_vector)
             requires
                 k < 64,
@@ -159,7 +160,7 @@ proof fn same_action(v: Views, s: State, a: Action, i: int)
         assert(bit(b, k) == (64 * j + k < v.n && a.basis[64 * j + k]));
         let q = 64 * j + k;
         if q < v.n {
-            assert(next_a.basis[q] == (a.basis[q] != entry(v.cx, v.n, q, i)));
+            assert(scalar_x[q] == (a.basis[q] != entry(v.cx, v.n, q, i)));
         }
     }
 }
@@ -308,6 +309,80 @@ fn check_layouts(
     let row = fixed::product_sign(m, signs, imag, rx, rz, scratch);
     assert(row == col);
     row
+}
+
+// Keep this caller free of preconditions so that restricting fixed_input
+// to singleton measurements breaks verification. The stabilizers YI and
+// ±YZ multiply to ±IZ. Their paired destabilizers XX and IX both have X
+// on site 1, so measuring it selects both rows.
+fn check_two_factor_measurement(negative: bool) {
+    let cx = [3u64, 0];
+    let cz = [3u64, 2];
+    let rx = [1u64, 1];
+    let rz = [1u64, 3];
+    let mask = [3u64];
+    let signs = [2 * (negative as u64)];
+    let imag = [3u64];
+    let mut scratch = [0u64];
+    let ghost t = Tableau { n: 2, sx: cx@, sz: cz@, dx: seq![1u64, 3u64], dz: seq![0u64, 0u64] };
+    proof {
+        assert(forall|k: u32|
+            k < 64 ==> {
+                &&& !bit(0u64, k)
+                &&& bit(1u64, k) == (k == 0)
+                &&& bit(2u64, k) == (k == 1)
+                &&& bit(3u64, k) == (k < 2)
+            }) by (bit_vector);
+        reveal_with_fuel(pair, 3);
+        reveal_with_fuel(overlap, 3);
+        assert(paired(t));
+
+        // Matching all four commutation bits forces the two labels to agree.
+        assert forall|a: Label, b: Label|
+            a.len() == 2 && b.len() == 2 && #[trigger] signatures_match(t, a, b) implies a == b by {
+            assert(pair(a, row(t, 0, true), 2) == pair(b, row(t, 0, true), 2));
+            assert(pair(a, row(t, 1, true), 2) == pair(b, row(t, 1, true), 2));
+            assert(pair(a, row(t, 0, false), 2) == pair(b, row(t, 0, false), 2));
+            assert(pair(a, row(t, 1, false), 2) == pair(b, row(t, 1, false), 2));
+            assert(a =~= b);
+        }
+        assert(complete(t));
+        assert(column(t.dx, 2, 1) =~= mask@);
+        assert(column(t.sx, 2, 1) =~= seq![0u64]);
+        assert(scratch@ =~= Seq::new(1, |j: int| 0u64));
+
+        count_step(3);
+        count_step(1);
+        count_step(0);
+        reveal_with_fuel(crate::weight, 2);
+        assert(crate::weight(mask@, 1) == 2);
+        assert(crate::single(mask@, signs@).is_none());
+    }
+    let outcome = check_layouts(
+        Ghost(t),
+        1,
+        2,
+        &mask,
+        &signs,
+        &imag,
+        &cx,
+        &cz,
+        &rx,
+        &rz,
+        &mut scratch,
+    );
+    proof {
+        // The two factors of i cancel the crossing on site 0.
+        reveal_with_fuel(product, 2);
+        reveal_with_fuel(scalar, 3);
+        reveal_with_fuel(block, 3);
+        reveal_with_fuel(crossings, 2);
+        assert(3u64.trailing_zeros() == 0 && 2u64.trailing_zeros() == 1);
+        assert((3u64 ^ (1u64 << 0)) == 2 && (2u64 ^ (1u64 << 1)) == 0) by (bit_vector);
+        assert((0u64 ^ 1) == 1 && (1u64 & 0) == 0 && (3u64 & 1) == 1) by (bit_vector);
+        assert(scalar(3, signs@[0], 3) == 2 + 2 * (negative as int));
+        assert(outcome == negative);
+    }
 }
 
 } // verus!

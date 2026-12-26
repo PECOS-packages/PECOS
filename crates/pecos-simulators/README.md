@@ -266,6 +266,12 @@ verification caller `check_layouts` combines this result with the
 selection proof and checks that both production kernels return the same
 sign for deterministic Z measurement.
 
+The same file checks a two-qubit example with stabilizers YI and ±YZ.
+Measuring the second qubit selects both generators. Their product is
+±IZ, so the result must follow the second generator’s sign. The example
+has no preconditions and fails verification if the shared input contract
+excludes this two-factor case.
+
 The simulator remains responsible for keeping the views synchronized,
 supplying the correct slices for a valid qubit, zeroing padding and
 clearing scratch before the row product.

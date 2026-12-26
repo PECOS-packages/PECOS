@@ -137,12 +137,13 @@ const INSTALL_TEMP_PREFIX: &str = ".install-";
 ///
 /// The final rename replaces whatever entry `dest` names (a file, a symlink, or
 /// a hard link) without writing through it, and any failure keeps the
-/// previously installed library. The temporary file's handle is closed before
-/// the rename. On Unix, concurrent installs of the same library each rename their
-/// own complete copy into place; on Windows, a rename can fail while another
+/// previously installed library. The temporary file's handle is closed as soon
+/// as it is created. On Unix, concurrent installs of the same library each rename
+/// their own complete copy into place; on Windows, a rename can fail while another
 /// process holds the destination open, and the error says to retry. A process
 /// killed mid-copy can leave an `.install-*` file in the destination directory,
-/// which local wheel builds package until `pecos selene clean` removes `_dist`.
+/// which local wheel builds of most plugins package until `pecos selene clean`
+/// removes `_dist`.
 fn install_library(src: &Path, dest: &Path, rebuild: &str) -> io::Result<u64> {
     let with_context = |action: &str, path: &Path, error: io::Error| {
         io::Error::new(

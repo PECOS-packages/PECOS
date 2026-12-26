@@ -52,6 +52,7 @@ use pecos_core::{ParsePauliStringError, PauliOperator, PauliString, Phase, Quart
 use std::fmt;
 use std::str::FromStr;
 
+mod affine;
 mod packed;
 
 /// A binary matrix over GF(2), represented row-major as packed `u64` words.
@@ -219,6 +220,44 @@ impl F2Matrix {
         let mut mat = self.clone();
         let pivots = elimination::reduce(&mut mat.rows, mat.num_cols);
         (mat, pivots)
+    }
+
+    /// Solves the augmented binary system `[A | b]` in place.
+    ///
+    /// Returns `None` exactly when the equations are inconsistent. Otherwise
+    /// the result is a particular solution of `A x = b` and a matrix whose
+    /// rows form a basis of the kernel of `A`. The point sets every free
+    /// variable to zero. Direction rows follow increasing free-column order,
+    /// with an identity submatrix on those columns. Each solution is the
+    /// point XOR a unique subset of direction rows. This basis can differ
+    /// from the one returned by [`Self::kernel`] on `A`.
+    ///
+    /// A unique solution has a zero-row direction matrix of the original
+    /// variable width. A single input column represents zero variables.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the matrix has no right-hand-side column.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use pecos_quantum::F2Matrix;
+    ///
+    /// // x₀ + x₁ = 1, with x₁ free.
+    /// let system = F2Matrix::from_rows(vec![vec![1, 1, 1]]);
+    /// let (point, directions) = system.solve_augmented().unwrap();
+    /// assert_eq!(point, [1, 0]);
+    /// assert_eq!(directions.rows(), [[1, 1]]);
+    /// ```
+    #[must_use]
+    pub fn solve_augmented(mut self) -> Option<(Vec<u8>, Self)> {
+        let n = self
+            .num_cols
+            .checked_sub(1)
+            .expect("missing right-hand side");
+        let (point, rows) = affine::solve(&mut self.rows, n)?;
+        Some((point, Self { rows, num_cols: n }))
     }
 
     /// Creates an identity matrix of the given size.

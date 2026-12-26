@@ -102,6 +102,25 @@ reconstruct it from the basis.
 Run `cargo test --locked -p pecos-quantum --test f2_kernel` to exercise the
 public methods independently.
 
+## Affine systems over GF(2)
+
+`F2Matrix::solve_augmented()` consumes a matrix `[A | b]` with one
+right-hand-side column. A pivot in that column means the equations are
+inconsistent and the method returns `None`. Otherwise it returns a dense
+point and a packed direction matrix. XOR any subset of direction rows
+into the point to obtain a solution. Every solution arises exactly once.
+
+The [solver](src/pauli_sequence/affine.rs) uses one reduction. The point
+sets all free variables to zero. Each direction ends at its free column,
+and these columns increase from row to row. This convention can give a
+different basis from `kernel()`. A unique solution has zero directions
+and the matrix retains its variable width.
+
+The [proof](verification/affine_spec.rs) checks the dense point, the packed
+directions including zero padding, and the full solution set under the same
+packed shape assumptions as the reducer. Run `just verus` for the proof and
+`cargo test --locked -p pecos-quantum --test f2_affine` for the public API.
+
 ## Circuit diagrams
 
 Both circuit types provide `to_svg()`, `to_tikz()`, `to_dot()`, `to_ascii()`, and

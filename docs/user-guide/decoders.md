@@ -228,14 +228,18 @@ For Tesseract and Tesseract Trellis this applies to decoder specs, including
 `decode_batch` keep their `low_confidence` result contract and do not raise for
 a parity violation.
 
-A*, PECOS UF, PyMatching, both Tesseract decoders, mwpf, the six
-support-reducing families above, beam windows and logical subgraphs build
-parity rules once at construction. Per-shot checks are inexpensive. Setup is
-typically negligible for circuit-level DEMs (about 1.4 ms for 1,008 detectors).
-For hyperedge-only matrices it grows roughly cubically with the number of
-checks. In a local release build, random weight-4 columns at three columns per
-check took about 0.37, 3.3 and 45 seconds for 4,000, 8,000 and 16,000 checks,
-respectively.
+A*, PECOS UF, both Tesseract decoders, mwpf, the six support-reducing
+families above, beam windows and logical subgraphs build parity rules at
+construction. BeliefFind builds two sets, one for BP-OSD and one for union
+find. PyMatching prepares rules when loading a DEM or check matrix and
+rebuilds them on the first decode after a graph change.
+
+Per-shot checks are inexpensive. Setup typically takes milliseconds for a
+circuit-level DEM with 1,008 detectors. For hyperedge-only matrices the cost
+grows roughly cubically with the number of checks. Timings vary by machine.
+In release builds, random weight-4 columns at three columns per check took
+under a second for 4,000 checks, a few seconds for 8,000 and tens of seconds
+for 16,000.
 
 Raw BP-OSD, BP-LSD, soft-information BP and BeliefFind builders require finite
 priors strictly in `(0, 1)`. MBP requires a finite error rate in `(0, 1)` and
@@ -859,8 +863,13 @@ Supplied `^` decompositions remain supported and are used verbatim when every
 component touches at most two detectors. Mixing them with raw hyperedges is an
 error. Hybrid belief matching still takes separate full and decomposed models.
 Windowed decoding projects the full model using the inner spec's policy before
-windowing; beam search still requires graphlike input in its phase-1 windows.
-A graph decoder in beam phase 2 projects the full residual model under Refuse.
+windowing.
+
+For `beamsearch`, supply a decomposed model. Phase 1 requires graphlike
+components in every window. A graph decoder in phase 2 projects the full
+residual model under Refuse, but this can only help with raw hyperedges
+entirely at negative times, outside all phase-1 windows.
+
 Drop is rejected in compositions without a shared projection report, including
 beam search and mixed graph/hypergraph ensembles. Every graph member must share
 the policy and the composition must resolve to a shared projection before Drop

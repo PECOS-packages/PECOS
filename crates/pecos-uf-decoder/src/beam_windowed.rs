@@ -26,7 +26,8 @@ pub struct BeamWindowConfig {
     /// components at non-negative times, use at least `core_extend` plus the
     /// longest detector time span rounded up. No buffer is needed if that
     /// span is zero or one window covers the model with no further windows.
-    /// A positive-probability component must not mix negative and non-negative times.
+    /// Detector times must be finite. Negative times require phase 2, and
+    /// a positive-probability component must not mix negative and non-negative times.
     /// Zero here means no buffer. The `beamsearch` spec resolves zero automatically.
     pub buffer_size: usize,
     /// Half-width of Type-2 seam windows in rounds. 0 = auto (step/2).
@@ -78,7 +79,21 @@ fn check_beam_buffer(
     step: usize,
     total: f64,
     config: &BeamWindowConfig,
+    has_phase_two: bool,
 ) -> Result<(), DecoderError> {
+    // Phase 1 starts at zero. Check even detectors absent from all components.
+    for (d, &time) in times.iter().enumerate() {
+        if !time.is_finite() {
+            return Err(DecoderError::InvalidConfiguration(format!(
+                "beamsearch detector D{d} has non-finite time {time}; detector times must be finite"
+            )));
+        }
+        if !has_phase_two && time < 0.0 {
+            return Err(DecoderError::InvalidConfiguration(format!(
+                "beamsearch detector D{d} has negative time {time}; use phase 2 or non-negative detector times"
+            )));
+        }
+    }
     let buffer = config.buffer_size;
     let extend = config.core_extend;
     let mut longest = 0.0_f64;
@@ -130,8 +145,13 @@ fn check_beam_buffer(
         if detectors.len() > 5 {
             shown.push_str(", ...");
         }
+        let advice = if detectors.len() > 2 {
+            ". Raising the buffer alone is insufficient: beamsearch phase 1 needs graphlike components; decompose this error with ^"
+        } else {
+            ""
+        };
         return Err(DecoderError::InvalidConfiguration(format!(
-            "beamsearch buffer {buffer} is too small for longest component span {longest} ({shown}) and core_extend {extend}; raise buffer to at least {minimum}. A detector without a time coordinate has time 0"
+            "beamsearch buffer {buffer} is too small for longest component span {longest} ({shown}) and core_extend {extend}; raise buffer to at least {minimum}. A detector without a time coordinate has time 0{advice}"
         )));
     }
     Ok(())
@@ -223,7 +243,8 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
     ///
     /// Returns `DecoderError` if the DEM is outside
     /// [`StructuredDem::from_dem_str`]'s strict flattened grammar, the beam width
-    /// is zero, the buffer is insufficient, or a factory fails.
+    /// is zero, the buffer is insufficient, a negative time lacks phase 2,
+    /// or a factory fails.
     pub fn from_dem<F1, F2>(
         dem: &str,
         config: BeamSearchConfig,
@@ -245,7 +266,8 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
     /// # Errors
     ///
     /// Returns `DecoderError` if the beam width is zero, the buffer is
-    /// insufficient, the model is incompatible, or a factory fails.
+    /// insufficient, any time is non-finite, a negative time lacks phase 2,
+    /// the model is incompatible, or a factory fails.
     pub fn from_structured_dem<F1, F2>(
         dem: &StructuredDem,
         config: BeamSearchConfig,
@@ -264,7 +286,14 @@ impl<D: EdgeTrackingDecoder> BeamSearchWindowedDecoder<D> {
         }
         let (det_times, num_detectors, step_size, total_t) =
             window_parameters(dem, &config.window)?;
-        check_beam_buffer(dem, &det_times, step_size, total_t, &config.window)?;
+        check_beam_buffer(
+            dem,
+            &det_times,
+            step_size,
+            total_t,
+            &config.window,
+            phase2_factory.is_some(),
+        )?;
         let buffer_size = config.window.buffer_size;
 
         let mut windows = Vec::new();
@@ -753,6 +782,150 @@ mod tests {
         ));
     }
 
+    fn full_uf(text: &str) -> Result<Box<dyn ObservableDecoder>, DecoderError> {
+        Ok(Box::new(UfDecoder::from_dem(
+            text,
+            UfDecoderConfig::fast(),
+        )?))
+    }
+
+    #[test]
+    fn beam_negative_times_require_phase_two() {
+        let dem = "error(0.1) D0 L0
+                   error(0.1) D1
+                   detector(0,0,-1) D0
+                   detector(0,0,0) D1
+                   detector(0,0,-1) D2";
+        let factory = |text: &str| UfDecoder::from_dem(text, UfDecoderConfig::windowed());
+        let mut decoder =
+            BeamSearchWindowedDecoder::from_dem(dem, two_window_config(), factory, Some(full_uf))
+                .unwrap();
+        assert_eq!(decoder.decode_to_observables(&[1, 0, 0]).unwrap(), 1);
+        assert!(matches!(
+            decoder.decode_obs(&[0, 0, 1]),
+            Err(DecoderError::InvalidSyndrome(_))
+        ));
+
+        // Also reject a negative detector absent from every mechanism.
+        for (text, id) in [(dem, "D0"), ("error(0.1) D0\ndetector(0,0,-1) D1", "D1")] {
+            let result = BeamSearchWindowedDecoder::from_dem(
+                text,
+                two_window_config(),
+                factory,
+                None::<fn(&str) -> Result<Box<dyn ObservableDecoder>, DecoderError>>,
+            );
+            let Err(DecoderError::InvalidConfiguration(message)) = result else {
+                panic!("negative detector {id} must require phase 2");
+            };
+            for part in [id, "negative time -1", "phase 2", "non-negative"] {
+                assert!(message.contains(part), "{message}");
+            }
+        }
+    }
+
+    #[test]
+    fn beam_ignores_wholly_negative_span_with_phase_two() {
+        let dem = "error(0.1) D0 D1 L0
+                   error(0.1) D2
+                   error(0.1) D3
+                   detector(0,0,-2) D0
+                   detector(0,0,-1) D1
+                   detector(0,0,1) D3";
+        let mut decoder = BeamSearchWindowedDecoder::from_dem(
+            dem,
+            two_window_config(),
+            |text| UfDecoder::from_dem(text, UfDecoderConfig::windowed()),
+            Some(full_uf),
+        )
+        .unwrap();
+        assert_eq!(decoder.num_windows(), 2);
+        assert_eq!(decoder.decode_to_observables(&[1, 1, 0, 0]).unwrap(), 1);
+    }
+
+    #[test]
+    fn beam_rejects_nonfinite_detector_times() {
+        let mut dem = StructuredDem::from_dem_str("error(0.1) D0\ndetector D1").unwrap();
+        for time in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            dem.detector_coords[1] = Some(vec![0.0, 0.0, time]);
+            let result = BeamSearchWindowedDecoder::<UfDecoder>::from_structured_dem(
+                &dem,
+                two_window_config(),
+                |_| panic!("non-finite time {time} reached phase 1"),
+                Some(|m: &StructuredDem| full_uf(&m.to_dem_string())),
+            );
+            assert!(
+                matches!(result, Err(DecoderError::InvalidConfiguration(message))
+                if message.contains("D1") && message.contains("finite"))
+            );
+        }
+    }
+
+    #[test]
+    fn beam_buffer_names_hyperedge_decomposition() {
+        let dem = "error(0.1) D0 D1 D2\ndetector(0,0,2) D2";
+        let result = BeamSearchWindowedDecoder::from_dem(
+            dem,
+            two_window_config(),
+            |text| UfDecoder::from_dem(text, UfDecoderConfig::windowed()),
+            Some(full_uf),
+        );
+        let Err(DecoderError::InvalidConfiguration(message)) = result else {
+            panic!("expected a buffer refusal");
+        };
+        for part in ["raise buffer to at least 2", "phase 1", "graphlike", "^"] {
+            assert!(message.contains(part), "{message}");
+        }
+    }
+
+    #[test]
+    fn beamsearch_accepts_components_that_coincide_after_projection() {
+        use std::fmt::Write;
+        let mut dem = String::from("error(0.1) D5 D7 L0 ^ D5 D8\n");
+        for d in 0..9 {
+            writeln!(dem, "error(0.01) D{d}\ndetector(0,0,{d}) D{d}").unwrap();
+        }
+        let mut config = two_window_config();
+        config.window.step_size = 3;
+        config.window.buffer_size = 3;
+        let mut first_window = true;
+        let mut decoder = BeamSearchWindowedDecoder::from_dem(
+            &dem,
+            config,
+            |text| {
+                if first_window {
+                    // [0, 6) keeps D5 from both components, and L0 from just one.
+                    let window = StructuredDem::from_dem_str(text)?;
+                    assert_eq!(window.num_detectors, 6);
+                    let parts = &window.errors[0].components;
+                    assert_eq!(parts.len(), 2);
+                    assert!(parts.iter().all(|part| part.detectors == [5]));
+                    assert_eq!(
+                        parts
+                            .iter()
+                            .flat_map(|part| &part.observables)
+                            .copied()
+                            .collect::<Vec<_>>(),
+                        [0]
+                    );
+                    first_window = false;
+                }
+                UfDecoder::from_dem(text, UfDecoderConfig::windowed())
+            },
+            Some(full_uf),
+        )
+        .unwrap();
+        assert!(!first_window);
+        let mut reference = full_uf(&dem).unwrap();
+        for bits in 0_u16..512 {
+            let syndrome: [u8; 9] = std::array::from_fn(|bit| u8::from(bits & (1 << bit) != 0));
+            assert_eq!(
+                decoder.decode_to_observables(&syndrome).unwrap(),
+                reference.decode_to_observables(&syndrome).unwrap(),
+                "syndrome {syndrome:?}"
+            );
+        }
+    }
+
     #[test]
     fn beam_buffer_tracks_fractional_boundaries_and_extended_cores() {
         let build = |dem: &str, step_size, buffer_size, core_extend| {
@@ -816,15 +989,25 @@ mod tests {
             build(cancelled, 1, 0, 0),
             Err(DecoderError::InvalidConfiguration(_))
         ));
+        let with_phase_two = |text: &str, buffer_size| {
+            let mut config = two_window_config();
+            config.window.buffer_size = buffer_size;
+            BeamSearchWindowedDecoder::from_dem(
+                text,
+                config,
+                |window| UfDecoder::from_dem(window, UfDecoderConfig::windowed()),
+                Some(full_uf),
+            )
+        };
         let negative = "error(0.1) D0 D1\ndetector(0,0,-0.5) D0";
         assert!(matches!(
-            build(negative, 1, 10, 0),
+            with_phase_two(negative, 10),
             Err(DecoderError::InvalidConfiguration(message))
                 if message.contains("buffer 10") && message.contains("negative time -0.5")
         ));
         // A wholly negative component is never inside a window, so it cannot be cut.
         let separate = "error(0.1) D0\nerror(0.1) D1\ndetector(0,0,-1) D0\ndetector(0,0,0) D1";
-        assert!(build(separate, 1, 0, 0).is_ok());
+        assert!(with_phase_two(separate, 0).is_ok());
     }
 
     #[test]
@@ -854,14 +1037,7 @@ mod tests {
                 ..BeamSearchConfig::default()
             };
             let factory = |text: &str| UfDecoder::from_dem(text, UfDecoderConfig::windowed());
-            let full_factory = |text: &str| -> Result<Box<dyn ObservableDecoder>, DecoderError> {
-                Ok(Box::new(UfDecoder::from_dem(
-                    text,
-                    UfDecoderConfig::fast(),
-                )?))
-            };
-            let result =
-                BeamSearchWindowedDecoder::from_dem(dem, config, factory, Some(full_factory));
+            let result = BeamSearchWindowedDecoder::from_dem(dem, config, factory, Some(full_uf));
             if buffer_size < 3 {
                 assert!(
                     matches!(result, Err(DecoderError::InvalidConfiguration(message))
@@ -895,14 +1071,8 @@ mod tests {
             ..BeamSearchConfig::default()
         };
         let factory = |text: &str| UfDecoder::from_dem(text, UfDecoderConfig::windowed());
-        let full_factory = |text: &str| -> Result<Box<dyn ObservableDecoder>, DecoderError> {
-            Ok(Box::new(UfDecoder::from_dem(
-                text,
-                UfDecoderConfig::fast(),
-            )?))
-        };
         let mut decoder =
-            BeamSearchWindowedDecoder::from_dem(dem, config, factory, Some(full_factory)).unwrap();
+            BeamSearchWindowedDecoder::from_dem(dem, config, factory, Some(full_uf)).unwrap();
         assert_eq!(decoder.num_detectors(), Some(3));
         for length in [0, 2, 4] {
             assert!(
@@ -933,23 +1103,17 @@ mod tests {
             seed: 42,
         };
         let factory = |text: &str| UfDecoder::from_dem(text, UfDecoderConfig::windowed());
-        let full_factory = |text: &str| -> Result<Box<dyn ObservableDecoder>, DecoderError> {
-            Ok(Box::new(UfDecoder::from_dem(
-                text,
-                UfDecoderConfig::fast(),
-            )?))
-        };
         let mut text =
-            BeamSearchWindowedDecoder::from_dem(dem, config, factory, Some(full_factory)).unwrap();
+            BeamSearchWindowedDecoder::from_dem(dem, config, factory, Some(full_uf)).unwrap();
         let mut direct = BeamSearchWindowedDecoder::from_structured_dem(
             &model,
             config,
             factory,
-            Some(|m: &StructuredDem| full_factory(&m.to_dem_string())),
+            Some(|m: &StructuredDem| full_uf(&m.to_dem_string())),
         )
         .unwrap();
         assert_eq!(text.num_windows(), direct.num_windows());
-        let mut mono = full_factory(dem).unwrap();
+        let mut mono = full_uf(dem).unwrap();
         let mut syndrome = vec![0; model.num_detectors];
         for d in 0..model.num_detectors {
             syndrome[d] = 1;

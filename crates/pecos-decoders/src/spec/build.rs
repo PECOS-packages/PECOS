@@ -3395,6 +3395,7 @@ mod projection_tests {
         }
     }
 
+    // contract: phase 2 projects hyperedges outside phase 1 and names its typed policy.
     #[cfg(feature = "uf")]
     #[test]
     fn beam_phase_two_projects_and_names_typed_policy() {
@@ -3428,9 +3429,20 @@ mod projection_tests {
         }
         // Only phase 2 sees the all-negative hyperedge. D3 gives phase 1
         // a graphlike window to build.
-        let text = format!(
-            "{IRREDUCIBLE}detector(0,0,-1) D0\ndetector(0,0,-1) D1\ndetector(0,0,-1) D2\nerror(0.1) D3"
-        );
+        let coords = "detector(0,0,-1) D0\ndetector(0,0,-1) D1\ndetector(0,0,-1) D2\nerror(0.1) D3";
+        LEAF_MODELS.with(|models| models.borrow_mut().clear());
+        let mut beam = spec
+            .build(&DecodeModel::SingleDem(format!("{RAW}{coords}")))
+            .unwrap();
+        assert_eq!(beam.decode_to_observables(&[1, 1, 1, 0]).unwrap(), 1);
+        LEAF_MODELS.with(|models| {
+            let models = models.borrow();
+            let Some(DecodeModel::StructuredDem(projected)) = models.last() else {
+                panic!("expected phase-2 projection");
+            };
+            assert_eq!(projected.errors[0].components.len(), 2);
+        });
+        let text = format!("{IRREDUCIBLE}{coords}");
         for model in [
             DecodeModel::SingleDem(text.clone()),
             DecodeModel::StructuredDem(StructuredDem::from_dem_str(&text).unwrap()),

@@ -11,10 +11,14 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   BP+OSD, BeliefFind, native Relay BP and Min-Sum BP, mwpf, and PyMatching now
   reject syndromes outside their own model's span before decoding (#1868).
   They return `InvalidSyndrome` (`ValueError` in Python), naming the fired
-  detectors in a violated even-parity rule. Building the rules once per model
-  adds little cost per shot and takes about 1.4 ms for a 1,008-detector circuit
-  DEM, but setup grows roughly cubically for hyperedge-only matrices (about
-  0.37, 3.3 and 45 seconds for 4,000, 8,000 and 16,000 checks in release builds).
+  detectors in a violated even-parity rule. Per-shot checks are inexpensive.
+  BeliefFind builds separate rules for BP-OSD and union find. PyMatching
+  prepares rules when loading a DEM or check matrix and rebuilds them on the
+  first decode after a graph change. Setup takes milliseconds for a typical
+  1,008-detector circuit DEM and grows roughly cubically for hyperedge-only
+  matrices. Timings vary by machine. In release builds, setup for random
+  weight-4 columns at three columns per check took under a second for 4,000
+  checks, a few seconds for 8,000 and tens of seconds for 16,000.
   BP+LSD, BP+OSD, BeliefFind, Relay BP and Min-Sum BP also reject a fired
   check that no column touches, with the unflippable-detector wording of the
   #1266 entry below. BP+LSD, BP+OSD and BeliefFind syndrome inputs also check
@@ -27,10 +31,17 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   decides feasibility on the residual syndrome and its decoder family
   determines the error wording. A Rust `BeamSearchWindowedDecoder` built
   without phase 2 reports such violations with global detector indices before
-  decoding. Beam search rejects a positive-probability component that mixes
-  negative and non-negative detector times. For multiple windows and a
-  positive span, the buffer must cover `core_extend` plus the longest
-  non-negative-time component span rounded up, ignoring zero priors.
+  decoding. Beam search requires finite detector times and needs phase 2
+  for negative times. A positive-probability component cannot mix negative
+  and non-negative times. For multiple windows and a positive span, the
+  buffer must cover `core_extend` plus the longest non-negative-time component
+  span rounded up, ignoring zero priors. An insufficient buffer causes
+  `InvalidConfiguration` at construction (`ValueError` in Python). The Rust
+  `BeamSearchConfig::default()` uses a literal zero buffer and fails this
+  check on multi-window DEMs with components spanning rounds, including the
+  repository's d3 surface-code DEM. The `beamsearch` spec's automatic buffer
+  covers the d3 span. Phase 1 still requires graphlike components, so
+  decompose raw hyperedges with `^`.
   Committing truncated columns could reject sampled shots and accept
   out-of-span ones.
   `UfDecoder::from_matching_graph` now returns `InvalidGraph` for an endpoint

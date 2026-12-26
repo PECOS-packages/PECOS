@@ -409,7 +409,7 @@ impl DemSupport {
     pub fn explain_rejection(
         &self,
         mut error: DecoderError,
-        syndrome: &ndarray::Array1<u8>,
+        syndrome: ndarray::ArrayView1<'_, u8>,
         rules: Option<&ParityRules>,
     ) -> DecoderError {
         if let DecoderError::InvalidSyndrome(message) = &mut error {
@@ -428,7 +428,7 @@ impl DemSupport {
     pub fn append_bias_explanation(
         &self,
         message: &mut String,
-        syndrome: &ndarray::Array1<u8>,
+        syndrome: ndarray::ArrayView1<'_, u8>,
         rules: Option<&ParityRules>,
     ) {
         // Inner decoders check untouched rows before checking parity. With a
@@ -1147,7 +1147,7 @@ where
             .map_err(|error| {
                 self.support.explain_rejection(
                     error.into(),
-                    &self.syndrome_arr,
+                    self.syndrome_arr.view(),
                     self.decoder.parity_rules(),
                 )
             })?;

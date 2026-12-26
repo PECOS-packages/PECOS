@@ -3842,13 +3842,15 @@ impl PyDemAwareDecoder {
         let arr = Array1::from_vec(syndrome);
         let ldpc_error = |mut error, rules| {
             if let pecos_decoders::LdpcError::InvalidSyndrome(message) = &mut error {
-                self.support.append_bias_explanation(message, &arr, rules);
+                self.support
+                    .append_bias_explanation(message, arr.view(), rules);
             }
             decoder_runtime_error_to_py(error)
         };
         let relay_error = |mut error, rules| {
             if let pecos_decoders::RelayBpError::InvalidSyndrome(message) = &mut error {
-                self.support.append_bias_explanation(message, &arr, rules);
+                self.support
+                    .append_bias_explanation(message, arr.view(), rules);
             }
             relay_error_to_py(error)
         };

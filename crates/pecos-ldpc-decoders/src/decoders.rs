@@ -1184,7 +1184,7 @@ impl pecos_decoder_core::ObservableDecoder for WeightedUnionFindDecoder {
             .map_err(|error| {
                 self.support.explain_rejection(
                     error.into(),
-                    &syndrome,
+                    syndrome.view(),
                     Some(&self.decoder.parity_rules),
                 )
             })?;

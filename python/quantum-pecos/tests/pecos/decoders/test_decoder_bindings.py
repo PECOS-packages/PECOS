@@ -253,17 +253,28 @@ class TestFusionBlossomDecoder:
         assert decoder is not None
         assert decoder.num_nodes > 0
 
-    def test_clear_for_reuse(self) -> None:
-        """Test clear() for efficient decoder reuse."""
+    def test_legacy_erasures_match_serial(self) -> None:
+        """Erasing edge 1 makes the path through node 1 cheaper than edge 0."""
         from pecos_rslib.decoders import FusionBlossomDecoder
 
-        decoder = FusionBlossomDecoder.from_check_matrix([[1, 1, 0], [0, 1, 1]])
+        for solver in ("serial", "legacy"):
+            decoder = FusionBlossomDecoder(num_nodes=3, solver=solver)
+            decoder.add_edge(0, 2, [], 0.005)
+            decoder.add_edge(0, 1, [0], 0.005)
+            decoder.add_edge(1, 2, [], 0.003)
 
-        # Decode multiple syndromes with clear
-        for _ in range(3):
-            result = decoder.decode_syndrome([0, 0])
-            assert result is not None
-            decoder.clear()
+            assert decoder.decode_from_defects([0, 2], erasures=[1]).observable_flips[0] == 1
+            assert decoder.decode_from_defects([0, 2]).observable_flips[0] == 0
+
+    def test_decode_after_clear(self) -> None:
+        """Shots need no clear(). Calling clear() drops the cached solver."""
+        from pecos_rslib.decoders import FusionBlossomDecoder
+
+        decoder = FusionBlossomDecoder(num_nodes=2)
+        decoder.add_edge(0, 1, [0], 1.0)
+        assert decoder.decode_syndrome([1, 1]).observable_flips[0] == 1
+        decoder.clear()
+        assert decoder.decode_syndrome([1, 1]).observable_flips[0] == 1
 
 
 class TestBpResult:

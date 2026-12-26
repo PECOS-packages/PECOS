@@ -222,7 +222,7 @@ impl F2Matrix {
         (mat, pivots)
     }
 
-    /// Solves the augmented binary system `[A | b]` in place.
+    /// Consumes the augmented binary system `[A | b]` and reduces it in place.
     ///
     /// Returns `None` exactly when the equations are inconsistent. Otherwise
     /// the result is a particular solution of `A x = b` and a matrix whose
@@ -234,6 +234,11 @@ impl F2Matrix {
     ///
     /// A unique solution has a zero-row direction matrix of the original
     /// variable width. A single input column represents zero variables.
+    ///
+    /// For `n` variables and `f` free variables, the point uses `n` bytes and
+    /// the direction matrix stores `f * ceil(n / 64)` words of 64 bits, plus
+    /// per-row overhead. With no equations, the directions form the full
+    /// identity matrix, so output storage grows quadratically in `n`.
     ///
     /// # Panics
     ///

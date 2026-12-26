@@ -63,14 +63,26 @@ fn rhs_and_free_columns_across_words() {
     }
 }
 
-fn encode(row: &[u8], n: usize) -> u16 {
-    assert_eq!(row.len(), n);
-    let mut value = 0;
-    for (j, &bit) in row.iter().enumerate() {
-        assert!(bit <= 1);
-        value |= u16::from(bit) << j;
+#[test]
+fn direction_preserves_pivot_coordinates_across_words() {
+    // x[pivot] + x[pivot + 1] = 0. The last direction sets both bits.
+    for pivot in [63, 64, 127, 128] {
+        let n = pivot + 2;
+        let mut system = F2Matrix::zeros(1, n + 1);
+        system.set(0, pivot, 1);
+        system.set(0, pivot + 1, 1);
+
+        let mut expected = F2Matrix::zeros(n - 1, n);
+        for i in 0..n - 1 {
+            expected.set(i, i, 1);
+        }
+        expected.set(pivot, pivot + 1, 1);
+        assert_eq!(
+            system.solve_augmented(),
+            Some((vec![0; n], expected)),
+            "pivot={pivot}"
+        );
     }
-    value
 }
 
 #[test]
@@ -96,30 +108,50 @@ fn small_systems_generate_exactly_the_solutions() {
                         })
                     })
                     .collect();
+                let case = format_args!("m={m}, n={n}, bits={bits:#b}");
                 let Some((point, directions)) = system.solve_augmented() else {
-                    assert!(solutions.is_empty(), "m={m}, n={n}, bits={bits:#b}");
+                    assert!(solutions.is_empty(), "{case}");
                     continue;
                 };
-                assert_eq!(directions.num_cols(), n);
-                let mut span = vec![encode(&point, n)];
+                assert_eq!(directions.num_cols(), n, "{case}");
+                let encode = |row: &[u8]| {
+                    assert_eq!(row.len(), n, "{case}, row={row:?}");
+                    let mut value = 0_u16;
+                    for (j, &bit) in row.iter().enumerate() {
+                        assert!(bit <= 1, "{case}, row={row:?}, col={j}");
+                        value |= u16::from(bit) << j;
+                    }
+                    value
+                };
+                let mut span = vec![encode(&point)];
                 let rows = directions.rows();
                 let mut prev = None;
                 for (i, row) in rows.iter().enumerate() {
-                    let free = row.iter().rposition(|&v| v == 1).expect("zero direction");
-                    assert!(prev.is_none_or(|j| j < free));
+                    let delta = encode(row);
+                    let free = row
+                        .iter()
+                        .rposition(|&v| v == 1)
+                        .unwrap_or_else(|| panic!("zero direction {i}, {case}"));
+                    assert!(
+                        prev.is_none_or(|j| j < free),
+                        "{case}, direction={i}, prev={prev:?}, free={free}"
+                    );
                     prev = Some(free);
-                    assert_eq!(point[free], 0);
+                    assert_eq!(point[free], 0, "{case}, free={free}");
                     for (k, other) in rows.iter().enumerate() {
-                        assert_eq!(other[free], u8::from(i == k));
+                        assert_eq!(
+                            other[free],
+                            u8::from(i == k),
+                            "{case}, direction={k}, free={free}"
+                        );
                     }
-                    let delta = encode(row, n);
                     for k in 0..span.len() {
                         span.push(span[k] ^ delta);
                     }
                 }
                 // Keep duplicates so dependent directions also fail.
                 span.sort_unstable();
-                assert_eq!(span, solutions, "m={m}, n={n}, bits={bits:#b}");
+                assert_eq!(span, solutions, "{case}");
             }
         }
     }

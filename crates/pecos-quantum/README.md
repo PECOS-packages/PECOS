@@ -116,6 +116,12 @@ and these columns increase from row to row. This convention can give a
 different basis from `kernel()`. A unique solution has zero directions
 and the matrix retains its variable width.
 
+The solver reduces its input in place and allocates the entire solution
+basis. For `n` variables and `f` free variables, the point takes `n` bytes
+and the direction rows contain `f * ceil(n / 64)` words of 64 bits, plus
+row storage overhead. With no equations, all variables are free and the
+direction matrix is the full `n × n` identity.
+
 The [proof](verification/affine_spec.rs) checks the dense point, the packed
 directions including zero padding, and the full solution set under the same
 packed shape assumptions as the reducer. Run `just verus` for the proof and

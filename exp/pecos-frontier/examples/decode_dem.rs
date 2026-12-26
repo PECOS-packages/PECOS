@@ -123,7 +123,7 @@ fn float(value: f64) -> Value {
 // are retained separately. It never influences a decoding decision.
 #[allow(clippy::cast_precision_loss)]
 fn failure_rate(failures: usize, scored: usize) -> Option<f64> {
-    (scored > 0).then(|| failures as f64 / scored as f64)
+    (scored > 0).then_some(failures as f64 / scored as f64)
 }
 
 fn telemetry(result: &FrontierCommitteeResult, width: usize) -> Value {

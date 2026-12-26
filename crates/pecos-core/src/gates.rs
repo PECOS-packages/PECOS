@@ -1138,7 +1138,7 @@ impl Gate {
     }
 
     /// Deprecated spelling of [`Gate::measure_z_leaked`].
-    #[deprecated(note = "renamed to Gate::measure_z_leaked")]
+    #[deprecated(since = "0.2.0", note = "renamed to Gate::measure_z_leaked")]
     #[must_use]
     pub fn measure_leaked(qubits: &[impl Into<QubitId> + Copy]) -> Self {
         Self::measure_z_leaked(qubits)

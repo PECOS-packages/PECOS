@@ -203,11 +203,9 @@ fn test_fusion_blossom_instance_independence() {
         );
 
         // Try different syndrome with one decoder
-        decoder_a.clear(); // Clear state before decoding different syndrome
         let _result_a2 = decoder_a.decode(&syndrome2.view()).unwrap();
 
         // Original result should be consistent if we decode again
-        decoder_b.clear(); // Clear state before second decode
         let result_b2 = decoder_b.decode(&syndrome1.view()).unwrap();
         assert_eq!(
             result_b.observable, result_b2.observable,
@@ -500,10 +498,6 @@ fn test_fusion_blossom_decoder_state_isolation() {
         result_a1.weight,
         result_c1.weight
     );
-
-    // Clear state before second decode
-    decoder_a.clear();
-    decoder_b.clear();
 
     // Decode again - should be consistent
     let result_a2 = decoder_a.decode(&syndrome1.view()).unwrap();

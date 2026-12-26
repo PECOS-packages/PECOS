@@ -3968,7 +3968,7 @@ class decoders:
             Args:
                 dem: Detector error model text; node and observable counts are always derived from it.
                 correlated: Preserves decomposed correlations for accuracy at additional construction/runtime cost.
-                solver_type: ``"serial"`` or ``"legacy"``; both give the same results.
+                solver_type: ``"serial"`` or ``"legacy"``. Both use Serial decoding.
                     ``None`` preserves the serial default. Parallel requires an unavailable partition configuration.
             """
             ...

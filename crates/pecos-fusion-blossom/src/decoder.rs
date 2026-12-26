@@ -32,10 +32,10 @@ struct ParsedEdgeInfo {
 /// Solver type selection
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SolverType {
-    /// Kept for compatibility. PECOS runs the Serial solver for it, so results,
-    /// corrections included, match [`SolverType::Serial`]; it ignores `max_tree_size`.
+    /// Uses Serial decoding with unlimited tree size, ignoring `max_tree_size`.
+    /// Constrained matching requires [`SolverType::Serial`] with no tree limit.
     Legacy,
-    /// Serial solver (improved performance)
+    /// Default serial solver
     #[default]
     Serial,
     /// Parallel solver (intra-shot parallelism via partitioning)
@@ -942,6 +942,8 @@ impl FusionBlossomDecoder {
     /// Create decoder from a pre-parsed `DemCheckMatrix` preserving all mechanisms.
     ///
     /// Like `from_dem_correlated` but skips DEM string parsing.
+    /// It sets [`SolverType::Legacy`], which decodes like Serial; this only means
+    /// `solver_type()` reports Legacy and constrained matching is rejected.
     /// Optionally applies multiplicative weight perturbation via `weight_factors`.
     ///
     /// # Errors
@@ -955,8 +957,7 @@ impl FusionBlossomDecoder {
         // DEMs as an error rather than overflow-panicking in build_obs_masks.
         dcm.ensure_observables_fit_u64()
             .map_err(FusionBlossomError::from)?;
-        // Legacy is kept for compatibility and matches Serial. Duplicate edges
-        // are kept; see #1930 for how the solver resolves them.
+        // Keep duplicate edges. See #1930 for how the solver resolves them.
         let config = FusionBlossomConfig {
             num_nodes: Some(dcm.num_detectors),
             num_observables: dcm.num_observables,
@@ -1463,10 +1464,9 @@ impl FusionBlossomDecoder {
         self.solver = None; // force solver recreation
     }
 
-    /// Clear the solver state for reuse between decodes.
+    /// Drop the cached solver so the next solve rebuilds it.
     ///
-    /// Each decode clears the cached solver before solving. This method drops
-    /// the cached solver so the next decode rebuilds it.
+    /// Decodes need no `clear()` between shots. Each solve starts with clean state.
     pub fn clear(&mut self) {
         self.solver = None;
     }
@@ -2231,6 +2231,70 @@ mod tests {
                 (15, 17, sw),
                 (11, 18, sw),
             ]
+        );
+    }
+
+    #[test]
+    fn clear_drops_cached_solver_and_decoding_still_works() {
+        let mut decoder = FusionBlossomDecoder::new(FusionBlossomConfig {
+            num_nodes: Some(2),
+            ..FusionBlossomConfig::default()
+        })
+        .unwrap();
+        decoder.add_edge(0, 1, &[0], Some(1.0)).unwrap();
+        let shot = || SyndromeData::from_defects(vec![0, 1]);
+        let first = decoder.decode_advanced(shot()).unwrap();
+        assert!(decoder.solver.is_some());
+        decoder.clear();
+        assert!(decoder.solver.is_none());
+        let second = decoder.decode_advanced(shot()).unwrap();
+        assert_eq!(second.matched_edges, first.matched_edges);
+        assert_eq!(second.observable, first.observable);
+    }
+
+    #[test]
+    fn legacy_clears_dirty_solver_before_decoding() {
+        use fusion_blossom::dual_module::DualModuleImpl;
+
+        let mut decoder = FusionBlossomDecoder::new(FusionBlossomConfig {
+            num_nodes: Some(3),
+            solver_type: SolverType::Legacy,
+            ..FusionBlossomConfig::default()
+        })
+        .unwrap();
+        decoder.add_edge(0, 2, &[], Some(0.005)).unwrap();
+        decoder.add_edge(0, 1, &[], Some(0.005)).unwrap();
+        decoder.add_edge(1, 2, &[], Some(0.003)).unwrap();
+
+        // Simulate an interrupted shot that left the two-edge path free.
+        let Solver::Serial(solver) = &mut decoder.get_or_create_solver().unwrap().solver else {
+            panic!("expected serial solver");
+        };
+        solver.subgraph_builder.load_erasures(&[1, 2]);
+        solver.dual_module.load_erasures(&[1, 2]);
+
+        let result = decoder
+            .decode_advanced(SyndromeData::from_defects(vec![0, 2]))
+            .unwrap();
+        assert_eq!(result.matched_edges, [0]);
+    }
+
+    #[test]
+    fn legacy_ignores_max_tree_size_override() {
+        let mut decoder = FusionBlossomDecoder::new(FusionBlossomConfig {
+            num_nodes: Some(4),
+            solver_type: SolverType::Legacy,
+            max_tree_size: Some(1),
+            ..FusionBlossomConfig::default()
+        })
+        .unwrap();
+
+        let Solver::Serial(solver) = &decoder.get_or_create_solver().unwrap().solver else {
+            panic!("expected serial solver");
+        };
+        assert_eq!(
+            solver.primal_module.read_recursive().max_tree_size,
+            usize::MAX
         );
     }
 

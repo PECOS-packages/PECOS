@@ -806,8 +806,8 @@ impl PyFusionBlossomDecoder {
     ///
     /// * `num_nodes` - Number of detector nodes
     /// * `num_observables` - Number of logical observables (default: 1)
-    /// * `solver` - Solver type: "serial" or "legacy" (default: "serial"). Both give
-    ///   the same results; "legacy" ignores `max_tree_size`.
+    /// * `solver` - Solver type: "serial" or "legacy" (default: "serial"). Both use
+    ///   Serial decoding. "legacy" ignores `max_tree_size`.
     /// * `max_tree_size` - Maximum alternating-tree size before collapse (default: unlimited)
     #[new]
     #[pyo3(signature = (num_nodes, num_observables=1, solver="serial", *, max_tree_size=None))]
@@ -847,7 +847,7 @@ impl PyFusionBlossomDecoder {
     ///
     /// * `dem` - Detector error model string in Stim format
     /// * `correlated` - Exploit X-Z correlations from decomposed mechanisms
-    /// * `solver_type` - "serial" or "legacy"; both give the same results.
+    /// * `solver_type` - "serial" or "legacy". Both use Serial decoding.
     ///   Neither changes the DEM-derived memory footprint
     ///
     /// # Example

@@ -310,11 +310,10 @@ def test_coin_toss_negative_indices_are_gate_named_value_errors(method, args, ga
 @pytest.mark.parametrize("invalid", [(1, 2), -1, 1.5])
 def test_single_qubit_invalid_batch_is_atomic(simulator_class, params, invalid):
     simulator = _prepared_simulator(simulator_class)
-    if simulator_class is not PauliProp:
-        simulator.run_gate("H", {0})  # Undo preparation: X(0) must change this state.
     before = _snapshot(simulator)
-    with pytest.raises(ValueError, match="X: expected a non-negative qubit index or 1-tuple"):
-        simulator.run_gate("X", {0, invalid}, **params)
+    # H(0) changes every prepared state, including PauliProp's X frame, so a partial application is visible.
+    with pytest.raises(ValueError, match="H: expected a non-negative qubit index or 1-tuple"):
+        simulator.run_gate("H", {0, invalid}, **params)
     assert _snapshot(simulator) == before
 
 
@@ -333,9 +332,9 @@ def test_single_qubit_out_of_range_batch_is_atomic(simulator_class, params):
 def test_single_qubit_operands_are_extracted_once(simulator_class, params):
     simulator = _prepared_simulator(simulator_class)
     expected = _prepared_simulator(simulator_class)
-    expected.run_gate("X", {0}, **params)
+    expected.run_gate("H", {0}, **params)
     qubit = _ChangingIndex(0)
-    simulator.run_gate("X", {qubit}, **params)
+    simulator.run_gate("H", {qubit}, **params)
     assert qubit.calls == 1
     assert _snapshot(simulator) == _snapshot(expected)
 

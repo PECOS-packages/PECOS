@@ -129,13 +129,13 @@ fn extract_validated_single(
 
 fn collect_validated_pairs(
     symbol: &str,
-    locations: &Bound<'_, PyList>,
+    locations: &[Bound<'_, PyAny>],
     capacity: Option<usize>,
 ) -> PyResult<Vec<(QubitId, QubitId)>> {
     let pairs = locations
         .iter()
         .map(|location| {
-            let (a, b) = extract_pair(symbol, &location)?;
+            let (a, b) = extract_pair(symbol, location)?;
             validate_pair(symbol, a.0, b.0, capacity)?;
             Ok((a, b))
         })
@@ -984,8 +984,11 @@ def make_gate_lambda(sim, gate_name, is_measurement):
         loc_set = {loc_tuple}
         result_dict = sim.run_gate(gate_name, loc_set, **params)
 
+        # One location yields at most one entry. Take its value rather than looking
+        # the key up: keys are native ints, while the caller's location object may
+        # hash differently from its index.
         if result_dict:
-            return result_dict.get(loc_tuple)
+            return next(iter(result_dict.values()))
         # run_gate returns {} both for a measured 0 and for execution disabled via
         # simulate_gate=False; only the former is an outcome.
         if is_measurement and params.get("simulate_gate", True):
@@ -1152,7 +1155,7 @@ pub fn register_simulator_utils(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 use pecos_core::{Angle64, QubitId};
 use pecos_simulators::{CliffordGateable, MeasurementResult};
-use pyo3::types::{PyList, PySet, PyTuple};
+use pyo3::types::{PySet, PyTuple};
 
 /// Extracted operands retained through both dispatch paths.
 ///
@@ -1312,10 +1315,13 @@ pub(crate) fn validate_gate_locations(
     supports: fn(&SymbolEntry) -> bool,
     capacity: Option<usize>,
 ) -> PyResult<ValidatedLocations> {
-    // Converting a location can run caller code (`__index__`) that mutates the
-    // set, and PyO3's set iterator panics on a size change. Copying the members
-    // runs no caller code, so validation iterates this snapshot instead.
-    let locations = PyList::new(locations.py(), locations.iter())?;
+    // Snapshot the members before converting any of them: a conversion can run
+    // caller code (`__index__`) that mutates the set. For an exact `set`, taking
+    // the snapshot runs no caller code; a subclass's `__iter__` may run, and any
+    // error it raises propagates (PyO3's own set iterator would panic instead).
+    let locations = locations
+        .try_iter()?
+        .collect::<PyResult<Vec<Bound<'_, PyAny>>>>()?;
     if let Some(entry) = resolve_symbol(symbol).filter(|entry| supports(entry)) {
         if entry.qubit_count() == 2 {
             return Ok(ValidatedLocations {
@@ -1326,7 +1332,7 @@ pub(crate) fn validate_gate_locations(
         }
         let (qubits, tuple_qubits): (Vec<_>, Vec<_>) = locations
             .iter()
-            .map(|location| extract_validated_single(symbol, &location, capacity))
+            .map(|location| extract_validated_single(symbol, location, capacity))
             .collect::<PyResult<Vec<_>>>()?
             .into_iter()
             .unzip();
@@ -1338,7 +1344,7 @@ pub(crate) fn validate_gate_locations(
         });
     }
 
-    let arity = locations.iter().next().map_or(1, |location| {
+    let arity = locations.first().map_or(1, |location| {
         location
             .cast::<PyTuple>()
             .map_or(1, pyo3::types::PyTupleMethods::len)

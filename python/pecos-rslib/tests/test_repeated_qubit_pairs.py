@@ -606,8 +606,54 @@ def test_run_gate_validates_a_snapshot_of_the_location_set(simulator_class, gate
     assert _state(simulator) == _state(expected)
 
 
-# Contract A for every parametrized spelling: each parameter converts exactly
-# once per call, and a parameter that fails its first conversion changes nothing.
+class _RaisingIterSet(set):
+    """A location set whose ``__iter__`` raises before yielding anything."""
+
+    def __iter__(self):
+        msg = "location iteration refused"
+        raise RuntimeError(msg)
+
+
+class _FailingAfterOneSet(set):
+    """A location set whose ``__iter__`` yields one valid location, then raises."""
+
+    def __iter__(self):
+        yield next(set.__iter__(self))
+        msg = "location iteration refused"
+        raise RuntimeError(msg)
+
+
+@pytest.mark.parametrize("simulator_class", BATCH_CLASSES)
+@pytest.mark.parametrize("set_class", [_RaisingIterSet, _FailingAfterOneSet])
+@pytest.mark.parametrize(("gate", "locations"), [("X", {0, 1}), ("CX", {(0, 1), (2, 3)})])
+def test_run_gate_propagates_location_set_iteration_errors(simulator_class, set_class, gate, locations):
+    simulator = _all_ones(simulator_class)
+    before = _state(simulator)
+    with pytest.raises(RuntimeError, match="location iteration refused"):
+        simulator.run_gate(gate, set_class(locations))
+    assert _state(simulator) == before
+
+
+class _IndexOnly:
+    """A qubit operand that converts through ``__index__`` but hashes by identity."""
+
+    def __init__(self, value):
+        self.value = value
+
+    def __index__(self):
+        return self.value
+
+
+@pytest.mark.parametrize("simulator_class", BATCH_CLASSES)
+@pytest.mark.parametrize("make_location", [_IndexOnly, lambda qubit: (_IndexOnly(qubit),)])
+def test_bindings_measurement_returns_outcome_for_index_only_location(simulator_class, make_location):
+    simulator = _all_ones(simulator_class)
+    assert simulator.bindings["MZ"](simulator, make_location(1)) == 1
+
+
+# For every gate spelling that takes a parameter: each parameter is converted
+# exactly once per run_gate call, however many locations the call has, and a
+# parameter whose first conversion fails leaves the simulator unchanged.
 
 FORCING_CLASSES = (SparseStab, Stabilizer)
 PLAIN_PARAMS = {
@@ -666,6 +712,8 @@ def _flat(params):
 
 
 def test_parametrized_cases_cover_every_parameter_kind():
+    modes = {mode for _, _, mode, _ in _gate_bindings_symbols()}
+    assert modes - {"none"} == set(PLAIN_PARAMS)
     covered = {(case.values[0], case.values[1]) for case in PARAMETRIZED_CASES}
     for spelling in ["CRX", "CRY", "CRZ", "U", "RXY1Q", "RXYXY2Q", "RXXRYYRZZ", "RZZ"]:
         assert (StateVec, spelling) in covered

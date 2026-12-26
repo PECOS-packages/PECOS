@@ -113,20 +113,33 @@ fn get_target_dir(repo_root: &Path, profile: &str) -> PathBuf {
 ///
 /// Cargo keeps a second hard link to each library and restores the uplifted
 /// copy from it, so deleting the uplifted file alone does not rebuild it.
+/// `just build-selene` accepts only debug, dev, release and native; other
+/// profiles are rebuilt and installed with cargo and the pecos CLI directly.
 fn rebuild_hint(crate_name: &str, profile: &str) -> String {
-    let clean_flag = match profile {
+    let profile_flag = match profile {
         "debug" | "dev" => String::new(),
         "release" => " --release".to_string(),
         other => format!(" --profile {other}"),
     };
-    format!("run `cargo clean{clean_flag} -p {crate_name}`, then `just build-selene {profile}`")
+    let rebuild = match profile {
+        "debug" | "dev" | "release" | "native" => format!("`just build-selene {profile}`"),
+        other => format!(
+            "`cargo build --locked --profile {other} -p {crate_name}` and `pecos selene install --profile {other}`"
+        ),
+    };
+    format!("run `cargo clean{profile_flag} -p {crate_name}`, then {rebuild}")
 }
+
+/// Prefix of the temporary files `install_library` renames into place.
+const INSTALL_TEMP_PREFIX: &str = ".install-";
 
 /// Install one library through a temporary file in the destination directory.
 ///
 /// The final rename replaces whatever entry `dest` names (a file, a symlink, or
 /// a hard link) without writing through it, and any failure keeps the
-/// previously installed library.
+/// previously installed library. Temporary files left by an interrupted earlier
+/// install are removed first, so they cannot be mistaken for a built library or
+/// packaged into a wheel.
 fn install_library(src: &Path, dest: &Path, rebuild: &str) -> io::Result<u64> {
     let with_context = |action: &str, path: &Path, error: io::Error| {
         io::Error::new(
@@ -150,15 +163,36 @@ fn install_library(src: &Path, dest: &Path, rebuild: &str) -> io::Result<u64> {
             format!("{} has no parent directory", dest.display()),
         )
     })?;
+    for entry in fs::read_dir(dest_dir).map_err(|error| with_context("list", dest_dir, error))? {
+        let path = entry
+            .map_err(|error| with_context("list", dest_dir, error))?
+            .path();
+        let stale = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(INSTALL_TEMP_PREFIX));
+        if stale {
+            fs::remove_file(&path)
+                .map_err(|error| with_context("remove stale temporary file", &path, error))?;
+        }
+    }
     let temporary = tempfile::Builder::new()
-        .prefix(".install-")
+        .prefix(INSTALL_TEMP_PREFIX)
         .tempfile_in(dest_dir)
         .map_err(|error| with_context("create a temporary file in", dest_dir, error))?;
-    let bytes = fs::copy(src, temporary.path())
-        .map_err(|error| with_context("copy into", temporary.path(), error))?;
+    let bytes = fs::copy(src, temporary.path()).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "cannot copy {} to {}: {error}",
+                src.display(),
+                temporary.path().display()
+            ),
+        )
+    })?;
     temporary.persist(dest).map_err(|error| {
         let remedy = if cfg!(windows) {
-            "close processes that have the library loaded, then retry"
+            "close processes that have the library loaded, and check that the destination is not a directory or read-only, then retry"
         } else {
             "check that the destination is not a directory and its parent is writable, then retry"
         };
@@ -602,6 +636,44 @@ mod tests {
         assert_eq!(stray_entries(directory.path()), Vec::<PathBuf>::new());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_source_keeps_installed_library() {
+        use std::os::unix::fs::PermissionsExt;
+        let (directory, src, dest) = library_paths();
+        fs::write(&dest, b"previous library").expect("existing installation");
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o000))
+            .expect("make source unreadable");
+        if fs::read(&src).is_ok() {
+            // Privileged users (e.g. root in a container) can read mode-000 files,
+            // so the copy cannot be made to fail this way.
+            return;
+        }
+
+        let error = install_library(&src, &dest, REBUILD)
+            .expect_err("unreadable source")
+            .to_string();
+
+        assert!(error.contains(&format!("cannot copy {}", src.display())));
+        assert_eq!(
+            fs::read(&dest).expect("read existing installation"),
+            b"previous library"
+        );
+        assert_eq!(stray_entries(directory.path()), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn removes_stale_temporary_files() {
+        let (directory, src, dest) = library_paths();
+        let stale = directory.path().join(format!("{INSTALL_TEMP_PREFIX}stale"));
+        fs::write(&stale, b"partial").expect("stale temporary file");
+
+        install_library(&src, &dest, REBUILD).expect("install library");
+
+        assert!(!stale.exists());
+        assert_eq!(stray_entries(directory.path()), Vec::<PathBuf>::new());
+    }
+
     #[test]
     fn installs_missing_library() {
         let (directory, src, dest) = library_paths();
@@ -631,6 +703,10 @@ mod tests {
         assert_eq!(
             hint("native"),
             "run `cargo clean --profile native -p pecos-selene-x`, then `just build-selene native`"
+        );
+        assert_eq!(
+            hint("profiling"),
+            "run `cargo clean --profile profiling -p pecos-selene-x`, then `cargo build --locked --profile profiling -p pecos-selene-x` and `pecos selene install --profile profiling`"
         );
     }
 }

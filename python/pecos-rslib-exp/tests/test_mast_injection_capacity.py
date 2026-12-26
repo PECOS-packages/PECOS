@@ -136,7 +136,7 @@ def test_rotation_converts_angle_once_for_both_passes_and_all_locations():
     assert sim.num_ancillas_used == 2
 
 
-def test_result_key_error_occurs_after_all_measurements():
+def test_result_keys_never_hash_caller_locations():
     class Location(int):
         fail = False
 
@@ -150,7 +150,8 @@ def test_result_key_error_occurs_after_all_measurements():
     sim.run_gate("T", {0, 1})
     locations = {Location(0), Location(1)}
     Location.fail = True
-    with pytest.raises(RuntimeError, match="result key failed"):
-        sim.run_gate("MZ", locations)
+    results = sim.run_gate("MZ", locations)
+    assert results == {0: 0, 1: 0}
+    assert all(type(key) is int for key in results)
     assert sim.num_ancillas_used == 2
     assert len(sim.projection_records()) == 2

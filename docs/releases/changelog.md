@@ -6,6 +6,22 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- **Fixed:** Python `run_gate` on `StateVec`, `Stabilizer`, `SparseStab`,
+  `StabVec`, `PauliProp`, `StabMps`, `StabMpsCompile`, and `Mast` reads each
+  gate parameter once before applying the gate, and builds its result after
+  every location has been applied. A parameter whose conversion fails or changes
+  on a later call, a location whose `__hash__` raises, or code that mutates the
+  location set during the call no longer fails partway through a batch. Result
+  keys are plain `int`s or tuples of `int`s in the shape the caller used, so a
+  1-tuple measurement location now returns a 1-tuple key on every path.
+  `PauliProp.set_faults` leaves the current faults unchanged when the new
+  mapping fails conversion. `set_faults` and `add_paulis` raise when iterating
+  a qubit collection fails instead of applying the qubits read so far, and
+  reject keys other than `"X"`, `"Y"`, and `"Z"` with `ValueError` instead of
+  ignoring them. Code that mutates the location set or the fault mapping while
+  it is being converted no longer raises a Rust `PanicException`, and an error
+  raised while iterating a `set` subclass of locations propagates unchanged.
+
 - **Fixed:** The Mast Python bindings and the Selene MAST plugin now report an
   error before applying any gate in a call that would exceed `max_non_clifford`,
   instead of panicking partway through. Set the Selene plugin's per-shot

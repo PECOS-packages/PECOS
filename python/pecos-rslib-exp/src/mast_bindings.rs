@@ -10,13 +10,14 @@
 // express or implied. See the License for the specific language governing permissions and
 // limitations under the License.
 
-use pecos_core::{Angle64, QubitId};
+use crate::GateTarget;
+use pecos_core::QubitId;
 use pecos_simulators::stab_tn::mps::MpsConfig;
 use pecos_simulators::stab_tn::stab_mps::mast::{Mast, MastInjectionCounter, ProjectionOrder};
 use pecos_simulators::{ArbitraryRotationGateable, QuantumSimulator};
 use pyo3::exceptions::{PyIndexError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{IntoPyDict, PyDict, PyTuple};
+use pyo3::types::{PyDict, PyTuple};
 
 /// Python MAST simulator.
 ///
@@ -54,47 +55,29 @@ pub struct PyMast {
     inner: Mast,
 }
 
-#[derive(Clone, Copy)]
-enum Target {
-    Single(QubitId),
-    Pair(QubitId, QubitId),
-}
-
 /// One symbol and its arguments, shared by the counter and the real simulator.
 struct GateCall<'a, 'py> {
     symbol: &'a str,
-    params: Option<&'a Bound<'py, PyDict>>,
-    angle: Option<Angle64>,
+    params: crate::GateParams<'a, 'py>,
 }
 
 impl<'a, 'py> GateCall<'a, 'py> {
     fn new(symbol: &'a str, params: Option<&'a Bound<'py, PyDict>>) -> Self {
         Self {
             symbol,
-            params,
-            angle: None,
+            params: crate::GateParams::new(params),
         }
-    }
-
-    // Extract only for rotations. Python's __float__ must run at most once.
-    fn angle(&mut self) -> PyResult<Angle64> {
-        if let Some(angle) = self.angle {
-            return Ok(angle);
-        }
-        let angle = crate::extract_angle(self.params, self.symbol)?;
-        self.angle = Some(angle);
-        Ok(angle)
     }
 
     fn apply(
         &mut self,
         sim: &mut impl ArbitraryRotationGateable,
-        target: Target,
+        target: GateTarget,
     ) -> PyResult<Option<u8>> {
         let symbol = self.symbol;
         match target {
-            Target::Single(q) => {
-                let q = &[q];
+            GateTarget::Single(q) => {
+                let q = &[QubitId(q)];
                 match symbol {
                     "I" => sim.identity(q),
                     "X" => sim.x(q),
@@ -109,9 +92,9 @@ impl<'a, 'py> GateCall<'a, 'py> {
                     "SYdg" | "SqrtYdg" | "SqrtYd" | "Rd" => sim.sydg(q),
                     "S" | "SZ" | "SqrtZ" => sim.sz(q),
                     "Sd" | "SZdg" | "SqrtZdg" | "SqrtZd" => sim.szdg(q),
-                    "RX" => sim.rx(self.angle()?, q),
-                    "RY" => sim.ry(self.angle()?, q),
-                    "RZ" => sim.rz(self.angle()?, q),
+                    "RX" => sim.rx(self.params.angle(symbol)?, q),
+                    "RY" => sim.ry(self.params.angle(symbol)?, q),
+                    "RZ" => sim.rz(self.params.angle(symbol)?, q),
                     "T" => sim.t(q),
                     "Tdg" => sim.tdg(q),
                     "PZ" | "Init" | "init |0>" => sim.pz(q),
@@ -126,8 +109,8 @@ impl<'a, 'py> GateCall<'a, 'py> {
                     }
                 }
             }
-            Target::Pair(a, b) => {
-                let pair = &[(a, b)];
+            GateTarget::Pair(a, b) => {
+                let pair = &[(QubitId(a), QubitId(b))];
                 match symbol {
                     "CX" | "CNOT" => sim.cx(pair),
                     "CY" => sim.cy(pair),
@@ -139,7 +122,7 @@ impl<'a, 'py> GateCall<'a, 'py> {
                     "SZZ" => sim.szz(pair),
                     "SZZdg" => sim.szzdg(pair),
                     "SWAP" => sim.swap(pair),
-                    "RZZ" => sim.rzz(self.angle()?, pair),
+                    "RZZ" => sim.rzz(self.params.angle(symbol)?, pair),
                     _ => {
                         return Err(PyValueError::new_err(format!(
                             "Unsupported two-qubit gate: {symbol}"
@@ -170,7 +153,11 @@ impl PyMast {
         Ok(())
     }
 
-    fn run_single(&mut self, gate: &mut GateCall<'_, '_>, target: Target) -> PyResult<Option<u8>> {
+    fn run_single(
+        &mut self,
+        gate: &mut GateCall<'_, '_>,
+        target: GateTarget,
+    ) -> PyResult<Option<u8>> {
         let mut counter = self.inner.injection_counter();
         gate.apply(&mut counter, target)?;
         self.check_capacity(gate.symbol, &counter)?;
@@ -453,7 +440,7 @@ impl PyMast {
     ) -> PyResult<Option<u8>> {
         let location = self.check_qubit(location, symbol)?;
         let mut gate = GateCall::new(symbol, params);
-        self.run_single(&mut gate, Target::Single(QubitId(location)))
+        self.run_single(&mut gate, GateTarget::Single(location))
     }
 
     /// Apply one accepted two-qubit gate to an ordered data-qubit pair.
@@ -483,7 +470,7 @@ impl PyMast {
             ));
         }
         let mut gate = GateCall::new(symbol, params);
-        self.run_single(&mut gate, Target::Pair(QubitId(q1), QubitId(q2)))
+        self.run_single(&mut gate, GateTarget::Pair(q1, q2))
     }
 
     /// Apply a gate to a set of one- or two-qubit locations.
@@ -491,8 +478,10 @@ impl PyMast {
     /// `locations` must be a `set`; each item is either a zero-based qubit
     /// integer, a 1-tuple, or an ordered two-integer tuple. Rotation keyword `angle` is in
     /// radians. The returned dictionary contains entries only for measurement
-    /// locations, mapped to integer outcomes. Bit-bearing results use the
-    /// shared convention `bits[q] == qubit q` wherever represented as rows.
+    /// locations, mapped to integer outcomes. Each key is a plain `int` or
+    /// tuple of `int`s in the shape of its location, built after every location
+    /// is applied. Bit-bearing results use the shared convention
+    /// `bits[q] == qubit q` wherever represented as rows.
     ///
     /// # Gate symbols
     ///
@@ -510,7 +499,8 @@ impl PyMast {
     /// | 2 | `CX`, `CNOT`; `CY`; `CZ`; `SXX`; `SXXdg`; `SYY`; `SYYdg`; `SZZ`; `SZZdg`; `SWAP` | none |
     /// | 2 | `RZZ` | `angle` in radians |
     ///
-    /// All locations are validated before any gate is applied.
+    /// All locations are validated, and the `angle` keyword is read once,
+    /// before any gate is applied.
     /// Raises `TypeError` for the wrong Python shape, `IndexError` for an
     /// out-of-range qubit, and `ValueError` for bad or mixed arity, repeated
     /// pair members, overlapping locations, an unsupported symbol, an invalid
@@ -527,29 +517,11 @@ impl PyMast {
             crate::validate_gate_locations(symbol, locations, |q| self.check_qubit(q, symbol))?;
         let mut gate = GateCall::new(symbol, params);
         let mut counter = self.inner.injection_counter();
-        let mut targets = Vec::with_capacity(validated.len());
-        for (location, target) in validated {
-            // Keep only the validated indices for replay. User conversions must
-            // finish before any location is applied to Mast.
-            let target = match target {
-                crate::GateTarget::Single(q) => Target::Single(QubitId(usize::try_from(q)?)),
-                crate::GateTarget::Pair(pair) => {
-                    let (a, b) = pair.extract::<(usize, usize)>()?;
-                    Target::Pair(QubitId(a), QubitId(b))
-                }
-            };
-            gate.apply(&mut counter, target)?;
-            targets.push((location, target));
+        // The counting pass converts the angle, so the real pass reads no Python.
+        for location in &validated {
+            gate.apply(&mut counter, location.target)?;
         }
         self.check_capacity(symbol, &counter)?;
-        let mut measurements = Vec::new();
-        for (location, target) in targets {
-            if let Some(value) = gate.apply(&mut self.inner, target)? {
-                measurements.push((location, value));
-            }
-        }
-        // Hashing or comparing the original Python keys can run user code.
-        // Finish all measurements before building the result dictionary.
-        Ok(measurements.into_py_dict(py)?.unbind())
+        crate::apply_all(py, &validated, |target| gate.apply(&mut self.inner, target))
     }
 }

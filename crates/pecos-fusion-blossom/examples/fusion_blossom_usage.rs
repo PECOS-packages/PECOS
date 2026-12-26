@@ -254,10 +254,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "  Syndrome {}: Legacy weight={:.2}, Serial weight={:.2}",
                 i, result_legacy.weight, result_serial.weight
             );
-
-            // Clear for next iteration
-            decoder_legacy.clear();
-            decoder_serial.clear();
         }
     }
 

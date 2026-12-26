@@ -704,3 +704,100 @@ fn randomized_zero_weight_t_joins() {
         }
     }
 }
+
+// Brute checks parity only below n. Put explicit virtual vertices and the
+// appended boundary after the n detectors so it can ignore both kinds.
+fn check_legacy_t_joins(dynamic: bool) {
+    use pecos_fusion_blossom::SyndromeData;
+
+    let mut seed = 1923;
+    for case in 0..50_000 {
+        let n = 2 + random(&mut seed, 5);
+        let nodes = n + case % 2;
+        let vertices = nodes + (case / 2) % 2;
+        let [mut legacy, mut serial] =
+            [SolverType::Legacy, SolverType::Serial].map(|solver_type| {
+                let mut decoder = FusionBlossomDecoder::new(FusionBlossomConfig {
+                    num_nodes: Some(nodes),
+                    solver_type,
+                    ..Default::default()
+                })
+                .unwrap();
+                decoder.virtual_vertices.extend(n..nodes);
+                decoder
+            });
+        let mut pairs: Vec<_> = (1..vertices)
+            .map(|b| (random(&mut seed, b.min(n)), b))
+            .collect();
+        for _ in 0..3 {
+            let b = 1 + random(&mut seed, vertices - 1);
+            let pair = (random(&mut seed, b.min(n)), b);
+            if !pairs.contains(&pair) {
+                pairs.push(pair);
+            }
+        }
+        let mut brute = Brute { n, edges: vec![] };
+        let mut syndrome = vec![0; n];
+        let mut overrides = vec![];
+        let changed = random(&mut seed, pairs.len());
+        for (i, (a, b)) in pairs.into_iter().enumerate() {
+            let weight = 2 * u32::try_from(random(&mut seed, 9)).unwrap();
+            for decoder in [&mut legacy, &mut serial] {
+                let cost = Some(f64::from(weight) / 1000.0);
+                if b == nodes {
+                    decoder.add_boundary_edge(a, &[], cost).unwrap();
+                } else {
+                    decoder.add_edge(a, b, &[], cost).unwrap();
+                }
+            }
+            let actual = if i == changed || random(&mut seed, 4) == 0 {
+                let value = if dynamic {
+                    2 * u32::try_from(random(&mut seed, 9)).unwrap()
+                } else {
+                    0
+                };
+                overrides.push((i, i32::try_from(value).unwrap()));
+                value
+            } else {
+                weight
+            };
+            brute.edges.push((a, b, u64::from(actual), 0));
+            if random(&mut seed, 2) == 1 {
+                syndrome[a] ^= 1;
+                if b < n {
+                    syndrome[b] ^= 1;
+                }
+            }
+        }
+        let defects = (0..n).filter(|&v| syndrome[v] != 0).collect();
+        let shot = if dynamic {
+            SyndromeData {
+                dynamic_weights: Some(overrides),
+                ..SyndromeData::from_defects(defects)
+            }
+        } else {
+            SyndromeData::with_erasures(defects, overrides.into_iter().map(|(i, _)| i).collect())
+        };
+        let corrections = brute.corrections(&syndrome);
+        for decoder in [&mut serial, &mut legacy] {
+            let edges = decoder.decode_advanced(shot.clone()).unwrap().matched_edges;
+            let cost: u64 = edges.iter().map(|&i| brute.edges[i].2).sum();
+            let solver = decoder.solver_type();
+            assert!(
+                corrections.iter().any(|c| c.2 == edges),
+                "{solver:?} case {case}: {edges:?}"
+            );
+            assert_eq!(cost, corrections[0].0, "{solver:?} case {case}: {edges:?}");
+        }
+    }
+}
+
+#[test]
+fn randomized_legacy_erasures() {
+    check_legacy_t_joins(false);
+}
+
+#[test]
+fn randomized_legacy_dynamic_weights() {
+    check_legacy_t_joins(true);
+}

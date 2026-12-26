@@ -6,7 +6,7 @@ use fusion_blossom::{
         CircuitLevelPlanarCode, CodeCapacityPlanarCode, CodeCapacityRotatedCode, ExampleCode,
         PhenomenologicalPlanarCode, PhenomenologicalRotatedCode,
     },
-    mwpm_solver::{LegacySolverSerial, SolverDualParallel, SolverSerial},
+    mwpm_solver::{SolverDualParallel, SolverSerial},
     util::{
         EdgeIndex, PartitionConfig, SolverInitializer, SyndromePattern, VertexIndex, VertexRange,
         Weight,
@@ -32,7 +32,8 @@ struct ParsedEdgeInfo {
 /// Solver type selection
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SolverType {
-    /// Legacy solver (original implementation)
+    /// Kept for compatibility. PECOS runs the Serial solver for it, so results,
+    /// corrections included, match [`SolverType::Serial`]; it ignores `max_tree_size`.
     Legacy,
     /// Serial solver (improved performance)
     #[default]
@@ -200,9 +201,9 @@ pub enum StandardCode {
 
 /// Internal solver enum to hold different solver types
 enum Solver {
-    Legacy(LegacySolverSerial),
-    Serial(SolverSerial),
-    Parallel(SolverDualParallel),
+    /// Serial solver, also used for [`SolverType::Legacy`].
+    Serial(Box<SolverSerial>),
+    Parallel(Box<SolverDualParallel>),
 }
 
 struct CachedSolver {
@@ -954,7 +955,8 @@ impl FusionBlossomDecoder {
         // DEMs as an error rather than overflow-panicking in build_obs_masks.
         dcm.ensure_observables_fit_u64()
             .map_err(FusionBlossomError::from)?;
-        // Use Legacy solver which tolerates duplicate edges (no assertion).
+        // Legacy is kept for compatibility and matches Serial. Duplicate edges
+        // are kept; see #1930 for how the solver resolves them.
         let config = FusionBlossomConfig {
             num_nodes: Some(dcm.num_detectors),
             num_observables: dcm.num_observables,
@@ -1463,8 +1465,8 @@ impl FusionBlossomDecoder {
 
     /// Clear the solver state for reuse between decodes.
     ///
-    /// The Serial solver is cleared inline after each solve. This method
-    /// exists for external callers and the Legacy solver fallback.
+    /// Each decode clears the cached solver before solving. This method drops
+    /// the cached solver so the next decode rebuilds it.
     pub fn clear(&mut self) {
         self.solver = None;
     }
@@ -1589,13 +1591,16 @@ impl FusionBlossomDecoder {
             } = SolverLayout::new(self.get_or_create_initializer()?, partition, stub_weight)?;
 
             let solver = match self.config.solver_type {
-                SolverType::Legacy => Solver::Legacy(LegacySolverSerial::new(&initializer)),
+                // The library's LegacySolverSerial uses the same modules as
+                // SolverSerial but builds correction paths without the shot's
+                // erasures or dynamic weights (#1923), so Legacy runs SolverSerial.
+                SolverType::Legacy => Solver::Serial(Box::new(SolverSerial::new(&initializer))),
                 SolverType::Serial => {
                     let solver = SolverSerial::new(&initializer);
                     if let Some(max_tree_size) = self.config.max_tree_size {
                         solver.primal_module.write().max_tree_size = max_tree_size;
                     }
-                    Solver::Serial(solver)
+                    Solver::Serial(Box::new(solver))
                 }
                 SolverType::Parallel => {
                     let solver = SolverDualParallel::new(
@@ -1606,7 +1611,7 @@ impl FusionBlossomDecoder {
                     if let Some(max_tree_size) = self.config.max_tree_size {
                         solver.primal_module.write().max_tree_size = max_tree_size;
                     }
-                    Solver::Parallel(solver)
+                    Solver::Parallel(Box::new(solver))
                 }
             };
 
@@ -1625,19 +1630,18 @@ impl FusionBlossomDecoder {
         for v in &mut pattern.defect_vertices {
             *v = cached.vertices[*v];
         }
+        // Clear before solving so a shot that panicked midway cannot leave its
+        // erasures or dynamic weights loaded for the next one.
         let edges = match &mut cached.solver {
-            Solver::Legacy(s) => s.solve_subgraph(&pattern),
             Solver::Serial(s) => {
-                s.solve(&pattern);
-                let edges = s.subgraph();
                 s.clear();
-                edges
+                s.solve(&pattern);
+                s.subgraph()
             }
             Solver::Parallel(s) => {
-                s.solve(&pattern);
-                let edges = s.subgraph();
                 s.clear();
-                edges
+                s.solve(&pattern);
+                s.subgraph()
             }
         };
         assert!(

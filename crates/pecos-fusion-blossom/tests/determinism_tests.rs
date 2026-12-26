@@ -408,7 +408,6 @@ fn test_fusion_blossom_repeated_decode_same_instance() {
     // Decode syndrome1 multiple times
     let mut results1 = Vec::new();
     for _i in 0..5 {
-        decoder.clear(); // Clear state before each decode
         let result = decoder.decode(&syndrome1.view()).unwrap();
         results1.push((result.observable.clone(), result.weight));
     }
@@ -416,7 +415,6 @@ fn test_fusion_blossom_repeated_decode_same_instance() {
     // Decode syndrome2 multiple times
     let mut results2 = Vec::new();
     for _i in 0..5 {
-        decoder.clear(); // Clear state before each decode
         let result = decoder.decode(&syndrome2.view()).unwrap();
         results2.push((result.observable.clone(), result.weight));
     }
@@ -424,7 +422,6 @@ fn test_fusion_blossom_repeated_decode_same_instance() {
     // Decode syndrome1 again - should still be consistent
     let mut results1_again = Vec::new();
     for _i in 0..5 {
-        decoder.clear(); // Clear state before each decode
         let result = decoder.decode(&syndrome1.view()).unwrap();
         results1_again.push((result.observable.clone(), result.weight));
     }

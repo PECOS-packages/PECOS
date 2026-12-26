@@ -202,8 +202,10 @@ ROTATIONS = [("RX", {0, 1}), ("RY", {0, (1,)}), ("RZ", {0, 1}), ("RZZ", {(0, 1),
 def test_rotations_table_lists_every_angle_gate(simulator_class):
     """Probe every registered gate spelling without an angle; the ones that ask for one must be in ROTATIONS.
 
-    The exp simulators publish no list of their gates, so the probe uses the
-    shared spelling registry and the error a missing angle raises.
+    The exp simulators publish no list of their gates, so the probe tries every
+    spelling in pecos_rslib's gate table and records the ones whose error asks
+    for an angle. An exp-only spelling that is absent from that table is not
+    probed, so a new exp rotation needs a ROTATIONS row added by hand.
     """
     angle_gates = set()
     for spelling, _, _, qubit_count in _gate_bindings_symbols():

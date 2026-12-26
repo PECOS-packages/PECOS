@@ -590,8 +590,9 @@ class _MutatingIndex:
 @pytest.mark.parametrize(
     ("gate", "make_locations", "plain"),
     [
-        ("X", lambda locations: {0, _MutatingIndex(1, locations)}, {0, 1}),
-        ("X", lambda locations: {0, (_MutatingIndex(1, locations),)}, {0, 1}),
+        # H changes every all-ones state, including PauliProp's X frame, which X leaves unchanged.
+        ("H", lambda locations: {0, _MutatingIndex(1, locations)}, {0, 1}),
+        ("H", lambda locations: {0, (_MutatingIndex(1, locations),)}, {0, 1}),
         ("CX", lambda locations: {(0, 1), (_MutatingIndex(2, locations), 3)}, {(0, 1), (2, 3)}),
     ],
 )
@@ -625,7 +626,8 @@ class _FailingAfterOneSet(set):
 
 @pytest.mark.parametrize("simulator_class", BATCH_CLASSES)
 @pytest.mark.parametrize("set_class", [_RaisingIterSet, _FailingAfterOneSet])
-@pytest.mark.parametrize(("gate", "locations"), [("X", {0, 1}), ("CX", {(0, 1), (2, 3)})])
+# H changes every all-ones state, including PauliProp's X frame, so a partial application is visible.
+@pytest.mark.parametrize(("gate", "locations"), [("H", {0, 1}), ("CX", {(0, 1), (2, 3)})])
 def test_run_gate_propagates_location_set_iteration_errors(simulator_class, set_class, gate, locations):
     simulator = _all_ones(simulator_class)
     before = _state(simulator)
@@ -645,7 +647,12 @@ class _IndexOnly:
 
 
 @pytest.mark.parametrize("simulator_class", BATCH_CLASSES)
-@pytest.mark.parametrize("make_location", [_IndexOnly, lambda qubit: (_IndexOnly(qubit),)])
+@pytest.mark.parametrize(
+    "make_location",
+    # The gate lambda accepts a bare location or a 1-tuple; cover both input forms.
+    [_IndexOnly, lambda qubit: (_IndexOnly(qubit),)],
+    ids=["bare", "tuple"],
+)
 def test_bindings_measurement_returns_outcome_for_index_only_location(simulator_class, make_location):
     simulator = _all_ones(simulator_class)
     assert simulator.bindings["MZ"](simulator, make_location(1)) == 1

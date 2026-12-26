@@ -13,6 +13,8 @@ use vstd::prelude::*;
 
 #[path = "mz_pivot.rs"]
 mod mz_pivot;
+#[path = "mz_rows.rs"]
+mod mz_rows;
 
 verus! {
 
@@ -598,6 +600,27 @@ proof fn shortcut(t: Tableau, m: Seq<u64>, s: Seq<u64>, i: Seq<u64>, k: int)
     }
 }
 
+// Shared by the column-only and dual-layout verification callers.
+spec fn fixed_input(
+    t: Tableau,
+    q: int,
+    n: int,
+    m: Seq<u64>,
+    signs: Seq<u64>,
+    imag: Seq<u64>,
+    x: Seq<u64>,
+    z: Seq<u64>,
+) -> bool {
+    &&& valid(t, q)
+    &&& t.n == n
+    &&& t.sx == x
+    &&& t.sz == z
+    &&& clear(column(t.sx, t.n, q))
+    &&& m == column(t.dx, t.n, q)
+    &&& hermitian(t, imag)
+    &&& signs.len() == m.len()
+}
+
 // Compose the membership theorem with the verified production helpers.
 // The caller supplies the physical slices. No real-phase premise is needed.
 fn check_fixed(
@@ -611,14 +634,7 @@ fn check_fixed(
     z: &[u64],
 ) -> (result: bool)
     requires
-        valid(t, q as int),
-        t.n == n,
-        t.sx == x@,
-        t.sz == z@,
-        clear(column(t.sx, t.n, q as int)),
-        m@ == column(t.dx, t.n, q as int),
-        hermitian(t, imag@),
-        signs@.len() == m@.len(),
+        fixed_input(t, q as int, n as int, m@, signs@, imag@, x@, z@),
     ensures
         support(t, m@, t.n) == target(t.n, q as int),
         super::single(m@, signs@).is_some() ==> super::single(m@, signs@) == Some(result),

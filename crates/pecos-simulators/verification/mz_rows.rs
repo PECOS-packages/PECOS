@@ -1,12 +1,14 @@
 // Copyright 2026 The PECOS Developers
 // Licensed under the Apache License, Version 2.0.
 //! Deterministic Z measurement using the row view of the tableau.
-use super::set_bits::{bit, clear_lowest};
-use super::{count_step, finish, phase, scalar, scalar_counts};
+use crate::set_bits::{bit, clear_lowest};
+use crate::{count_step, finish, phase, scalar, scalar_counts};
 use vstd::prelude::*;
 
 #[path = "../src/dense_stab/fixed.rs"]
 mod fixed;
+#[path = "mz_layouts.rs"]
+mod layouts;
 
 verus! {
 

@@ -145,13 +145,8 @@ fn check_beam_buffer(
         if detectors.len() > 5 {
             shown.push_str(", ...");
         }
-        let advice = if detectors.len() > 2 {
-            ". Raising the buffer alone is insufficient: beamsearch phase 1 needs graphlike components; decompose this error with ^"
-        } else {
-            ""
-        };
         return Err(DecoderError::InvalidConfiguration(format!(
-            "beamsearch buffer {buffer} is too small for longest component span {longest} ({shown}) and core_extend {extend}; raise buffer to at least {minimum}. A detector without a time coordinate has time 0{advice}"
+            "beamsearch buffer {buffer} is too small for longest component span {longest} ({shown}) and core_extend {extend}; raise buffer to at least {minimum}. A detector without a time coordinate has time 0"
         )));
     }
     Ok(())
@@ -861,24 +856,11 @@ mod tests {
     }
 
     #[test]
-    fn beam_buffer_names_hyperedge_decomposition() {
-        let dem = "error(0.1) D0 D1 D2\ndetector(0,0,2) D2";
-        let result = BeamSearchWindowedDecoder::from_dem(
-            dem,
-            two_window_config(),
-            |text| UfDecoder::from_dem(text, UfDecoderConfig::windowed()),
-            Some(full_uf),
-        );
-        let Err(DecoderError::InvalidConfiguration(message)) = result else {
-            panic!("expected a buffer refusal");
-        };
-        for part in ["raise buffer to at least 2", "phase 1", "graphlike", "^"] {
-            assert!(message.contains(part), "{message}");
-        }
-    }
-
-    #[test]
     fn beamsearch_accepts_components_that_coincide_after_projection() {
+        // The buffer rule keeps truncated components out of every core, so the
+        // coincidence below is never committed and cannot change predictions.
+        // The structural asserts on the first window are the guard for it;
+        // the full-UF comparison is an end-to-end sanity check.
         use std::fmt::Write;
         let mut dem = String::from("error(0.1) D5 D7 L0 ^ D5 D8\n");
         for d in 0..9 {

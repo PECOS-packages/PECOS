@@ -40,8 +40,8 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   `BeamSearchConfig::default()` uses a literal zero buffer and fails this
   check on multi-window DEMs with components spanning rounds, including the
   repository's d3 surface-code DEM. The `beamsearch` spec's automatic buffer
-  covers the d3 span. Phase 1 still requires graphlike components, so
-  decompose raw hyperedges with `^`.
+  covers the d3 span. The `beamsearch` spec's phase 1 still requires
+  graphlike components, so decompose raw hyperedges with `^`.
   Committing truncated columns could reject sampled shots and accept
   out-of-span ones.
   `UfDecoder::from_matching_graph` now returns `InvalidGraph` for an endpoint

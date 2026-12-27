@@ -12,7 +12,7 @@ mod cx;
 
 verus! {
 
-spec fn pos(stride: usize, word: usize, block: usize, k: u32) -> int {
+pub(crate) open spec fn pos(stride: usize, word: usize, block: usize, k: u32) -> int {
     (block * 64 + k) * stride + word
 }
 
@@ -255,7 +255,7 @@ proof fn advance(
 }
 
 // A padded column may subsequently be used as the source of another CX.
-spec fn padded(c: Seq<u64>, n: usize, w: usize, q: usize) -> bool {
+pub(crate) open spec fn padded(c: Seq<u64>, n: usize, w: usize, q: usize) -> bool {
     forall|i: usize, k: u32| i < w && k < 64 && #[trigger] bit(c[q * w + i], k) ==> i * 64 + k < n
 }
 
@@ -330,7 +330,7 @@ proof fn preserve_padding(
 }
 
 // The two packed views agree at every live generator in a column.
-spec fn agrees(rows: Seq<u64>, cols: Seq<u64>, n: usize, w: usize, q: usize) -> bool {
+pub(crate) open spec fn agrees(rows: Seq<u64>, cols: Seq<u64>, n: usize, w: usize, q: usize) -> bool {
     forall|i: usize, k: u32|
         i < w && k < 64 && i * 64 + k < n ==> bit(
             rows[pos(w, (q / 64) as usize, i, k)],
@@ -418,7 +418,7 @@ spec fn applied(
     &&& progress(r, rows, c, w, src, dst, w as int)
 }
 
-spec fn consistent(rows: Seq<u64>, cols: Seq<u64>, n: usize, w: usize) -> bool {
+pub(crate) open spec fn consistent(rows: Seq<u64>, cols: Seq<u64>, n: usize, w: usize) -> bool {
     &&& rows.len() == n * w
     &&& cols.len() == n * w
     &&& forall|q: usize| q < n ==> #[trigger] agrees(rows, cols, n, w, q)
@@ -564,6 +564,22 @@ fn check_cx(
             preserve_transpose(old(rz)@, rz@, old(z)@, z@, n, w, t, c);
         }
     }
+}
+
+// Project the per-plane postconditions used by the signed tableau proof.
+pub(crate) fn apply(
+    rx: &mut [u64], rz: &mut [u64], x: &mut [u64], z: &mut [u64],
+    n: usize, w: usize, c: usize, t: usize,
+)
+    requires
+        c < n, t < n, c != t, w == (n + 63) / 64,
+        consistent(old(rx)@, old(x)@, n, w), consistent(old(rz)@, old(z)@, n, w),
+        transposed(n as int, old(rx)@, old(x)@), transposed(n as int, old(rz)@, old(z)@),
+    ensures
+        changed(old(x)@, final(x)@, w, c, t), changed(old(z)@, final(z)@, w, t, c),
+        transposed(n as int, final(rx)@, final(x)@), transposed(n as int, final(rz)@, final(z)@),
+{
+    check_cx(rx, rz, x, z, n, w, c, t);
 }
 
 } // verus!

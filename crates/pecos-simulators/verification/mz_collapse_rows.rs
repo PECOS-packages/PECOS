@@ -90,6 +90,7 @@ pub(super) fn check_dual_repeat(
         signs@ == b.s.minus, imag@ == b.s.imag, x@ == b.s.x, z@ == b.s.z,
         old(scratch)@ == Seq::new(m@.len(), |j: int| 0u64),
     ensures
+        final(scratch).len() == old(scratch).len(),
         repeat == outcome,
         transposed(b.n, rx@, b.s.x), transposed(b.n, rz@, b.s.z),
 {

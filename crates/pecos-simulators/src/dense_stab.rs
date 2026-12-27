@@ -53,6 +53,8 @@ mod collapse;
 mod cx;
 mod fixed;
 mod h;
+mod initialize;
+mod phase;
 pub(crate) mod pivot;
 mod xor;
 
@@ -65,13 +67,13 @@ use pecos_random::{PecosRng, Rng, SeedableRng};
 
 // ========== Bit manipulation helpers (free functions) ==========
 
-#[inline(always)]
+#[cfg(test)]
 fn set_bit_row(data: &mut [u64], words_per_row: usize, row: usize, qubit: usize) {
     let word_idx = row * words_per_row + qubit / 64;
     data[word_idx] |= 1u64 << (qubit % 64);
 }
 
-#[inline(always)]
+#[cfg(test)]
 fn set_bit_col(data: &mut [u64], words_per_col: usize, qubit: usize, row: usize) {
     let word_idx = qubit * words_per_col + row / 64;
     data[word_idx] |= 1u64 << (row % 64);
@@ -187,26 +189,22 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
 
     /// Initialize to |0...0> state.
     fn init_state(&mut self) {
-        self.stab_row_x.fill(0);
-        self.stab_row_z.fill(0);
-        self.stab_col_x.fill(0);
-        self.stab_col_z.fill(0);
-        self.destab_row_x.fill(0);
-        self.destab_row_z.fill(0);
-        self.destab_col_x.fill(0);
-        self.destab_col_z.fill(0);
-        self.stab_signs_minus.fill(0);
-        self.stab_signs_i.fill(0);
-        self.destab_signs_minus.fill(0);
-        self.destab_signs_i.fill(0);
-
-        // Initialize: stab[i] = Z_i, destab[i] = X_i
-        for i in 0..self.num_qubits {
-            set_bit_row(&mut self.stab_row_z, self.words_per_row, i, i);
-            set_bit_col(&mut self.stab_col_z, self.words_per_col, i, i);
-            set_bit_row(&mut self.destab_row_x, self.words_per_row, i, i);
-            set_bit_col(&mut self.destab_col_x, self.words_per_col, i, i);
-        }
+        initialize::initialize(
+            self.num_qubits,
+            self.words_per_row,
+            &mut self.stab_row_x,
+            &mut self.stab_row_z,
+            &mut self.stab_col_x,
+            &mut self.stab_col_z,
+            &mut self.stab_signs_minus,
+            &mut self.stab_signs_i,
+            &mut self.destab_row_x,
+            &mut self.destab_row_z,
+            &mut self.destab_col_x,
+            &mut self.destab_col_z,
+            &mut self.destab_signs_minus,
+            &mut self.destab_signs_i,
+        );
     }
 
     #[inline]
@@ -301,93 +299,40 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
         }
     }
 
-    fn apply_s(&mut self, qubit: usize) {
-        self.check_qubit(qubit);
-        let words_per_row = self.words_per_row;
-        let words_per_col = self.words_per_col;
-        let num_qubits = self.num_qubits;
-
-        Self::apply_s_to_gens(
-            &mut self.stab_row_x,
-            &mut self.stab_row_z,
-            &mut self.stab_col_x,
-            &mut self.stab_col_z,
-            &mut self.stab_signs_minus,
-            &mut self.stab_signs_i,
-            words_per_row,
-            words_per_col,
-            num_qubits,
-            qubit,
-        );
-
-        Self::apply_s_to_gens(
-            &mut self.destab_row_x,
-            &mut self.destab_row_z,
-            &mut self.destab_col_x,
-            &mut self.destab_col_z,
-            &mut self.destab_signs_minus,
-            &mut self.destab_signs_i,
-            words_per_row,
-            words_per_col,
-            num_qubits,
-            qubit,
-        );
+    #[inline(always)]
+    fn apply_phase(&mut self, q: usize, t: usize, op: phase::Kind) {
+        self.check_qubit(q.max(t));
+        // SAFETY: both operands are in range. All matrix and sign lengths
+        // are fixed at construction.
+        unsafe {
+            phase::both(
+                self.num_qubits,
+                self.words_per_row,
+                q,
+                t,
+                op,
+                &mut self.stab_row_x,
+                &mut self.stab_row_z,
+                &mut self.stab_col_x,
+                &mut self.stab_col_z,
+                &mut self.stab_signs_minus,
+                &mut self.stab_signs_i,
+                &mut self.destab_row_x,
+                &mut self.destab_row_z,
+                &mut self.destab_col_x,
+                &mut self.destab_col_z,
+                &mut self.destab_signs_minus,
+                &mut self.destab_signs_i,
+            );
+        }
     }
 
-    #[allow(clippy::too_many_arguments)] // tableau bitwise ops need separate X/Z arrays + dimensions
     #[inline(always)]
-    fn apply_s_to_gens(
-        row_x: &mut [u64],
-        row_z: &mut [u64],
-        col_x: &mut [u64],
-        col_z: &mut [u64],
-        signs_minus: &mut [u64],
-        signs_i: &mut [u64],
-        words_per_row: usize,
-        words_per_col: usize,
-        num_rows: usize,
-        qubit: usize,
-    ) {
-        // S: X -> Y = iXZ, Z -> Z
-        // For generators with X on this qubit, multiply phase by i:
-        // - i * i = -1, so toggle minus for generators with both i and X
-        // - Toggle i for all X generators
-        // - Toggle Z for all X generators
-        let col_base = qubit * words_per_col;
-        let qubit_word = qubit / 64;
-        let qubit_bit = qubit % 64;
-        let mask = 1u64 << qubit_bit;
-        debug_assert!(col_base + words_per_col <= col_x.len());
-        debug_assert!(col_base + words_per_col <= col_z.len());
-        debug_assert!(words_per_col <= signs_minus.len());
-        debug_assert!(words_per_col <= signs_i.len());
-
-        for w in 0..words_per_col {
-            // SAFETY: the gate validated the column. Its length and the
-            // length of each sign vector are both words_per_col.
-            unsafe {
-                let x_gens = *col_x.get_unchecked(col_base + w);
-                // i * i = -1: toggle minus for generators with both i and X
-                *signs_minus.get_unchecked_mut(w) ^= x_gens & *signs_i.get_unchecked(w);
-                // Toggle i for all X generators
-                *signs_i.get_unchecked_mut(w) ^= x_gens;
-                // Toggle Z for all X generators
-                *col_z.get_unchecked_mut(col_base + w) ^= x_gens;
-            }
+    fn apply_single(&mut self, qubits: &[QubitId], op: phase::Kind) -> &mut Self {
+        for &q in qubits {
+            self.apply_phase(q.index(), q.index(), op);
         }
-
-        // Update rows - branchless: XOR with (x_bit << qubit_bit)
-        for g in 0..num_rows {
-            let row_idx = g * words_per_row + qubit_word;
-            debug_assert!(row_idx < row_x.len());
-            debug_assert!(row_idx < row_z.len());
-            // SAFETY: g indexes a row and the validated qubit selects a word in it.
-            unsafe {
-                let rx = *row_x.get_unchecked(row_idx);
-                let x_bit_at_pos = rx & mask;
-                *row_z.get_unchecked_mut(row_idx) ^= x_bit_at_pos;
-            }
-        }
+        self
     }
 
     fn deterministic_meas(&mut self, qubit: usize) -> MeasurementResult {
@@ -483,109 +428,23 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
     }
 
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
-        for &q in qubits {
-            self.apply_s(q.index());
-        }
-        self
+        self.apply_single(qubits, phase::Kind::S)
     }
 
     fn szdg(&mut self, qubits: &[QubitId]) -> &mut Self {
-        // S†: X → (-i)XZ, Z → Z
-        // Multiply phase by -i for generators with X:
-        // -i = (-1)*i, so first multiply by i (toggle i, and if i was set, i*i=-1 toggle minus)
-        // then multiply by -1 (toggle minus)
-        // Combined: toggle minus for X without i, then toggle i
-        for &q in qubits {
-            let qubit = q.index();
-            self.check_qubit(qubit);
-            let col_base = qubit * self.words_per_col;
-            let qubit_word = qubit / 64;
-            let mask = 1u64 << (qubit % 64);
-
-            // Update columns and signs for stabilizers
-            for w in 0..self.words_per_col {
-                let x_gens = self.stab_col_x[col_base + w];
-                // For -i multiplication: toggle minus for X without existing i
-                self.stab_signs_minus[w] ^= x_gens & !self.stab_signs_i[w];
-                // Toggle i for all X generators
-                self.stab_signs_i[w] ^= x_gens;
-                // Toggle Z for all X generators
-                self.stab_col_z[col_base + w] ^= x_gens;
-            }
-
-            // Update rows for stabilizers
-            for g in 0..self.num_qubits {
-                let row_idx = g * self.words_per_row + qubit_word;
-                debug_assert!(row_idx < self.stab_row_x.len());
-                debug_assert!(row_idx < self.stab_row_z.len());
-                // SAFETY: g indexes a row and the validated qubit selects a word in it.
-                unsafe {
-                    let rx = *self.stab_row_x.get_unchecked(row_idx);
-                    let x_bit = rx & mask;
-                    *self.stab_row_z.get_unchecked_mut(row_idx) ^= x_bit;
-                }
-            }
-
-            // Update columns and signs for destabilizers
-            for w in 0..self.words_per_col {
-                let x_gens = self.destab_col_x[col_base + w];
-                self.destab_signs_minus[w] ^= x_gens & !self.destab_signs_i[w];
-                self.destab_signs_i[w] ^= x_gens;
-                self.destab_col_z[col_base + w] ^= x_gens;
-            }
-
-            // Update rows for destabilizers
-            for g in 0..self.num_qubits {
-                let row_idx = g * self.words_per_row + qubit_word;
-                debug_assert!(row_idx < self.destab_row_x.len());
-                debug_assert!(row_idx < self.destab_row_z.len());
-                // SAFETY: g indexes a row and the validated qubit selects a word in it.
-                unsafe {
-                    let rx = *self.destab_row_x.get_unchecked(row_idx);
-                    let x_bit = rx & mask;
-                    *self.destab_row_z.get_unchecked_mut(row_idx) ^= x_bit;
-                }
-            }
-        }
-        self
+        self.apply_single(qubits, phase::Kind::Sdg)
     }
 
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
-        for &q in qubits {
-            let qubit = q.index();
-            let col_base = qubit * self.words_per_col;
-            for w in 0..self.words_per_col {
-                self.stab_signs_minus[w] ^= self.stab_col_z[col_base + w];
-                self.destab_signs_minus[w] ^= self.destab_col_z[col_base + w];
-            }
-        }
-        self
+        self.apply_single(qubits, phase::Kind::X)
     }
 
     fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
-        for &q in qubits {
-            let qubit = q.index();
-            let col_base = qubit * self.words_per_col;
-            for w in 0..self.words_per_col {
-                let x_xor_z = self.stab_col_x[col_base + w] ^ self.stab_col_z[col_base + w];
-                self.stab_signs_minus[w] ^= x_xor_z;
-                let x_xor_z = self.destab_col_x[col_base + w] ^ self.destab_col_z[col_base + w];
-                self.destab_signs_minus[w] ^= x_xor_z;
-            }
-        }
-        self
+        self.apply_single(qubits, phase::Kind::Y)
     }
 
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
-        for &q in qubits {
-            let qubit = q.index();
-            let col_base = qubit * self.words_per_col;
-            for w in 0..self.words_per_col {
-                self.stab_signs_minus[w] ^= self.stab_col_x[col_base + w];
-                self.destab_signs_minus[w] ^= self.destab_col_x[col_base + w];
-            }
-        }
-        self
+        self.apply_single(qubits, phase::Kind::Z)
     }
 
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
@@ -640,92 +499,8 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_pairs(pairs, "CZ", |a, b| self.check_qubit(a.max(b)));
 
-        // CZ: X_1 -> X_1 Z_2, X_2 -> Z_1 X_2, Z -> Z
-        // Sign: toggle minus for generators with X on both qubits
-        for &(qa, qb) in pairs {
-            let q1 = qa.index();
-            let q2 = qb.index();
-
-            let q1_word = q1 / 64;
-            let q1_mask = 1u64 << (q1 % 64);
-            let q2_word = q2 / 64;
-            let q2_mask = 1u64 << (q2 % 64);
-            let col_base_1 = q1 * self.words_per_col;
-            let col_base_2 = q2 * self.words_per_col;
-
-            // Process stabilizers
-            // Sign update: toggle minus for generators with X on both qubits
-            for w in 0..self.words_per_col {
-                let x1 = self.stab_col_x[col_base_1 + w];
-                let x2 = self.stab_col_x[col_base_2 + w];
-                self.stab_signs_minus[w] ^= x1 & x2;
-            }
-
-            // For generators with X on q1, toggle Z on q2 (column update)
-            for w in 0..self.words_per_col {
-                let x1_gens = self.stab_col_x[col_base_1 + w];
-                self.stab_col_z[col_base_2 + w] ^= x1_gens;
-            }
-
-            // For generators with X on q2, toggle Z on q1 (column update)
-            for w in 0..self.words_per_col {
-                let x2_gens = self.stab_col_x[col_base_2 + w];
-                self.stab_col_z[col_base_1 + w] ^= x2_gens;
-            }
-
-            // Row updates for stabilizers
-            for g in 0..self.num_qubits {
-                let row_base = g * self.words_per_row;
-                debug_assert!(row_base + q1_word < self.stab_row_x.len());
-                debug_assert!(row_base + q2_word < self.stab_row_x.len());
-                debug_assert!(row_base + q1_word < self.stab_row_z.len());
-                debug_assert!(row_base + q2_word < self.stab_row_z.len());
-                // SAFETY: g indexes a row and both validated qubits select words in it.
-                unsafe {
-                    let x1_bit = *self.stab_row_x.get_unchecked(row_base + q1_word) & q1_mask;
-                    let x2_bit = *self.stab_row_x.get_unchecked(row_base + q2_word) & q2_mask;
-
-                    // If X on q1, toggle Z on q2
-                    if x1_bit != 0 {
-                        *self.stab_row_z.get_unchecked_mut(row_base + q2_word) ^= q2_mask;
-                    }
-                    // If X on q2, toggle Z on q1
-                    if x2_bit != 0 {
-                        *self.stab_row_z.get_unchecked_mut(row_base + q1_word) ^= q1_mask;
-                    }
-                }
-            }
-
-            // Process destabilizers (same pattern, no sign update needed for destabs)
-            for w in 0..self.words_per_col {
-                let x1_gens = self.destab_col_x[col_base_1 + w];
-                self.destab_col_z[col_base_2 + w] ^= x1_gens;
-            }
-
-            for w in 0..self.words_per_col {
-                let x2_gens = self.destab_col_x[col_base_2 + w];
-                self.destab_col_z[col_base_1 + w] ^= x2_gens;
-            }
-
-            for g in 0..self.num_qubits {
-                let row_base = g * self.words_per_row;
-                debug_assert!(row_base + q1_word < self.destab_row_x.len());
-                debug_assert!(row_base + q2_word < self.destab_row_x.len());
-                debug_assert!(row_base + q1_word < self.destab_row_z.len());
-                debug_assert!(row_base + q2_word < self.destab_row_z.len());
-                // SAFETY: g indexes a row and both validated qubits select words in it.
-                unsafe {
-                    let x1_bit = *self.destab_row_x.get_unchecked(row_base + q1_word) & q1_mask;
-                    let x2_bit = *self.destab_row_x.get_unchecked(row_base + q2_word) & q2_mask;
-
-                    if x1_bit != 0 {
-                        *self.destab_row_z.get_unchecked_mut(row_base + q2_word) ^= q2_mask;
-                    }
-                    if x2_bit != 0 {
-                        *self.destab_row_z.get_unchecked_mut(row_base + q1_word) ^= q1_mask;
-                    }
-                }
-            }
+        for &(a, b) in pairs {
+            self.apply_phase(a.index(), b.index(), phase::Kind::Cz);
         }
         self
     }
@@ -1063,6 +838,113 @@ mod tests {
             }
         }
         assert_eq!(cols, transposed, "columns at n={n}");
+    }
+
+    #[test]
+    fn dense_gate_word_boundaries() {
+        let sizes: &[usize] = if cfg!(miri) {
+            &[65]
+        } else {
+            &[63, 64, 65, 127, 128, 129, 257]
+        };
+        for &n in sizes {
+            let mut sim = DenseStab::with_seed(n, 42);
+            let a = QubitId(0);
+            let b = QubitId(n - 2);
+            let c = QubitId(n - 1);
+            let pairs = [(a, QubitId(1)), (b, c)];
+            sim.h(&[a, b])
+                .cx(&pairs)
+                .sz(&[a, c])
+                .szdg(&[b])
+                .x(&[b])
+                .y(&[a, c])
+                .z(&[c]);
+
+            // Compare both signed generator families with H(t) CX(c,t) H(t).
+            let mut expected = sim.clone();
+            for (control, target) in pairs {
+                expected.h(&[target]).cx(&[(control, target)]).h(&[target]);
+            }
+            sim.cz(&pairs);
+            assert_eq!(sim.stab_tableau(), expected.stab_tableau());
+            assert_eq!(sim.destab_tableau(), expected.destab_tableau());
+            for (rows, cols) in [
+                (&sim.stab_row_x, &sim.stab_col_x),
+                (&sim.stab_row_z, &sim.stab_col_z),
+                (&sim.destab_row_x, &sim.destab_col_x),
+                (&sim.destab_row_z, &sim.destab_col_z),
+            ] {
+                assert_transpose(rows, cols, n);
+            }
+            if !n.is_multiple_of(64) {
+                for signs in [
+                    &sim.stab_signs_minus,
+                    &sim.stab_signs_i,
+                    &sim.destab_signs_minus,
+                    &sim.destab_signs_i,
+                ] {
+                    assert_eq!(signs[n / 64] >> (n % 64), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dense_reset_clears_every_plane() {
+        for n in [0usize, 1, 63, 64, 65, 129] {
+            let mut sim = DenseStab::with_seed(n, 42);
+            let w = n.div_ceil(64);
+            let mut identity = vec![0u64; n * w];
+            for i in 0..n {
+                identity[i * w + i / 64] = 1 << (i % 64);
+            }
+            for dirty in [false, true] {
+                if dirty {
+                    for plane in [
+                        &mut sim.stab_row_x,
+                        &mut sim.stab_col_x,
+                        &mut sim.stab_row_z,
+                        &mut sim.stab_col_z,
+                        &mut sim.destab_row_x,
+                        &mut sim.destab_col_x,
+                        &mut sim.destab_row_z,
+                        &mut sim.destab_col_z,
+                        &mut sim.stab_signs_minus,
+                        &mut sim.stab_signs_i,
+                        &mut sim.destab_signs_minus,
+                        &mut sim.destab_signs_i,
+                    ] {
+                        plane.fill(u64::MAX);
+                    }
+                    sim.reset();
+                }
+                for plane in [
+                    &sim.stab_row_z,
+                    &sim.stab_col_z,
+                    &sim.destab_row_x,
+                    &sim.destab_col_x,
+                ] {
+                    assert_eq!(plane, &identity);
+                }
+                for plane in [
+                    &sim.stab_row_x,
+                    &sim.stab_col_x,
+                    &sim.destab_row_z,
+                    &sim.destab_col_z,
+                ] {
+                    assert_eq!(plane, &vec![0; n * w]);
+                }
+                for signs in [
+                    &sim.stab_signs_minus,
+                    &sim.stab_signs_i,
+                    &sim.destab_signs_minus,
+                    &sim.destab_signs_i,
+                ] {
+                    assert_eq!(signs, &vec![0; w]);
+                }
+            }
+        }
     }
 
     #[test]

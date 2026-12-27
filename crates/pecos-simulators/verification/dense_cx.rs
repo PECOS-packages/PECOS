@@ -5,15 +5,15 @@
 //! The caller supplies the allocated plane lengths and valid operands
 //! (distinct for CX). The same proofs apply to stabilizer and
 //! destabilizer planes. Only H changes signs.
-#![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
 #[path = "../src/dense_stab_variants/cx.rs"]
 mod cx;
-mod dense_h;
-mod dense_rows;
-mod dense_views;
-mod set_bits;
+#[path = "dense_h.rs"]
+pub(crate) mod dense_h;
+#[path = "dense_rows.rs"]
+pub(crate) mod dense_rows;
+use crate::{dense_views, set_bits};
 use set_bits::bit;
 
 verus! {
@@ -29,7 +29,7 @@ spec fn valid(d: Seq<u64>, w: usize, c: usize, t: usize) -> bool {
 
 // Only the first n destination words have changed. For a completed
 // column n is the width. Every other word retains its original value.
-spec fn updated(before: Seq<u64>, after: Seq<u64>, a: int, b: int, n: int) -> bool {
+pub(crate) open spec fn updated(before: Seq<u64>, after: Seq<u64>, a: int, b: int, n: int) -> bool {
     &&& after.len() == before.len()
     &&& forall|j: int|
         0 <= j < before.len() ==> #[trigger] after[j] == if b <= j < b + n {
@@ -39,7 +39,7 @@ spec fn updated(before: Seq<u64>, after: Seq<u64>, a: int, b: int, n: int) -> bo
         }
 }
 
-spec fn changed(before: Seq<u64>, after: Seq<u64>, w: usize, c: usize, t: usize) -> bool {
+pub(crate) open spec fn changed(before: Seq<u64>, after: Seq<u64>, w: usize, c: usize, t: usize) -> bool {
     updated(before, after, c * w, t * w, w as int)
 }
 
@@ -79,7 +79,7 @@ proof fn pairing(a: Row, b: Row)
 {
 }
 
-proof fn xor_bit(a: u64, b: u64, k: u32)
+pub(crate) proof fn xor_bit(a: u64, b: u64, k: u32)
     requires
         k < 64,
     ensures

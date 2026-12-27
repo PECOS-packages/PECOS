@@ -90,6 +90,95 @@ Full measurement reports any local basis level. Computational measurement is
 strict: it returns an error when a site has population outside `|0>, |1>`, avoiding
 an implicit device-specific rule for assigning leakage to a detector outcome.
 
+## Signed tableau invariant in `DenseStab`
+
+Run `just verus` to check the [shared driver](verification/dense_mz.rs).
+Initialization, Clifford gates and measurement use the same
+[`valid_dual` predicate](verification/mz_dual.rs). For a nonempty register,
+it requires a complete paired symplectic basis, Hermitian phases for
+both generator families, zero padding in all planes and matching
+row and column views. Each stabilizer anticommutes only with its paired
+destabilizer. Commutators with the full set distinguish every Pauli label.
+
+The [initialization proof](verification/dense_initial.rs) starts with
+arbitrary contents in correctly sized buffers. Construction and reset
+install positive Z stabilizers and positive X destabilizers. Pairing
+with these rows reads the two coordinates at each site, which proves
+completeness. A zero-qubit register has empty, consistent planes and
+no legal gate or measurement site.
+
+The [Clifford proof](verification/dense_clifford.rs) checks the exact
+label and phase of every output generator. The unsigned transformations
+are involutions that preserve the symplectic pairing. Applying the
+inverse to two labels with matching output commutators gives two labels
+with matching input commutators, so completeness is preserved. The
+imaginary phase bit tracks the parity of X and Z overlaps.
+
+| Direct gate | Change to the stored phase in X-before-Z order |
+| --- | --- |
+| X, Y, Z | Negate rows that anticommute with the gate. |
+| H | Negate once per target with both X and Z. |
+| S (`sz`), S† (`szdg`) | Multiply by i or −i on rows with X at the target. |
+| CX | Leave the phase unchanged. |
+| CZ | Negate rows with X at both sites, including destabilizers. |
+
+The [phase kernel](src/dense_stab/phase.rs) updates both families.
+Its [proof](verification/dense_phase.rs) covers carries between phase
+bits and both writes when the CZ targets share a row word. For batched
+CX, the [two-pass proof](verification/dense_cx_batch.rs) pairs prefixes
+of equal length from the stabilizer and destabilizer runs. This recovers
+the signed action in gate order without requiring the pairing to hold
+halfway through a batch.
+
+The `check_bell` example connects initialization, H, CX and either random
+Z branch to a repeated readout without assuming a valid input tableau.
+
+## Clifford circuits in `DenseStab`
+
+The [circuit proof](verification/dense_commands.rs) starts at reset
+or at any valid nonempty register. It covers arbitrarily many batches
+in the order returned by `TickCircuit`. Each batched command extends
+a [history](verification/dense_circuit.rs) of signed states reached by
+the verified kernels. No history is stored by the simulator.
+
+- A capacity error anywhere in the circuit leaves the register unchanged.
+  A rejected command leaves both the register and the existing results
+  unchanged. A later rejection during a run leaves exactly the preceding
+  successful prefix in effect.
+- Validated, in-range circuits of supported fixed gates, preparations
+  and measurements succeed. For each fixed unitary, Verus checks the
+  [ordered list of primitive gates and operands](verification/dense_plan.rs).
+- On success, the result vector contains exactly the public reads in
+  command and operand order, including their determinism flags.
+  MX brackets the Z reads with H. MPZ reports the original outcomes
+  and applies X to precisely the sites that returned one. PZ and QAlloc
+  perform the same correction internally. PX follows it with H. Those
+  preparation reads contribute no public results.
+
+Use `just verus` so the [Python adapter](verification/verify_circuit.py)
+specializes the Rust bodies of `try_apply_gate`, `CircuitExecutor::run`,
+the dispatch matches and the inherited `CliffordGateable` methods.
+Running Verus directly on `dense_mz.rs` omits the specialization.
+The adapter translates selected iterator operations to verified indexed
+loops and removes diagnostics, redundant checks and scalar global phases.
+The proof trusts that translation, actual tick iteration, the shape facts
+from `Gate::validate`, allocation and the simulator's field wiring.
+The checked callers for H, CX, CZ and MZ model the backend wrappers.
+An arbitrary bit supplies each random branch. For rotations, the driver
+models recognition with symbolic components and checks admission before
+mutation, including on empty batches. It verifies the Rust named dispatch
+matches. The composite rotation loops are modeled separately. Numerical
+angle recognition, the full rotation-to-primitive mapping and sampling
+probabilities remain outside the theorem.
+
+The [two-qubit test](tests/dense_collapse.rs) checks direct gates on all
+11,520 signed tableaux. For all 38 named Cliffords it also compares
+`U P` with `P′ U` using canonical matrices for every signed nonidentity
+two-qubit Pauli `P` and its simulated image `P′`. This tests whether the
+decompositions implement the intended unitaries up to global phase.
+The [circuit tests](tests/dense_circuit.rs) exercise the concrete Rust
+path, including rotations, spilled batches, errors and qubit reuse.
+
 ## Batched Hadamards in `DenseStab`
 
 Hadamard conjugation exchanges X and Z and negates Y. For each target,
@@ -134,7 +223,7 @@ For a circuit-level comparison that includes X preparation and readout, run
 
 Run `just verus` from the repository root with the toolchain pinned in the
 [Verus workflow](../../.github/workflows/verus.yml). The
-[CX driver](verification/dense_cx.rs) checks both production kernels
+[CX module](verification/dense_cx.rs) checks both production kernels
 against the same column XOR specification and relates the resulting
 Pauli labels to CX conjugation on computational basis states.
 
@@ -274,11 +363,9 @@ excludes this two-factor case.
 
 The shared [transpose predicate](verification/dense_views.rs) requires
 agreement on live entries and zero row padding. Otherwise two unused
-bits can add a crossing in the last packed word. The H and CX proofs
-preserve this predicate when it holds on entry. Column padding is a
-separate condition. Correct field selection, scratch clearing and
-establishing these invariants through every other operation remain
-caller obligations.
+bits can add a crossing in the last packed word. The signed tableau
+invariant includes both the transpose and zero column padding. The
+caller must still select the correct fields and clear the scratch buffer.
 
 The [Kani harness](verification/dense_mz_scan.rs) checks the column-only
 [stabilizer X scan](src/dense_stab_variants/mz_scan.rs) against a
@@ -427,9 +514,10 @@ Both layouts require correctly sized buffers, an in-range site, a valid
 tableau and a branch outcome. The dual layout also requires matching row
 and column views. Both collapse kernels require a nonempty stabilizer X
 column. Verus checks the dual-layout branch test. The column-only scan
-has the bounded Kani check described above. Public field wiring, validity
-of every input producer, the random draw and its probabilities remain
-outside the collapse proofs. The
+has the bounded Kani check described above. The initialization and
+gate preservation proofs apply to `DenseStab`. The column-only layout
+still assumes a valid input. Public field wiring, the random draw and
+its probabilities remain outside the collapse proofs. The
 [two-qubit test](tests/dense_collapse.rs) exercises both public forced
 measurement paths on all 11,520 signed tableaux. It composes Pauli
 operators on computational basis states to check the exact signed rows

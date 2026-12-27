@@ -1,7 +1,9 @@
 // Copyright 2026 The PECOS Developers
 //
 // Licensed under the Apache License, Version 2.0
-//! Deterministic Z readout, signed random collapse and repeat measurement.
+//! Shared driver for dense initialization, Clifford gates, deterministic Z
+//! readout, signed random collapse and repeat measurement. Run through
+//! verify_circuit.py (just verus) to include the public circuit bodies.
 #![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
@@ -10,6 +12,7 @@ mod mz;
 mod mz_selection;
 #[path = "../src/dense_stab/pivot.rs"]
 mod pivot;
+mod dense_cx;
 mod dense_views;
 mod set_bits;
 use set_bits::{bit, clear_lowest};

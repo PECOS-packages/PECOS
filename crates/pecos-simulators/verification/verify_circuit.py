@@ -21,6 +21,8 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import verify_syndrome
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -68,6 +70,8 @@ def _check_adapters() -> None:
         "dense_stab.rs",
         "dense_stab/frame.rs",
         "dense_stab/frame/product.rs",
+        "dense_stab/frame/product/syndrome.rs",
+        "dense_stab/noisy.rs",
         "circuit_executor.rs",
         "circuit_executor/adaptive.rs",
     ):
@@ -1278,7 +1282,8 @@ def _product_api() -> str:
     ):
         msg = "Review DenseStab Pauli product preflight"
         raise ValueError(msg)
-    batch = batch.replace(
+    defer = _unique(src, r"^    fn defer_product\([^{]+\{(.*?)^    \}")
+    defer = defer.replace(
         "for &(axis, q) in correction.paulis() {",
         """let terms = correction.paulis();
         for j in 0..terms.len()
@@ -1289,15 +1294,20 @@ def _product_api() -> str:
         {
             let (axis,q) = terms[j];""",
     ).replace(
-        "self.defer(&mut frame, kind, &[q]);",
+        "self.defer(frame, kind, &[q]);",
         """let wires: &[QubitId] = &[q];
             assert(wires@ =~= seq![q]);
-            self.defer(&mut frame, kind, wires, Ghost(prepare(f,t,j as int)));
+            self.defer(frame, kind, wires, Ghost(prepare(f,t,j as int)));
             proof { correction_step(self.model(),frame.mask(),f,t,j as int,kind); }""",
     )
-    batch = batch.replace(
-        "for check in checks {",
-        """let ghost g = prepare(f,t,t.len() as int);
+    batch = (
+        batch.replace(
+            "self.defer_product(&mut frame, correction);",
+            "self.defer_product(&mut frame, correction, Ghost(f));",
+        )
+        .replace(
+            "for check in checks {",
+            """let ghost g = prepare(f,t,t.len() as int);
         let ghost tape = self.choices@;
         proof { begin(corrected(self.model(),frame.mask()),g,checks@,tape); }
         for j in 0..checks.len()
@@ -1310,16 +1320,34 @@ def _product_api() -> str:
             let ghost a = corrected(self.model(),frame.mask());
             let ghost before = self.choices@;
             let ghost r = results@;""",
-    ).replace(
-        "results.push(self.product_read(&mut frame, check.paulis(), negative));",
-        """results.push(self.product_read(&mut frame, check.paulis(), negative));
+        )
+        .replace(
+            "results.push(self.product_read(&mut frame, check.paulis(), negative));",
+            """results.push(self.product_read(&mut frame, check.paulis(), negative));
             proof {
                 record(a,corrected(self.model(),frame.mask()),g,checks@,r,tape,before,
                     self.choices@,results@.last());
             }""",
+        )
     )
     return f"""verus! {{
 impl Machine {{
+    fn defer_product(&self, frame:&mut Pending, correction:&PauliString, Ghost(f):Ghost<Ket>)
+        requires self.ready(), old(frame).ready(self.model().n), valid(correction.paulis@,self.model().n),
+            represents(corrected(self.model(),old(frame).mask()),f),
+        ensures final(frame).ready(self.model().n),
+            ({{
+                let t = correction.paulis@;
+                let g = prepare(f,t,t.len() as int);
+                &&& norm(g,self.model().n) == norm(f,self.model().n)
+                &&& represents(corrected(self.model(),final(frame).mask()),g)
+            }}),
+    {{
+        let ghost t = correction.paulis@;
+        let ghost n = self.model().n;
+        {defer}
+    }}
+
     fn measure_pauli_product(&mut self, observable: &PauliString) -> (r:Result<MeasurementResult,()>)
         requires old(self).ready(), admissible(*observable,old(self).model().n),
         ensures final(self).ready(), final(self).num_qubits == old(self).num_qubits,
@@ -1385,6 +1413,13 @@ def main() -> int:
         product.write_text(_product(), encoding="utf-8")
         product_api = Path(folder) / "product_api.rs"
         product_api.write_text(_product_api(), encoding="utf-8")
+        syndrome = Path(folder) / "syndrome.rs"
+        syndrome_src = _source("dense_stab/frame/product/syndrome.rs")
+        syndrome.write_text(verify_syndrome.specialize(syndrome_src), encoding="utf-8")
+        rounds = Path(folder) / "rounds.rs"
+        rounds.write_text(verify_syndrome.rounds(syndrome_src), encoding="utf-8")
+        noisy = Path(folder) / "noisy.rs"
+        noisy.write_text(verify_syndrome.noisy(_source("dense_stab/noisy.rs")), encoding="utf-8")
         command = [
             "verus",
             "--crate-type=lib",
@@ -1403,6 +1438,9 @@ def main() -> int:
             "PECOS_FRAME_BATCH": str(batch),
             "PECOS_PRODUCT": str(product),
             "PECOS_PRODUCT_API": str(product_api),
+            "PECOS_SYNDROME": str(syndrome),
+            "PECOS_SYNDROME_ROUNDS": str(rounds),
+            "PECOS_NOISY": str(noisy),
             "PECOS_DEFERRED_PLAN": str(deferred),
         }
         return subprocess.run(command, env=env, check=False).returncode  # noqa: S603 -- same local Verus CLI as just

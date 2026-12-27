@@ -6,13 +6,13 @@ use num_complex::Complex64;
 use pecos_core::{Pauli, PauliString, QuarterPhase, QubitId, RngManageable};
 use pecos_simulators::{CliffordGateable, DenseStab, StabilizerTableauSimulator, StateVecSoA};
 
-fn factors(code: usize) -> [Pauli; 3] {
+pub(super) fn factors(code: usize) -> [Pauli; 3] {
     std::array::from_fn(|i| [Pauli::I, Pauli::X, Pauli::Y, Pauli::Z][(code >> (2 * i)) & 3])
 }
 
 // Apply the elementary 2x2 matrices directly. This oracle has no
 // accumulator, CX gates, tableau representation, or measurement calls.
-fn apply(ket: &[Complex64], axes: &[Pauli]) -> Vec<Complex64> {
+pub(super) fn apply(ket: &[Complex64], axes: &[Pauli]) -> Vec<Complex64> {
     let mut result = vec![Complex64::ZERO; ket.len()];
     for (x, &a) in ket.iter().enumerate() {
         let mut y = x;
@@ -38,7 +38,7 @@ fn apply(ket: &[Complex64], axes: &[Pauli]) -> Vec<Complex64> {
     result
 }
 
-fn project(ket: &[Complex64], axes: &[Pauli], minus: bool) -> (f64, Vec<Complex64>) {
+pub(super) fn project(ket: &[Complex64], axes: &[Pauli], minus: bool) -> (f64, Vec<Complex64>) {
     let mut state = apply(ket, axes);
     for (x, y) in ket.iter().zip(&mut state) {
         *y = (*x + if minus { -*y } else { *y }) * 0.5;

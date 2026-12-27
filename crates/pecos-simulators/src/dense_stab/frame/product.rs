@@ -8,6 +8,8 @@ use super::{
 use crate::dense_stab::phase::Kind;
 use pecos_core::{Pauli, PauliString, QuarterPhase};
 
+mod syndrome;
+
 #[derive(Clone, Copy)]
 enum Pulse {
     H(QubitId),
@@ -75,6 +77,18 @@ impl<R: SeedableRng + Rng + Debug + Clone> DenseStab<R> {
         MeasurementResult {
             outcome: r.outcome ^ negative,
             is_deterministic: r.is_deterministic,
+        }
+    }
+
+    fn defer_product(&self, frame: &mut Pending, correction: &PauliString) {
+        for &(axis, q) in correction.paulis() {
+            let kind = match axis {
+                Pauli::X => GateType::X,
+                Pauli::Y => GateType::Y,
+                Pauli::Z => GateType::Z,
+                Pauli::I => continue,
+            };
+            self.defer(frame, kind, &[q]);
         }
     }
 
@@ -147,15 +161,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> DenseStab<R> {
             self.check_observable(check)?;
         }
         let mut frame = self.empty_frame();
-        for &(axis, q) in correction.paulis() {
-            let kind = match axis {
-                Pauli::X => GateType::X,
-                Pauli::Y => GateType::Y,
-                Pauli::Z => GateType::Z,
-                Pauli::I => continue,
-            };
-            self.defer(&mut frame, kind, &[q]);
-        }
+        self.defer_product(&mut frame, correction);
         let mut results = Vec::with_capacity(checks.len());
         for check in checks {
             let negative = matches!(check.phase(), QuarterPhase::MinusOne);

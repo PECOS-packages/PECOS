@@ -31,6 +31,7 @@ struct Tableau {
     dz: Seq<u64>,
 }
 
+#[derive(Clone, Copy)]
 struct Site {
     x: bool,
     z: bool,

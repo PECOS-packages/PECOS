@@ -79,7 +79,7 @@ pub type GensData = (
     Vec<Vec<usize>>,
 );
 
-pub use dense_stab::DenseStab;
+pub use dense_stab::{DenseStab, SyndromeEffect, SyndromeFaults};
 pub use dense_stab_variants::{DenseStabColOnly, DenseStabRowOnly, SparseColOnly, SparseRowOnly};
 pub use density_matrix::DensityMatrix;
 pub use gens::{

@@ -597,11 +597,16 @@ miri-setup:
     rustup toolchain install {{miri-toolchain}} --profile minimal --component miri,rust-src --no-self-update
     cargo +{{miri-toolchain}} miri setup
 
-# Exercise dense simulator gates, measurement and bounds checks under Miri
+# Exercise dense gates, measurements, syndrome extraction and input guards under Miri
 [group('test')]
 miri:
     cargo +{{miri-toolchain}} miri test --locked -p pecos-simulators --test dense_measurement --test dense_circuit --test caller_input_errors
     cargo +{{miri-toolchain}} miri test --locked -p pecos-simulators --lib -- test_disjoint_xor_ranges dense_gate_word_boundaries dense_reset_clears_every_plane
+    cargo +{{miri-toolchain}} miri test --locked -p pecos-simulators --test dense_born -- --exact \
+        noisy::hook_spreads_only_to_later_targets_and_readout_does_not_corrupt_reset \
+        noisy::identity_reads_and_empty_rounds_consume_no_randomness \
+        noisy::validation_is_atomic_for_all_fault_rows \
+        noisy::unrepresentable_fault_register_returns_an_error
 
 # Verify production kernels (Verus version in .github/workflows/verus.yml)
 [group('test')]

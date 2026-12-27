@@ -22,7 +22,9 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   Ties go to the first edge added. Debug builds no longer panic on parallel
   edges. Predictions change for graphs with parallel edges, which come from
   repeated `add_edge` / `add_boundary_edge` calls (including through the
-  builder), duplicate columns in `from_check_matrix`, and the constructors
+  builder), duplicate columns in `from_check_matrix`, caller-built
+  `DemMatchingGraph`s with duplicate edges passed to `from_matching_graph` /
+  `from_matching_graph_with_solver_type`, and the constructors
   that keep one edge per DEM mechanism: `from_dem_correlated`,
   `from_dem_correlated_with_solver_type`, `from_check_matrix_correlated`, the
   decoder specs built on them (such as `perturbed_fb_corr`), and Python

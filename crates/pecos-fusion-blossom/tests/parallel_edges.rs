@@ -327,10 +327,16 @@ fn multiple_partitions_group_static_edges_and_reject_overrides() {
         dynamic(&[(1, 40)]),
         SyndromeData::with_erasures(vec![0, 1], vec![0]),
     ] {
-        assert!(matches!(
-            d.decode_advanced(shot),
-            Err(FusionBlossomError::Configuration(_))
-        ));
+        let Err(error) = d.decode_advanced(shot) else {
+            panic!("multi-partition override shot decoded");
+        };
+        assert!(
+            matches!(&error, FusionBlossomError::Configuration(_))
+                && error
+                    .to_string()
+                    .contains("cannot apply erasures or dynamic weights"),
+            "{error}"
+        );
     }
     for error in [
         d.decode_with_weights(&[1, 1, 0], &[40.0, 0.04, 40.0])
@@ -489,10 +495,12 @@ impl Coverage {
 #[test]
 fn randomized_cached_shots_match_public_subset_oracle() {
     let mut seed = 1930;
-    let mut coverage = Coverage::default();
+    let solvers = [SolverType::Serial, SolverType::Parallel];
+    let mut coverage = [Coverage::default(), Coverage::default()];
     for graph_index in 0..64 {
         // Alternate solvers; Parallel uses a single partition so overrides apply.
-        let solver = [SolverType::Serial, SolverType::Parallel][graph_index % 2];
+        let solver = solvers[graph_index % 2];
+        let covered = &mut coverage[graph_index % 2];
         let n = 2 + random(&mut seed, 4);
         let edges = random_edges(n, &mut seed);
         let build = || graph(n, &edges, solver);
@@ -509,7 +517,7 @@ fn randomized_cached_shots_match_public_subset_oracle() {
                 2 => shot.dynamic_weights = Some(vec![(i, 10), (j, 40)]),
                 _ => shot.dynamic_weights = Some(vec![(i, 40), (j, 20), (i, 0)]),
             }
-            coverage.record(n, &edges, &shot);
+            covered.record(n, &edges, &shot);
             let result = cached.decode_advanced(shot.clone()).unwrap();
             let mask = check_optimum(n, &edges, &shot, &result);
             assert_eq!(
@@ -520,8 +528,13 @@ fn randomized_cached_shots_match_public_subset_oracle() {
             check_interfaces(&mut cached, &shot, &result.matched_edges, mask);
         }
     }
-    assert!(coverage.plain > 0 && coverage.erasure > 0 && coverage.dynamic > 0);
-    assert!(coverage.duplicate > 0 && coverage.partial > 0 && coverage.non_minimum > 0);
-    assert!(coverage.zero > 0 && coverage.tie > 0);
-    assert!(coverage.reversed > 0 && coverage.boundary > 0);
+    for (solver, c) in solvers.iter().zip(&coverage) {
+        assert!(c.plain > 0 && c.erasure > 0 && c.dynamic > 0, "{solver:?}");
+        assert!(
+            c.duplicate > 0 && c.partial > 0 && c.non_minimum > 0,
+            "{solver:?}"
+        );
+        assert!(c.zero > 0 && c.tie > 0, "{solver:?}");
+        assert!(c.reversed > 0 && c.boundary > 0, "{solver:?}");
+    }
 }

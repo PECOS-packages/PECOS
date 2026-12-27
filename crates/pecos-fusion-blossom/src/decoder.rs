@@ -2122,6 +2122,8 @@ impl pecos_decoder_core::correlated_decoder::ConstrainedMatchingDecoder for Fusi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fusion_blossom::pointers::RwLockPtr;
+    use fusion_blossom::primal_module_serial::PrimalModuleSerialPtr;
 
     #[test]
     fn out_of_bounds_node_on_an_empty_graph_is_an_invalid_graph() {
@@ -2509,6 +2511,15 @@ mod tests {
         decoder
     }
 
+    /// A clone of the cached Serial solver's primal module. Holding it keeps the
+    /// allocation alive, so a rebuilt solver cannot reuse its address.
+    fn serial_primal(decoder: &FusionBlossomDecoder) -> PrimalModuleSerialPtr {
+        match &decoder.solver.as_deref().unwrap().solver {
+            Solver::Serial(solver) => solver.primal_module.clone(),
+            _ => panic!("detour_decoder builds a Serial solver"),
+        }
+    }
+
     #[test]
     fn decodes_return_the_solver_to_the_cache() {
         let mut decoder = detour_decoder();
@@ -2521,12 +2532,12 @@ mod tests {
                 .matched_edges,
             [1, 2]
         );
-        let cached = std::ptr::from_ref(decoder.solver.as_deref().unwrap());
+        let cached = serial_primal(&decoder);
         let mut erased = static_shot();
         erased.erasures = Some(vec![3]);
         assert_eq!(decoder.decode_advanced(erased).unwrap().matched_edges, [3]);
         assert_eq!(decoder.decode_to_obs_mask(&[1, 1, 0]).unwrap(), 0);
-        assert!(std::ptr::eq(cached, decoder.solver.as_deref().unwrap()));
+        assert!(cached.ptr_eq(&serial_primal(&decoder)));
     }
 
     #[test]

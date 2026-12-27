@@ -227,14 +227,39 @@ fn install_z(z: &mut [u64], base: usize, w: usize, q: usize) {
     z[base + q / 64] = 1u64 << (q % 64);
 }
 
+/// Select before changing either family. A pending frame needs both
+/// original X columns and the same pivot that the collapse will use.
+#[inline]
+#[cfg_attr(verus_keep_ghost, verus_spec(p =>
+    requires
+        q < n, w == (n + 63) / 64,
+        clean(sx@, n as int), sz.len() == n * w, !clear(column(sx@, n as int, q as int)),
+        transposed(n as int, rx@, sx@), transposed(n as int, rz@, sz@),
+    ensures chosen(n as int, q as int, sx@, sz@, p as int)
+))]
+pub(super) fn choose_pivot(
+    n: usize,
+    w: usize,
+    q: usize,
+    sx: &[u64],
+    sz: &[u64],
+    rx: &[u64],
+    rz: &[u64],
+) -> usize {
+    #[cfg(verus_keep_ghost)]
+    proof! { packed_column(sx@, n as int, q as int); }
+    kernel::select(n, w, q, sx, sz, Some((rx, rz)))
+}
+
 /// Collapse a paired tableau. The two passes read the pivot from the
 /// opposite row plane so every XOR has disjoint source and destination.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
-#[cfg_attr(verus_keep_ghost, verus_spec(p =>
+#[cfg_attr(verus_keep_ghost, verus_spec(
     requires
         q < n, w == (n + 63) / 64, old(mask).len() == w,
+        chosen(n as int, q as int, old(sx)@, old(sz)@, p as int),
         ({
             let a = state(n as int, planes_of(old(sx)@, old(sz)@, old(sm)@, old(si)@),
                 planes_of(old(dx)@, old(dz)@, old(dm)@, old(di)@));
@@ -258,6 +283,7 @@ pub(super) fn apply(
     n: usize,
     w: usize,
     q: usize,
+    p: usize,
     outcome: bool,
     sx: &mut [u64],
     sz: &mut [u64],
@@ -274,7 +300,7 @@ pub(super) fn apply(
     xs: &mut Vec<usize>,
     zs: &mut Vec<usize>,
     mask: &mut [u64],
-) -> usize {
+) {
     #[cfg(verus_keep_ghost)]
     let s = snapshot_group(sx, sz, sm, si);
     #[cfg(verus_keep_ghost)]
@@ -283,9 +309,6 @@ pub(super) fn apply(
     let r = snapshot_rows(rx, rz);
     #[cfg(verus_keep_ghost)]
     let t = snapshot_rows(tx, tz);
-    #[cfg(verus_keep_ghost)]
-    proof! { packed_column(sx@, n as int, q as int); }
-    let p = kernel::select(n, w, q, sx, sz, Some((rx, rz)));
     #[cfg(verus_keep_ghost)]
     proof! {
         layout(n, w, p, rx.len());
@@ -356,5 +379,4 @@ pub(super) fn apply(
         row_views::preserve_view(a, b, q, p, outcome, true, true, t@.z, r@.z, tz@);
         usable(b, q);
     }
-    p
 }

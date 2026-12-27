@@ -52,6 +52,7 @@
 mod collapse;
 mod cx;
 mod fixed;
+mod frame;
 mod h;
 mod initialize;
 mod phase;
@@ -362,11 +363,40 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
         })
     }
 
+    fn sample_z(&mut self, qubit: usize) -> MeasurementResult {
+        self.deterministic_meas(qubit).unwrap_or_else(|| {
+            let outcome = self.rng.coin_flip();
+            self.nondeterministic_meas(qubit, outcome)
+        })
+    }
+
     fn nondeterministic_meas(&mut self, qubit: usize, outcome: bool) -> MeasurementResult {
+        let pivot = self.measurement_pivot(qubit);
+        self.collapse_at(qubit, pivot, outcome);
+        MeasurementResult {
+            outcome,
+            is_deterministic: false,
+        }
+    }
+
+    fn measurement_pivot(&self, qubit: usize) -> usize {
+        collapse::choose_pivot(
+            self.num_qubits,
+            self.words_per_col,
+            qubit,
+            &self.stab_col_x,
+            &self.stab_col_z,
+            &self.stab_row_x,
+            &self.stab_row_z,
+        )
+    }
+
+    fn collapse_at(&mut self, qubit: usize, pivot: usize, outcome: bool) {
         collapse::apply(
             self.num_qubits,
             self.words_per_col,
             qubit,
+            pivot,
             outcome,
             &mut self.stab_col_x,
             &mut self.stab_col_z,
@@ -384,10 +414,6 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
             &mut self.scratch_pivot_z,
             &mut self.scratch_row,
         );
-        MeasurementResult {
-            outcome,
-            is_deterministic: false,
-        }
     }
 
     /// Measure a qubit with a forced outcome for non-deterministic measurements.
@@ -514,11 +540,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
         for &q in qubits {
             let qubit = q.index();
             self.check_qubit(qubit);
-            let result = self.deterministic_meas(qubit).unwrap_or_else(|| {
-                let outcome = self.rng.coin_flip();
-                self.nondeterministic_meas(qubit, outcome)
-            });
-            results.push(result);
+            results.push(self.sample_z(qubit));
         }
 
         results

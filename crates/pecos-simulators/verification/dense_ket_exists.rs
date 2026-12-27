@@ -7,7 +7,7 @@ use super::*;
 
 verus! {
 
-spec fn apply(p: Signed, f: Ket) -> Ket {
+pub(super) open spec fn apply(p: Signed, f: Ket) -> Ket {
     |x: Bits| turn(factor(p, flip(p, x)), f(flip(p, x)))
 }
 
@@ -17,7 +17,7 @@ spec fn grow(p: Signed, f: Ket) -> Ket {
     |x: Bits| add(f(x), apply(p, f)(x))
 }
 
-proof fn permute(p: Signed, f: Ket, x: Bits)
+pub(super) proof fn permute(p: Signed, f: Ket, x: Bits)
     requires x.len() == p.0.len(),
     ensures flip(p, flip(p, x)) == x, apply(p, f)(flip(p, x)) == turn(factor(p, x), f(x)),
         f(x) != zero() ==> apply(p, f)(flip(p, x)) != zero(),

@@ -203,6 +203,10 @@ impl QuantumSimulator for BitmaskPauliProp {
 }
 
 impl CliffordGateable for BitmaskPauliProp {
+    fn supports_measurement_feedback(&self) -> bool {
+        false
+    }
+
     #[inline]
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
         for &q in qubits {

@@ -39,7 +39,7 @@ pub(super) proof fn z(f: Ket, q: int, m: bool)
     assert(on(f, q, Op::Project(Axis::Z, m)) =~= project(f, q, m));
 }
 
-proof fn phase_linear(op: Op, x: bool, a: C, c: C, p: Phase)
+pub(super) proof fn phase_linear(op: Op, x: bool, a: C, c: C, p: Phase)
     ensures row_value(op, x, turn(p, a), turn(p, c)) == turn(p, row_value(op, x, a, c)),
 {
     match op {
@@ -49,7 +49,7 @@ proof fn phase_linear(op: Op, x: bool, a: C, c: C, p: Phase)
     }
 }
 
-proof fn additive(op: Op, x: bool, a: C, b: C, c: C, d: C)
+pub(super) proof fn additive(op: Op, x: bool, a: C, b: C, c: C, d: C)
     ensures row_value(op, x, add(a, b), add(c, d)) == add(row_value(op, x, a, c), row_value(op, x, b, d)),
 {
     match op {
@@ -59,7 +59,7 @@ proof fn additive(op: Op, x: bool, a: C, b: C, c: C, d: C)
     }
 }
 
-proof fn half_linear(op: Op, x: bool, a: C, c: C)
+pub(super) proof fn half_linear(op: Op, x: bool, a: C, c: C)
     ensures row_value(op, x, half(a), half(c)) == half(row_value(op, x, a, c)),
 {}
 

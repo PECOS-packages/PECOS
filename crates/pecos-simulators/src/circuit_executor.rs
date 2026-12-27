@@ -47,6 +47,9 @@ use pecos_core::{Gate, QubitId};
 use pecos_quantum::TickCircuit;
 use smallvec::SmallVec;
 
+mod adaptive;
+pub use adaptive::{AdaptiveResult, run_adaptive, run_adaptive_deferred};
+
 /// Convert a flat qubit slice `[c0, t0, c1, t1, ...]` to a vec of pairs.
 fn flat_to_pairs(qubits: &[QubitId]) -> SmallVec<[(QubitId, QubitId); 4]> {
     qubits

@@ -505,8 +505,7 @@ fn zero_norm_measurement_is_rejected_in_every_mode() {
         stn.mps.scale(Complex64::new(0.0, 0.0));
         let panic =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| stn.mz(&[QubitId(0)])))
-                .err()
-                .expect("zero norm must be rejected");
+                .expect_err("zero norm must be rejected");
         let message = panic
             .downcast_ref::<String>()
             .map(String::as_str)

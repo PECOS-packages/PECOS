@@ -473,12 +473,128 @@ reads, suffices. The [Verus harness](verification/dense_experiment.rs)
 constructs a family of executor histories for all such tapes by induction.
 It adds no enumeration to the simulator. The proof assumes successful
 allocation and the adapter boundaries above. It does not establish RNG
-quality, adaptive control flow or numerical rotation recognition.
+quality or numerical rotation recognition.
 
 The [native checks](tests/dense_born.rs) enumerate all 16 random paths
 of an interleaved circuit on a 129-qubit register. They check the eight
 visible result strings, signed stabilizers of each final ket and the
 cancellation of opposite YX correlations after hiding a preparation read.
+
+### Adaptive Clifford circuits
+
+Use [`run_adaptive(&mut sim, &dag)`](src/circuit_executor/adaptive.rs)
+when later commands depend on earlier outcomes. It runs a `DagCircuit`
+on the current quantum state. The backend must report absolute outcomes.
+Pauli trackers report relative flips and injection counters return placeholders,
+so the executor rejects them before running the DAG.
+Each call starts with a zero-filled classical register
+and returns both `measurements` in execution order and `classical_bits`
+in register order. The fixed `TickCircuit` executor is unchanged.
+
+- Gates run in `insertion_stable_topological_order()`. Quantum dependencies
+  come first and insertion order breaks ties. Place a producer before
+  its consumer in this order. Classical metadata does not add DAG edges.
+- Use `set_measurement_target(node, bit)` to store a single result.
+  A batch with multiple results can still be read into the log. Split it
+  into separate nodes to assign each result to a classical bit.
+- Use `set_condition(node, bit, value)` to select a whole command on
+  either value. The test reads the latest bit before execution. A
+  measurement may overwrite its own guard. A skipped node changes
+  neither the state nor the logs and consumes no random words.
+- Preflight checks the entire plan, including skipped nodes, before
+  mutation. Only the fixed Clifford commands above are supported.
+  The register needs one entry per classical bit, including unused indices.
+  A failed reservation returns an error before the first gate runs.
+
+For `DenseStab`, the [adaptive proof](verification/dense_adaptive.rs)
+connects the extracted Rust loop and [classical updates](verification/dense_control.rs)
+to a state-vector interpreter. The same joint law applies to any event
+on the variable-length measurement log and final classical bits.
+The proof also reconstructs the classical register at each command
+boundary from the public outcome bits alone. Appending arbitrary future
+outcomes cannot change an earlier decision.
+A skipped measurement creates no branch in the Born sum. An enabled
+preparation includes its hidden reads. The theorem allows any finite
+number of guards, repeated measurements, writes and reuses of a bit.
+It trusts the DAG ordering and metadata accessors, as well as the
+adapter and RNG assumptions above. Loops and arbitrary classical
+expressions are outside this single-bit interface.
+
+The [tests](tests/dense_born.rs) teleport half of an entangled state
+across a packed word boundary and check the relative phase for each
+of the four Bell outcomes. A second circuit uses one, two or three
+random bits on different paths. Its three public histories have weights
+1/2, 1/4 and 1/4, including a path with an unreported preparation read.
+
+### Deferred Pauli corrections
+
+Use [`run_adaptive_deferred(&mut sim, &dag)`](src/circuit_executor/adaptive.rs)
+on a `DenseStab` to defer enabled X, Y and Z nodes. The executor starts
+with an empty frame and applies the remaining corrections once, just
+before returning. Measurements and preparations operate directly on the
+framed state. A skipped reset leaves the frame alone. Internal gates in
+Clifford decompositions run as usual.
+
+The [frame](src/dense_stab/frame.rs) uses two packed bits per qubit,
+one for each paired generator. A bit is set when the pending Pauli
+anticommutes with that generator. Conjugating both by the same Clifford
+preserves the bit, even when a CX spreads a correction across wires.
+The [readout](src/dense_stab/frame/read.rs) flips a measurement bit
+when the pending Pauli anticommutes with the observable. For a random
+read the executor draws the logical bit first and selects the corresponding
+raw branch. It updates both masks as the pivot changes. For example, if
+X is pending on the measured half of a Bell pair and the logical Z
+result is one, the raw pair collapses to |00⟩. The pending X turns the
+measured wire into |1⟩ and its partner stays |0⟩. Repeating the read
+returns one without a new draw. A reset queues X from the logical result.
+
+This implementation does not claim a speedup over direct sign updates.
+
+The [equivalence proof](verification/dense_deferred.rs) checks the eager
+and deferred loops on the same initial signed state and random high bits.
+They agree on preflight, measurement outcomes and determinism flags,
+classical bits, unused high bits and the final density matrix. The
+[decoder proof](verification/dense_frame_decode.rs) relates the raw and
+logical Born weights and the projected amplitudes. The
+[collapse proof](verification/dense_frame_collapse.rs) checks that changing
+the masks preserves the pending Pauli on the new generator basis.
+The same adaptive scope and trust assumptions apply.
+
+### Joint Pauli-product measurements
+
+Use [`DenseStab::measure_pauli_product`](src/dense_stab/frame/product.rs)
+for one signed `PauliString`. For example, measuring `Z0 Z1` on two
+|+⟩ states leaves a coherent even or odd Bell pair. A subsequent
+`X0 X1` check returns +1 in either case.
+
+```rust
+use pecos_core::{PauliString, QubitId};
+use pecos_simulators::{CliffordGateable, DenseStab};
+
+let mut sim = DenseStab::new(2);
+sim.h(&[QubitId(0), QubitId(1)]);
+let zz = PauliString::zs(&[0, 1]);
+let xx = PauliString::xs(&[0, 1]);
+let results = sim.measure_pauli_products_with_frame(
+    &PauliString::x(1), &[zz.clone(), xx, zz],
+).unwrap();
+assert!(!results[0].is_deterministic);
+assert!(results[1].is_deterministic && !results[1].outcome);
+assert!(results[2].is_deterministic && results[2].outcome == results[0].outcome);
+```
+
+The batch takes a physical Pauli correction, keeps it pending through the
+entire slice, then applies it once. Checks execute in order, so overlapping
+noncommuting checks can change later results. The correction's global
+phase is irrelevant. Each check must have real sign. A result of `false`
+means eigenvalue +1 and `true` means −1. Changing the sign of a check
+swaps the returned bit for the same random tape. Signed identities
+consume no randomness. A bad check rejects the batch before any change.
+
+The [proof](verification/dense_product_run.rs) connects the ordered
+measurements to full-register projectors, their joint weight and the
+final state. These entry points are specific to `DenseStab` and leave
+the DAG gate set unchanged.
 
 ### Deterministic Z measurement
 

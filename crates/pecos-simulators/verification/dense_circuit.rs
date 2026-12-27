@@ -265,6 +265,7 @@ impl Machine {
         requires old(self).ready(), pairs_ok(pairs@, old(self).num_qubits as int),
         ensures
             preserves(*old(self), *out), *final(self) == *final(out),
+            out.choices@ == old(self).choices@,
             out.eighths@ == old(self).eighths@ + unitary::turns::cx() * pairs.len(),
             actions(out.history@) == plan::cx(actions(old(self).history@), pairs@),
             batch::paired_run(old(self).model(), out.model(), out.stabs(), out.duals(),
@@ -361,6 +362,42 @@ impl Machine {
         self
     }
 
+    // The fixed-mask dispatch can update scratch, but never consumes a word
+    // or changes the logical state. Share this proof with framed reads.
+    fn deterministic_meas(&mut self, q: usize) -> (m: Option<MeasurementResult>)
+        requires old(self).ready(), q < old(self).num_qubits,
+        ensures
+            final(self).ready(), final(self).num_qubits == old(self).num_qubits,
+            final(self).model() == old(self).model(),
+            final(self).history@ == old(self).history@,
+            final(self).choices@ == old(self).choices@,
+            final(self).eighths@ == old(self).eighths@,
+            m.is_some() == clear(column(old(self).model().s.x, old(self).model().n, q as int)),
+            m.is_some() ==> read(old(self).model(), final(self).model(), q as int, m.unwrap()),
+    {
+        let n = self.num_qubits;
+        let w = self.words_per_col;
+        proof { layout(n, w, q, self.stab_col_x.len()); }
+        let selected = mz_scan::fixed_mask(&self.stab_col_x, &self.destab_col_x, w, q);
+        if let Some(selected) = selected {
+            proof { usable(self.model(), q as int); }
+            production::clear_row(&mut self.scratch_row, 0, w);
+            proof { assert(self.scratch_row@ =~= Seq::new(w as nat, |_: int| 0u64)); }
+            let outcome = check_layouts(Ghost(tableau(self.model())), q, n, selected,
+                &self.stab_signs_minus, &self.stab_signs_i,
+                &self.stab_col_x, &self.stab_col_z, &self.stab_row_x, &self.stab_row_z,
+                &mut self.scratch_row);
+            proof {
+                let a = old(self).model();
+                assert(selected@ == column(a.d.x, a.n, q as int));
+                assert(read(a, self.model(), q as int, MeasurementResult { outcome, is_deterministic: true }));
+            }
+            Some(MeasurementResult { outcome, is_deterministic: true })
+        } else {
+            None
+        }
+    }
+
     // Supply an arbitrary finite tape of RNG words in reverse order.
     // The empty-tape fallback only models a forced false choice.
     fn measure(&mut self, q: usize) -> (m: MeasurementResult)
@@ -374,23 +411,10 @@ impl Machine {
     {
         let n = self.num_qubits;
         let w = self.words_per_col;
-        proof { layout(n, w, q, self.stab_col_x.len()); }
-        let selected = mz_scan::fixed_mask(&self.stab_col_x, &self.destab_col_x, w, q);
+        let selected = self.deterministic_meas(q);
         let ghost fixed = selected.is_some();
-        let m = if let Some(selected) = selected {
-            proof { usable(self.model(), q as int); }
-            production::clear_row(&mut self.scratch_row, 0, w);
-            proof { assert(self.scratch_row@ =~= Seq::new(w as nat, |_: int| 0u64)); }
-            let outcome = check_layouts(Ghost(tableau(self.model())), q, n, selected,
-                &self.stab_signs_minus, &self.stab_signs_i,
-                &self.stab_col_x, &self.stab_col_z, &self.stab_row_x, &self.stab_row_z,
-                &mut self.scratch_row);
-            proof {
-                let a = old(self).model();
-                assert(selected@ == column(a.d.x, a.n, q as int));
-                assert(read(a, self.model(), q as int, MeasurementResult { outcome, is_deterministic: true }));
-            }
-            MeasurementResult { outcome, is_deterministic: true }
+        let m = if let Some(result) = selected {
+            result
         } else {
             let outcome = match self.choices.pop() { Some(word) => draw(word), None => false };
             let repeat = check_measurement(n, w, q, outcome,

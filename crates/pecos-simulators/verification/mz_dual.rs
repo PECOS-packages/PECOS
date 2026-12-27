@@ -581,7 +581,8 @@ fn check_measurement(
     let ghost a = state(n as int, planes_of(sx@, sz@, sm@, si@), planes_of(dx@, dz@, dm@, di@));
     let ghost ox = rx@;
     let ghost oz = rz@;
-    let p = production::apply(n, w, q, outcome, sx, sz, sm, si, dx, dz, dm, di, rx, rz, tx, tz, xs, zs, mask);
+    let p = production::choose_pivot(n, w, q, sx, sz, rx, rz);
+    production::apply(n, w, q, p, outcome, sx, sz, sm, si, dx, dz, dm, di, rx, rz, tx, tz, xs, zs, mask);
     let ghost b = state(n as int, planes_of(sx@, sz@, sm@, si@), planes_of(dx@, dz@, dm@, di@));
     proof {
         layout(n, w, q, dx.len());

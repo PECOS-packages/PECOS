@@ -94,7 +94,9 @@ execution leaves exactly the successful prefix in effect.
 Run `just verus` to include the
 [source adapter](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/verify_circuit.py).
 It uses Python 3 and the standard library to specialize the public Rust
-dispatch and trait bodies for the standalone driver. The proof assumes
+dispatch and trait bodies for the standalone driver. It checks the executor,
+DenseStab and frame wrappers for conditional compilation so a release-only
+alternative triggers review. The proof assumes
 that the adapter preserves Rust semantics, that both executor passes see
 the same batches in order and that accepted gates have the required
 operand and angle shapes. Indexed loops stand in for iterator and small
@@ -249,9 +251,8 @@ The [end-to-end proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/p
 checks the extracted executor on any valid nonempty register, with an
 additional entry point for explicit reset. It covers arbitrary sequences
 of validated, in-range fixed Clifford commands with interleaved MX, MZ,
-MPZ, MeasureFree, PX, PZ and QAlloc. The command order is fixed in
-advance. Adaptive programs and numerical rotation recognition are
-outside this result.
+MPZ, MeasureFree, PX, PZ and QAlloc. The fixed executor uses the given command order.
+Numerical rotation recognition is outside this result.
 
 The [interpreter](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_evolution.rs)
 evolves a complex ket through the specified primitive schedules. It
@@ -275,6 +276,132 @@ The sampling interpretation assumes enough independent fair high bits.
 A budget of one word per internal or public read suffices. Deterministic
 reads leave the tape unchanged. The simulator does no extra work.
 
+### Dense adaptive Clifford circuits
+
+[`run_adaptive`](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/src/circuit_executor/adaptive.rs)
+uses the conditions and measurement targets of `DagCircuit`. The verifier
+takes the insertion-stable topological order as input. It checks both
+passes over that order, including validation of untaken gates before
+any mutation. Each condition compares one zero-initialized classical
+bit with a specified value. Each targeted measurement produces exactly
+one result. It can overwrite the bit that enabled it.
+
+The [adaptive proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_adaptive.rs)
+applies the guard once per command, across all its basis changes, reads
+and corrections. Replaying the public outcomes without determinism flags
+reconstructs the classical bits. The proof permits any continuation of
+the public prefix when reconstructing an earlier decision.
+A skipped read leaves the RNG tape unchanged and adds
+no term to the Born sum. This lets paths of different lengths share one
+fair tape budget. The joint law covers any event on the public results
+and final register together, including overwritten bits in the log and
+mixtures from unreported outcomes. The proof harness constructs the
+family of runs with the extracted adaptive executor.
+
+The adapter checks the public wrapper's field mapping, verifies that
+`DenseStab` uses the default absolute-outcome capability and checks the
+fallible register initialization against the source. The harness models
+the successful allocation path with a zero-filled vector.
+DAG traversal, metadata access, gate validation shape facts, successful
+allocation and the RNG assumptions remain trusted. The theorem covers
+finite single-bit guards on fixed Clifford commands. It excludes
+general classical computation, loops and compiler lowering into the DAG.
+
+### Dense Pauli frames and deferred corrections
+
+`run_adaptive_deferred` accepts the same plans on `DenseStab`. It accumulates
+enabled X, Y and Z commands in a [packed frame](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/src/dense_stab/frame.rs).
+For each stabilizer and destabilizer, its bit records whether the pending
+Pauli anticommutes with that row. An X correction XORs the qubit's Z
+column into each family's mask. Z uses the X column and Y uses the XOR
+of both columns. The tableau columns stay unchanged. Each subsequent
+Clifford conjugates the generators and the correction together, so these
+coordinates stay fixed.
+
+The [frame proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_frame.rs)
+checks the packed operations, including padding and both sign planes.
+The [decoder](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_frame_decode.rs)
+reconstructs the unique Pauli label modulo phase from any valid masks.
+It proves that flushing the masks realizes the action of the physical
+single-qubit factors on any represented ket. The executor materializes
+the frame once, on return.
+
+#### Measurement with a pending frame
+
+In the Z measurement basis, let `s` and `d` be the two masks and let
+`S_x` and `D_x` be the measured qubit's X columns. The
+[readout proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_frame_read.rs)
+identifies `f = parity(s & D_x) XOR parity(d & S_x)` with the pending
+Pauli's X bit. MX uses the same calculation between two Hadamards.
+The logical outcome is the raw outcome XOR `f`. This includes deterministic
+results obtained from signed products spanning multiple words.
+
+For a random read, the executor draws the logical bit `b` and collapses
+the raw tableau on `b XOR f`. This preserves the eager draw order for
+each tape. The [collapse proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_frame_collapse.rs)
+uses the original columns and the same pivot as the kernel. A row
+multiplied by the pivot inherits its mask bit by XOR. The new stabilizer
+gets `f`, and its dual gets the old pivot bit. These new coordinates
+decode to the same Pauli `P`. For Z projectors, `Π_b P = P Π_(b XOR f)`
+holds amplitude by amplitude. The decoder's `observed` harness relates
+both Born weights and both post-measurement states to the Rust read.
+
+The [batch proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_deferred_reads.rs)
+covers public MX, MZ, MeasureFree and MPZ, and the private reads in PX,
+PZ and QAlloc. Resets queue X from the logical outcomes after reading
+the entire batch. Only public results can update the classical register.
+
+The [comparison](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_deferred.rs)
+runs the extracted eager and deferred loops from the same valid input.
+For any common high-bit tape, both reject the same invalid plans without
+mutation or produce identical records, classical bits, unused high bits
+and final density matrix entries. This comparison needs no fairness
+assumption. With sufficiently many independent fair bits, either executor
+supplies the runs for the same joint Born law. The scope and trusted
+adapter are as above. The tests additionally compare both signed tableaux
+and the remaining scripted words, including teleportation, skipped resets
+and multiword Clifford batches.
+
+#### Joint Pauli-product measurements
+
+`DenseStab::measure_pauli_product` measures one Hermitian `PauliString`.
+`measure_pauli_products_with_frame` queues an initial Pauli correction,
+reads a slice of products in order and flushes on return. These are
+direct simulator calls. They need no ancilla or new DAG gate.
+
+For a nonempty product, the
+[plan proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_product_plan.rs)
+conjugates the unsigned observable to Z on its first site. Each Y carries
+a factor of i in X-before-Z order. S-dagger followed by H takes Y to Z,
+H takes X to Z, and CX from every later site into the first accumulates
+parity. One framed read and the inverse gates preserve superpositions
+within each parity sector. A minus sign interchanges the results. The
+two signed identities are handled without reading a wire.
+
+The [projector proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_product_projector.rs)
+uses `Π_b(P) = (I + (−1)^b P)/2` on the full register. For a pending
+Pauli F, `Π_b(P) F = F Π_(b XOR s)(P)` holds amplitude by amplitude,
+where s is the parity of local anticommutations. The
+[instrument proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_product.rs)
+checks both raw and corrected Born weights, collapse and preservation
+of the decoded frame through the two Rust loops.
+
+The [public calls](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_product_run.rs)
+are specialized on valid inputs. The batch proof starts with the
+physically corrected ket and applies the reported projectors in order.
+It checks the conditional weights, the product of their probabilities
+against the final squared-norm ratio, the represented final ket and
+the unused random words. Commutation between checks is unnecessary.
+Only a random read consumes a high bit, before the observable sign
+is applied. The probability interpretation needs independent fair bits.
+
+The same nonempty valid-register and adapter assumptions apply.
+The proof trusts the external `PauliString` representation (distinct
+sorted nonidentity factors and phase), width validation and error
+conversion. The adapter checks the preflight source. Tests cover invalid
+inputs, complex amplitudes, overlapping checks, the state before flushing
+and parity across packed words.
+
 ## Run focused checks
 
 Run from the repository root. Ordinary Cargo builds do not require a verifier.
@@ -284,7 +411,8 @@ Run from the repository root. Ordinary Cargo builds do not require a verifier.
 | Public GF(2) kernel and independent enumeration | `cargo test --locked -p pecos-quantum --test f2_kernel` |
 | Gates and collapse in eight layouts: all signed two-qubit tableaux, random 70-qubit tableaux (collapse only), and 129-qubit Clifford batches | `cargo test --locked -p pecos-simulators --test dense_collapse` |
 | Clifford targets, trait defaults and tensor products | `cargo test --locked -p pecos-simulators --test dense_rotation_matches_simulator_exactly` |
-| X, Y and Z Born weights, joint circuit outcomes and conditional states | `cargo test --locked -p pecos-simulators --test dense_born` |
+| X, Y and Z Born weights, adaptive feedback, deferred corrections and conditional states | `cargo test --locked -p pecos-simulators --test dense_born` |
+| Pending masks and raw collapse before materialization | `cargo test --locked -p pecos-simulators --lib dense_stab::frame` |
 | Dense public circuit execution and error paths | `cargo test --locked -p pecos-simulators --test dense_circuit` |
 | Signed products across vector blocks and tails | `cargo test --locked -p pecos-simulators --lib random_mz_vector_blocks_and_tails` |
 | Both dense layouts, including word boundaries | `cargo test --locked -p pecos-simulators --test dense_measurement` |

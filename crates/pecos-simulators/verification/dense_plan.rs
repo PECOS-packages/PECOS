@@ -126,12 +126,28 @@ pub(super) open spec fn g(t: Trace, p: Pairs) -> Trace {
 
 pub(super) open spec fn gdg(t: Trace, p: Pairs) -> Trace { g(t, p) }
 
+// Trait defaults shadowed by direct DenseStab implementations.
+// Use only the required generators H, SZ and CX for these alternatives.
+pub(super) open spec fn default_z(t: Trace, q: Sites) -> Trace { sz(sz(t, q), q) }
+pub(super) open spec fn default_x(t: Trace, q: Sites) -> Trace { h(default_z(h(t, q), q), q) }
+pub(super) open spec fn default_y(t: Trace, q: Sites) -> Trace { default_x(default_z(t, q), q) }
+pub(super) open spec fn default_szdg(t: Trace, q: Sites) -> Trace { sz(default_z(t, q), q) }
+
+pub(super) open spec fn default_cz(t: Trace, p: Pairs) -> Trace {
+    let b = half(p, true);
+    h(cx(h(t, b), p), b)
+}
+
 pub(super) open spec fn mz(t: Trace, q: Sites, m: Seq<MeasurementResult>) -> Trace {
     t + Seq::new(q.len(), |i: int| Effect::Read(q[i].0 as int, m[i]))
 }
 
 pub(super) open spec fn mx(t: Trace, q: Sites, m: Seq<MeasurementResult>) -> Trace {
     h(mz(h(t, q), q, m), q)
+}
+
+pub(super) open spec fn my(t: Trace, q: Sites, m: Seq<MeasurementResult>) -> Trace {
+    sxdg(mz(sx(t, q), q, m), q)
 }
 
 pub(super) open spec fn mpz(t: Trace, q: Sites, m: Seq<MeasurementResult>) -> Trace {

@@ -136,9 +136,11 @@ pub fn validate_operand_pairs<S: CliffordGateable + ?Sized>(
 /// ```
 ///
 /// # Measurement Semantics
-/// - Measurements return a `Vec<MeasurementResult>` containing:
-///   - outcome: true for +1 eigenstate, false for -1 eigenstate
-///   - deterministic: true if state was already in an eigenstate
+/// Measurements return one `MeasurementResult` per qubit, in operand order.
+/// `outcome` is `false` for the +1 eigenvalue of the measured observable
+/// and `true` for −1. For `DenseStab`, `is_deterministic` accounts for
+/// preceding outcomes in the same batch. Backends that sample jointly
+/// may instead report whether each individual marginal was deterministic.
 ///
 /// # Examples
 /// ```rust

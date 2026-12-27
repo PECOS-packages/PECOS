@@ -39,7 +39,28 @@ def _unique(text: str, pattern: str) -> str:
     return matches[0].group(1)
 
 
+def _check_measurement() -> None:
+    # Machine::measure takes the next u32 from a tape. Pin the production
+    # sign test, the branch which consumes it, and the order of results.
+    rng = (HERE.parents[1] / "pecos-random/src/rng_ext.rs").read_text(encoding="utf-8")
+    draw = _unique(rng, r"^    fn coin_flip\(&mut self\) -> bool \{(.*?)^    \}")
+    if re.sub(r"//[^\n]*", "", draw).strip() != "(self.next_u32() as i32) < 0":
+        msg = "Review coin_flip and the Verus draw specialization"
+        raise ValueError(msg)
+
+    # _check_wrappers checks the ordinary read and both branch bodies.
+    # A forced read must use the same mask and ignore its argument on a fixed site.
+    forced = _unique(_source("dense_stab.rs"), r"^    pub fn mz_forced\([^\n]+\{(.*?)^    \}")
+    if _compact(forced) != _compact(
+        "self.check_qubit(qubit); self.deterministic_meas(qubit)"
+        ".unwrap_or_else(|| self.nondeterministic_meas(qubit, forced_outcome))",
+    ):
+        msg = "Review DenseStab::mz_forced"
+        raise ValueError(msg)
+
+
 def _check_adapters() -> None:
+    _check_measurement()
     # These iterator and capacity idioms have indexed equivalents in Rust.
     # Reject changes here even when the new signature would still match.
     executor = _source("circuit_executor.rs")
@@ -218,13 +239,21 @@ def _methods() -> Iterator[str]:
         msg = "Review global phase hook"
         raise ValueError(msg)
     yield "use phase_kernel as phase;\nverus! {\nimpl Machine {"
-    for name in _method_names(trait):
-        if name in primitives | {"validate_qubits", "apply_global_phase"}:
-            continue
+    # Also specialize the five defaults shadowed by direct kernels.
+    # Their internal calls use defaults recursively down to H, SZ and CX.
+    defaults = overrides - {"h", "sz", "cx", "mz", "validate_qubits"}
+    skipped = primitives | {"validate_qubits", "apply_global_phase"}
+    methods = [(name, False) for name in _method_names(trait) if name not in skipped]
+    methods.extend((name, True) for name in sorted(defaults))
+    for method, use_default in methods:
         signature, body = _unique(
-            dense if name in overrides else trait,
-            rf"^    fn {name}\(&mut self, ([^\n]+? \{{\n.*?)^    \}}",
+            dense if method in overrides and not use_default else trait,
+            rf"^    fn {method}\(&mut self, ([^\n]+? \{{\n.*?)^    \}}",
         ).split(" {\n", 1)
+        name = f"default_{method}" if use_default else method
+        if use_default:
+            for other in sorted(defaults):
+                body = body.replace(f".{other}(", f".default_{other}(")
         args, result = signature.split(") -> ")
         if args == "qubits: &[QubitId]":
             requires = "sites_ok(qubits@, old(self).num_qubits as int)"
@@ -240,12 +269,19 @@ def _methods() -> Iterator[str]:
             raise ValueError(signature)
         if result == "&mut Self" and name not in {"px", "pnx", "py", "pny", "pz", "pnz"}:
             operand = args.split(":")[0]
+            ensures += f", out.eighths@ == old(self).eighths@ + unitary::turns::{name}() * {operand}.len()"
             ensures += f", actions(out.history@) == plan::{name}(actions(old(self).history@), {operand}@)"
         if name == "pz":
             ensures += ", plan::prepared(actions(old(self).history@), qubits@, actions(out.history@), false)"
-        if name in {"mpz", "mx"}:
+        if name in {"sz", "szdg", "sx", "sxdg"}:
+            ensures += ", out.choices@ == old(self).choices@"
+        if name in {"mx", "my"}:
+            ensures += ", sampled(old(self).choices@, final(self).choices@, out@)"
+        if name in {"mpz", "mx", "my"}:
             ensures += f", actions(final(self).history@) == plan::{name}(actions(old(self).history@), qubits@, out@)"
-            offset = "old(self).history@.len() as int" + (" + 1" if name == "mx" else "")
+            # A batched H emits one frame. SX emits H, one S per site, then H.
+            shift = {"mpz": "", "mx": " + 1", "my": " + qubits@.len() + 2"}[name]
+            offset = "old(self).history@.len() as int" + shift
             ensures += f", reports(final(self).history@, {offset}, qubits@, out@)"
             body = body.replace(
                 "let results = self.mz(qubits);",
@@ -281,14 +317,15 @@ def _adapt_default(body: str) -> str:
 """,
         "",
     )
-    for scalar in (
-        "Angle64::HALF_TURN",
-        "Angle64::QUARTER_TURN",
-        "-Angle64::QUARTER_TURN",
-        "Angle64::QUARTER_TURN / 2u64",
-        "-(Angle64::QUARTER_TURN / 2u64)",
-    ):
-        body = body.replace(f"\n            .apply_global_phase({scalar}, qubits)", "")
+    # Preserve phase requests in ghost state for exact matrix equality.
+    for scalar, eighths in [
+        ("Angle64::HALF_TURN", 4),
+        ("Angle64::QUARTER_TURN", 2),
+        ("-Angle64::QUARTER_TURN", -2),
+        ("Angle64::QUARTER_TURN / 2u64", 1),
+        ("-(Angle64::QUARTER_TURN / 2u64)", -1),
+    ]:
+        body = body.replace(f".apply_global_phase({scalar}, qubits)", f".track_phase({eighths}, qubits)")
     for pattern, helper in [
         ("pairs.iter().map(|&(q1, _)| q1).collect()", "side(pairs, false, self.num_qubits)"),
         ("pairs.iter().map(|&(_, q2)| q2).collect()", "side(pairs, true, self.num_qubits)"),
@@ -435,7 +472,7 @@ def _checked_callers() -> Iterator[str]:
         }""",
         "        execute_batches(sim, c, &mut measurements)?;",
     )
-    yield ("""fn run(sim: &mut Machine, c: &[Command]) -> (res: Result<Vec<MeasurementResult>, ()>)
+    yield ("""pub(super) fn run(sim: &mut Machine, c: &[Command]) -> (res: Result<Vec<MeasurementResult>, ()>)
     requires old(sim).ready(), validated(c@),
     ensures
         preserves(*old(sim), *final(sim)),

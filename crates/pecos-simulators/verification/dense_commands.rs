@@ -8,7 +8,7 @@ include!(env!("PECOS_DENSE_DISPATCH"));
 
 verus! {
 
-struct Command {
+pub(super) struct Command {
     valid: bool,
     gate_type: GateType,
     qubits: Vec<QubitId>,
@@ -58,7 +58,7 @@ spec fn well_formed(c: Command) -> bool {
 
 // Commands that always succeed on validated in-range inputs. Rotation
 // admission depends on the numerical simplifier and is separate.
-spec fn fixed(kind: GateType) -> bool {
+pub(super) open spec fn fixed(kind: GateType) -> bool {
     match kind {
         GateType::I | GateType::Idle | GateType::X | GateType::Y | GateType::Z | GateType::H |
         GateType::SX | GateType::SXdg | GateType::SY | GateType::SYdg | GateType::SZ | GateType::SZdg |
@@ -70,7 +70,7 @@ spec fn fixed(kind: GateType) -> bool {
     }
 }
 
-spec fn supported(c: Seq<Command>) -> bool {
+pub(super) closed spec fn supported(c: Seq<Command>) -> bool {
     forall|i: int| 0 <= i < c.len() ==> (#[trigger] c[i]).valid && fixed(c[i].gate_type)
 }
 
@@ -83,32 +83,39 @@ spec fn count(c: Command) -> int {
 
 // For fixed unitaries the command tag determines every primitive and
 // operand. Check this in addition to the validity of each transition.
-spec fn scheduled(tag: GateType, q: Seq<QubitId>, p: Seq<Pair>, t: Seq<Effect>, u: Seq<Effect>) -> bool {
+pub(super) open spec fn expansion(tag: GateType, q: Seq<QubitId>, p: Seq<Pair>, t: Seq<Effect>) -> Option<Seq<Effect>> {
     match tag {
-        GateType::I | GateType::Idle => u == t,
-        GateType::X => u == plan::x(t, q),
-        GateType::Y => u == plan::y(t, q),
-        GateType::Z => u == plan::z(t, q),
-        GateType::H => u == plan::h(t, q),
-        GateType::SX => u == plan::sx(t, q),
-        GateType::SXdg => u == plan::sxdg(t, q),
-        GateType::SY => u == plan::sy(t, q),
-        GateType::SYdg => u == plan::sydg(t, q),
-        GateType::SZ => u == plan::sz(t, q),
-        GateType::SZdg => u == plan::szdg(t, q),
-        GateType::F => u == plan::f(t, q),
-        GateType::Fdg => u == plan::fdg(t, q),
-        GateType::CX => u == plan::cx(t, p),
-        GateType::CY => u == plan::cy(t, p),
-        GateType::CZ => u == plan::cz(t, p),
-        GateType::SWAP => u == plan::swap(t, p),
-        GateType::SXX => u == plan::sxx(t, p),
-        GateType::SXXdg => u == plan::sxxdg(t, p),
-        GateType::SYY => u == plan::syy(t, p),
-        GateType::SYYdg => u == plan::syydg(t, p),
-        GateType::SZZ => u == plan::szz(t, p),
-        GateType::SZZdg => u == plan::szzdg(t, p),
-        _ => true,
+        GateType::I | GateType::Idle => Some(plan::identity(t, q)),
+        GateType::X => Some(plan::x(t, q)),
+        GateType::Y => Some(plan::y(t, q)),
+        GateType::Z => Some(plan::z(t, q)),
+        GateType::H => Some(plan::h(t, q)),
+        GateType::SX => Some(plan::sx(t, q)),
+        GateType::SXdg => Some(plan::sxdg(t, q)),
+        GateType::SY => Some(plan::sy(t, q)),
+        GateType::SYdg => Some(plan::sydg(t, q)),
+        GateType::SZ => Some(plan::sz(t, q)),
+        GateType::SZdg => Some(plan::szdg(t, q)),
+        GateType::F => Some(plan::f(t, q)),
+        GateType::Fdg => Some(plan::fdg(t, q)),
+        GateType::CX => Some(plan::cx(t, p)),
+        GateType::CY => Some(plan::cy(t, p)),
+        GateType::CZ => Some(plan::cz(t, p)),
+        GateType::SWAP => Some(plan::swap(t, p)),
+        GateType::SXX => Some(plan::sxx(t, p)),
+        GateType::SXXdg => Some(plan::sxxdg(t, p)),
+        GateType::SYY => Some(plan::syy(t, p)),
+        GateType::SYYdg => Some(plan::syydg(t, p)),
+        GateType::SZZ => Some(plan::szz(t, p)),
+        GateType::SZZdg => Some(plan::szzdg(t, p)),
+        _ => None,
+    }
+}
+
+pub(super) open spec fn scheduled(tag: GateType, q: Seq<QubitId>, p: Seq<Pair>, t: Seq<Effect>, u: Seq<Effect>) -> bool {
+    match expansion(tag, q, p, t) {
+        Some(w) => u == w,
+        None => true,
     }
 }
 
@@ -341,7 +348,7 @@ fn check_gate_capacity(gate: &Command, capacity: usize) -> (res: Result<(), ()>)
     Ok(())
 }
 
-spec fn fits(c: Seq<Command>, n: int) -> bool {
+pub(super) closed spec fn fits(c: Seq<Command>, n: int) -> bool {
     forall|i: int| 0 <= i < c.len() ==> #[trigger] sites_ok(c[i].qubits@, n)
 }
 
@@ -361,9 +368,9 @@ fn preflight(c: &[Command], capacity: usize) -> (res: Result<(), ()>)
 // Each command owns a (possibly empty) interval of primitive transitions
 // and a contiguous slice of the public results. Internal preparation
 // reads may appear in the former without contributing to the latter.
-type Cut = (int, int);
+pub(super) type Cut = (int, int);
 
-spec fn window(c: Command, h: Seq<Frame>, m: Seq<MeasurementResult>, lo: Cut, hi: Cut) -> bool {
+pub(super) closed spec fn window(c: Command, h: Seq<Frame>, m: Seq<MeasurementResult>, lo: Cut, hi: Cut) -> bool {
     &&& c.valid
     &&& 0 <= lo.0 <= hi.0 <= h.len()
     &&& 0 <= lo.1 <= hi.1 <= m.len()
@@ -371,7 +378,97 @@ spec fn window(c: Command, h: Seq<Frame>, m: Seq<MeasurementResult>, lo: Cut, hi
     &&& recorded(c, h.take(hi.0), lo.0, m.take(hi.1), lo.1)
 }
 
-spec fn ordered(c: Seq<Command>, h: Seq<Frame>, m: Seq<MeasurementResult>,
+pub(super) closed spec fn tag(c: Command) -> GateType { c.gate_type }
+pub(super) closed spec fn operands(c: Command) -> Seq<QubitId> { c.qubits@ }
+
+pub(super) proof fn named(c: Seq<Command>, j: int)
+    requires supported(c), 0 <= j < c.len(),
+    ensures fixed(tag(c[j])),
+{}
+
+pub(super) proof fn decode(c: Command, h: Seq<Frame>, m: Seq<MeasurementResult>, lo: Cut, hi: Cut)
+    requires window(c, h, m, lo, hi),
+    ensures
+        0 <= lo.0 <= hi.0 <= h.len(), 0 <= lo.1 <= hi.1 <= m.len(),
+        ({
+            let g = tag(c);
+            let q = operands(c);
+            let t = actions(h.take(lo.0));
+            let u = actions(h.take(hi.0));
+            let r = m.subrange(lo.1, hi.1);
+            &&& scheduled(g, q, plan::pairs(q), t, u)
+            &&& match g {
+                GateType::PZ | GateType::QAlloc | GateType::PX =>
+                    r.len() == 0 && plan::prepared(t, q, u, g is PX),
+                GateType::MZ | GateType::MeasureFree => r.len() == q.len() && u == plan::mz(t, q, r),
+                GateType::MX => r.len() == q.len() && u == plan::mx(t, q, r),
+                GateType::MPZ => r.len() == q.len() && u == plan::mpz(t, q, r),
+                _ => r.len() == 0,
+            }
+        }),
+{
+    assert(h.take(hi.0).take(lo.0) =~= h.take(lo.0));
+    assert(m.take(hi.1).skip(lo.1) =~= m.subrange(lo.1, hi.1));
+}
+
+// Expose only the tag, operands and schedule to the matrix proof.
+pub(super) closed spec fn describes(c: Command, tag: GateType, q: Seq<QubitId>) -> bool {
+    &&& c.gate_type == tag || (tag == GateType::I && c.gate_type == GateType::Idle)
+    &&& c.qubits@ == q
+}
+
+pub(super) proof fn interval(c: Command, h: Seq<Frame>, m: Seq<MeasurementResult>,
+    lo: Cut, hi: Cut, tag: GateType, q: Seq<QubitId>)
+    requires window(c, h, m, lo, hi), describes(c, tag, q),
+    ensures
+        0 <= lo.0 <= hi.0 <= h.len(),
+        scheduled(tag, q, plan::pairs(q), actions(h.take(lo.0)), actions(h.take(hi.0))),
+{
+    assert(h.take(hi.0).take(lo.0) =~= h.take(lo.0));
+}
+
+// Bind the reported outcomes to the Z-read frames. MX starts after
+// its first H and MPZ performs its X corrections after this interval.
+pub(super) proof fn measurement_interval(c: Command, h: Seq<Frame>, m: Seq<MeasurementResult>,
+    lo: Cut, hi: Cut, tag: GateType, q: Seq<QubitId>)
+    requires
+        window(c, h, m, lo, hi), describes(c, tag, q),
+        matches!(tag, GateType::MZ | GateType::MeasureFree | GateType::MX | GateType::MPZ),
+    ensures
+        0 <= lo.1 <= hi.1 <= m.len(), hi.1 == lo.1 + q.len(),
+        reports(h, if tag is MX { lo.0+1 } else { lo.0 }, q, m.subrange(lo.1, hi.1)),
+        matches!(tag, GateType::MZ | GateType::MeasureFree) ==> hi.0 == lo.0 + q.len(),
+        tag is MX ==> hi.0 == lo.0 + q.len() + 2 && hi.0 <= h.len()
+            && actions(h.take(hi.0)) == plan::mx(actions(h.take(lo.0)), q, m.subrange(lo.1, hi.1)),
+{
+    let start = if tag is MX { lo.0+1 } else { lo.0 };
+    let r = m.take(hi.1);
+    let t = h.take(hi.0);
+    let pre = actions(t.take(lo.0));
+    assert(recorded(c, t, lo.0, r, lo.1));
+    assert(pre.len() == lo.0);
+    assert(actions(t).len() == hi.0);
+    if tag is MX {
+        assert(t.take(lo.0) =~= h.take(lo.0));
+        assert(r.skip(lo.1) =~= m.subrange(lo.1, hi.1));
+        assert(actions(t) == plan::mx(pre, q, r.skip(lo.1)));
+        assert(hi.0 == lo.0 + q.len() + 2);
+    } else if tag is MPZ {
+        assert(lo.0 + q.len() <= hi.0);
+    } else {
+        assert(actions(t) == plan::mz(pre, q, r.skip(lo.1)));
+        assert(hi.0 == lo.0 + q.len());
+    }
+    assert(start + q.len() <= h.len());
+    assert forall|j: int| 0 <= j < q.len() implies #[trigger] h[start+j].effect ==
+        Effect::Read(q[j].0 as int, m.subrange(lo.1, hi.1)[j]) by {
+        assert(t[start+j].effect == Effect::Read(q[j].0 as int, r[lo.1+j]));
+        assert(t[start+j] == h[start+j]);
+        assert(r[lo.1+j] == m.subrange(lo.1, hi.1)[j]);
+    }
+}
+
+pub(super) open spec fn ordered(c: Seq<Command>, h: Seq<Frame>, m: Seq<MeasurementResult>,
     cuts: Seq<Cut>, k: int, start: int) -> bool {
     &&& 0 <= k <= c.len()
     &&& cuts.len() == k + 1
@@ -408,17 +505,17 @@ proof fn next_command(c: Seq<Command>, h: Seq<Frame>, m: Seq<MeasurementResult>,
     }
 }
 
-spec fn validated(c: Seq<Command>) -> bool {
+pub(super) closed spec fn validated(c: Seq<Command>) -> bool {
     forall|i: int| 0 <= i < c.len() && #[trigger] c[i].valid ==> well_formed(c[i])
 }
 
-spec fn completed(c: Seq<Command>, a: Machine, b: Machine, m: Seq<MeasurementResult>) -> bool {
+pub(super) open spec fn completed(c: Seq<Command>, a: Machine, b: Machine, m: Seq<MeasurementResult>) -> bool {
     exists|cuts: Seq<Cut>| #[trigger] ordered(c, b.history@, m, cuts, c.len() as int, a.history@.len() as int)
 }
 
 // On a late error the executor discards the measurement vector. The
 // simulator is exactly at the end of the preceding successful prefix.
-spec fn stopped(c: Seq<Command>, a: Machine, b: Machine) -> bool {
+pub(super) closed spec fn stopped(c: Seq<Command>, a: Machine, b: Machine) -> bool {
     exists|k: int, cuts: Seq<Cut>, m: Seq<MeasurementResult>| {
         &&& 0 <= k < c.len()
         &&& !(c[k].valid && fixed(c[k].gate_type))

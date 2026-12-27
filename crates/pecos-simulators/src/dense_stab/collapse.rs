@@ -231,6 +231,7 @@ fn install_z(z: &mut [u64], base: usize, w: usize, q: usize) {
 /// opposite row plane so every XOR has disjoint source and destination.
 #[inline]
 #[allow(clippy::too_many_arguments)]
+#[cfg_attr(verus_keep_ghost, verifier::spinoff_prover)]
 #[cfg_attr(verus_keep_ghost, verus_spec(p =>
     requires
         q < n, w == (n + 63) / 64, old(mask).len() == w,

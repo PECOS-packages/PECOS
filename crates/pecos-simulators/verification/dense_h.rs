@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0
 //! Check both storage updates for a packed Hadamard batch.
 use super::bit;
+use super::dense_views::transposed;
 use vstd::prelude::*;
 
 #[path = "../src/dense_stab/h.rs"]
@@ -407,6 +408,40 @@ spec fn site(plane: Seq<u64>, n: usize, r: usize, q: usize) -> bool {
     bit(plane[r * ((n + 63) / 64) + q / 64], (q % 64) as u32)
 }
 
+// Both views swap the same live sites. Either choice in a padded row
+// lane gives zero because both input planes are zero there.
+proof fn preserve_transpose(
+    rx: Seq<u64>,
+    rz: Seq<u64>,
+    cx: Seq<u64>,
+    cz: Seq<u64>,
+    rows: Seq<u64>,
+    cols: Seq<u64>,
+    targets: Seq<QubitId>,
+    n: usize,
+    w: usize,
+)
+    requires
+        w == (n + 63) / 64,
+        transposed(n as int, rx, cx),
+        transposed(n as int, rz, cz),
+        rows_at(rx, rz, rows, targets, targets.len() as int, n, w, 0, 0),
+        columns_at(cx, cz, cols, targets, targets.len() as int, n, w),
+    ensures
+        transposed(n as int, rows, cols),
+{
+    assert forall|g: int, j: int, k: u32|
+        0 <= g < n && 0 <= j < w && k < 64 implies
+            #[trigger] bit(rows[g * w + j], k) == (64 * j + k < n &&
+                bit(cols[(64 * j + k) * w + g / 64], (g % 64) as u32)) by {
+        assert(!bit(0, k)) by (bit_vector) requires k < 64;
+        let q = 64 * j + k;
+        let lane = (g % 64) as u32;
+        assert(bit(rx[g * w + j], k) == (q < n && bit(cx[q * w + g / 64], lane)));
+        assert(bit(rz[g * w + j], k) == (q < n && bit(cz[q * w + g / 64], lane)));
+    }
+}
+
 // Check agreement at any site, including sites outside the batch.
 fn check_batch(
     rx: &mut [u64],
@@ -430,6 +465,8 @@ fn check_batch(
         site(old(rx)@, n, g, q) == site(old(cx)@, n, q, g),
         site(old(rz)@, n, g, q) == site(old(cz)@, n, q, g),
     ensures
+        transposed(n as int, old(rx)@, old(cx)@) && transposed(n as int, old(rz)@, old(cz)@)
+            ==> transposed(n as int, final(rx)@, final(cx)@) && transposed(n as int, final(rz)@, final(cz)@),
         site(final(rx)@, n, g, q) == site(final(cx)@, n, q, g),
         site(final(rz)@, n, g, q) == site(final(cz)@, n, q, g),
         bit(final(minus)@[g as int / 64], (g % 64) as u32) == (bit(
@@ -454,6 +491,10 @@ fn check_batch(
                 lane < 64,
         ;
         sign_parity(old(cx)@, old(cz)@, old(minus)@, targets@, targets@.len() as int, g);
+        if transposed(n as int, old(rx)@, old(cx)@) && transposed(n as int, old(rz)@, old(cz)@) {
+            preserve_transpose(old(rx)@, old(rz)@, old(cx)@, old(cz)@, rx@, cx@, targets@, n, minus.len());
+            preserve_transpose(old(rz)@, old(rx)@, old(cz)@, old(cx)@, rz@, cz@, targets@, n, minus.len());
+        }
     }
 }
 

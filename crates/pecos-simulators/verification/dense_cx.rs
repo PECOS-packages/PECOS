@@ -12,6 +12,7 @@ use vstd::prelude::*;
 mod cx;
 mod dense_h;
 mod dense_rows;
+mod dense_views;
 mod set_bits;
 use set_bits::bit;
 

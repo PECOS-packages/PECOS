@@ -588,6 +588,21 @@ bench profile="release" features="" pattern="": _msvc-bootstrap (validate-bench-
 bench-smoke: _msvc-bootstrap
     cargo bench -p benchmarks --bench benchmarks -- --test
 
+# Miri and rust-src must come from the same nightly.
+miri-toolchain := "nightly-2026-12-13"
+
+# Install the pinned nightly and build Miri's sysroot
+[group('test')]
+miri-setup:
+    rustup toolchain install {{miri-toolchain}} --profile minimal --component miri,rust-src --no-self-update
+    cargo +{{miri-toolchain}} miri setup
+
+# Exercise dense simulator gates, measurement and bounds checks under Miri
+[group('test')]
+miri:
+    cargo +{{miri-toolchain}} miri test --locked -p pecos-simulators --test dense_measurement --test caller_input_errors
+    cargo +{{miri-toolchain}} miri test --locked -p pecos-simulators --lib test_disjoint_xor_ranges
+
 # Verify production kernels (Verus version in .github/workflows/verus.yml)
 [group('test')]
 verus:

@@ -80,9 +80,10 @@ pub struct DecodingOptions {
 pub struct SyndromeData {
     /// Defect vertices (syndrome)
     pub defects: Vec<usize>,
-    /// Erasure edges (known errors)
+    /// Public edge indices to erase (set to zero weight for this shot).
     pub erasures: Option<Vec<usize>>,
     /// Dynamic weight adjustments: (`edge_index`, `new_weight`).
+    /// Indices are public. The last entry for each edge wins.
     /// Library weights must be non-negative, even and at most
     /// `Weight::MAX / (num_nodes + 1)`; do not combine with nonempty erasures.
     pub dynamic_weights: Option<Vec<(usize, i32)>>,
@@ -126,7 +127,9 @@ pub struct DecodingResult {
     pub observable: Vec<u8>,
     /// Sum of static weights of the matched edges, before any per-shot overrides.
     pub weight: f64,
-    /// The matched edge indices
+    /// Public edge indices in the correction. For parallel edges, the member
+    /// with the lowest weight after this shot's overrides is reported.
+    /// Ties go to the lowest public index (first added).
     pub matched_edges: Vec<EdgeIndex>,
     /// Perfect matching details (if requested)
     pub perfect_matching: Option<PerfectMatchingInfo>,
@@ -211,6 +214,98 @@ struct CachedSolver {
     vertices: Vec<VertexIndex>,
 }
 
+/// Real vertices in public order, with one library edge per unordered pair.
+struct GroupedGraph {
+    real: SolverInitializer,
+    /// Absent when public and library edge indices are identical.
+    groups: Option<EdgeGroups>,
+}
+
+struct EdgeGroups {
+    group_of: Vec<EdgeIndex>,
+    /// (Static weight, public index) in insertion order, for lexicographic minima.
+    members: Vec<Vec<(Weight, EdgeIndex)>>,
+    static_choice: Vec<EdgeIndex>,
+}
+
+impl GroupedGraph {
+    fn new(
+        vertex_num: usize,
+        public: &[(VertexIndex, VertexIndex, Weight)],
+        virtuals: Vec<VertexIndex>,
+    ) -> Self {
+        let mut pairs = HashMap::with_capacity(public.len());
+        let mut edges = Vec::with_capacity(public.len());
+        let mut group_of = Vec::with_capacity(public.len());
+        for &(a, b, weight) in public {
+            let group = *pairs.entry((a.min(b), a.max(b))).or_insert_with(|| {
+                edges.push((a, b, weight));
+                edges.len() - 1
+            });
+            group_of.push(group);
+        }
+
+        let groups = (edges.len() != public.len()).then(|| {
+            let mut members = vec![Vec::new(); edges.len()];
+            for (edge, &group) in group_of.iter().enumerate() {
+                members[group].push((public[edge].2, edge));
+            }
+            let mut static_choice = Vec::with_capacity(edges.len());
+            for (edge, group) in edges.iter_mut().zip(&members) {
+                let &(weight, choice) = group
+                    .iter()
+                    .min()
+                    .expect("each group was created by its first public edge");
+                edge.2 = weight;
+                static_choice.push(choice);
+            }
+            EdgeGroups {
+                group_of,
+                members,
+                static_choice,
+            }
+        });
+        Self {
+            real: SolverInitializer::new(vertex_num, edges, virtuals),
+            groups,
+        }
+    }
+}
+
+impl EdgeGroups {
+    /// Rewrite only affected groups. Record the last modifier for each public
+    /// edge before comparing it with its siblings, including untouched ones.
+    fn translate(&self, pattern: &mut SyndromePattern) -> BTreeMap<EdgeIndex, EdgeIndex> {
+        let erasing = !pattern.erasures.is_empty();
+        let mut overrides = BTreeMap::new();
+        for edge in pattern.erasures.drain(..) {
+            overrides.insert(edge, 0);
+        }
+        for (edge, weight) in pattern.dynamic_weights.drain(..) {
+            overrides.insert(edge, weight);
+        }
+
+        let mut choices = BTreeMap::new();
+        for &edge in overrides.keys() {
+            let group = self.group_of[edge];
+            choices.entry(group).or_insert_with(|| {
+                let (weight, choice) = self.members[group]
+                    .iter()
+                    .map(|&(weight, i)| (overrides.get(&i).copied().unwrap_or(weight), i))
+                    .min()
+                    .expect("each group contains its first public edge");
+                if erasing {
+                    pattern.erasures.push(group);
+                } else {
+                    pattern.dynamic_weights.push((group, weight));
+                }
+                choice
+            });
+        }
+        choices
+    }
+}
+
 struct SolverLayout {
     initializer: SolverInitializer,
     vertices: Vec<VertexIndex>,
@@ -222,10 +317,11 @@ impl SolverLayout {
     /// unowned edge keeps the attached vertex off fusion-blossom 0.2.12's
     /// overgrown stack, avoiding stale zero-weight boundaries on shrink (#1908).
     fn new(
-        real: &SolverInitializer,
+        graph: &GroupedGraph,
         mut partition: PartitionConfig,
         stub_weight: Weight,
     ) -> Result<Self> {
+        let real = &graph.real;
         let info = partition.info();
         let mut is_virtual = vec![false; real.vertex_num];
         for &v in &real.virtual_vertices {
@@ -247,6 +343,10 @@ impl SolverLayout {
                 } else if info.units[right].descendants.contains(&left) {
                     (b, left)
                 } else {
+                    let index = graph
+                        .groups
+                        .as_ref()
+                        .map_or(index, |g| g.members[index][0].1);
                     return Err(FusionBlossomError::Configuration(format!(
                         "edge index {index} ({a}, {b}) crosses independent units {left} and {right} (partitions first, then fusions); \
                          place an endpoint in an interface owned by a common ancestor or change the fusion tree so one owning unit is an ancestor of the other"
@@ -284,7 +384,7 @@ impl SolverLayout {
         partition.vertex_num = next;
 
         // A mirror may refer to a later block. Resolve endpoints only once
-        // the whole map exists, preserving the public prefix of real edges.
+        // the whole map exists, keeping all group indices ahead of the stubs.
         let mut edges = Vec::with_capacity(real.weighted_edges.len() + stubs.len());
         edges.extend(
             real.weighted_edges
@@ -416,15 +516,15 @@ pub struct FusionBlossomDecoder {
     num_nodes: usize,
     /// Virtual boundary node (if used)
     boundary_node: Option<VertexIndex>,
-    /// Edges to be added to the initializer
+    /// Public edges in insertion order, including all parallel members.
     weighted_edges: Vec<(VertexIndex, VertexIndex, Weight)>,
     /// Virtual vertices. An out-of-range entry makes decoding return
     /// [`FusionBlossomError::InvalidGraph`] when the graph is initialized.
     pub virtual_vertices: Vec<VertexIndex>,
     /// Cached solver instance for reuse
-    solver: Option<CachedSolver>,
-    /// Real graph only, in public numbering
-    initializer: Option<SolverInitializer>,
+    solver: Option<Box<CachedSolver>>,
+    /// Real graph with public vertex indices and grouped edges, before stubs.
+    initializer: Option<GroupedGraph>,
     /// Component structure for the cached initializer, built on first nonempty decode
     component_parity: Option<ComponentParity>,
     /// Cached exclusion weight, or graph validation failure.
@@ -938,10 +1038,12 @@ impl FusionBlossomDecoder {
         Ok(decoder)
     }
 
-    /// Create decoder from a pre-parsed `DemCheckMatrix` preserving all mechanisms.
+    /// Create a Legacy decoder from a pre-parsed `DemCheckMatrix`.
     ///
-    /// Like `from_dem_correlated` but skips DEM string parsing.
-    /// Optionally applies multiplicative weight perturbation via `weight_factors`.
+    /// Like [`Self::from_dem_correlated`], this keeps separate public edges
+    /// for parallel mechanisms. The lowest-weight member supplies the
+    /// observables, with ties going to the first added. Optional `weight_factors`
+    /// multiply mechanism weights, with a floor of 0.01, before this comparison.
     ///
     /// # Errors
     ///
@@ -954,7 +1056,7 @@ impl FusionBlossomDecoder {
         // DEMs as an error rather than overflow-panicking in build_obs_masks.
         dcm.ensure_observables_fit_u64()
             .map_err(FusionBlossomError::from)?;
-        // Use Legacy solver which tolerates duplicate edges (no assertion).
+        // Keep Legacy here. The wrapper merges parallel edges before the library sees them.
         let config = FusionBlossomConfig {
             num_nodes: Some(dcm.num_detectors),
             num_observables: dcm.num_observables,
@@ -1004,15 +1106,13 @@ impl FusionBlossomDecoder {
         Ok(decoder)
     }
 
-    /// Create decoder from a DEM string preserving all mechanisms.
+    /// Create a Serial decoder from a DEM, keeping a public edge for each
+    /// positive-probability one- or two-detector mechanism.
     ///
-    /// Unlike `from_dem` which uses `DemMatchingGraph` (merges duplicate edges),
-    /// this uses `DemCheckMatrix` to keep every mechanism as a separate edge.
-    /// This preserves X-Z correlations from Y errors, similar to `PyMatching`'s
-    /// `enable_correlations` mode.
-    ///
-    /// Only 2-detector mechanisms are included (3+ detector hyperedges are
-    /// skipped since FB is a matching decoder).
+    /// Unlike [`Self::from_dem`], this preserves parallel mechanisms as
+    /// separate public edges. The solver sees their minimum weight. The
+    /// first member attaining that minimum for the shot supplies the
+    /// reported edge index and observables. Hyperedges are skipped.
     ///
     /// # Errors
     ///
@@ -1022,6 +1122,10 @@ impl FusionBlossomDecoder {
     }
 
     /// Create a correlated decoder from a DEM string with an explicit supported solver.
+    ///
+    /// Both Serial and Legacy preserve public parallel edges as in
+    /// [`Self::from_dem_correlated`]. The lowest-weight member for the shot
+    /// supplies the observables, with ties going to the first added.
     ///
     /// # Errors
     ///
@@ -1058,8 +1162,6 @@ impl FusionBlossomDecoder {
                 .filter(|&d| dcm.check_matrix[[d, m]] != 0)
                 .collect();
 
-            // Only handle 2-detector (graphlike) mechanisms.
-            // 1-detector = boundary, 3+ = hyperedge (skip).
             let obs: Vec<usize> = (0..dcm.num_observables)
                 .filter(|&o| dcm.observable_matrix[[o, m]] != 0)
                 .collect();
@@ -1288,7 +1390,11 @@ impl FusionBlossomDecoder {
 
     /// Add an edge to the graph
     ///
-    /// Weights round down to even milliunits. Values below 0.002 cost zero.
+    /// Parallel edges are allowed in either orientation.
+    /// Each gets its own public index. The decoder reports the member with
+    /// the lowest weight for the shot, choosing the first added on ties.
+    /// Weights round down to even milliunits, and are compared after rounding.
+    /// Values below 0.002 cost zero.
     ///
     /// # Errors
     ///
@@ -1334,7 +1440,11 @@ impl FusionBlossomDecoder {
 
     /// Add a boundary edge (connects a node to the boundary)
     ///
-    /// Weights round down to even milliunits. Values below 0.002 cost zero.
+    /// Parallel boundary edges from the same node are allowed.
+    /// Each gets its own public index. The decoder reports the member with
+    /// the lowest weight for the shot, choosing the first added on ties.
+    /// Weights round down to even milliunits, and are compared after rounding.
+    /// Values below 0.002 cost zero.
     ///
     /// # Errors
     ///
@@ -1474,7 +1584,7 @@ impl FusionBlossomDecoder {
         self.num_nodes + usize::from(self.boundary_node == Some(self.num_nodes))
     }
 
-    fn get_or_create_initializer(&mut self) -> Result<&SolverInitializer> {
+    fn get_or_create_initializer(&mut self) -> Result<&GroupedGraph> {
         if self.initializer.is_none() {
             let vertex_num = self.real_vertex_count();
             if let Some(&v) = self.virtual_vertices.iter().find(|&&v| v >= vertex_num) {
@@ -1482,9 +1592,9 @@ impl FusionBlossomDecoder {
                     "virtual vertex {v} is out of range; pass a vertex below {vertex_num}"
                 )));
             }
-            self.initializer = Some(SolverInitializer::new(
+            self.initializer = Some(GroupedGraph::new(
                 vertex_num,
-                self.weighted_edges.clone(),
+                &self.weighted_edges,
                 self.virtual_vertices.clone(),
             ));
         }
@@ -1500,7 +1610,7 @@ impl FusionBlossomDecoder {
         if self
             .initializer
             .as_ref()
-            .is_some_and(|real| real.virtual_vertices != self.virtual_vertices)
+            .is_some_and(|graph| graph.real.virtual_vertices != self.virtual_vertices)
         {
             self.clear_solver_cache();
         }
@@ -1509,7 +1619,7 @@ impl FusionBlossomDecoder {
         }
         if self.component_parity.is_none() {
             let initializer = self.get_or_create_initializer()?;
-            self.component_parity = Some(ComponentParity::new(initializer));
+            self.component_parity = Some(ComponentParity::new(&initializer.real));
         }
         self.component_parity
             .as_mut()
@@ -1578,54 +1688,61 @@ impl FusionBlossomDecoder {
         Ok(config.clone())
     }
 
-    fn get_or_create_solver(&mut self) -> Result<&mut CachedSolver> {
-        if self.solver.is_none() {
-            let partition = self.solver_partition()?;
-            let stub_weight = self.max_safe_weight() & !1;
-            let SolverLayout {
-                initializer,
-                vertices,
-                partition,
-            } = SolverLayout::new(self.get_or_create_initializer()?, partition, stub_weight)?;
-
-            let solver = match self.config.solver_type {
-                SolverType::Legacy => Solver::Legacy(LegacySolverSerial::new(&initializer)),
-                SolverType::Serial => {
-                    let solver = SolverSerial::new(&initializer);
-                    if let Some(max_tree_size) = self.config.max_tree_size {
-                        solver.primal_module.write().max_tree_size = max_tree_size;
-                    }
-                    Solver::Serial(solver)
-                }
-                SolverType::Parallel => {
-                    let solver = SolverDualParallel::new(
-                        &initializer,
-                        &partition.info(),
-                        serde_json::json!({}),
-                    );
-                    if let Some(max_tree_size) = self.config.max_tree_size {
-                        solver.primal_module.write().max_tree_size = max_tree_size;
-                    }
-                    Solver::Parallel(solver)
-                }
-            };
-
-            self.solver = Some(CachedSolver { solver, vertices });
+    fn take_or_create_solver(&mut self) -> Result<Box<CachedSolver>> {
+        if let Some(cached) = self.solver.take() {
+            return Ok(cached);
         }
+        let partition = self.solver_partition()?;
+        let stub_weight = self.max_safe_weight() & !1;
+        let SolverLayout {
+            initializer,
+            vertices,
+            partition,
+        } = SolverLayout::new(self.get_or_create_initializer()?, partition, stub_weight)?;
 
-        Ok(self.solver.as_mut().expect("solver is initialized above"))
+        let solver = match self.config.solver_type {
+            SolverType::Legacy => Solver::Legacy(LegacySolverSerial::new(&initializer)),
+            SolverType::Serial => {
+                let solver = SolverSerial::new(&initializer);
+                if let Some(max_tree_size) = self.config.max_tree_size {
+                    solver.primal_module.write().max_tree_size = max_tree_size;
+                }
+                Solver::Serial(solver)
+            }
+            SolverType::Parallel => {
+                let solver =
+                    SolverDualParallel::new(&initializer, &partition.info(), serde_json::json!({}));
+                if let Some(max_tree_size) = self.config.max_tree_size {
+                    solver.primal_module.write().max_tree_size = max_tree_size;
+                }
+                Solver::Parallel(solver)
+            }
+        };
+
+        Ok(Box::new(CachedSolver { solver, vertices }))
     }
 
-    /// Only vertices are renumbered. All correction edges must be in the
-    /// original prefix, including for fast-mask and constrained decodes.
+    /// Translate public modifiers to group indices and restore public edges
+    /// for every caller, including fast-mask and constrained decodes.
     fn solve_subgraph(&mut self, mut pattern: SyndromePattern) -> Result<Vec<EdgeIndex>> {
         use fusion_blossom::mwpm_solver::PrimalDualSolver;
 
-        let cached = self.get_or_create_solver()?;
+        let graph = self.get_or_create_initializer()?;
+        let group_count = graph.real.weighted_edges.len();
+        let choices = match &graph.groups {
+            Some(groups) if !pattern.erasures.is_empty() || !pattern.dynamic_weights.is_empty() => {
+                groups.translate(&mut pattern)
+            }
+            _ => BTreeMap::new(),
+        };
+
+        // Return the solver to the cache only after a successful solve. If
+        // the library unwinds, its partially modified state goes with it.
+        let mut cached = self.take_or_create_solver()?;
         for v in &mut pattern.defect_vertices {
             *v = cached.vertices[*v];
         }
-        let edges = match &mut cached.solver {
+        let mut edges = match &mut cached.solver {
             Solver::Legacy(s) => s.solve_subgraph(&pattern),
             Solver::Serial(s) => {
                 s.solve(&pattern);
@@ -1641,9 +1758,18 @@ impl FusionBlossomDecoder {
             }
         };
         assert!(
-            edges.iter().all(|&edge| edge < self.weighted_edges.len()),
+            edges.iter().all(|&edge| edge < group_count),
             "a T-join contains only real edges because a stub is a non-defect leaf"
         );
+        self.solver = Some(cached);
+        if let Some(groups) = self.initializer.as_ref().and_then(|g| g.groups.as_ref()) {
+            for edge in &mut edges {
+                *edge = choices
+                    .get(edge)
+                    .copied()
+                    .unwrap_or(groups.static_choice[*edge]);
+            }
+        }
         Ok(edges)
     }
 
@@ -1996,6 +2122,8 @@ impl pecos_decoder_core::correlated_decoder::ConstrainedMatchingDecoder for Fusi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fusion_blossom::pointers::RwLockPtr;
+    use fusion_blossom::primal_module_serial::PrimalModuleSerialPtr;
 
     #[test]
     fn out_of_bounds_node_on_an_empty_graph_is_an_invalid_graph() {
@@ -2164,12 +2292,34 @@ mod tests {
     }
 
     #[test]
+    fn modifiers_preserve_kind_and_use_one_entry_per_group() {
+        let graph = GroupedGraph::new(3, &[(1, 2, 20), (2, 1, 12), (0, 1, 16), (1, 2, 14)], vec![]);
+        assert_eq!(graph.real.weighted_edges, [(1, 2, 12), (0, 1, 16)]);
+        let groups = graph.groups.unwrap();
+        let mut shot = SyndromePattern::new_dynamic_weights(
+            vec![1, 2],
+            vec![],
+            vec![(0, 2), (0, 18), (1, 20), (2, 10)],
+        );
+        let choices = groups.translate(&mut shot);
+        assert_eq!(shot.erasures, Vec::<EdgeIndex>::new());
+        assert_eq!(shot.dynamic_weights, [(0, 14), (1, 10)]);
+        assert_eq!(choices[&0], 3);
+
+        let mut shot = SyndromePattern::new(vec![1, 2], vec![3, 1, 3]);
+        let choices = groups.translate(&mut shot);
+        assert_eq!(shot.erasures, [0]);
+        assert_eq!(shot.dynamic_weights, Vec::<(EdgeIndex, Weight)>::new());
+        assert_eq!(choices[&0], 1);
+    }
+
+    #[test]
     fn nested_partition_layout_preserves_real_edges_and_orders_stubs_by_unit() {
         // Unit 4 owns vertex 2. Its parent owns 4 and virtual 5. Both edges
         // from the first leaf to 4 need just one mirror stub in that leaf.
-        let real = SolverInitializer::new(
+        let real = GroupedGraph::new(
             8,
-            vec![
+            &[
                 (0, 4, 0),
                 (4, 1, 2),
                 (2, 4, 0),
@@ -2239,7 +2389,7 @@ mod tests {
         })
         .unwrap();
 
-        let Solver::Serial(solver) = &decoder.get_or_create_solver().unwrap().solver else {
+        let Solver::Serial(solver) = &decoder.take_or_create_solver().unwrap().solver else {
             panic!("expected serial solver");
         };
         assert_eq!(solver.primal_module.read_recursive().max_tree_size, 1);
@@ -2253,7 +2403,7 @@ mod tests {
         })
         .unwrap();
 
-        let Solver::Serial(solver) = &decoder.get_or_create_solver().unwrap().solver else {
+        let Solver::Serial(solver) = &decoder.take_or_create_solver().unwrap().solver else {
             panic!("expected serial solver");
         };
         assert_eq!(
@@ -2273,7 +2423,7 @@ mod tests {
         .unwrap();
         decoder.set_partition_config(PartitionConfig::new(4));
 
-        let Solver::Parallel(solver) = &decoder.get_or_create_solver().unwrap().solver else {
+        let Solver::Parallel(solver) = &decoder.take_or_create_solver().unwrap().solver else {
             panic!("expected parallel solver");
         };
         assert_eq!(solver.primal_module.read_recursive().max_tree_size, 1);
@@ -2346,5 +2496,79 @@ mod tests {
         ));
         decoder.validate_syndrome_data(&data).unwrap();
         assert_eq!(decoder.defect_buf.as_ptr(), pointer);
+    }
+
+    /// Edge 0 is a direct (0, 1) edge of weight 20; the path 1, 2 costs 12.
+    fn detour_decoder() -> FusionBlossomDecoder {
+        let mut decoder = FusionBlossomDecoder::new(FusionBlossomConfig {
+            num_nodes: Some(3),
+            ..Default::default()
+        })
+        .unwrap();
+        decoder.add_edge(0, 1, &[0], Some(0.02)).unwrap();
+        decoder.add_edge(0, 2, &[], Some(0.006)).unwrap();
+        decoder.add_edge(2, 1, &[], Some(0.006)).unwrap();
+        decoder
+    }
+
+    /// A clone of the cached Serial solver's primal module. Holding it keeps the
+    /// allocation alive, so a rebuilt solver cannot reuse its address.
+    fn serial_primal(decoder: &FusionBlossomDecoder) -> PrimalModuleSerialPtr {
+        match &decoder.solver.as_deref().unwrap().solver {
+            Solver::Serial(solver) => solver.primal_module.clone(),
+            _ => panic!("detour_decoder builds a Serial solver"),
+        }
+    }
+
+    #[test]
+    fn decodes_return_the_solver_to_the_cache() {
+        let mut decoder = detour_decoder();
+        decoder.add_edge(1, 0, &[], Some(0.04)).unwrap();
+        let static_shot = || SyndromeData::from_defects(vec![0, 1]);
+        assert_eq!(
+            decoder
+                .decode_advanced(static_shot())
+                .unwrap()
+                .matched_edges,
+            [1, 2]
+        );
+        let cached = serial_primal(&decoder);
+        let mut erased = static_shot();
+        erased.erasures = Some(vec![3]);
+        assert_eq!(decoder.decode_advanced(erased).unwrap().matched_edges, [3]);
+        assert_eq!(decoder.decode_to_obs_mask(&[1, 1, 0]).unwrap(), 0);
+        assert!(cached.ptr_eq(&serial_primal(&decoder)));
+    }
+
+    #[test]
+    fn panic_during_solve_drops_the_partly_modified_solver() {
+        let mut decoder = detour_decoder();
+        let static_shot = || SyndromeData::from_defects(vec![0, 1]);
+        assert_eq!(
+            decoder
+                .decode_advanced(static_shot())
+                .unwrap()
+                .matched_edges,
+            [1, 2]
+        );
+        // Public decodes reject out-of-range indices. Here the library applies
+        // the first modifier, then panics indexing the second.
+        let pattern =
+            SyndromePattern::new_dynamic_weights(vec![0, 1], vec![], vec![(0, 2), (99, 2)]);
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            decoder.solve_subgraph(pattern)
+        }));
+        assert!(unwound.is_err());
+        assert!(decoder.solver.is_none());
+        assert_eq!(
+            decoder
+                .decode_advanced(static_shot())
+                .unwrap()
+                .matched_edges,
+            [1, 2]
+        );
+        let mut cheap = static_shot();
+        cheap.dynamic_weights = Some(vec![(0, 2)]);
+        assert_eq!(decoder.decode_advanced(cheap).unwrap().matched_edges, [0]);
     }
 }

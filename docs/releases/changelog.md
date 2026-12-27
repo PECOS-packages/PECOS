@@ -15,6 +15,21 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   validates all locations before applying any gate. Overlapping locations and
   mixed one- and two-qubit locations raise `ValueError`.
 
+- **Fixed:** Fusion Blossom now reports the cheapest parallel edge for each
+  shot and uses its observable flips (#1930). Before, it reported the last
+  edge added between the same two nodes whatever its weight, and an erasure or
+  dynamic weight on a parallel edge could change the results of later shots.
+  Ties go to the first edge added. Debug builds no longer panic on parallel
+  edges. Predictions change for graphs with parallel edges, which come from
+  repeated `add_edge` / `add_boundary_edge` calls (including through the
+  builder), duplicate columns in `from_check_matrix`, caller-built
+  `DemMatchingGraph`s with duplicate edges passed to `from_matching_graph` /
+  `from_matching_graph_with_solver_type`, and the constructors
+  that keep one edge per DEM mechanism: `from_dem_correlated`,
+  `from_dem_correlated_with_solver_type`, `from_check_matrix_correlated`, the
+  decoder specs built on them (such as `perturbed_fb_corr`), and Python
+  `FusionBlossomDecoder.from_dem(..., correlated=True)`.
+
 - **Fixed:** Fusion Blossom now handles zero static weights, erasures and zero
   dynamic weights without panicking and preserves zero costs exactly (#1908).
   Equal-cost corrections may differ from previous releases. Invalid Parallel

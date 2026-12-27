@@ -253,6 +253,13 @@ Pauli labels up to sign. Under these assumptions, a padded mask produces
 the label of Z on the target **if and only if** the stabilizer X column
 is zero and the mask equals the destabilizer X column.
 
+Both layouts call the same [measurement scan](src/dense_stab_variants/mz_scan.rs).
+Verus checks the four-word loop and its tail for arbitrary slice lengths.
+Given a valid tableau, qubit and column width, `check_dispatch` proves
+that the scan returns the exact destabilizer X column when the outcome
+is fixed. Otherwise it returns `None` and no padded selection of
+stabilizers has the target Z label.
+
 For Hermitian stabilizers the proof also derives that the selected
 product has real phase and that the shortcut, when applicable, gives
 the same sign as the full product.
@@ -267,21 +274,23 @@ selection proof and checks that both production kernels return the same
 sign for deterministic Z measurement.
 
 The same file checks a two-qubit example with stabilizers YI and ±YZ.
-Measuring the second qubit selects both generators. Their product is
-±IZ, so the result must follow the second generator’s sign. The example
-has no preconditions and fails verification if the shared input contract
-excludes this two-factor case.
+The first qubit gives a random result despite having a single set bit
+in its destabilizer X column. Measuring the second selects both
+generators. Their product is ±IZ, so the result must follow the second
+generator’s sign. The example has no preconditions and fails verification
+if the shared input contract excludes either case.
 
 The simulator remains responsible for keeping the views synchronized,
-supplying the correct slices for a valid qubit, zeroing padding and
-clearing scratch before the row product.
+passing the correct planes, width and valid qubit to the scan, zeroing
+padding and clearing scratch before the row product.
 
-The [Kani harness](verification/dense_mz_scan.rs) checks the column-only
-[stabilizer X scan](src/dense_stab_variants/mz_scan.rs) against a
-word-by-word reference for every length from 0 through 32 words (up to
-2,048 qubits). It covers arbitrary bit patterns, including padding bits,
-and every remainder of the four-word scan. Run it from the repository root
-with the Kani version pinned in the [workflow](../../.github/workflows/kani.yml).
+The [Kani harnesses](verification/dense_mz_scan.rs) independently check
+the scan against a word-by-word reference for lengths from 0 through 32
+words (up to 2,048 qubits), including arbitrary padding bits. They also
+check the branch and every returned word for any of three adjacent
+eight-word columns with arbitrary contents in both X planes. Run them
+from the repository root with the Kani version pinned in the
+[workflow](../../.github/workflows/kani.yml).
 
 ```sh
 kani crates/pecos-simulators/verification/dense_mz_scan.rs --output-format terse
@@ -387,6 +396,7 @@ Setup and the initial result check run outside the timed loop.
 
 ```sh
 cargo bench -p benchmarks --bench benchmarks -- 'DenseStabColOnly random MZ'
+cargo bench -p benchmarks --bench benchmarks -- 'DenseStab random MZ'
 ```
 
 Each iteration forces one random outcome per independent pair of qubits.

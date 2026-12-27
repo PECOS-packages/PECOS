@@ -54,7 +54,7 @@ mod fixed;
 mod h;
 pub(crate) mod pivot;
 
-use crate::dense_stab_variants::mz;
+use crate::dense_stab_variants::{mz, mz_scan};
 use crate::{CliffordGateable, MeasurementResult, QuantumSimulator, StabilizerTableauSimulator};
 use core::fmt::Debug;
 use pecos_core::{Pauli, PauliString, Phase, QuarterPhase, QubitId, RngManageable};
@@ -217,22 +217,6 @@ fn row_weight(data: &[u64], words_per_row: usize, row: usize) -> usize {
         }
     }
     count
-}
-
-#[inline(always)]
-fn col_is_empty(data: &[u64], words_per_col: usize, qubit: usize) -> bool {
-    let base = qubit * words_per_col;
-    debug_assert!(base + words_per_col <= data.len());
-    for w in 0..words_per_col {
-        // SAFETY: mz and mz_forced validate the qubit before selecting this
-        // column, and w stays within its words_per_col words.
-        unsafe {
-            if *data.get_unchecked(base + w) != 0 {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 /// Dense bit-matrix stabilizer simulator.
@@ -536,9 +520,13 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
         }
     }
 
-    fn deterministic_meas(&mut self, qubit: usize) -> MeasurementResult {
-        let base = qubit * self.words_per_col;
-        let selected = &self.destab_col_x[base..base + self.words_per_col];
+    fn deterministic_meas(&mut self, qubit: usize) -> Option<MeasurementResult> {
+        let selected = mz_scan::fixed_mask(
+            &self.stab_col_x,
+            &self.destab_col_x,
+            self.words_per_col,
+            qubit,
+        )?;
 
         // The stabilizer X column is empty. If just one destabilizer
         // has X here, its paired stabilizer is already signed Z.
@@ -553,10 +541,10 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
                 &mut self.scratch_row,
             )
         });
-        MeasurementResult {
+        Some(MeasurementResult {
             outcome,
             is_deterministic: true,
-        }
+        })
     }
 
     #[allow(clippy::too_many_lines)]
@@ -755,12 +743,8 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
     /// Panics if `qubit` is outside the register.
     pub fn mz_forced(&mut self, qubit: usize, forced_outcome: bool) -> MeasurementResult {
         self.check_qubit(qubit);
-        let deterministic = col_is_empty(&self.stab_col_x, self.words_per_col, qubit);
-        if deterministic {
-            self.deterministic_meas(qubit)
-        } else {
-            self.nondeterministic_meas(qubit, forced_outcome)
-        }
+        self.deterministic_meas(qubit)
+            .unwrap_or_else(|| self.nondeterministic_meas(qubit, forced_outcome))
     }
 }
 
@@ -1040,14 +1024,10 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
         for &q in qubits {
             let qubit = q.index();
             self.check_qubit(qubit);
-            let deterministic = col_is_empty(&self.stab_col_x, self.words_per_col, qubit);
-
-            let result = if deterministic {
-                self.deterministic_meas(qubit)
-            } else {
+            let result = self.deterministic_meas(qubit).unwrap_or_else(|| {
                 let outcome = self.rng.coin_flip();
                 self.nondeterministic_meas(qubit, outcome)
-            };
+            });
             results.push(result);
         }
 

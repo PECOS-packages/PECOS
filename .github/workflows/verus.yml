@@ -76,3 +76,8 @@ jobs:
           echo "$RUNNER_TEMP/verus-x86-linux" >> "$GITHUB_PATH"
       - name: Verify production kernels
         run: just verus
+      - name: Test optimized dense row XOR on the runner CPU
+        run: |
+          rustc +1.100.1 --edition=2024 --test -O -C target-cpu=native \
+            crates/pecos-simulators/verification/dense_xor.rs -o "$RUNNER_TEMP/dense-xor"
+          "$RUNNER_TEMP/dense-xor"

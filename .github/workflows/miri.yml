@@ -1,0 +1,62 @@
+name: Miri
+
+permissions:
+  contents: read
+
+on:
+  push:
+    tags: ["py-*", "jl-*", "rs-*"]
+    branches: ["main", "master", "development", "dev"]
+    paths:
+      - 'crates/pecos-simulators/src/dense_stab*'
+      - 'crates/pecos-simulators/src/dense_stab*/**'
+      - 'crates/pecos-simulators/src/qubit_validation.rs'
+      - 'crates/pecos-simulators/tests/dense_measurement.rs'
+      - 'crates/pecos-simulators/tests/caller_input_errors.rs'
+      - 'crates/pecos-simulators/Cargo.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'Justfile'
+      - '.github/workflows/miri.yml'
+  pull_request:
+    branches: ["main", "master", "development", "dev"]
+    paths:
+      - 'crates/pecos-simulators/src/dense_stab*'
+      - 'crates/pecos-simulators/src/dense_stab*/**'
+      - 'crates/pecos-simulators/src/qubit_validation.rs'
+      - 'crates/pecos-simulators/tests/dense_measurement.rs'
+      - 'crates/pecos-simulators/tests/caller_input_errors.rs'
+      - 'crates/pecos-simulators/Cargo.toml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'Justfile'
+      - '.github/workflows/miri.yml'
+  schedule:
+    - cron: "37 5 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  miri:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Harden the runner (egress audit)
+        uses: step-security/harden-runner@9af89fc71515a100421586dfdb3dc9c984fbf411 # v2.19.4
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          persist-credentials: false
+      - name: Install just
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: just@1.59.0
+          fallback: none
+      - name: Install the pinned nightly and Miri
+        run: just miri-setup
+      - name: Check dense simulator memory accesses
+        run: just miri

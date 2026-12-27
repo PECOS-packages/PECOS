@@ -31,7 +31,7 @@
 //!   fast access patterns depending on the operation
 //! - **Loop unrolling**: Manual unrolling for small word counts (1-4 words)
 //! - **Batched operations**: CX gates batch stabilizer/destabilizer updates
-//! - **AVX2 SIMD**: Explicit row XOR vectorization for widths of at least eight words
+//! - **SIMD**: Four-word row updates for compiler vectorization
 //! - **Scratch buffers**: Pre-allocated buffers to avoid allocation in hot paths
 //!
 //! # Example
@@ -49,10 +49,12 @@
 //! assert_eq!(results[0].outcome, results[1].outcome);
 //! ```
 
+mod collapse;
 mod cx;
 mod fixed;
 mod h;
 pub(crate) mod pivot;
+mod xor;
 
 use crate::dense_stab_variants::mz;
 use crate::{CliffordGateable, MeasurementResult, QuantumSimulator, StabilizerTableauSimulator};
@@ -60,9 +62,6 @@ use core::fmt::Debug;
 use pecos_core::{Pauli, PauliString, Phase, QuarterPhase, QubitId, RngManageable};
 use pecos_random::rng_ext::RngProbabilityExt;
 use pecos_random::{PecosRng, Rng, SeedableRng};
-
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-use std::arch::x86_64::{__m256i, _mm256_xor_si256};
 
 // ========== Bit manipulation helpers (free functions) ==========
 
@@ -78,35 +77,6 @@ fn set_bit_col(data: &mut [u64], words_per_col: usize, qubit: usize, row: usize)
     data[word_idx] |= 1u64 << (row % 64);
 }
 
-/// Visit the support in ascending order. The last word is zero-padded.
-#[inline]
-fn visit_sites(row: &[u64], mut visit: impl FnMut(usize)) {
-    for (w, &bits) in row.iter().enumerate() {
-        let mut word = bits;
-        while word != 0 {
-            visit(w * 64 + word.trailing_zeros() as usize);
-            word &= word - 1;
-        }
-    }
-}
-
-#[inline]
-fn collect_sites(row: &[u64], sites: &mut Vec<usize>) {
-    sites.clear();
-    visit_sites(row, |q| sites.push(q));
-}
-
-#[inline]
-fn clear_columns(columns: &mut [u64], width: usize, pivot: usize, row: &[u64]) {
-    let keep = !(1u64 << (pivot % 64));
-    visit_sites(row, |q| columns[q * width + pivot / 64] &= keep);
-}
-
-#[inline(always)]
-fn toggle_sign(signs: &mut [u64], row: usize) {
-    signs[row / 64] ^= 1u64 << (row % 64);
-}
-
 #[inline(always)]
 fn get_sign(signs: &[u64], row: usize) -> bool {
     (signs[row / 64] >> (row % 64)) & 1 != 0
@@ -115,124 +85,6 @@ fn get_sign(signs: &[u64], row: usize) -> bool {
 #[cfg(test)]
 fn set_sign(signs: &mut [u64], row: usize) {
     signs[row / 64] |= 1u64 << (row % 64);
-}
-
-/// XOR row `row_a` into row `row_b`.
-/// Uses explicit SIMD for larger sizes where it provides benefit.
-#[inline(always)]
-fn xor_rows(data: &mut [u64], words_per_row: usize, row_a: usize, row_b: usize) {
-    let base_a = row_a * words_per_row;
-    let base_b = row_b * words_per_row;
-    debug_assert!(base_a + words_per_row <= data.len());
-    debug_assert!(base_b + words_per_row <= data.len());
-
-    // Manual unrolling for common small sizes to avoid loop overhead
-    unsafe {
-        match words_per_row {
-            1 => {
-                let a = *data.get_unchecked(base_a);
-                *data.get_unchecked_mut(base_b) ^= a;
-            }
-            2 => {
-                let a0 = *data.get_unchecked(base_a);
-                let a1 = *data.get_unchecked(base_a + 1);
-                *data.get_unchecked_mut(base_b) ^= a0;
-                *data.get_unchecked_mut(base_b + 1) ^= a1;
-            }
-            3 => {
-                let a0 = *data.get_unchecked(base_a);
-                let a1 = *data.get_unchecked(base_a + 1);
-                let a2 = *data.get_unchecked(base_a + 2);
-                *data.get_unchecked_mut(base_b) ^= a0;
-                *data.get_unchecked_mut(base_b + 1) ^= a1;
-                *data.get_unchecked_mut(base_b + 2) ^= a2;
-            }
-            4 => {
-                let a0 = *data.get_unchecked(base_a);
-                let a1 = *data.get_unchecked(base_a + 1);
-                let a2 = *data.get_unchecked(base_a + 2);
-                let a3 = *data.get_unchecked(base_a + 3);
-                *data.get_unchecked_mut(base_b) ^= a0;
-                *data.get_unchecked_mut(base_b + 1) ^= a1;
-                *data.get_unchecked_mut(base_b + 2) ^= a2;
-                *data.get_unchecked_mut(base_b + 3) ^= a3;
-            }
-            _ => {
-                // Use SIMD for larger sizes
-                #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-                if words_per_row >= 8 {
-                    let chunks = words_per_row / 4;
-                    let remainder = words_per_row % 4;
-
-                    // Preserve XOR-with-self semantics without overlapping borrows.
-                    if row_a == row_b {
-                        data[base_b..base_b + words_per_row].fill(0);
-                        return;
-                    }
-                    let [source, target] = data
-                        .get_disjoint_mut([
-                            base_a..base_a + words_per_row,
-                            base_b..base_b + words_per_row,
-                        ])
-                        .expect("XOR requires valid, disjoint row ranges");
-                    // Disjoint slices preserve both pointers. Use unaligned accesses because
-                    // u64 storage need not satisfy __m256i alignment.
-                    let ptr_a = source.as_ptr();
-                    let ptr_b = target.as_mut_ptr();
-
-                    for i in 0..chunks {
-                        let a = ptr_a.add(i * 4).cast::<__m256i>().read_unaligned();
-                        let b = ptr_b.add(i * 4).cast::<__m256i>().read_unaligned();
-                        let result = _mm256_xor_si256(a, b);
-                        ptr_b.add(i * 4).cast::<__m256i>().write_unaligned(result);
-                    }
-
-                    let start = chunks * 4;
-                    for w in 0..remainder {
-                        let a = *data.get_unchecked(base_a + start + w);
-                        *data.get_unchecked_mut(base_b + start + w) ^= a;
-                    }
-                    return;
-                }
-
-                // Scalar fallback
-                for w in 0..words_per_row {
-                    let a = *data.get_unchecked(base_a + w);
-                    *data.get_unchecked_mut(base_b + w) ^= a;
-                }
-            }
-        }
-    }
-}
-
-#[inline(always)]
-fn row_weight(data: &[u64], words_per_row: usize, row: usize) -> usize {
-    let base = row * words_per_row;
-    debug_assert!(base + words_per_row <= data.len());
-    let mut count = 0;
-    for w in 0..words_per_row {
-        // SAFETY: bounds are guaranteed by caller
-        unsafe {
-            count += data.get_unchecked(base + w).count_ones() as usize;
-        }
-    }
-    count
-}
-
-#[inline(always)]
-fn col_is_empty(data: &[u64], words_per_col: usize, qubit: usize) -> bool {
-    let base = qubit * words_per_col;
-    debug_assert!(base + words_per_col <= data.len());
-    for w in 0..words_per_col {
-        // SAFETY: mz and mz_forced validate the qubit before selecting this
-        // column, and w stays within its words_per_col words.
-        unsafe {
-            if *data.get_unchecked(base + w) != 0 {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 /// Dense bit-matrix stabilizer simulator.
@@ -266,7 +118,8 @@ pub struct DenseStab<R: Rng = PecosRng> {
 
     // Scratch buffers to avoid allocations in hot paths
     scratch_row: Vec<u64>,
-    scratch_qubits: Vec<usize>,
+    scratch_pivot_x: Vec<usize>,
+    scratch_pivot_z: Vec<usize>,
 
     rng: R,
 }
@@ -324,7 +177,8 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
             destab_signs_minus: vec![0; sign_size],
             destab_signs_i: vec![0; sign_size],
             scratch_row: vec![0; words_per_row],
-            scratch_qubits: Vec::with_capacity(num_qubits),
+            scratch_pivot_x: Vec::with_capacity(num_qubits),
+            scratch_pivot_z: Vec::with_capacity(num_qubits),
             rng,
         };
         sim.init_state();
@@ -559,187 +413,28 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
     fn nondeterministic_meas(&mut self, qubit: usize, outcome: bool) -> MeasurementResult {
-        let words_per_row = self.words_per_row;
-        let words_per_col = self.words_per_col;
-        let col_base = qubit * words_per_col;
-
-        // Find minimum weight anti-commuting stabilizer
-        let mut min_weight = usize::MAX;
-        let mut pivot_id = 0;
-
-        for w in 0..words_per_col {
-            let mut mask = self.stab_col_x[col_base + w];
-            while mask != 0 {
-                let g = w * 64 + mask.trailing_zeros() as usize;
-                let weight = row_weight(&self.stab_row_x, words_per_row, g)
-                    + row_weight(&self.stab_row_z, words_per_row, g);
-                if weight < min_weight {
-                    min_weight = weight;
-                    pivot_id = g;
-                    if weight == 1 {
-                        break;
-                    }
-                }
-                mask &= mask - 1;
-            }
-            if min_weight == 1 {
-                break;
-            }
-        }
-
-        // Cache pivot sign lookups
-        let pivot_sign_minus = get_sign(&self.stab_signs_minus, pivot_id);
-        let pivot_sign_i = get_sign(&self.stab_signs_i, pivot_id);
-
-        // Handle pivot's i-phase contribution (bulk operation before per-generator loop)
-        // When multiplying by a Pauli with i phase:
-        //   If target g also has i: i*i = -1, so toggle g's minus and clear g's i
-        //   If target g doesn't have i: 1*i = i, so set g's i
-        //   Net effect: toggle minus for anticom stabs WITH i, then toggle i for all anticom stabs
-        if pivot_sign_i {
-            for w in 0..words_per_col {
-                let mut anticom = self.stab_col_x[col_base + w];
-                if w == pivot_id / 64 {
-                    anticom &= !(1u64 << (pivot_id % 64));
-                }
-                // Toggle minus for anticom stabs that have i (i * i = -1)
-                self.stab_signs_minus[w] ^= anticom & self.stab_signs_i[w];
-                // Toggle i for all anticom stabs
-                self.stab_signs_i[w] ^= anticom;
-            }
-        }
-
-        // XOR pivot into other anti-commuting stabilizers
-        for w in 0..words_per_col {
-            let mut mask = self.stab_col_x[col_base + w];
-            if w == pivot_id / 64 {
-                mask &= !(1u64 << (pivot_id % 64));
-            }
-
-            while mask != 0 {
-                let g = w * 64 + mask.trailing_zeros() as usize;
-
-                // Phase calculation: count Z(pivot) & X(g) overlaps
-                let base_p = pivot_id * words_per_row;
-                let base_g = g * words_per_row;
-                let mut count = 0;
-                for ww in 0..words_per_row {
-                    count += (self.stab_row_z[base_p + ww] & self.stab_row_x[base_g + ww])
-                        .count_ones() as usize;
-                }
-                if count & 1 != 0 {
-                    toggle_sign(&mut self.stab_signs_minus, g);
-                }
-
-                if pivot_sign_minus {
-                    toggle_sign(&mut self.stab_signs_minus, g);
-                }
-
-                // XOR rows
-                xor_rows(&mut self.stab_row_x, words_per_row, pivot_id, g);
-                xor_rows(&mut self.stab_row_z, words_per_row, pivot_id, g);
-
-                mask &= mask - 1;
-            }
-        }
-
-        // Snapshot the measured column before updating any X sites. It
-        // includes the pivot, so the XOR clears the pivot's own column
-        // entries. Keep the original rows until the copy is complete.
-        let column = col_base..col_base + words_per_col;
-        let base = pivot_id * words_per_row;
-        let row = base..base + words_per_row;
-        let pivot_x = &self.stab_row_x[row.clone()];
-        let pivot_z = &self.stab_row_z[row.clone()];
-        self.scratch_row
-            .copy_from_slice(&self.stab_col_x[column.clone()]);
-        collect_sites(pivot_x, &mut self.scratch_qubits);
-        pivot::xor_support(
+        collapse::apply(
+            self.num_qubits,
+            self.words_per_col,
+            qubit,
+            outcome,
             &mut self.stab_col_x,
-            &self.scratch_row,
-            &self.scratch_qubits,
-        );
-        collect_sites(pivot_z, &mut self.scratch_qubits);
-        pivot::xor_support(
             &mut self.stab_col_z,
-            &self.scratch_row,
-            &self.scratch_qubits,
-        );
-
-        // Only nonpivot destabilizers participate in the signed product.
-        self.scratch_row.copy_from_slice(&self.destab_col_x[column]);
-        self.scratch_row[pivot_id / 64] &= !(1u64 << (pivot_id % 64));
-
-        // scratch_qubits still holds the old pivot's Z support.
-        pivot::multiply_columns(
-            &mut self.destab_signs_minus,
-            &mut self.destab_signs_i,
-            &self.scratch_row,
-            &self.destab_col_x,
-            &self.scratch_qubits,
-            (pivot_sign_minus, pivot_sign_i),
-        );
-        // XOR pivot's stab rows into anti-commuting destabilizer rows
-        for w in 0..words_per_col {
-            let mut mask = self.scratch_row[w];
-            while mask != 0 {
-                let g = w * 64 + mask.trailing_zeros() as usize;
-                let base_g = g * words_per_row;
-                for ww in 0..words_per_row {
-                    self.destab_row_x[base_g + ww] ^= pivot_x[ww];
-                    self.destab_row_z[base_g + ww] ^= pivot_z[ww];
-                }
-                mask &= mask - 1;
-            }
-        }
-
-        // Clear the old paired row in both column planes. Including
-        // its now-zero lane in the XOR copies the pivot while updating
-        // the other selected rows. Reuse the Z sites from the phase step.
-        clear_columns(
-            &mut self.destab_col_x,
-            words_per_col,
-            pivot_id,
-            &self.destab_row_x[row.clone()],
-        );
-        clear_columns(
-            &mut self.destab_col_z,
-            words_per_col,
-            pivot_id,
-            &self.destab_row_z[row.clone()],
-        );
-        self.scratch_row[pivot_id / 64] |= 1u64 << (pivot_id % 64);
-        pivot::xor_support(
-            &mut self.destab_col_z,
-            &self.scratch_row,
-            &self.scratch_qubits,
-        );
-        collect_sites(pivot_x, &mut self.scratch_qubits);
-        pivot::xor_support(
-            &mut self.destab_col_x,
-            &self.scratch_row,
-            &self.scratch_qubits,
-        );
-        self.destab_row_x[row.clone()].copy_from_slice(pivot_x);
-        self.destab_row_z[row.clone()].copy_from_slice(pivot_z);
-
-        // Install signed Z at the measured site.
-        self.stab_row_x[row.clone()].fill(0);
-        self.stab_row_z[row].fill(0);
-        set_bit_row(&mut self.stab_row_z, words_per_row, pivot_id, qubit);
-        set_bit_col(&mut self.stab_col_z, words_per_col, qubit, pivot_id);
-
-        pivot::replace_phase(
             &mut self.stab_signs_minus,
             &mut self.stab_signs_i,
+            &mut self.destab_col_x,
+            &mut self.destab_col_z,
             &mut self.destab_signs_minus,
             &mut self.destab_signs_i,
-            pivot_id,
-            outcome,
+            &mut self.stab_row_x,
+            &mut self.stab_row_z,
+            &mut self.destab_row_x,
+            &mut self.destab_row_z,
+            &mut self.scratch_pivot_x,
+            &mut self.scratch_pivot_z,
+            &mut self.scratch_row,
         );
-
         MeasurementResult {
             outcome,
             is_deterministic: false,
@@ -755,7 +450,8 @@ impl<R: SeedableRng + Rng + Debug> DenseStab<R> {
     /// Panics if `qubit` is outside the register.
     pub fn mz_forced(&mut self, qubit: usize, forced_outcome: bool) -> MeasurementResult {
         self.check_qubit(qubit);
-        let deterministic = col_is_empty(&self.stab_col_x, self.words_per_col, qubit);
+        let deterministic =
+            collapse::is_fixed(self.num_qubits, self.words_per_col, qubit, &self.stab_col_x);
         if deterministic {
             self.deterministic_meas(qubit)
         } else {
@@ -1040,7 +736,8 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
         for &q in qubits {
             let qubit = q.index();
             self.check_qubit(qubit);
-            let deterministic = col_is_empty(&self.stab_col_x, self.words_per_col, qubit);
+            let deterministic =
+                collapse::is_fixed(self.num_qubits, self.words_per_col, qubit, &self.stab_col_x);
 
             let result = if deterministic {
                 self.deterministic_meas(qubit)
@@ -1357,6 +1054,9 @@ mod tests {
         let width = n.div_ceil(64);
         let mut transposed = vec![0; n * width];
         for (g, row) in rows.chunks_exact(width).enumerate() {
+            if !n.is_multiple_of(64) {
+                assert_eq!(row[width - 1] >> (n % 64), 0, "padding in row {g} at n={n}");
+            }
             for q in 0..n {
                 let bit = (row[q / 64] >> (q % 64)) & 1;
                 transposed[q * width + g / 64] |= bit << (g % 64);
@@ -1600,10 +1300,92 @@ mod tests {
     }
 
     #[test]
+    fn random_mz_vector_blocks_and_tails() {
+        // S[a] = X[a] P, D[c] = X[c] P and S[q] = P, where P is a
+        // negative product of Ys with support in every word. Both signed
+        // products must cancel P exactly, including any final partial block.
+        for width in [1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 15, 16, 17] {
+            let n = 64 * width - 1;
+            let (a, c, q) = (QubitId(0), QubitId(1), QubitId(n - 1));
+            let mut initial = DenseStab::with_seed(n, 7);
+            initial.h(&[a, q]).cx(&[(a, q), (c, q)]).sz(&[q]).z(&[q]);
+            for j in 0..width - 1 {
+                let t = QubitId(64 * j + 2);
+                initial.cx(&[(q, t)]).sz(&[t]);
+            }
+            let p = q.index();
+            let pivot = p * width..(p + 1) * width;
+            assert!(
+                initial.stab_row_x[pivot.clone()]
+                    .iter()
+                    .all(|&word| word != 0)
+            );
+            assert_eq!(
+                initial.stab_row_x[pivot.clone()],
+                initial.stab_row_z[pivot.clone()]
+            );
+            for outcome in [false, true] {
+                let mut sim = initial.clone();
+                sim.scratch_row.fill(u64::MAX);
+                sim.scratch_pivot_x.push(usize::MAX);
+                sim.scratch_pivot_z.push(usize::MAX);
+                let first = sim.mz_forced(p, outcome);
+                assert!(!first.is_deterministic && first.outcome == outcome);
+                assert_eq!(
+                    sim.destab_row_x[pivot.clone()],
+                    initial.stab_row_x[pivot.clone()]
+                );
+                assert_eq!(
+                    sim.destab_row_z[pivot.clone()],
+                    initial.stab_row_z[pivot.clone()]
+                );
+                assert_eq!(
+                    get_sign(&sim.destab_signs_minus, p),
+                    get_sign(&initial.stab_signs_minus, p)
+                );
+                assert_eq!(
+                    get_sign(&sim.destab_signs_i, p),
+                    get_sign(&initial.stab_signs_i, p)
+                );
+                for (g, x, z, minus, imag) in [
+                    (
+                        a.index(),
+                        &sim.stab_row_x,
+                        &sim.stab_row_z,
+                        &sim.stab_signs_minus,
+                        &sim.stab_signs_i,
+                    ),
+                    (
+                        c.index(),
+                        &sim.destab_row_x,
+                        &sim.destab_row_z,
+                        &sim.destab_signs_minus,
+                        &sim.destab_signs_i,
+                    ),
+                ] {
+                    for j in 0..width {
+                        assert_eq!(x[g * width + j], if j == 0 { 1 << g } else { 0 });
+                        assert_eq!(z[g * width + j], 0);
+                    }
+                    assert!(!get_sign(minus, g) && !get_sign(imag, g));
+                }
+                for (rows, cols) in [
+                    (&sim.stab_row_x, &sim.stab_col_x),
+                    (&sim.stab_row_z, &sim.stab_col_z),
+                    (&sim.destab_row_x, &sim.destab_col_x),
+                    (&sim.destab_row_z, &sim.destab_col_z),
+                ] {
+                    assert_transpose(rows, cols, n);
+                }
+                let repeat = sim.mz_forced(p, !outcome);
+                assert!(repeat.is_deterministic && repeat.outcome == outcome);
+            }
+        }
+    }
+
+    #[test]
     fn test_disjoint_xor_ranges() {
-        // The row helper has an explicit AVX2 arm. It runs only with
-        // -C target-feature=+avx2 (or target-cpu=native on an AVX2 host), not in CI.
-        // >= 8 words covers vector chunks and non-vector remainders.
+        // Include every tail length and unaligned row starts.
         for width in 1..=19 {
             for (source, target) in [(0, 2), (2, 0), (1, 1)] {
                 let original: Vec<u64> = (0..3 * width).map(|i| (i as u64 + 1) * 17).collect();
@@ -1621,8 +1403,11 @@ mod tests {
                         assert_eq!(columns, expected);
                     }
                 }
-                let mut rows = original;
-                xor_rows(&mut rows, width, source, target);
+                let mut rows = original.clone();
+                xor::row(
+                    &mut rows[target * width..(target + 1) * width],
+                    &original[source * width..(source + 1) * width],
+                );
                 assert_eq!(rows, expected);
             }
         }

@@ -5,8 +5,11 @@
 //!
 //! `selection` characterizes membership in the stabilizer span and the
 //! unique packed mask. `check_fixed` derives a real phase and checks both
-//! production sign helpers. The caller supplies a complete paired tableau,
+//! column-only sign paths. `check_layouts` connects the packed row path to
+//! the same sign. The caller supplies a complete paired tableau,
 //! Hermitian stabilizers and the correctly sliced and padded columns.
+use self::mz_rows::layouts::check_layouts;
+use super::dense_views::transposed;
 use super::set_bits::{bit, clear_lowest};
 use super::{block, check_product, product, scalar, Action};
 use vstd::prelude::*;
@@ -54,7 +57,7 @@ spec fn entry(plane: Seq<u64>, n: int, q: int, i: int) -> bool {
 
 proof fn column_bit(plane: Seq<u64>, n: int, q: int, i: int)
     requires
-        0 <= i < n,
+        0 <= i < 64 * width(n),
         0 <= q < n,
         plane.len() == n * width(n),
     ensures
@@ -462,6 +465,12 @@ proof fn word_parity(t: Tableau, m: Seq<u64>, imag: Seq<u64>, w: int, lane: int,
     }
 }
 
+proof fn even_shift(phase: int, crossings: int)
+    ensures
+        (phase + 2 * crossings) % 4 % 2 == phase % 2,
+{
+}
+
 // Z acting on the incoming basis contributes only whole minus signs.
 proof fn crossings(x: Seq<u64>, z: Seq<u64>, width: int, w: int, mask: u64, a: Action)
     ensures
@@ -471,7 +480,10 @@ proof fn crossings(x: Seq<u64>, z: Seq<u64>, width: int, w: int, mask: u64, a: A
     if mask != 0 {
         let lane = mask.trailing_zeros();
         clear_lowest(mask, lane);
-        crossings(x, z, width, w, mask ^ (1u64 << lane), super::act(x, z, width, w, lane, a));
+        even_shift(a.phase, super::dot(a.basis, z, width, w, lane, a.basis.len() as int));
+        let next = super::act(x, z, width, w, lane, a);
+        assert(next.phase % 2 == a.phase % 2);
+        crossings(x, z, width, w, mask ^ (1u64 << lane), next);
     }
 }
 

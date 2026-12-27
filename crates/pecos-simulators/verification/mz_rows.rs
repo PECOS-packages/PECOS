@@ -8,7 +8,7 @@ use vstd::prelude::*;
 #[path = "../src/dense_stab/fixed.rs"]
 mod fixed;
 #[path = "mz_layouts.rs"]
-mod layouts;
+pub(super) mod layouts;
 
 verus! {
 
@@ -52,9 +52,9 @@ spec fn updated(x: Seq<u64>, base: int, basis: Seq<u64>, n: int) -> Seq<u64> {
     )
 }
 
-struct State {
-    basis: Seq<u64>,
-    phase: int,
+pub(super) struct State {
+    pub(super) basis: Seq<u64>,
+    pub(super) phase: int,
 }
 
 spec fn act(x: Seq<u64>, z: Seq<u64>, base: int, s: State) -> State {
@@ -86,7 +86,7 @@ proof fn progress(x: Seq<u64>, z: Seq<u64>, w: int, mask: u64, s: State) {
 }
 
 // Use the same per-lane scalar phases as the column-only model.
-spec fn product(
+pub(super) closed spec fn product(
     m: Seq<u64>,
     signs: Seq<u64>,
     imag: Seq<u64>,

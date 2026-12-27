@@ -2,6 +2,7 @@
 //
 // Licensed under the Apache License, Version 2.0
 //! Check the dual-layout CX update on the X and Z planes of either generator set.
+use super::dense_views::transposed;
 use super::set_bits::clear_lowest;
 use super::{bit, changed, column_action, conjugated, spans, updated, valid, xor_bit};
 use vstd::prelude::*;
@@ -472,6 +473,51 @@ proof fn finish(
     }
 }
 
+// The live columns already agree by finish. CX only toggles a live
+// destination bit, so zero row padding survives even in its last word.
+proof fn preserve_transpose(
+    before: Seq<u64>,
+    after: Seq<u64>,
+    c: Seq<u64>,
+    d: Seq<u64>,
+    n: usize,
+    w: usize,
+    src: usize,
+    dst: usize,
+)
+    requires
+        src < n,
+        dst < n,
+        w == (n + 63) / 64,
+        transposed(n as int, before, c),
+        applied(before, after, c, d, w, src, dst),
+        consistent(after, d, n, w),
+    ensures
+        transposed(n as int, after, d),
+{
+    assert forall|g: int, j: int, k: u32|
+        0 <= g < n && 0 <= j < w && k < 64 implies
+            #[trigger] bit(after[g * w + j], k) == (64 * j + k < n &&
+                bit(d[(64 * j + k) * w + g / 64], (g % 64) as u32)) by {
+        let block = (g / 64) as usize;
+        let lane = (g % 64) as u32;
+        let q = 64 * j + k;
+        slot(w, block, lane, n, j as usize);
+        assert(pos(w, j as usize, block, lane) == g * w + j);
+        if q < n {
+            assert(agrees(after, d, n, w, q as usize));
+            assert(q / 64 == j && q % 64 == k);
+            assert(bit(after[pos(w, j as usize, block, lane)], k) == bit(d[q * w + block], lane));
+        } else {
+            assert(!bit(before[g * w + j], k));
+            if j == dst / 64 {
+                masked_bit(before[g * w + j], (dst % 64) as u32, k);
+            }
+            assert(!bit(after[pos(w, j as usize, block, lane)], k));
+        }
+    }
+}
+
 // Check the production two-plane kernel. A plane can be used for either
 // stabilizers or destabilizers, with no assumptions about their labels.
 fn check_cx(
@@ -497,6 +543,8 @@ fn check_cx(
         conjugated(old(x)@, old(z)@, final(x)@, final(z)@, w, c, t),
         consistent(final(rx)@, final(x)@, n, w),
         consistent(final(rz)@, final(z)@, n, w),
+        transposed(n as int, old(rx)@, old(x)@) ==> transposed(n as int, final(rx)@, final(x)@),
+        transposed(n as int, old(rz)@, old(z)@) ==> transposed(n as int, final(rz)@, final(z)@),
 {
     proof {
         allocated(old(rx)@, old(x)@, n, w, c, t);
@@ -509,6 +557,12 @@ fn check_cx(
         column_action(old(x)@, old(z)@, x@, z@, w, c, t);
         finish(old(rx)@, rx@, old(x)@, x@, n, w, c, t);
         finish(old(rz)@, rz@, old(z)@, z@, n, w, t, c);
+        if transposed(n as int, old(rx)@, old(x)@) {
+            preserve_transpose(old(rx)@, rx@, old(x)@, x@, n, w, c, t);
+        }
+        if transposed(n as int, old(rz)@, old(z)@) {
+            preserve_transpose(old(rz)@, rz@, old(z)@, z@, n, w, t, c);
+        }
     }
 }
 

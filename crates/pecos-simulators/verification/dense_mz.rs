@@ -7,7 +7,6 @@ use vstd::prelude::*;
 
 #[path = "../src/dense_stab_variants/mz.rs"]
 mod mz;
-mod mz_rows;
 mod mz_selection;
 #[path = "../src/dense_stab/pivot.rs"]
 mod pivot;

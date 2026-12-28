@@ -6,6 +6,12 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- **Fixed:** CZ now updates destabilizer signs in `DenseStab`, `GpuStab`,
+  `GpuStabOpt` and `GpuStabParallel`. Before, a destabilizer with X on both
+  qubits kept its old sign, so `destab_tableau()` and
+  `DenseStab::to_destabilizer_sequence()` could report the negated operator
+  after a CZ. Stabilizers and measurement outcomes do not change.
+
 - **Fixed:** The Mast Python bindings and the Selene MAST plugin now report an
   error before applying any gate in a call that would exceed `max_non_clifford`,
   instead of panicking partway through. Set the Selene plugin's per-shot

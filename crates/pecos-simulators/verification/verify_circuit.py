@@ -62,6 +62,38 @@ def _check_adapters() -> None:
     if fixed.strip() != "Some(self.num_qubits())" or "qubit_capacity" in dense:
         msg = "Review fixed register capacity"
         raise ValueError(msg)
+    _check_phase_wrappers()
+
+
+def _compact(text: str) -> str:
+    return "".join(re.sub(r"//[^\n]*", "", text).split())
+
+
+def _check_phase_wrappers() -> None:
+    # dense_circuit.rs models these DenseStab bodies by hand. A change here
+    # must be compared with Machine before the pin is updated.
+    source = _source("dense_stab.rs")
+    for name, expected in [
+        ("apply_single", "for &q in qubits { self.apply_phase(q.index(), q.index(), op); } self"),
+        (
+            "cz",
+            (
+                'crate::clifford_gateable::validate_pairs(pairs, "CZ", |a, b| self.check_qubit(a.max(b)));'
+                "for &(a, b) in pairs { self.apply_phase(a.index(), b.index(), phase::Kind::Cz); } self"
+            ),
+        ),
+    ]:
+        if _compact(_unique(source, rf"^    fn {name}\([^\n]+\{{(.*?)^    \}}")) != _compact(expected):
+            msg = f"Review {name}"
+            raise ValueError(msg)
+    # The model must pass the same fields in the same order. It has one
+    # common width for rows and columns.
+    model = _compact(_unique((HERE / "dense_circuit.rs").read_text(encoding="utf-8"), r"phase_kernel::both\((.*?)\);"))
+    body = _compact(_unique(source, r"^    fn apply_phase\([^\n]+\{(.*?)^    \}"))
+    fields = model.replace("self.words_per_col", "self.words_per_row", 1)
+    if body != f"self.check_qubit(q.max(t));unsafe{{phase::both({fields},);}}":
+        msg = "Review apply_phase"
+        raise ValueError(msg)
 
 
 def _method_names(block: str) -> list[str]:
@@ -240,8 +272,7 @@ def _command_dispatch() -> str:
     arms = arms.replace("GateType::Idle => {}", "GateType::Idle => {\n        }")
     finish = "\n            proof { recover_prefix(*old(sim), *sim); }\n            return Ok(());\n        }"
     body = re.sub(r"\n        }(?=\n)", finish, arms) + "        // `try_apply_any_gate`" + rest
-    return (
-        """#[verifier::spinoff_prover]
+    return """#[verifier::spinoff_prover]
 fn dispatch_gate_command(
     sim: &mut Machine, gate: &Command, measurements: &mut Vec<MeasurementResult>,
 ) -> (res: Result<(), ()>)
@@ -263,10 +294,7 @@ fn dispatch_gate_command(
     hide(plan::mx); hide(plan::mz); hide(plan::mpz); hide(plan::prepared);
     hide(plan::sxx); hide(plan::syy); hide(plan::szz); hide(plan::cy); hide(plan::swap);
     hide(plan::sx); hide(plan::sxdg); hide(plan::sy); hide(plan::sydg);
-"""
-        + body
-        + "}\n"
-    )
+""" + body + "}\n"
 
 
 def _checked_callers() -> Iterator[str]:
@@ -313,8 +341,7 @@ def _checked_callers() -> Iterator[str]:
         }""",
         "        execute_batches(sim, c, &mut measurements)?;",
     )
-    yield (
-        """fn run(sim: &mut Machine, c: &[Command]) -> (res: Result<Vec<MeasurementResult>, ()>)
+    yield ("""fn run(sim: &mut Machine, c: &[Command]) -> (res: Result<Vec<MeasurementResult>, ()>)
     requires old(sim).ready(), validated(c@),
     ensures
         preserves(*old(sim), *final(sim)),
@@ -322,10 +349,7 @@ def _checked_callers() -> Iterator[str]:
         fits(c@, old(sim).num_qubits as int) && res.is_err() ==> stopped(c@, *old(sim), *final(sim)),
         !fits(c@, old(sim).num_qubits as int) ==> res.is_err() && *old(sim) == *final(sim),
         res.is_ok() ==> completed(c@, *old(sim), *final(sim), res.unwrap()@),
-{"""
-        + body
-        + "}\n"
-    )
+{""" + body + "}\n")
 
 
 def main() -> int:

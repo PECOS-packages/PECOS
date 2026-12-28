@@ -7,7 +7,8 @@
 use num_complex::Complex64;
 use pecos_core::{Clifford, Gate};
 use pecos_simulators::{
-    CliffordGateable, DenseStab, DenseStabColOnly, QubitId, StabilizerSimulator, try_apply_gate,
+    CliffordGateable, DenseStab, DenseStabColOnly, DenseStabRowOnly, GpuStab, GpuStabOpt,
+    GpuStabParallel, QubitId, SparseColOnly, SparseRowOnly, StabilizerSimulator, try_apply_gate,
 };
 use std::collections::{HashSet, VecDeque};
 
@@ -111,10 +112,10 @@ fn check_branches(sim: &impl StabilizerSimulator, before: Basis) -> usize {
 // Check U P = P' U on every basis vector. All gates except H are
 // permutations with phases. Use their matrices on qubit 0 (the low bit)
 // directly, without using tableau conjugation rules.
-fn check_gates(sim: &DenseStab, before: Basis) {
+fn check_gates<S: StabilizerSimulator>(sim: &S, before: Basis) {
     let a = QubitId(0);
     let b = QubitId(1);
-    let check = |u: Operator, after: &DenseStab| {
+    let check = |u: Operator, after: &S| {
         for (p, image) in before.into_iter().zip(basis(after)) {
             assert_eq!(u.times(p), image.times(u), "gate {u:?} on {p:?}");
         }
@@ -226,6 +227,10 @@ fn check_dispatch(sim: &DenseStab, before: Basis) {
     }
 }
 
+/// Signed two-qubit tableaux: 15 choices for S0, 8 for D0, then 3 and 2 in
+/// their complement. Each row has two signs.
+const TABLEAUX: usize = 15 * 8 * 3 * 2 * 16;
+
 fn enumerate<S: StabilizerSimulator>(mut check_step: impl FnMut(&S, Basis)) {
     let initial = S::with_seed(2, 42);
     assert_eq!(
@@ -234,12 +239,10 @@ fn enumerate<S: StabilizerSimulator>(mut check_step: impl FnMut(&S, Basis)) {
     );
     let mut visited = HashSet::from([basis(&initial)]);
     let mut queue = VecDeque::from([initial]);
-    let mut checked = 0;
     while let Some(sim) = queue.pop_front() {
         let before = basis(&sim);
         check_basis(before);
         check_step(&sim, before);
-        checked += check_branches(&sim, before);
 
         // H and S on either wire and CX generate the Clifford group.
         for gate in 0..5 {
@@ -254,16 +257,23 @@ fn enumerate<S: StabilizerSimulator>(mut check_step: impl FnMut(&S, Basis)) {
             }
         }
     }
-    // 15 choices for S0, 8 for D0, then 3 and 2 in their complement.
-    // Each row has two signs. A given Z lies in 3/15 of stabilizer spans.
-    assert_eq!(visited.len(), 15 * 8 * 3 * 2 * 16);
-    assert_eq!(checked, visited.len() * 2 * 2 * 12 / 15);
+    assert_eq!(visited.len(), TABLEAUX);
+}
+
+fn enumerate_collapse<S: StabilizerSimulator>(mut check_step: impl FnMut(&S, Basis)) {
+    let mut checked = 0;
+    enumerate(|sim: &S, before| {
+        check_step(sim, before);
+        checked += check_branches(sim, before);
+    });
+    // A given Z lies in 3/15 of stabilizer spans.
+    assert_eq!(checked, TABLEAUX * 2 * 2 * 12 / 15);
 }
 
 #[test]
 fn dense_two_qubit_collapse() {
     let mut seen = HashSet::new();
-    enumerate::<DenseStab>(|sim, before| {
+    enumerate_collapse::<DenseStab>(|sim, before| {
         check_gates(sim, before);
         if before.iter().any(|p| !seen.contains(p)) {
             check_dispatch(sim, before);
@@ -275,7 +285,17 @@ fn dense_two_qubit_collapse() {
 
 #[test]
 fn column_only_two_qubit_collapse() {
-    enumerate::<DenseStabColOnly>(|_, _| {});
+    enumerate_collapse::<DenseStabColOnly>(check_gates);
+}
+
+#[test]
+fn other_layouts_two_qubit_gates() {
+    enumerate::<DenseStabRowOnly>(check_gates);
+    enumerate::<SparseColOnly>(check_gates);
+    enumerate::<SparseRowOnly>(check_gates);
+    enumerate::<GpuStab>(check_gates);
+    enumerate::<GpuStabOpt>(check_gates);
+    enumerate::<GpuStabParallel>(check_gates);
 }
 
 #[test]

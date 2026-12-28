@@ -163,7 +163,10 @@ The adapter translates selected iterator operations to verified indexed
 loops and removes diagnostics, redundant checks and scalar global phases.
 The proof trusts that translation, actual tick iteration, the shape facts
 from `Gate::validate`, allocation and the simulator's field wiring.
-The checked callers for H, CX, CZ and MZ model the backend wrappers.
+The checked callers for H, CX, CZ, MZ and the phase update shared by X, Y,
+Z, S and S† model the backend wrappers. The adapter fails if the CZ or
+phase wrapper, including the order of its fields, stops matching the model.
+Native tests check the H, CX and MZ wrappers.
 An arbitrary bit supplies each random branch. For rotations, the driver
 models recognition with symbolic components and checks admission before
 mutation, including on empty batches. It verifies the Rust named dispatch
@@ -172,10 +175,12 @@ angle recognition, the full rotation-to-primitive mapping and sampling
 probabilities remain outside the theorem.
 
 The [two-qubit test](tests/dense_collapse.rs) checks direct gates on all
-11,520 signed tableaux. For all 38 named Cliffords it also compares
-`U P` with `P′ U` using canonical matrices for every signed nonidentity
-two-qubit Pauli `P` and its simulated image `P′`. This tests whether the
-decompositions implement the intended unitaries up to global phase.
+11,520 signed tableaux in `DenseStab`, its single-layout variants and the
+three `GpuStab` layouts. For all 38 named Cliffords in `DenseStab` it also
+compares `U P` with `P′ U` using canonical matrices for every signed
+nonidentity two-qubit Pauli `P` and its simulated image `P′`. This tests
+whether the decompositions implement the intended unitaries up to global
+phase.
 The [circuit tests](tests/dense_circuit.rs) exercise the concrete Rust
 path, including rotations, spilled batches, errors and qubit reuse.
 

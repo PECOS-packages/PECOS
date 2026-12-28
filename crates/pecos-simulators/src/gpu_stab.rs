@@ -307,6 +307,7 @@ impl GpuStab {
         for w in 0..self.words_per_col {
             let x1 = self.destab_col_x[base1 + w];
             let x2 = self.destab_col_x[base2 + w];
+            self.destab_signs_minus[w] ^= x1 & x2;
             self.destab_col_z[base2 + w] ^= x1;
             self.destab_col_z[base1 + w] ^= x2;
         }

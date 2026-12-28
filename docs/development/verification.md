@@ -158,7 +158,7 @@ Run from the repository root. Ordinary Cargo builds do not require a verifier.
 | Check | Command |
 | --- | --- |
 | Public GF(2) kernel and independent enumeration | `cargo test --locked -p pecos-quantum --test f2_kernel` |
-| All signed two-qubit tableaux in both dense layouts | `cargo test --locked -p pecos-simulators --test dense_collapse` |
+| All signed two-qubit tableaux: gates in eight layouts, collapse in both dense layouts | `cargo test --locked -p pecos-simulators --test dense_collapse` |
 | Dense public circuit execution and error paths | `cargo test --locked -p pecos-simulators --test dense_circuit` |
 | Signed products across vector blocks and tails | `cargo test --locked -p pecos-simulators --lib random_mz_vector_blocks_and_tails` |
 | Both dense layouts, including word boundaries | `cargo test --locked -p pecos-simulators --test dense_measurement` |

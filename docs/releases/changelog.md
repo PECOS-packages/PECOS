@@ -6,6 +6,9 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- **Fixed:** `pecos.slr.qeclib.color488` can be imported without matplotlib,
+  which is in the optional `visualization` extra. Only plotting needs it.
+
 - **Fixed:** CZ now updates destabilizer signs in `DenseStab`, `GpuStab`,
   `GpuStabOpt` and `GpuStabParallel`. Before, a destabilizer with X on both
   qubits kept its old sign, so `destab_tableau()` and

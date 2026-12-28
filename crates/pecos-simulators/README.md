@@ -174,9 +174,9 @@ matches. The composite rotation loops are modeled separately. Numerical
 angle recognition, the full rotation-to-primitive mapping and sampling
 probabilities remain outside the theorem.
 
-The [two-qubit test](tests/dense_collapse.rs) checks direct gates on all
-11,520 signed tableaux in `DenseStab`, its single-layout variants and the
-three `GpuStab` layouts. For all 38 named Cliffords in `DenseStab` it also
+The [two-qubit test](tests/dense_collapse.rs) checks direct gates and
+random Z measurements on all 11,520 signed tableaux in `DenseStab`, its
+single-layout variants and the three `GpuStab` layouts. For all 38 named Cliffords in `DenseStab` it also
 compares `U P` with `P′ U` using canonical matrices for every signed
 nonidentity two-qubit Pauli `P` and its simulated image `P′`. This tests
 whether the decompositions implement the intended unitaries up to global
@@ -527,6 +527,9 @@ its probabilities remain outside the collapse proofs. The
 measurement paths on all 11,520 signed tableaux. It composes Pauli
 operators on computational basis states to check the exact signed rows
 and verifies repeatability for both branches of every random Z measurement.
+The same file checks the signed collapse rule on random 70-qubit tableaux,
+where rows and columns cross 32-bit and 64-bit word boundaries. Both tests
+also cover the other layouts, which have no collapse proof.
 Run `cargo test --locked -p pecos-simulators --test dense_collapse`.
 
 ### Benchmarking deterministic Z measurement

@@ -143,7 +143,10 @@ remains outside the formal proof.
 
 An independent test composes Pauli operators by their action on the four
 computational basis states. It checks both outcomes at every random site
-on all 11,520 signed two-qubit tableaux in each dense layout.
+on all 11,520 signed two-qubit tableaux in each dense layout. It repeats the
+check in `DenseStabRowOnly`, `SparseColOnly`, `SparseRowOnly` and the three
+CPU `GpuStab` layouts, which have no collapse proof. Random 70-qubit tableaux
+check the signed row products across word boundaries in all eight layouts.
 
 A separate test prepares a three-qubit GHZ state. Measuring the first qubit
 in X with outcome `m` leaves the other two in
@@ -158,7 +161,7 @@ Run from the repository root. Ordinary Cargo builds do not require a verifier.
 | Check | Command |
 | --- | --- |
 | Public GF(2) kernel and independent enumeration | `cargo test --locked -p pecos-quantum --test f2_kernel` |
-| All signed two-qubit tableaux: gates in eight layouts, collapse in both dense layouts | `cargo test --locked -p pecos-simulators --test dense_collapse` |
+| Gates and collapse in eight layouts: all signed two-qubit tableaux, random 70-qubit tableaux (collapse only) | `cargo test --locked -p pecos-simulators --test dense_collapse` |
 | Dense public circuit execution and error paths | `cargo test --locked -p pecos-simulators --test dense_circuit` |
 | Signed products across vector blocks and tails | `cargo test --locked -p pecos-simulators --lib random_mz_vector_blocks_and_tails` |
 | Both dense layouts, including word boundaries | `cargo test --locked -p pecos-simulators --test dense_measurement` |

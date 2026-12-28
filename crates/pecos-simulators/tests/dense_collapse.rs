@@ -4,13 +4,26 @@
 //! Check public Clifford gates and collapse on every signed two-qubit tableau.
 //! The oracle composes operators by acting on the four computational basis
 //! states, independently of packed masks, crossing counts and pivot scoring.
+//! Random wider tableaux check collapse across word boundaries.
 use num_complex::Complex64;
 use pecos_core::{Clifford, Gate};
+use pecos_random::{PecosRng, RngExt};
 use pecos_simulators::{
     CliffordGateable, DenseStab, DenseStabColOnly, DenseStabRowOnly, GpuStab, GpuStabOpt,
     GpuStabParallel, QubitId, SparseColOnly, SparseRowOnly, StabilizerSimulator, try_apply_gate,
 };
 use std::collections::{HashSet, VecDeque};
+
+/// Split a printed row into its power of i and its Pauli sites.
+fn parse_row(row: &str) -> (u8, &[u8]) {
+    // The tableau prints XZ as Y and the factor of i separately.
+    let (sign, body) = row.split_at(1);
+    assert!(matches!(sign, "+" | "-"));
+    let phase = 2 * u8::from(sign == "-") + u8::from(body.starts_with('i'));
+    let sites = body.strip_prefix('i').unwrap_or(body).as_bytes();
+    assert!(sites.iter().all(|b| b"IXYZ".contains(b)));
+    (phase, sites)
+}
 
 /// Column b of a Pauli matrix has one nonzero entry, i^phase at row r.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -18,17 +31,12 @@ struct Operator([(usize, u8); 4]);
 
 impl Operator {
     fn from_row(row: &str) -> Self {
-        // The tableau prints XZ as Y and the factor of i separately.
-        let (sign, body) = row.split_at(1);
-        assert!(matches!(sign, "+" | "-"));
-        let phase = 2 * u8::from(sign == "-") + u8::from(body.starts_with('i'));
-        let sites = body.strip_prefix('i').unwrap_or(body);
+        let (phase, sites) = parse_row(row);
         assert_eq!(sites.len(), 2);
-        assert!(sites.bytes().all(|b| b"IXYZ".contains(&b)));
         Self(std::array::from_fn(|b| {
             let mut r = b;
             let mut e = phase;
-            for (q, op) in sites.bytes().enumerate() {
+            for (q, op) in sites.iter().enumerate() {
                 if matches!(op, b'Z' | b'Y') && b & (1 << q) != 0 {
                     e += 2;
                 }
@@ -231,7 +239,8 @@ fn check_dispatch(sim: &DenseStab, before: Basis) {
 /// their complement. Each row has two signs.
 const TABLEAUX: usize = 15 * 8 * 3 * 2 * 16;
 
-fn enumerate<S: StabilizerSimulator>(mut check_step: impl FnMut(&S, Basis)) {
+fn enumerate_collapse<S: StabilizerSimulator>(mut check_step: impl FnMut(&S, Basis)) {
+    let mut checked = 0;
     let initial = S::with_seed(2, 42);
     assert_eq!(
         basis(&initial),
@@ -243,6 +252,7 @@ fn enumerate<S: StabilizerSimulator>(mut check_step: impl FnMut(&S, Basis)) {
         let before = basis(&sim);
         check_basis(before);
         check_step(&sim, before);
+        checked += check_branches(&sim, before);
 
         // H and S on either wire and CX generate the Clifford group.
         for gate in 0..5 {
@@ -258,14 +268,6 @@ fn enumerate<S: StabilizerSimulator>(mut check_step: impl FnMut(&S, Basis)) {
         }
     }
     assert_eq!(visited.len(), TABLEAUX);
-}
-
-fn enumerate_collapse<S: StabilizerSimulator>(mut check_step: impl FnMut(&S, Basis)) {
-    let mut checked = 0;
-    enumerate(|sim: &S, before| {
-        check_step(sim, before);
-        checked += check_branches(sim, before);
-    });
     // A given Z lies in 3/15 of stabilizer spans.
     assert_eq!(checked, TABLEAUX * 2 * 2 * 12 / 15);
 }
@@ -289,13 +291,101 @@ fn column_only_two_qubit_collapse() {
 }
 
 #[test]
-fn other_layouts_two_qubit_gates() {
-    enumerate::<DenseStabRowOnly>(check_gates);
-    enumerate::<SparseColOnly>(check_gates);
-    enumerate::<SparseRowOnly>(check_gates);
-    enumerate::<GpuStab>(check_gates);
-    enumerate::<GpuStabOpt>(check_gates);
-    enumerate::<GpuStabParallel>(check_gates);
+fn other_layouts_two_qubit_collapse() {
+    enumerate_collapse::<DenseStabRowOnly>(check_gates);
+    enumerate_collapse::<SparseColOnly>(check_gates);
+    enumerate_collapse::<SparseRowOnly>(check_gates);
+    enumerate_collapse::<GpuStab>(check_gates);
+    enumerate_collapse::<GpuStabOpt>(check_gates);
+    enumerate_collapse::<GpuStabParallel>(check_gates);
+}
+
+/// i^phase X^x Z^z on up to 128 qubits.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WideRow {
+    phase: u8,
+    x: u128,
+    z: u128,
+}
+
+impl WideRow {
+    fn from_row(row: &str) -> Self {
+        let (phase, sites) = parse_row(row);
+        let mask = |ops: [u8; 2]| {
+            let bit = |(q, op)| u128::from(ops.contains(op)) << q;
+            sites.iter().enumerate().map(bit).sum()
+        };
+        Self {
+            phase,
+            x: mask(*b"XY"),
+            z: mask(*b"ZY"),
+        }
+    }
+
+    fn times(self, rhs: Self) -> Self {
+        // Each Z of self that moves past an X of rhs adds a minus.
+        let crossings = (self.z & rhs.x).count_ones() % 2;
+        Self {
+            phase: (self.phase + rhs.phase + 2 * u8::from(crossings == 1)) % 4,
+            x: self.x ^ rhs.x,
+            z: self.z ^ rhs.z,
+        }
+    }
+}
+
+// The two-qubit tableaux fit in one word. Check the signed collapse rule
+// where rows and columns span three 32-bit words and two 64-bit words.
+fn check_wide_collapse<S: StabilizerSimulator>() {
+    let n = 70;
+    let rows = |sim: &S| -> Vec<WideRow> {
+        let (s, d) = (sim.stab_tableau(), sim.destab_tableau());
+        s.lines().chain(d.lines()).map(WideRow::from_row).collect()
+    };
+    let mut rng = PecosRng::seed_from_u64(1954);
+    let mut sim = S::with_seed(n, 42);
+    for _ in 0..40 {
+        for _ in 0..4 * n {
+            let a = rng.random_range(0..n);
+            let b = (a + rng.random_range(1..n)) % n;
+            sim.h(&[QubitId(a)])
+                .sz(&[QubitId(b)])
+                .cx(&[(QubitId(a), QubitId(b))]);
+        }
+        let before = rows(&sim);
+        let q = rng.random_range(0..n);
+        let outcome = rng.random_bool(0.5);
+        let result = sim.mz_forced(q, outcome);
+        assert!(!result.is_deterministic && result.outcome == outcome);
+
+        let after = rows(&sim);
+        let signed_z = WideRow {
+            phase: 2 * u8::from(outcome),
+            x: 0,
+            z: 1 << q,
+        };
+        let p = after[..n].iter().position(|&a| a == signed_z).unwrap();
+        let pivot = before[p];
+        let anticommutes = |a: WideRow| a.x >> q & 1 == 1;
+        assert!(anticommutes(pivot));
+        assert_eq!(after[n + p], pivot);
+        for i in (0..2 * n).filter(|i| i % n != p) {
+            let a = before[i];
+            let expected = if anticommutes(a) { pivot.times(a) } else { a };
+            assert_eq!(after[i], expected, "row {i}, pivot {p}, site {q}");
+        }
+    }
+}
+
+#[test]
+fn collapse_across_word_boundaries() {
+    check_wide_collapse::<DenseStab>();
+    check_wide_collapse::<DenseStabColOnly>();
+    check_wide_collapse::<DenseStabRowOnly>();
+    check_wide_collapse::<SparseColOnly>();
+    check_wide_collapse::<SparseRowOnly>();
+    check_wide_collapse::<GpuStab>();
+    check_wide_collapse::<GpuStabOpt>();
+    check_wide_collapse::<GpuStabParallel>();
 }
 
 #[test]

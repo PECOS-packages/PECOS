@@ -553,8 +553,8 @@ impl GpuStabParallel {
         let pivot_i = (self.stab_signs_i[pivot_word] >> pivot_shift) & 1 != 0;
 
         // Step 1: Handle pivot's i-phase (matches DenseStab algorithm).
+        // The pivot keeps its own i bit for the copy into its destabilizer.
         if pivot_i {
-            self.stab_signs_i[pivot_word] &= !pivot_bit;
             for g in 0..self.num_qubits {
                 if g == pivot {
                     continue;
@@ -604,11 +604,30 @@ impl GpuStabParallel {
             }
         }
 
-        // Step 3: XOR pivot stabilizer into anticommuting destabilizers.
-        // Read from STAB arrays, write to DESTAB arrays. No sign update needed.
+        // Step 3: Multiply anticommuting destabilizers by the pivot stabilizer.
+        // Same phase rule as steps 1 and 2, with STAB arrays read-only.
         for g in 0..self.num_qubits {
             let row_base = g * self.words_per_row;
             if (self.destab_row_x[row_base + word] >> bit_pos) & 1 != 0 {
+                if pivot_i {
+                    if self.get_sign_i(g, false) {
+                        self.flip_sign_minus(g, false);
+                    }
+                    self.flip_sign_i(g, false);
+                }
+
+                let mut count = 0u32;
+                for w in 0..self.words_per_row {
+                    count += (self.stab_row_z[pivot_base + w] & self.destab_row_x[row_base + w])
+                        .count_ones();
+                }
+                if count & 1 != 0 {
+                    self.flip_sign_minus(g, false);
+                }
+                if pivot_minus {
+                    self.flip_sign_minus(g, false);
+                }
+
                 for w in 0..self.words_per_row {
                     self.destab_row_x[row_base + w] ^= self.stab_row_x[pivot_base + w];
                     self.destab_row_z[row_base + w] ^= self.stab_row_z[pivot_base + w];
@@ -623,8 +642,6 @@ impl GpuStabParallel {
             self.destab_row_z[pivot_base + w] = self.stab_row_z[pivot_base + w];
         }
 
-        let pivot_word = pivot / 32;
-        let pivot_bit = 1u32 << (pivot % 32);
         let src_minus = (self.stab_signs_minus[pivot_word] >> (pivot % 32)) & 1;
         let src_i = (self.stab_signs_i[pivot_word] >> (pivot % 32)) & 1;
 

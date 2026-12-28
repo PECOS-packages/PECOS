@@ -1,7 +1,7 @@
 // Copyright 2026 The PECOS Developers
 use crate::prelude::*;
 use crate::simulator_utils::{
-    SymbolEntry, extract_angle, extract_angles, extract_forced_outcome, supports_exact,
+    SymbolEntry, extract_angle, extract_angles, extract_forced_outcome, measure_xy, supports_exact,
     validate_gate_locations,
 };
 use pecos_simulators::clifford_rotation::CliffordRotation;
@@ -75,6 +75,9 @@ crate::simulator_utils::random_z_surface_test!(
 
 #[cfg(test)]
 crate::simulator_utils::invalid_forced_z_surface_test!(PyStabilizer::new(2, Some(0)));
+
+#[cfg(test)]
+crate::simulator_utils::forced_xy_surface_test!(|seed| PyStabilizer::new(2, Some(seed)));
 
 fn supports(entry: &SymbolEntry) -> bool {
     supports_exact! { entry;
@@ -263,23 +266,8 @@ impl PyStabilizer {
                 self.inner.f4dg(q);
                 Ok(None)
             }
-            "MX" | "MY" => {
-                let result = match symbol {
-                    "MX" => self
-                        .inner
-                        .mx(q)
-                        .into_iter()
-                        .next()
-                        .expect("single-qubit measurement returned no result"),
-                    "MY" => self
-                        .inner
-                        .my(q)
-                        .into_iter()
-                        .next()
-                        .expect("single-qubit measurement returned no result"),
-                    _ => unreachable!(),
-                };
-                Ok(Some(u8::from(result.outcome)))
+            "MX" | "Measure +X" | "MY" | "Measure +Y" => {
+                Ok(Some(measure_xy(&mut self.inner, symbol, location, params)?))
             }
             // Gate aliases - alternative names for common gates
             "Q" | "SX" | "SqrtX" => {
@@ -388,24 +376,6 @@ impl PyStabilizer {
                 let result = self
                     .inner
                     .mz(q)
-                    .into_iter()
-                    .next()
-                    .expect("single-qubit measurement returned no result");
-                Ok(Some(u8::from(result.outcome)))
-            }
-            "Measure +X" => {
-                let result = self
-                    .inner
-                    .mx(q)
-                    .into_iter()
-                    .next()
-                    .expect("single-qubit measurement returned no result");
-                Ok(Some(u8::from(result.outcome)))
-            }
-            "Measure +Y" => {
-                let result = self
-                    .inner
-                    .my(q)
                     .into_iter()
                     .next()
                     .expect("single-qubit measurement returned no result");

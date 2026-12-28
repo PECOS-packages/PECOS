@@ -258,6 +258,7 @@ pub(in crate::mz_selection) fn check_layouts(
         transposed(t.n, rz@, cz@),
         old(scratch)@ == Seq::new(m@.len(), |j: int| 0u64),
     ensures
+        final(scratch).len() == old(scratch).len(),
         support(t, m@, t.n) == target(t.n, q as int),
         crate::single(m@, signs@).is_some() ==> crate::single(m@, signs@) == Some(result),
         crate::product(t.n, m@, signs@, imag@, cx@, cz@, m@.len() as int).phase == if result {

@@ -600,15 +600,15 @@ miri-setup:
 # Exercise dense simulator gates, measurement and bounds checks under Miri
 [group('test')]
 miri:
-    cargo +{{miri-toolchain}} miri test --locked -p pecos-simulators --test dense_measurement --test caller_input_errors
-    cargo +{{miri-toolchain}} miri test --locked -p pecos-simulators --lib test_disjoint_xor_ranges
+    cargo +{{miri-toolchain}} miri test --locked -p pecos-simulators --test dense_measurement --test dense_circuit --test caller_input_errors
+    cargo +{{miri-toolchain}} miri test --locked -p pecos-simulators --lib -- test_disjoint_xor_ranges dense_gate_word_boundaries dense_reset_clears_every_plane
 
 # Verify production kernels (Verus version in .github/workflows/verus.yml)
 [group('test')]
 verus:
     verus --crate-type=lib --no-cheating crates/pecos-quantum/verification/packed.rs
-    verus --crate-type=lib --no-cheating crates/pecos-simulators/verification/dense_cx.rs
-    verus --crate-type=lib --no-cheating crates/pecos-simulators/verification/dense_mz.rs
+    # Specialize the public Clifford bodies and verify them with the dense kernels.
+    python3 crates/pecos-simulators/verification/verify_circuit.py --no-cheating
     verus --crate-type=lib --no-cheating crates/pecos-core/verification/basis_action.rs
     verus --crate-type=lib --no-cheating crates/pecos-core/verification/product_phase.rs
     verus --crate-type=lib --no-cheating crates/pecos-quantum/verification/elimination.rs

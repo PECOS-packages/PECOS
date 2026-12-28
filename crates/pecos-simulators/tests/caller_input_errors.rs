@@ -34,7 +34,14 @@ fn assert_bounds_panic(name: &str, apply: impl FnOnce() + UnwindSafe) {
 #[test]
 fn dense_stab_guards_gate_and_measurement_accesses() {
     let invalid = QubitId(3);
-    for gate in [DenseStab::h, DenseStab::sz, DenseStab::szdg] {
+    for gate in [
+        DenseStab::h,
+        DenseStab::sz,
+        DenseStab::szdg,
+        DenseStab::x,
+        DenseStab::y,
+        DenseStab::z,
+    ] {
         assert_bounds_panic("DenseStab", || {
             gate(&mut DenseStab::with_seed(3, 42), &[invalid]);
         });

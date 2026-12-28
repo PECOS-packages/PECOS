@@ -442,6 +442,10 @@ impl GpuStabParallel {
             let x1 = (self.destab_row_x[row_base + word1] >> (q1 % 32)) & 1;
             let x2 = (self.destab_row_x[row_base + word2] >> (q2 % 32)) & 1;
 
+            if x1 == 1 && x2 == 1 {
+                self.flip_sign_minus(g, false);
+            }
+
             if x1 == 1 {
                 self.destab_row_z[row_base + word2] ^= bit2;
             }

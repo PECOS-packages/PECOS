@@ -50,6 +50,60 @@ trust. Lean and Aeneas are candidates for future work. Neither runs in PECOS CI.
    including workloads on both sides of dispatch thresholds. State any
    change to assumptions, postconditions or bounds alongside the speedup.
 
+### Dense tableau initialization and gates
+
+For `DenseStab`, the [shared invariant](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/mz_dual.rs)
+combines a complete signed symplectic basis with agreement of the
+row and column views. The [initialization proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_initial.rs)
+establishes it from correctly sized buffers with arbitrary contents.
+Reset uses the same kernel. For zero qubits the proof checks empty
+storage separately because the measurement invariant requires a site.
+
+The [Clifford proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_clifford.rs)
+checks H, S, S†, X, Y, Z, CX and CZ against signed Pauli conjugation rules.
+It proves preservation of pairings, completeness, Hermiticity, padding
+and the transpose. Check exact signs as well as validity when optimizing.
+For example, skipping the CZ sign on a destabilizer with X at both
+sites still leaves a Hermitian paired basis, but changes the reported
+operator. The two-qubit test checks each direct gate on all 11,520 signed
+tableaux using the action on computational basis states.
+
+The CX scheduler processes the two families separately. A verified caller
+runs the production kernel in this order and pairs the two histories
+at matching prefix lengths. The simulator stores no proof history.
+The `check_bell` example composes initialization, H, CX and random Z
+measurement and verifies repeatability for either outcome.
+
+### Dense circuit composition
+
+A wrong Clifford can preserve every commutator. The
+[circuit proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_commands.rs)
+therefore checks the primitive sequence for each fixed unitary as well as
+the invariant. The sequence specifies the expected decomposition, including
+operand order. The independent matrix test checks its physical meaning
+on all signed nonidentity two-qubit Paulis. When changing a decomposition,
+review both the expected sequence and the matrix evidence.
+
+The proof handles any number of commands from reset or a valid nonempty
+register. A capacity failure prevents all mutation. Validated, in-range
+fixed Clifford commands, preparations and measurements succeed. On success,
+each command accounts for a contiguous slice of the returned measurements.
+Each result and its determinism flag come from the corresponding read in
+the signed history. A rejected command has no effect. A rejection during
+execution leaves exactly the successful prefix in effect.
+
+Run `just verus` to include the
+[source adapter](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/verify_circuit.py).
+It uses Python 3 and the standard library to specialize the public Rust
+dispatch and trait bodies for the standalone driver. The proof assumes
+that the adapter preserves Rust semantics, that both executor passes see
+the same batches in order and that accepted gates have the required
+operand and angle shapes. Indexed loops stand in for iterator and small
+buffer operations. Rotation components are symbolic after recognition.
+The driver models composite rotation preflight and execution and checks
+the Rust dispatch matches for the named components. Native tests and Miri
+exercise the actual executor and buffers.
+
 ### Dense Z measurement
 
 A deterministic measurement selects stabilizers using a destabilizer X
@@ -60,12 +114,12 @@ Otherwise a padding bit in an earlier X row and the same padding bit in a
 later Z row can add a crossing and reverse the result.
 
 The [dense simulator proofs](https://github.com/PECOS-packages/PECOS/tree/dev/crates/pecos-simulators/verification)
-use one transpose predicate in the H, CX and measurement drivers. H and CX
-preserve that predicate under their contracts. The two product models agree
+use one transpose predicate for gates and measurement. The two product models agree
 on the phase and basis after every selected generator. The measurement
 driver connects that result to the sign of the selected Z operator under
 the paired-tableau assumptions. Callers still supply the slices, a valid
-tableau and zeroed scratch for the row product.
+tableau and zeroed scratch for the row product. The circuit proof
+establishes these obligations at each deterministic read.
 
 For a random Z measurement, fix either outcome and a stabilizer pivot
 that anticommutes with Z. The
@@ -76,9 +130,9 @@ rule and proves that an immediate deterministic readout returns the chosen
 sign. For `DenseStab`, the
 [dual-layout proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/mz_dual.rs)
 also checks the branch test and preserves the transpose across the
-updates to both sets of rows and columns. The caller supplies the correct
-fields and a valid input. Proving that every earlier operation maintains
-that invariant and verifying the sampling probabilities remain open.
+updates to both sets of rows and columns. The proof trusts the simulator's field
+wiring. It covers either branch without assigning a sampling probability.
+The column-only layout still assumes a valid input tableau.
 
 The dual row XOR uses four adjacent words per block. Verus checks the
 Rust operations on all lanes and the remainder. The compiler determines
@@ -104,10 +158,11 @@ Run from the repository root. Ordinary Cargo builds do not require a verifier.
 | Check | Command |
 | --- | --- |
 | Public GF(2) kernel and independent enumeration | `cargo test --locked -p pecos-quantum --test f2_kernel` |
-| All signed two-qubit tableaux in both dense layouts | `cargo test --locked -p pecos-simulators --test dense_collapse` |
+| All signed two-qubit tableaux: gates in eight layouts, collapse in both dense layouts | `cargo test --locked -p pecos-simulators --test dense_collapse` |
+| Dense public circuit execution and error paths | `cargo test --locked -p pecos-simulators --test dense_circuit` |
 | Signed products across vector blocks and tails | `cargo test --locked -p pecos-simulators --lib random_mz_vector_blocks_and_tails` |
 | Both dense layouts, including word boundaries | `cargo test --locked -p pecos-simulators --test dense_measurement` |
-| Dense sign, pivot, scratch and gate tests | `cargo test --locked -p pecos-simulators --lib -- dense_mz_ col_only_mz_ random_mz_ preserves_dual_views` |
+| Dense sign, pivot, scratch and gate tests | `cargo test --locked -p pecos-simulators --lib -- dense_mz_ col_only_mz_ random_mz_ preserves_dual_views dense_gate_ dense_reset_` |
 | Production proof drivers with the [pinned Verus release](https://github.com/PECOS-packages/PECOS/blob/dev/.github/workflows/verus.yml) and matching Rust | `just verus` |
 | Core Pauli harnesses with the [pinned Kani release](https://github.com/PECOS-packages/PECOS/blob/dev/.github/workflows/kani.yml) | `just kani --harness basis_action` |
 | Column-only scan, all lengths from 0 to 32 words | `kani crates/pecos-simulators/verification/dense_mz_scan.rs --output-format terse` |

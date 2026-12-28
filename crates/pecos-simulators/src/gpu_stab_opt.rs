@@ -449,6 +449,8 @@ impl GpuStabOpt {
             let x1 = self.destab_col_x[col1 + w];
             let x2 = self.destab_col_x[col2 + w];
 
+            self.destab_signs_minus[w] ^= x1 & x2;
+
             self.destab_col_z[col2 + w] ^= x1;
             self.destab_col_z[col1 + w] ^= x2;
 

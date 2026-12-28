@@ -1,10 +1,15 @@
 // Copyright 2026 The PECOS Developers
 // Licensed under the Apache License, Version 2.0.
 
-//! Check both public collapse paths on every signed two-qubit tableau.
+//! Check public Clifford gates and collapse on every signed two-qubit tableau.
 //! The oracle composes operators by acting on the four computational basis
 //! states, independently of packed masks, crossing counts and pivot scoring.
-use pecos_simulators::{DenseStab, DenseStabColOnly, QubitId, StabilizerSimulator};
+use num_complex::Complex64;
+use pecos_core::{Clifford, Gate};
+use pecos_simulators::{
+    CliffordGateable, DenseStab, DenseStabColOnly, DenseStabRowOnly, GpuStab, GpuStabOpt,
+    GpuStabParallel, QubitId, SparseColOnly, SparseRowOnly, StabilizerSimulator, try_apply_gate,
+};
 use std::collections::{HashSet, VecDeque};
 
 /// Column b of a Pauli matrix has one nonzero entry, i^phase at row r.
@@ -104,15 +109,140 @@ fn check_branches(sim: &impl StabilizerSimulator, before: Basis) -> usize {
     checked
 }
 
-fn enumerate<S: StabilizerSimulator>() {
+// Check U P = P' U on every basis vector. All gates except H are
+// permutations with phases. Use their matrices on qubit 0 (the low bit)
+// directly, without using tableau conjugation rules.
+fn check_gates<S: StabilizerSimulator>(sim: &S, before: Basis) {
+    let a = QubitId(0);
+    let b = QubitId(1);
+    let check = |u: Operator, after: &S| {
+        for (p, image) in before.into_iter().zip(basis(after)) {
+            assert_eq!(u.times(p), image.times(u), "gate {u:?} on {p:?}");
+        }
+    };
+    check(Operator::from_row("+XI"), sim.clone().x(&[a]));
+    check(Operator::from_row("+iYI"), sim.clone().y(&[a]));
+    check(Operator::from_row("+ZI"), sim.clone().z(&[a]));
+    check(
+        Operator([(0, 0), (1, 1), (2, 0), (3, 1)]),
+        sim.clone().sz(&[a]),
+    );
+    check(
+        Operator([(0, 0), (1, 3), (2, 0), (3, 3)]),
+        sim.clone().szdg(&[a]),
+    );
+    check(
+        Operator([(0, 0), (3, 0), (2, 0), (1, 0)]),
+        sim.clone().cx(&[(a, b)]),
+    );
+    check(
+        Operator([(0, 0), (1, 0), (2, 0), (3, 2)]),
+        sim.clone().cz(&[(a, b)]),
+    );
+
+    // H sends |b⟩ to two amplitudes of equal magnitude, with a relative
+    // minus on odd inputs. Drop the common normalization on both sides.
+    for (p, image) in before.into_iter().zip(basis(sim.clone().h(&[a]))) {
+        for (input, (r, phase)) in p.0.into_iter().enumerate() {
+            let mut left = [None; 4];
+            let mut right = [None; 4];
+            for bit in 0..2 {
+                left[(r & 2) | bit] = Some((phase + 2 * u8::from(r & bit != 0)) % 4);
+                let (out, e) = image.0[(input & 2) | bit];
+                right[out] = Some((e + 2 * u8::from(input & bit != 0)) % 4);
+            }
+            assert_eq!(left, right, "H on {p:?} at {input}");
+        }
+    }
+}
+
+// The canonical two-qubit matrices index the first operand as the
+// high bit. Use (1, 0) to match Operator's little-endian basis.
+fn apply_clifford(sim: &mut DenseStab, gate: Clifford) {
+    let one = [QubitId(0)];
+    let pair = [(QubitId(1), QubitId(0))];
+    if let Some(tag) = gate.to_gate_type() {
+        let qubits = if gate.is_1q() {
+            one.to_vec()
+        } else {
+            vec![pair[0].0, pair[0].1]
+        };
+        let mut results = Vec::new();
+        try_apply_gate(sim, &Gate::simple(tag, qubits), &mut results).unwrap();
+        assert!(results.is_empty());
+    } else {
+        // The remaining Cliffords are only available via the trait.
+        match gate {
+            Clifford::H2 => sim.h2(&one),
+            Clifford::H3 => sim.h3(&one),
+            Clifford::H4 => sim.h4(&one),
+            Clifford::H5 => sim.h5(&one),
+            Clifford::H6 => sim.h6(&one),
+            Clifford::F2 => sim.f2(&one),
+            Clifford::F2dg => sim.f2dg(&one),
+            Clifford::F3 => sim.f3(&one),
+            Clifford::F3dg => sim.f3dg(&one),
+            Clifford::F4 => sim.f4(&one),
+            Clifford::F4dg => sim.f4dg(&one),
+            Clifford::ISWAP => sim.iswap(&pair),
+            Clifford::ISWAPdg => sim.iswapdg(&pair),
+            Clifford::G => sim.g(&pair),
+            Clifford::Gdg => sim.gdg(&pair),
+            _ => panic!("missing Clifford {gate:?}"),
+        };
+    }
+}
+
+// Compare U P and P' U directly on |00>, ..., |11>. This uses neither
+// a tableau update rule nor the gate's decomposition to predict P'.
+fn check_dispatch(sim: &DenseStab, before: Basis) {
+    for &gate in Clifford::all() {
+        let mut next = sim.clone();
+        apply_clifford(&mut next, gate);
+        let entry = |row: usize, col: usize| {
+            if let Some(u) = gate.canonical_1q_matrix() {
+                if row / 2 != col / 2 {
+                    return Complex64::ZERO;
+                }
+                let k = 2 * (2 * (row % 2) + col % 2);
+                Complex64::new(u[k], u[k + 1])
+            } else {
+                let u = gate.canonical_2q_matrix().unwrap();
+                let k = 2 * (4 * row + col);
+                Complex64::new(u[k], u[k + 1])
+            }
+        };
+        for (p, image) in before.into_iter().zip(basis(&next)) {
+            for (col, (r, phase)) in p.0.into_iter().enumerate() {
+                for (k, (row, e)) in image.0.into_iter().enumerate() {
+                    let left = entry(row, r) * Complex64::i().powu(phase.into());
+                    let right = entry(k, col) * Complex64::i().powu(e.into());
+                    assert!(
+                        (left - right).norm() < 1e-12,
+                        "{gate:?} on {p:?} at ({row}, {col})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Signed two-qubit tableaux: 15 choices for S0, 8 for D0, then 3 and 2 in
+/// their complement. Each row has two signs.
+const TABLEAUX: usize = 15 * 8 * 3 * 2 * 16;
+
+fn enumerate<S: StabilizerSimulator>(mut check_step: impl FnMut(&S, Basis)) {
     let initial = S::with_seed(2, 42);
+    assert_eq!(
+        basis(&initial),
+        ["+ZI", "+IZ", "+XI", "+IX"].map(Operator::from_row)
+    );
     let mut visited = HashSet::from([basis(&initial)]);
     let mut queue = VecDeque::from([initial]);
-    let mut checked = 0;
     while let Some(sim) = queue.pop_front() {
         let before = basis(&sim);
         check_basis(before);
-        checked += check_branches(&sim, before);
+        check_step(&sim, before);
 
         // H and S on either wire and CX generate the Clifford group.
         for gate in 0..5 {
@@ -127,18 +257,55 @@ fn enumerate<S: StabilizerSimulator>() {
             }
         }
     }
-    // 15 choices for S0, 8 for D0, then 3 and 2 in their complement.
-    // Each row has two signs. A given Z lies in 3/15 of stabilizer spans.
-    assert_eq!(visited.len(), 15 * 8 * 3 * 2 * 16);
-    assert_eq!(checked, visited.len() * 2 * 2 * 12 / 15);
+    assert_eq!(visited.len(), TABLEAUX);
+}
+
+fn enumerate_collapse<S: StabilizerSimulator>(mut check_step: impl FnMut(&S, Basis)) {
+    let mut checked = 0;
+    enumerate(|sim: &S, before| {
+        check_step(sim, before);
+        checked += check_branches(sim, before);
+    });
+    // A given Z lies in 3/15 of stabilizer spans.
+    assert_eq!(checked, TABLEAUX * 2 * 2 * 12 / 15);
 }
 
 #[test]
 fn dense_two_qubit_collapse() {
-    enumerate::<DenseStab>();
+    let mut seen = HashSet::new();
+    enumerate_collapse::<DenseStab>(|sim, before| {
+        check_gates(sim, before);
+        if before.iter().any(|p| !seen.contains(p)) {
+            check_dispatch(sim, before);
+            seen.extend(before);
+        }
+    });
+    assert_eq!(seen.len(), 30); // all signed nonidentity two-qubit Paulis
 }
 
 #[test]
 fn column_only_two_qubit_collapse() {
-    enumerate::<DenseStabColOnly>();
+    enumerate_collapse::<DenseStabColOnly>(check_gates);
+}
+
+#[test]
+fn other_layouts_two_qubit_gates() {
+    enumerate::<DenseStabRowOnly>(check_gates);
+    enumerate::<SparseColOnly>(check_gates);
+    enumerate::<SparseRowOnly>(check_gates);
+    enumerate::<GpuStab>(check_gates);
+    enumerate::<GpuStabOpt>(check_gates);
+    enumerate::<GpuStabParallel>(check_gates);
+}
+
+#[test]
+fn cz_conjugates_signed_destabilizers() {
+    let mut sim = DenseStab::with_seed(2, 42);
+    let pair = [(QubitId(0), QubitId(1))];
+    sim.cx(&pair);
+    let before = basis(&sim);
+    assert_eq!(before[2], Operator::from_row("+XX"));
+    let cz = Operator([(0, 0), (1, 0), (2, 0), (3, 2)]);
+    sim.cz(&pair);
+    assert_eq!(basis(&sim), before.map(|p| cz.times(p).times(cz)));
 }

@@ -10,6 +10,9 @@ mod xor;
 #[path = "../src/dense_stab/collapse.rs"]
 mod production;
 
+#[path = "dense_clifford.rs"]
+mod clifford;
+
 verus! {
 
 spec fn xor_prefix(a: Seq<u64>, b: Seq<u64>, src: Seq<u64>, end: int) -> bool {
@@ -516,6 +519,12 @@ spec fn aligned(a: State, r: Rows, d: Rows) -> bool {
     &&& transposed(a.n, d.x, a.d.x) && transposed(a.n, d.z, a.d.z)
 }
 
+// A nonempty signed tableau in both layouts. Initialization establishes
+// this predicate and every checked gate and measurement returns it.
+spec fn valid_dual(a: State, r: Rows, d: Rows) -> bool {
+    sound(a) && aligned(a, r, d)
+}
+
 spec fn updated_views(a: State, b: State, r: Rows, d: Rows, s: Rows, e: Rows, q: int, p: int) -> bool {
     &&& aligned(b, s, e)
     &&& row_views::row_words(a, q, p, false, false, r.x, r.x, s.x)
@@ -528,6 +537,10 @@ fn snapshot_rows(x: &[u64], z: &[u64]) -> (r: Ghost<Rows>)
     ensures r@ == rows(x@, z@),
 {
     Ghost(rows(x@, z@))
+}
+
+spec fn random_branch(a: State, b: State, q: int, outcome: bool) -> bool {
+    exists|p: int| chosen(a.n, q, a.s.x, a.s.z, p) && #[trigger] collapsed(a, b, q, p, outcome)
 }
 
 // Check the production branch test on both sides of an actual collapse.
@@ -545,23 +558,21 @@ fn check_measurement(
         ({
             let a = state(n as int, planes_of(old(sx)@, old(sz)@, old(sm)@, old(si)@),
                 planes_of(old(dx)@, old(dz)@, old(dm)@, old(di)@));
-            &&& sound(a)
-            &&& aligned(a, rows(old(rx)@, old(rz)@), rows(old(tx)@, old(tz)@))
+            valid_dual(a, rows(old(rx)@, old(rz)@), rows(old(tx)@, old(tz)@))
         }),
-    ensures ({
+    ensures
+        final(mask).len() == old(mask).len(), ({
         let a = state(n as int, planes_of(old(sx)@, old(sz)@, old(sm)@, old(si)@),
             planes_of(old(dx)@, old(dz)@, old(dm)@, old(di)@));
         let b = state(n as int, planes_of(final(sx)@, final(sz)@, final(sm)@, final(si)@),
             planes_of(final(dx)@, final(dz)@, final(dm)@, final(di)@));
-        &&& sound(b)
-        &&& aligned(b, rows(final(rx)@, final(rz)@), rows(final(tx)@, final(tz)@))
+        &&& valid_dual(b, rows(final(rx)@, final(rz)@), rows(final(tx)@, final(tz)@))
         &&& if clear(column(a.s.x, a.n, q as int)) {
             repeat == None && b == a
         } else {
             &&& repeat == Some(outcome)
             &&& clear(column(b.s.x, b.n, q as int))
-            &&& exists|p: int| chosen(a.n, q as int, a.s.x, a.s.z, p)
-                && #[trigger] collapsed(a, b, q as int, p, outcome)
+            &&& random_branch(a, b, q as int, outcome)
         }
     }),
 {

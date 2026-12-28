@@ -17,6 +17,7 @@
 //! This module provides `GateBindingsDict` and `TableauWrapper` classes
 //! that were previously implemented in Python.
 
+use pecos_simulators::ForcedMeasurement;
 use pyo3::exceptions::PyKeyError;
 use pyo3::ffi::c_str;
 use pyo3::prelude::*;
@@ -739,6 +740,125 @@ macro_rules! invalid_forced_z_surface_test {
 #[cfg(test)]
 pub(crate) use invalid_forced_z_surface_test;
 
+/// Check forced +X and +Y measurements against the eigenstate they must leave behind.
+#[cfg(test)]
+macro_rules! forced_xy_surface_test {
+    ($simulator:expr) => {
+        /// The outcome is the requested one, repeats, and carries over to an entangled partner.
+        #[test]
+        fn forced_xy_measurement_selects_the_branch() {
+            use $crate::simulator_utils::{SYMBOL_ENTRIES, Symbol};
+            pyo3::Python::initialize();
+            pyo3::Python::attach(|py| {
+                for entry in SYMBOL_ENTRIES
+                    .iter()
+                    .filter(|e| supports(e) && matches!(e.symbol, Symbol::Mx | Symbol::My))
+                {
+                    let measure_y = matches!(entry.symbol, Symbol::My);
+                    let locations = pyo3::types::PySet::new(py, [0]).unwrap();
+                    let pair = pyo3::types::PyTuple::new(py, [0, 1]).unwrap();
+                    for seed in 0..16 {
+                        for forced in [0_u8, 1] {
+                            for highlevel in [false, true] {
+                                let context = format!(
+                                    "{}, seed={seed}, forced={forced}, highlevel={highlevel}",
+                                    entry.spelling
+                                );
+                                let mut sim = ($simulator)(seed);
+                                sim.run_1q_gate("H", 0, None).unwrap();
+                                sim.run_2q_gate("CX", &pair, None).unwrap();
+                                let params = pyo3::types::PyDict::new(py);
+                                params.set_item("forced_outcome", forced).unwrap();
+                                let outcome = if highlevel {
+                                    let output = sim
+                                        .run_gate_highlevel(
+                                            entry.spelling,
+                                            locations.as_any(),
+                                            Some(&params),
+                                            py,
+                                        )
+                                        .unwrap();
+                                    $crate::simulator_utils::surface_test_measurement(
+                                        output.bind(py),
+                                    )
+                                } else {
+                                    sim.run_1q_gate(entry.spelling, 0, Some(&params))
+                                        .unwrap()
+                                        .unwrap()
+                                };
+                                assert_eq!(outcome, forced, "{context}");
+
+                                // A Bell pair is stabilized by +XX and -YY.
+                                let partner = if measure_y { 1 - forced } else { forced };
+                                for (qubit, expected) in [(0, forced), (1, partner)] {
+                                    // The outcome is now fixed, so forcing the other one does nothing.
+                                    params.set_item("forced_outcome", 1 - expected).unwrap();
+                                    for params in [None, Some(&params)] {
+                                        assert_eq!(
+                                            sim.run_1q_gate(entry.spelling, qubit, params).unwrap(),
+                                            Some(expected),
+                                            "{context}, qubit={qubit}"
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        #[test]
+        fn random_and_invalid_forced_xy_values() {
+            use $crate::simulator_utils::{SYMBOL_ENTRIES, Symbol};
+            pyo3::Python::initialize();
+            pyo3::Python::attach(|py| {
+                for entry in SYMBOL_ENTRIES
+                    .iter()
+                    .filter(|e| supports(e) && matches!(e.symbol, Symbol::Mx | Symbol::My))
+                {
+                    let params = pyo3::types::PyDict::new(py);
+                    params.set_item("forced_outcome", -1).unwrap();
+                    for seed in 0..16 {
+                        let mut actual = ($simulator)(seed);
+                        let mut expected = ($simulator)(seed);
+                        // Alternating with MZ keeps every outcome random.
+                        for _ in 0..4 {
+                            assert_eq!(
+                                actual
+                                    .run_1q_gate(entry.spelling, 0, Some(&params))
+                                    .unwrap(),
+                                expected.run_1q_gate(entry.spelling, 0, None).unwrap(),
+                                "{}, seed={seed}",
+                                entry.spelling
+                            );
+                            assert_eq!(
+                                actual.run_1q_gate("MZ", 0, None).unwrap(),
+                                expected.run_1q_gate("MZ", 0, None).unwrap()
+                            );
+                        }
+                    }
+                    for value in [-2_i64, 2, i64::MAX] {
+                        let mut sim = ($simulator)(0);
+                        let before = (sim.stab_tableau(), sim.destab_tableau());
+                        params.set_item("forced_outcome", value).unwrap();
+                        let error = sim
+                            .run_1q_gate(entry.spelling, 0, Some(&params))
+                            .unwrap_err();
+                        assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+                        assert!(error.to_string().contains(entry.spelling));
+                        assert!(error.to_string().contains("forced_outcome"));
+                        assert_eq!((sim.stab_tableau(), sim.destab_tableau()), before);
+                    }
+                }
+            });
+        }
+    };
+}
+
+#[cfg(test)]
+pub(crate) use forced_xy_surface_test;
+
 /// Verify ignored parameters for the entire supported surface, including state.
 #[cfg(test)]
 macro_rules! ignored_forced_surface_test {
@@ -1206,7 +1326,47 @@ pub(crate) fn validate_gate_locations(
     )))
 }
 
-/// Parse the shared Z measurement/preparation contract: -1 is random, 0/1 force a branch.
+/// Measure +X or +Y on one qubit, forcing the branch of a nondeterministic outcome when asked.
+///
+/// The forced path makes the same basis change around `mz_forced` as the default `mx` and `my`
+/// make around `mz`, so `forced_outcome` means the same thing in all three bases.
+pub(crate) fn measure_xy<S>(
+    sim: &mut S,
+    symbol: &str,
+    qubit: usize,
+    params: Option<&Bound<'_, PyDict>>,
+) -> PyResult<u8>
+where
+    S: CliffordGateable + ForcedMeasurement,
+{
+    let q = &[QubitId(qubit)];
+    let measure_x = matches!(symbol, "MX" | "Measure +X");
+    debug_assert!(measure_x || matches!(symbol, "MY" | "Measure +Y"));
+    let result = match (extract_forced_outcome(params, symbol, false)?, measure_x) {
+        (Some(forced), true) => {
+            sim.h(q);
+            let result = sim.mz_forced(qubit, forced);
+            sim.h(q);
+            result
+        }
+        (Some(forced), false) => {
+            sim.sx(q);
+            let result = sim.mz_forced(qubit, forced);
+            sim.sxdg(q);
+            result
+        }
+        (None, _) => {
+            let results = if measure_x { sim.mx(q) } else { sim.my(q) };
+            results
+                .into_iter()
+                .next()
+                .expect("single-qubit measurement returned no result")
+        }
+    };
+    Ok(u8::from(result.outcome))
+}
+
+/// Parse the shared measurement and Z preparation contract: -1 is random, 0/1 force a branch.
 /// Required spellings still need the parameter, even when its value is the random sentinel.
 pub(crate) fn extract_forced_outcome(
     params: Option<&Bound<'_, PyDict>>,

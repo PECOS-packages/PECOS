@@ -6,6 +6,12 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- **Fixed:** Python `SparseStab` and `Stab` now honor `forced_outcome` on `MX`,
+  `MY`, `Measure +X` and `Measure +Y` (#1184). Before, they ignored it and
+  returned a random outcome. The contract is the same as for Z measurements: 0
+  or 1 selects the branch of a nondeterministic outcome, -1 draws it at random,
+  and any other value raises `ValueError`.
+
 - **Fixed:** The Mast Python bindings and the Selene MAST plugin now report an
   error before applying any gate in a call that would exceed `max_non_clifford`,
   instead of panicking partway through. Set the Selene plugin's per-shot

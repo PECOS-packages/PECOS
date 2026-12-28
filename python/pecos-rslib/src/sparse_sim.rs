@@ -12,7 +12,7 @@
 
 use crate::prelude::*;
 use crate::simulator_utils::{
-    SymbolEntry, extract_forced_outcome, supports_exact, validate_gate_locations,
+    SymbolEntry, extract_forced_outcome, measure_xy, supports_exact, validate_gate_locations,
 };
 use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
@@ -73,6 +73,11 @@ crate::simulator_utils::random_z_surface_test!(
 #[cfg(test)]
 crate::simulator_utils::invalid_forced_z_surface_test!(SparseSim {
     inner: SparseStab::with_seed(2, 0)
+});
+
+#[cfg(test)]
+crate::simulator_utils::forced_xy_surface_test!(|seed| SparseSim {
+    inner: SparseStab::with_seed(2, seed)
 });
 
 // This legacy class is not exported by the Python module, so exercise its
@@ -406,37 +411,21 @@ impl SparseSim {
                 self.inner.pny(q);
                 Ok(None)
             }
-            "MZ" | "MX" | "MY" | "MZForced" => {
-                let result = match symbol {
-                    "MZ" | "MZForced" => {
-                        if let Some(forced_value) =
-                            extract_forced_outcome(params, symbol, symbol == "MZForced")?
-                        {
-                            self.inner.mz_forced(location, forced_value)
-                        } else {
-                            self.inner
-                                .mz(q)
-                                .into_iter()
-                                .next()
-                                .expect("measurement returned no results")
-                        }
-                    }
-                    "MX" => self
-                        .inner
-                        .mx(q)
+            "MZ" | "MZForced" => {
+                let result = if let Some(forced_value) =
+                    extract_forced_outcome(params, symbol, symbol == "MZForced")?
+                {
+                    self.inner.mz_forced(location, forced_value)
+                } else {
+                    self.inner
+                        .mz(q)
                         .into_iter()
                         .next()
-                        .expect("measurement returned no results"),
-                    "MY" => self
-                        .inner
-                        .my(q)
-                        .into_iter()
-                        .next()
-                        .expect("measurement returned no results"),
-                    _ => unreachable!(),
+                        .expect("measurement returned no results")
                 };
                 Ok(Some(u8::from(result.outcome)))
             }
+            "MX" | "MY" => Ok(Some(measure_xy(&mut self.inner, symbol, location, params)?)),
             _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
                 "Unsupported single-qubit gate",
             )),

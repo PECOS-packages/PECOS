@@ -365,4 +365,21 @@ mod tests {
             step!(t(a));
         }
     }
+
+    #[test]
+    fn a_rejected_rzz_batch_counts_no_injection() {
+        use crate::clifford_test_utils::assert_rejects_qubit;
+        for merge in [false, true] {
+            let mut counter = Mast::with_seed(4, 4, 42)
+                .with_merge_rz(merge)
+                .injection_counter();
+            assert_rejects_qubit("MastInjectionCounter", "rzz", (4, 4), || {
+                let angle = Angle64::QUARTER_TURN / 3u64;
+                let pairs = [(QubitId(0), QubitId(1)), (QubitId(2), QubitId(4))];
+                counter.rzz(angle, &pairs);
+            });
+            counter.flush();
+            assert_eq!(counter.injections(), 0);
+        }
+    }
 }

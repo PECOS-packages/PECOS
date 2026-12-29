@@ -802,7 +802,9 @@ mod tests {
 
     #[test]
     fn rejects_out_of_range_qubits() {
-        use crate::clifford_test_utils::{OUT_OF_RANGE_QUBITS, verify_clifford_register_bounds};
+        use crate::clifford_test_utils::{
+            OUT_OF_RANGE_QUBITS, assert_rejects_qubit, verify_clifford_register_bounds,
+        };
         use crate::rotation_test_utils::verify_rotation_register_bounds;
         let new = |n| StabMpsCompile {
             tableau: SparseStabY::with_seed(n, 42).with_destab_sign_tracking(),
@@ -810,5 +812,13 @@ mod tests {
         };
         verify_clifford_register_bounds("StabMpsCompile", &OUT_OF_RANGE_QUBITS, true, new);
         verify_rotation_register_bounds("StabMpsCompile", &OUT_OF_RANGE_QUBITS, new);
+        // The two CX gates of a counted RZZ cancel, so only the counter shows it.
+        let mut sim = new(4);
+        assert_rejects_qubit("StabMpsCompile", "rzz", (4, 4), || {
+            let angle = Angle64::QUARTER_TURN / 3u64;
+            let pairs = [(QubitId(0), QubitId(1)), (QubitId(2), QubitId(4))];
+            sim.rzz(angle, &pairs);
+        });
+        assert_eq!(sim.nonclifford_rz_total, 0);
     }
 }

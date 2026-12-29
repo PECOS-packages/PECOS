@@ -1573,7 +1573,6 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     // bits in the measured positions.
 
     fn pz(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.validate_qubits(qubits);
         if qubits.is_empty() {
             return self;
         }
@@ -1598,7 +1597,6 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn pnz(&mut self, qubits: &[QubitId]) -> &mut Self {
-        self.validate_qubits(qubits);
         if qubits.is_empty() {
             return self;
         }
@@ -1627,7 +1625,6 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     // -------------------------------------------------------------------------
 
     fn mpz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
-        self.validate_qubits(qubits);
         if qubits.is_empty() {
             return Vec::new();
         }
@@ -1653,7 +1650,6 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn mpnz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
-        self.validate_qubits(qubits);
         if qubits.is_empty() {
             return Vec::new();
         }

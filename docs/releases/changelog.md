@@ -19,8 +19,21 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   of its ancilla qubits, and `CppSparseStab` read out of bounds. Most of the
   other simulators gave a raw slice index error.
 
-- **Fixed:** `CppSparseStab` two-qubit gates now panic when a pair names one
-  qubit twice, as the other simulators do.
+- **Fixed:** `CppSparseStab` two-qubit gates, and `two_qubit_unitary` on
+  `StateVec`, `StateVecAoS` and `StateVecSoA`, now panic when a pair names one
+  qubit twice, as the other two-qubit gates do.
+
+- **Fixed:** `StabMps::inject_paulis_in_frame` and `StabMps::extract_syndromes`
+  check every qubit before they change the state. Before, an invalid qubit late
+  in the list left the earlier entries applied. `extract_syndromes` also rejects
+  a generator that acts on its own ancilla before it changes the state.
+
+- **Fixed:** State vector and density matrix simulators now reject a register
+  whose basis states do not fit in `usize`: more than 64 qubits for `StateVec`
+  and `SparseStateVecAoS`, 63 for `StateVecAoS`, `StateVecSoA` and
+  `StateVecSoA32`, and 32 for `DensityMatrix`, on 64-bit platforms. Before, a
+  release build wrapped the index, so gates could act on the wrong qubit, and
+  `StateVecSoA` with parallel execution could access memory out of bounds.
 
 - **Fixed:** `pecos.slr.qeclib.color488` can be imported without matplotlib,
   which is in the optional `visualization` extra. Only plotting needs it.

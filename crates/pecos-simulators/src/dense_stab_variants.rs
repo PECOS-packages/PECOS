@@ -45,7 +45,7 @@ pub(crate) mod collapse;
 mod cx;
 pub(crate) mod mz;
 pub(crate) mod mz_pivot;
-mod mz_scan;
+pub(crate) mod mz_scan;
 
 // ========== Helper functions ==========
 
@@ -353,20 +353,13 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
     }
 
     fn deterministic_meas(&self, qubit: usize) -> Option<MeasurementResult> {
-        let words_per_col = self.words_per_col;
-        let col_base = qubit * words_per_col;
-        let n = self.num_qubits;
-
-        // Any stabilizer with X on this qubit makes the outcome random.
-        let column = col_base..col_base + words_per_col;
-        let stab_mask = &self.stab_col_x[column.clone()];
-        if mz_scan::has_x(stab_mask) {
-            return None;
-        }
-
-        // The destabilizer X column selects the stabilizers whose product
-        // is signed Z on this qubit. A single factor already has that form.
-        let destab_mask = &self.destab_col_x[column];
+        crate::qubit_validation::check_qubit(qubit, self.num_qubits, "DenseStabColOnly");
+        let destab_mask = mz_scan::fixed_mask(
+            &self.stab_col_x,
+            &self.destab_col_x,
+            self.words_per_col,
+            qubit,
+        )?;
         if let Some(outcome) = mz::single_sign(destab_mask, &self.stab_signs_minus) {
             return Some(MeasurementResult {
                 outcome,
@@ -376,7 +369,7 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
 
         Some(MeasurementResult {
             outcome: mz::product_sign(
-                n,
+                self.num_qubits,
                 destab_mask,
                 &self.stab_signs_minus,
                 &self.stab_signs_i,
@@ -422,6 +415,9 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
     }
 
     /// Measure qubit with forced outcome for non-deterministic cases.
+    ///
+    /// # Panics
+    /// Panics if `qubit` is outside the register.
     pub fn mz_forced(&mut self, qubit: usize, forced_outcome: bool) -> MeasurementResult {
         if let Some(result) = self.deterministic_meas(qubit) {
             return result;
@@ -2680,6 +2676,35 @@ mod tests {
                 check_fixed_mz(sim, b, true);
             }
         }
+    }
+
+    #[test]
+    fn dense_mz_mixed_batch_consumes_only_the_random_draw() {
+        check_mixed_batch::<crate::DenseStab>();
+        check_mixed_batch::<DenseStabColOnly>();
+    }
+
+    fn check_mixed_batch<S: StabilizerSimulator + RngManageable>() {
+        // Adjacent columns, with the random site's X bit in the tail word.
+        let fixed = QubitId(255);
+        let random = QubitId(256);
+        let mut sim = S::with_seed(257, 42);
+        sim.x(&[fixed]).h(&[random]);
+        let mut control = sim.clone();
+        let draw = control.mz(&[random])[0].outcome;
+        let batch = sim.mz(&[fixed, random, random, fixed]);
+        let results: Vec<_> = batch
+            .iter()
+            .map(|m| (m.outcome, m.is_deterministic))
+            .collect();
+        assert_eq!(
+            results,
+            [(true, true), (draw, false), (draw, true), (true, true)]
+        );
+        assert_eq!(
+            sim.rng_mut().random::<u64>(),
+            control.rng_mut().random::<u64>()
+        );
     }
 
     #[test]

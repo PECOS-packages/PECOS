@@ -164,9 +164,10 @@ loops and removes diagnostics, redundant checks and scalar global phases.
 The proof trusts that translation, actual tick iteration, the shape facts
 from `Gate::validate`, allocation and the simulator's field wiring.
 The checked callers for H, CX, CZ, MZ and the phase update shared by X, Y,
-Z, S and S† model the backend wrappers. The adapter fails if the CZ or
+Z, S and S† model the backend wrappers. The adapter fails if the CZ, MZ or
 phase wrapper, including the order of its fields, stops matching the model.
-Native tests check the H, CX and MZ wrappers.
+Native tests check the H, CX and MZ wrappers. They also check `mz_forced`,
+which circuits do not call and the adapter does not compare.
 An arbitrary bit supplies each random branch. For rotations, the driver
 models recognition with symbolic components and checks admission before
 mutation, including on empty batches. It verifies the Rust named dispatch
@@ -347,6 +348,13 @@ Pauli labels up to sign. Under these assumptions, a padded mask produces
 the label of Z on the target **if and only if** the stabilizer X column
 is zero and the mask equals the destabilizer X column.
 
+Both layouts call the same [measurement scan](src/dense_stab_variants/mz_scan.rs).
+Verus checks the four-word loop and its tail for arbitrary slice lengths.
+Given a valid tableau, qubit and column width, `check_dispatch` proves
+that the scan returns the exact destabilizer X column when the outcome
+is fixed. Otherwise it returns `None` and no padded selection of
+stabilizers has the target Z label.
+
 For Hermitian stabilizers the proof also derives that the selected
 product has real phase and that the shortcut, when applicable, gives
 the same sign as the full product.
@@ -361,23 +369,26 @@ selection proof and checks that both production kernels return the same
 sign for deterministic Z measurement.
 
 The same file checks a two-qubit example with stabilizers YI and ±YZ.
-Measuring the second qubit selects both generators. Their product is
-±IZ, so the result must follow the second generator’s sign. The example
-has no preconditions and fails verification if the shared input contract
-excludes this two-factor case.
+The first qubit gives a random result despite having a single set bit
+in its destabilizer X column. Measuring the second selects both
+generators. Their product is ±IZ, so the result must follow the second
+generator’s sign. The example has no preconditions and fails verification
+if the shared input contract excludes either case.
 
 The shared [transpose predicate](verification/dense_views.rs) requires
 agreement on live entries and zero row padding. Otherwise two unused
 bits can add a crossing in the last packed word. The signed tableau
 invariant includes both the transpose and zero column padding. The
-caller must still select the correct fields and clear the scratch buffer.
+caller must still pass the correct planes, width and valid qubit to the
+scan, and clear the scratch buffer before the row product.
 
-The [Kani harness](verification/dense_mz_scan.rs) checks the column-only
-[stabilizer X scan](src/dense_stab_variants/mz_scan.rs) against a
-word-by-word reference for every length from 0 through 32 words (up to
-2,048 qubits). It covers arbitrary bit patterns, including padding bits,
-and every remainder of the four-word scan. Run it from the repository root
-with the Kani version pinned in the [workflow](../../.github/workflows/kani.yml).
+The [Kani harnesses](verification/dense_mz_scan.rs) independently check
+the scan against a word-by-word reference for lengths from 0 through 32
+words (up to 2,048 qubits), including arbitrary padding bits. They also
+check the branch and every returned word for any of three adjacent
+eight-word columns with arbitrary contents in both X planes. Run them
+from the repository root with the Kani version pinned in the
+[workflow](../../.github/workflows/kani.yml).
 
 ```sh
 kani crates/pecos-simulators/verification/dense_mz_scan.rs --output-format terse
@@ -518,11 +529,12 @@ output and proves that an immediate repeat returns the chosen outcome.
 Both layouts require correctly sized buffers, an in-range site, a valid
 tableau and a branch outcome. The dual layout also requires matching row
 and column views. Both collapse kernels require a nonempty stabilizer X
-column. Verus checks the dual-layout branch test. The column-only scan
-has the bounded Kani check described above. The initialization and
-gate preservation proofs apply to `DenseStab`. The column-only layout
-still assumes a valid input. Public field wiring, the random draw and
-its probabilities remain outside the collapse proofs. The
+column. Verus checks the branch test shared by both layouts for every
+column length, and Kani checks it independently within the bounds
+described above. The initialization and gate preservation proofs apply
+to `DenseStab`. The column-only layout still assumes a valid input.
+Public field wiring, the random draw and its probabilities remain
+outside the collapse proofs. The
 [two-qubit test](tests/dense_collapse.rs) exercises both public forced
 measurement paths on all 11,520 signed tableaux. It composes Pauli
 operators on computational basis states to check the exact signed rows
@@ -548,6 +560,7 @@ Setup and the initial result check run outside the timed loop.
 
 ```sh
 cargo bench -p benchmarks --bench benchmarks -- 'DenseStabColOnly random MZ'
+cargo bench -p benchmarks --bench benchmarks -- 'DenseStab random MZ'
 ```
 
 Each iteration forces one random outcome per independent pair of qubits.

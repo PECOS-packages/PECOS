@@ -42,7 +42,8 @@ pub fn benchmarks<M: Measurement>(c: &mut Criterion<M>) {
     bench_cpu_stabilizer_surface_code(c);
     bench_fixed_mz::<DenseStabColOnly, _>(c, "DenseStabColOnly");
     bench_fixed_mz::<DenseStab, _>(c, "DenseStab");
-    bench_col_only_random_mz(c);
+    bench_random_mz::<DenseStabColOnly, _>(c, "DenseStabColOnly");
+    bench_random_mz::<DenseStab, _>(c, "DenseStab");
     bench_col_only_mixed_mz(c);
     bench_dense_h(c);
     bench_dense_cx::<DenseStabColOnly, _>(c, "DenseStabColOnly");
@@ -89,7 +90,10 @@ fn tableau_ops(line: &str, n: usize) -> &[u8] {
 }
 
 /// Collect (row, X-plus-Z score) for each target from the public tableau.
-fn mz_candidates(sim: &DenseStabColOnly, targets: &[usize]) -> Vec<Vec<(usize, usize)>> {
+fn mz_candidates(
+    sim: &impl StabilizerTableauSimulator,
+    targets: &[usize],
+) -> Vec<Vec<(usize, usize)>> {
     let n = sim.num_qubits();
     let mut candidates = vec![Vec::new(); targets.len()];
     for (row, line) in sim.stab_tableau().lines().enumerate() {
@@ -114,7 +118,11 @@ fn mz_candidates(sim: &DenseStabColOnly, targets: &[usize]) -> Vec<Vec<(usize, u
 
 /// Both setups give random outcomes even if the CX is missing. Check the
 /// candidate rows and their X-plus-Z scores once, before timing any calls.
-fn check_random_mz_candidates(sim: &DenseStabColOnly, targets: &[usize], paired: bool) {
+fn check_random_mz_candidates(
+    sim: &impl StabilizerTableauSimulator,
+    targets: &[usize],
+    paired: bool,
+) {
     let n = sim.num_qubits();
     let candidates = mz_candidates(sim, targets);
     for (&q, rows) in targets.iter().zip(candidates) {
@@ -129,7 +137,7 @@ fn check_random_mz_candidates(sim: &DenseStabColOnly, targets: &[usize], paired:
 /// After the whole batch, each target must retain its measured value even
 /// when the caller requests the opposite outcome.
 fn check_mz_repeats(
-    sim: &mut DenseStabColOnly,
+    sim: &mut impl StabilizerSimulator,
     seed: u64,
     measurements: impl IntoIterator<Item = (usize, bool)>,
 ) {
@@ -145,8 +153,8 @@ fn check_mz_repeats(
 
 /// Independent targets stay random as earlier pairs collapse. The optional
 /// CX adds a second candidate with a higher score and a lower row index.
-fn bench_col_only_random_mz<M: Measurement>(c: &mut Criterion<M>) {
-    let mut group = c.benchmark_group("DenseStabColOnly random MZ");
+fn bench_random_mz<S: StabilizerSimulator, M: Measurement>(c: &mut Criterion<M>, backend: &str) {
+    let mut group = c.benchmark_group(format!("{backend} random MZ"));
     for n in [64, 129, 320, 1024] {
         // Include the final qubit even when the last word has one valid bit.
         let targets: Vec<_> = (1 + n % 2..n).step_by(2).collect();
@@ -154,7 +162,7 @@ fn bench_col_only_random_mz<M: Measurement>(c: &mut Criterion<M>) {
         let seed = 42;
         for (case, paired) in [("one", false), ("two", true)] {
             let setup = || {
-                let mut sim = DenseStabColOnly::with_seed(n, seed);
+                let mut sim = S::with_seed(n, seed);
                 for &q in &targets {
                     let target = QubitId(q);
                     sim.h(&[target]);

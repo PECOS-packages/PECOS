@@ -4,8 +4,8 @@
 use super::{act, block, crossings, fixed, product, State};
 use crate::dense_views::transposed;
 use crate::mz_selection::{
-    check_fixed, column, complete, entry, fixed_input, overlap, padded, pair, paired, row,
-    selected, signatures_match, support, target, width, Label, Tableau,
+    check_dispatch, check_fixed, column, complete, entry, fixed_input, overlap, padded, pair,
+    paired, row, selected, signatures_match, support, target, width, Label, Tableau,
 };
 use crate::set_bits::{bit, clear_lowest};
 use crate::{count_step, dot, scalar, Action};
@@ -312,11 +312,11 @@ fn check_two_factor_measurement(negative: bool) {
     let cz = [3u64, 2];
     let rx = [1u64, 1];
     let rz = [1u64, 3];
-    let mask = [3u64];
+    let dx = [1u64, 3];
     let signs = [2 * (negative as u64)];
     let imag = [3u64];
     let mut scratch = [0u64];
-    let ghost t = Tableau { n: 2, sx: cx@, sz: cz@, dx: seq![1u64, 3u64], dz: seq![0u64, 0u64] };
+    let ghost t = Tableau { n: 2, sx: cx@, sz: cz@, dx: dx@, dz: seq![0u64, 0u64] };
     proof {
         assert(forall|k: u32|
             k < 64 ==> {
@@ -339,10 +339,19 @@ fn check_two_factor_measurement(negative: bool) {
             assert(a =~= b);
         }
         assert(complete(t));
-        assert(column(t.dx, 2, 1) =~= mask@);
+        assert(column(t.dx, 2, 0) =~= seq![1u64]);
+        assert(column(t.sx, 2, 0) =~= seq![3u64]);
+        assert(column(t.sx, 2, 0)[0] != 0);
+        assert(column(t.dx, 2, 1) =~= seq![3u64]);
         assert(column(t.sx, 2, 1) =~= seq![0u64]);
         assert(scratch@ =~= Seq::new(1, |j: int| 0u64));
-
+    }
+    // Site 0 has a singleton destabilizer mask but an anticommuting
+    // stabilizer. Only site 1 can enter either product kernel.
+    let random = check_dispatch(Ghost(t), 0, 1, &cx, &dx);
+    assert(random.is_none());
+    let mask = check_dispatch(Ghost(t), 1, 1, &cx, &dx).unwrap();
+    proof {
         count_step(3);
         count_step(1);
         count_step(0);
@@ -354,7 +363,7 @@ fn check_two_factor_measurement(negative: bool) {
         Ghost(t),
         1,
         2,
-        &mask,
+        mask,
         &signs,
         &imag,
         &cx,

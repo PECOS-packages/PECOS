@@ -576,19 +576,18 @@ fn check_measurement(
         }
     }),
 {
-    if production::is_fixed(n, w, q, sx) { return None; }
+    proof { layout(n, w, q, sx.len()); }
+    if mz_scan::fixed_mask(sx, dx, w, q).is_some() { return None; }
     let ghost a = state(n as int, planes_of(sx@, sz@, sm@, si@), planes_of(dx@, dz@, dm@, di@));
     let ghost ox = rx@;
     let ghost oz = rz@;
     let p = production::apply(n, w, q, outcome, sx, sz, sm, si, dx, dz, dm, di, rx, rz, tx, tz, xs, zs, mask);
     let ghost b = state(n as int, planes_of(sx@, sz@, sm@, si@), planes_of(dx@, dz@, dm@, di@));
-    let fixed = production::is_fixed(n, w, q, sx);
     proof {
-        assert(fixed);
         layout(n, w, q, dx.len());
         assert(pivot(tableau(a), q as int, p as int));
     }
-    let m = &dx[q * w..q * w + w];
+    let m = mz_scan::fixed_mask(sx, dx, w, q).unwrap();
     production::clear_row(mask, 0, w);
     proof { assert(mask@ =~= Seq::new(w as nat, |_: int| 0u64)); }
     Some(row_views::check_dual_repeat(Ghost(a), Ghost(b), Ghost(p as int), Ghost(ox), Ghost(oz),

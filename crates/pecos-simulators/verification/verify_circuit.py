@@ -62,14 +62,14 @@ def _check_adapters() -> None:
     if fixed.strip() != "Some(self.num_qubits())" or "qubit_capacity" in dense:
         msg = "Review fixed register capacity"
         raise ValueError(msg)
-    _check_phase_wrappers()
+    _check_wrappers()
 
 
 def _compact(text: str) -> str:
     return "".join(re.sub(r"//[^\n]*", "", text).split())
 
 
-def _check_phase_wrappers() -> None:
+def _check_wrappers() -> None:
     # dense_circuit.rs models these DenseStab bodies by hand. A change here
     # must be compared with Machine before the pin is updated.
     source = _source("dense_stab.rs")
@@ -82,17 +82,46 @@ def _check_phase_wrappers() -> None:
                 "for &(a, b) in pairs { self.apply_phase(a.index(), b.index(), phase::Kind::Cz); } self"
             ),
         ),
+        (
+            "mz",
+            (
+                "let mut results = Vec::with_capacity(qubits.len());"
+                "for &q in qubits { let qubit = q.index(); self.check_qubit(qubit);"
+                "let result = self.deterministic_meas(qubit).unwrap_or_else(|| {"
+                "let outcome = self.rng.coin_flip(); self.nondeterministic_meas(qubit, outcome) });"
+                "results.push(result); } results"
+            ),
+        ),
+        (
+            "deterministic_meas",
+            (
+                "let selected = mz_scan::fixed_mask("
+                "&self.stab_col_x, &self.destab_col_x, self.words_per_col, qubit,)?;"
+                "let outcome = mz::single_sign(selected, &self.stab_signs_minus).unwrap_or_else(|| {"
+                "self.scratch_row.fill(0);"
+                "fixed::product_sign(selected, &self.stab_signs_minus, &self.stab_signs_i,"
+                "&self.stab_row_x, &self.stab_row_z, &mut self.scratch_row,) });"
+                "Some(MeasurementResult { outcome, is_deterministic: true, })"
+            ),
+        ),
     ]:
         if _compact(_unique(source, rf"^    fn {name}\([^\n]+\{{(.*?)^    \}}")) != _compact(expected):
             msg = f"Review {name}"
             raise ValueError(msg)
     # The model must pass the same fields in the same order. It has one
     # common width for rows and columns.
-    model = _compact(_unique((HERE / "dense_circuit.rs").read_text(encoding="utf-8"), r"phase_kernel::both\((.*?)\);"))
+    circuit = (HERE / "dense_circuit.rs").read_text(encoding="utf-8")
+    model = _compact(_unique(circuit, r"phase_kernel::both\((.*?)\);"))
     body = _compact(_unique(source, r"^    fn apply_phase\([^\n]+\{(.*?)^    \}"))
     fields = model.replace("self.words_per_col", "self.words_per_row", 1)
     if body != f"self.check_qubit(q.max(t));unsafe{{phase::both({fields},);}}":
         msg = "Review apply_phase"
+        raise ValueError(msg)
+    model = _compact(_unique(circuit, r"let repeat = check_measurement\((.*?)\);"))
+    body = _compact(_unique(source, r"^    fn nondeterministic_meas\([^\n]+\{(.*?)^    \}"))
+    fields = model.replace("n,w,q,", "self.num_qubits,self.words_per_col,qubit,", 1)
+    if body != f"collapse::apply({fields},);MeasurementResult{{outcome,is_deterministic:false,}}":
+        msg = "Review nondeterministic_meas"
         raise ValueError(msg)
 
 

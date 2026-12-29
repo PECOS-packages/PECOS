@@ -168,7 +168,7 @@ Run from the repository root. Ordinary Cargo builds do not require a verifier.
 | Dense sign, pivot, scratch and gate tests | `cargo test --locked -p pecos-simulators --lib -- dense_mz_ col_only_mz_ random_mz_ preserves_dual_views dense_gate_ dense_reset_` |
 | Production proof drivers with the [pinned Verus release](https://github.com/PECOS-packages/PECOS/blob/dev/.github/workflows/verus.yml) and matching Rust | `just verus` |
 | Core Pauli harnesses with the [pinned Kani release](https://github.com/PECOS-packages/PECOS/blob/dev/.github/workflows/kani.yml) | `just kani --harness basis_action` |
-| Column-only scan, all lengths from 0 to 32 words | `kani crates/pecos-simulators/verification/dense_mz_scan.rs --output-format terse` |
+| Shared dense Z measurement scan for all lengths from 0 to 32 words, and its dispatch | `kani crates/pecos-simulators/verification/dense_mz_scan.rs --output-format terse` |
 | QEC harnesses, serialized to limit memory | `cargo kani -p pecos-qec -j 1 --output-format terse` |
 | Dense simulator access and readout tests | Run `just miri-setup` once per pinned nightly, then `just miri`. |
 | SAT certification with [CaDiCaL and cake_lpr][sat] | Set `PECOS_CADICAL` and `PECOS_CAKE_LPR` to absolute executable paths, then run `just proof-tools-test`. |

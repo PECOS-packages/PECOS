@@ -6,6 +6,10 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- **Fixed:** Measuring an out-of-range qubit on `DenseStabColOnly` now panics
+  with the qubit index and register size. Before, a register with no qubits
+  returned a deterministic result. Other registers gave a raw slice index error.
+
 - **Fixed:** `pecos.slr.qeclib.color488` can be imported without matplotlib,
   which is in the optional `visualization` extra. Only plotting needs it.
 

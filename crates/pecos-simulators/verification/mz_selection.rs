@@ -4,10 +4,10 @@
 //! Paired-tableau contract for deterministic Z measurement.
 //!
 //! `selection` characterizes membership in the stabilizer span and the
-//! unique packed mask. `check_fixed` derives a real phase and checks both
-//! column-only sign paths. `check_layouts` connects the packed row path to
-//! the same sign. The caller supplies a complete paired tableau,
-//! Hermitian stabilizers and the correctly sliced and padded columns.
+//! unique packed mask. `check_dispatch` connects that result to the shared
+//! scan on the supplied X planes. `check_fixed` derives a real phase and
+//! checks both sign helpers for the selected mask. The caller supplies a
+//! complete paired tableau with zero padding and Hermitian stabilizers.
 use self::mz_rows::layouts::check_layouts;
 use super::dense_views::transposed;
 use super::set_bits::{bit, clear_lowest};
@@ -18,6 +18,8 @@ use vstd::prelude::*;
 mod mz_pivot;
 #[path = "mz_rows.rs"]
 mod mz_rows;
+#[path = "../src/dense_stab_variants/mz_scan.rs"]
+mod mz_scan;
 
 verus! {
 
@@ -200,7 +202,35 @@ proof fn coefficients(t: Tableau, m: Seq<u64>, k: int, j: int, dual: bool)
     }
 }
 
-spec fn clear(m: Seq<u64>) -> bool {
+proof fn four_zero(a: u64, b: u64, c: u64, d: u64)
+    ensures
+        (a | b | c | d == 0) == (a == 0 && b == 0 && c == 0 && d == 0),
+{
+    assert((a | b | c | d == 0) == (a == 0 && b == 0 && c == 0 && d == 0)) by (bit_vector);
+}
+
+proof fn skip_four(s: Seq<u64>)
+    requires
+        s.len() >= 4,
+        s[0] == s[1] == s[2] == s[3] == 0,
+    ensures
+        clear(s) == clear(s.subrange(4, s.len() as int)),
+{
+    let tail = s.subrange(4, s.len() as int);
+    if clear(s) {
+        assert forall|k: int| 0 <= k < tail.len() implies #[trigger] tail[k] == 0 by {
+            assert(tail[k] == s[k + 4]);
+        }
+    } else if clear(tail) {
+        assert forall|k: int| 0 <= k < s.len() implies #[trigger] s[k] == 0 by {
+            if k >= 4 {
+                assert(s[k] == tail[k - 4]);
+            }
+        }
+    }
+}
+
+pub(crate) open spec fn clear(m: Seq<u64>) -> bool {
     forall|w: int| 0 <= w < m.len() ==> #[trigger] m[w] == 0
 }
 
@@ -331,6 +361,53 @@ proof fn selection(t: Tableau, q: int, m: Seq<u64>)
         assert(signatures_match(t, a, b));
         assert(a == b);
     }
+}
+
+// Link the production scan and slices to the selection theorem. In the
+// random case no padded generator mask can represent Z on this site.
+fn check_dispatch<'a>(
+    Ghost(t): Ghost<Tableau>,
+    q: usize,
+    stride: usize,
+    sx: &[u64],
+    dx: &'a [u64],
+) -> (result: Option<&'a [u64]>)
+    requires
+        valid(t, q as int),
+        stride == width(t.n),
+        sx@ == t.sx,
+        dx@ == t.dx,
+    ensures
+        result.is_some() == clear(column(t.sx, t.n, q as int)),
+        match result {
+            Some(mask) => mask@ == column(t.dx, t.n, q as int) && support(t, mask@, t.n) == target(
+                t.n,
+                q as int,
+            ),
+            None => forall|m: Seq<u64>|
+                padded(m, t.n) ==> #[trigger] support(t, m, t.n) != target(t.n, q as int),
+        },
+{
+    proof {
+        assert(q * stride + stride <= t.n * stride) by (nonlinear_arith)
+            requires
+                q < t.n,
+                stride > 0,
+        ;
+    }
+    let result = mz_scan::fixed_mask(sx, dx, stride, q);
+    proof {
+        match result {
+            Some(mask) => selection(t, q as int, mask@),
+            None => {
+                assert forall|m: Seq<u64>| padded(m, t.n) implies #[trigger] support(t, m, t.n)
+                    != target(t.n, q as int) by {
+                    selection(t, q as int, m);
+                }
+            },
+        }
+    }
+    result
 }
 
 // In X-before-Z order, i^p X^x Z^z is Hermitian iff p mod 2 = x.z mod 2.

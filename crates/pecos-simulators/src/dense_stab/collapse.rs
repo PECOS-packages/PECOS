@@ -357,17 +357,3 @@ pub(super) fn apply(
     }
     p
 }
-
-/// A nonempty stabilizer X column selects the random branch.
-#[inline(always)]
-#[cfg_attr(verus_keep_ghost, verus_spec(result =>
-    requires q < n, w == (n + 63) / 64, x.len() == n * w,
-    ensures result == clear(column(x@, n as int, q as int))
-))]
-pub(super) fn is_fixed(n: usize, w: usize, q: usize, x: &[u64]) -> bool {
-    debug_assert!(q < n);
-    #[cfg(verus_keep_ghost)]
-    proof! { layout(n, w, q, x.len()); }
-    let base = q * w;
-    kernel::empty_tail(&x[base..base + w], 0)
-}

@@ -88,7 +88,7 @@ fn packed_cost(
     requires start <= column.len(),
     ensures result == (forall|j:int| start <= j < column@.len() ==> #[trigger] column@[j] == 0)
 ))]
-pub(in super::super) fn empty_tail(column: &[u64], start: usize) -> bool {
+fn empty_tail(column: &[u64], start: usize) -> bool {
     let mut w = start;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant

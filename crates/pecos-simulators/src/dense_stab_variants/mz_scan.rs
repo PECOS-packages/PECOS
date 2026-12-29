@@ -59,19 +59,18 @@ pub(super) fn has_x(words: &[u64]) -> bool {
         proof! { skip_four(rest@); }
         rest = &rest[4..];
     }
+    let mut j = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             j <= rest.len(), clear(rest@) == clear(words@),
             forall|k:int| 0 <= k < j ==> #[trigger] rest@[k] == 0,
+        decreases rest.len() - j
     ))]
-    #[allow(
-        clippy::needless_range_loop,
-        reason = "Verus tracks the zero prefix by index"
-    )]
-    for j in 0..rest.len() {
+    while j < rest.len() {
         if rest[j] != 0 {
             return true;
         }
+        j += 1;
     }
     false
 }

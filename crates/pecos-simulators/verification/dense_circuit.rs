@@ -309,10 +309,7 @@ impl Machine {
         let selected = mz_scan::fixed_mask(&self.stab_col_x, &self.destab_col_x, w, q);
         let ghost fixed = selected.is_some();
         let m = if let Some(selected) = selected {
-            proof {
-                usable(self.model(), q as int);
-                layout(n, w, q, self.destab_col_x.len());
-            }
+            proof { usable(self.model(), q as int); }
             production::clear_row(&mut self.scratch_row, 0, w);
             proof { assert(self.scratch_row@ =~= Seq::new(w as nat, |_: int| 0u64)); }
             let outcome = check_layouts(Ghost(tableau(self.model())), q, n, selected,

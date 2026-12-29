@@ -164,7 +164,7 @@ loops and removes diagnostics, redundant checks and scalar global phases.
 The proof trusts that translation, actual tick iteration, the shape facts
 from `Gate::validate`, allocation and the simulator's field wiring.
 The checked callers for H, CX, CZ, MZ and the phase update shared by X, Y,
-Z, S and S† model the backend wrappers. The adapter fails if the CZ or
+Z, S and S† model the backend wrappers. The adapter fails if the CZ, MZ or
 phase wrapper, including the order of its fields, stops matching the model.
 Native tests check the H, CX and MZ wrappers.
 An arbitrary bit supplies each random branch. For rotations, the driver
@@ -378,11 +378,8 @@ The shared [transpose predicate](verification/dense_views.rs) requires
 agreement on live entries and zero row padding. Otherwise two unused
 bits can add a crossing in the last packed word. The signed tableau
 invariant includes both the transpose and zero column padding. The
-caller must still select the correct fields and clear the scratch buffer.
-
-The simulator remains responsible for keeping the views synchronized,
-passing the correct planes, width and valid qubit to the scan, zeroing
-padding and clearing scratch before the row product.
+caller must still pass the correct planes, width and valid qubit to the
+scan, and clear the scratch buffer before the row product.
 
 The [Kani harnesses](verification/dense_mz_scan.rs) independently check
 the scan against a word-by-word reference for lengths from 0 through 32
@@ -531,11 +528,12 @@ output and proves that an immediate repeat returns the chosen outcome.
 Both layouts require correctly sized buffers, an in-range site, a valid
 tableau and a branch outcome. The dual layout also requires matching row
 and column views. Both collapse kernels require a nonempty stabilizer X
-column. Verus checks the dual-layout branch test. The column-only scan
-has the bounded Kani check described above. The initialization and
-gate preservation proofs apply to `DenseStab`. The column-only layout
-still assumes a valid input. Public field wiring, the random draw and
-its probabilities remain outside the collapse proofs. The
+column. Verus checks the branch test shared by both layouts for every
+column length, and Kani checks it independently within the bounds
+described above. The initialization and gate preservation proofs apply
+to `DenseStab`. The column-only layout still assumes a valid input.
+Public field wiring, the random draw and its probabilities remain
+outside the collapse proofs. The
 [two-qubit test](tests/dense_collapse.rs) exercises both public forced
 measurement paths on all 11,520 signed tableaux. It composes Pauli
 operators on computational basis states to check the exact signed rows

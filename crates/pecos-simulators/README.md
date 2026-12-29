@@ -166,7 +166,8 @@ from `Gate::validate`, allocation and the simulator's field wiring.
 The checked callers for H, CX, CZ, MZ and the phase update shared by X, Y,
 Z, S and S† model the backend wrappers. The adapter fails if the CZ, MZ or
 phase wrapper, including the order of its fields, stops matching the model.
-Native tests check the H, CX and MZ wrappers.
+Native tests check the H, CX and MZ wrappers. They also check `mz_forced`,
+which circuits do not call and the adapter does not compare.
 An arbitrary bit supplies each random branch. For rotations, the driver
 models recognition with symbolic components and checks admission before
 mutation, including on empty batches. It verifies the Rust named dispatch

@@ -353,6 +353,7 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
     }
 
     fn deterministic_meas(&self, qubit: usize) -> Option<MeasurementResult> {
+        crate::qubit_validation::check_qubit(qubit, self.num_qubits, "DenseStabColOnly");
         let destab_mask = mz_scan::fixed_mask(
             &self.stab_col_x,
             &self.destab_col_x,
@@ -414,6 +415,9 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
     }
 
     /// Measure qubit with forced outcome for non-deterministic cases.
+    ///
+    /// # Panics
+    /// Panics if `qubit` is outside the register.
     pub fn mz_forced(&mut self, qubit: usize, forced_outcome: bool) -> MeasurementResult {
         if let Some(result) = self.deterministic_meas(qubit) {
             return result;

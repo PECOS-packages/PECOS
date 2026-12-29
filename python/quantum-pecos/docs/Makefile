@@ -3,7 +3,7 @@
 
 # You can set these variables from the command line.
 SPHINXOPTS    =
-SPHINXBUILD   = uv run sphinx-build
+SPHINXBUILD   = sphinx-build
 SPHINXPROJ    = PECOS
 SOURCEDIR     = .
 BUILDDIR      = _build

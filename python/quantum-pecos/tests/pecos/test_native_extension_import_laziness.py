@@ -127,3 +127,11 @@ def test_import_pecos_and_star_work_without_wasm_plugin() -> None:
             else:
                 raise AssertionError('missing WASM extra did not raise ImportError')
         """))
+
+
+def test_plotting_modules_import_without_matplotlib() -> None:
+    """Matplotlib is in the optional ``visualization`` extra, so only plotting may need it."""
+    _run_fresh_interpreter(
+        "import sys; sys.modules['matplotlib'] = None; "
+        "import pecos.qec.surface.plot, pecos.qeccs.plot, pecos.slr.qeclib.color488, pecos.slr.qeclib.surface",
+    )

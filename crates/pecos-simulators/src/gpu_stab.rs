@@ -307,6 +307,7 @@ impl GpuStab {
         for w in 0..self.words_per_col {
             let x1 = self.destab_col_x[base1 + w];
             let x2 = self.destab_col_x[base2 + w];
+            self.destab_signs_minus[w] ^= x1 & x2;
             self.destab_col_z[base2 + w] ^= x1;
             self.destab_col_z[base1 + w] ^= x2;
         }
@@ -465,8 +466,8 @@ impl GpuStab {
 
         // Step 1: Handle pivot's i-phase (matches DenseStab algorithm).
         // Multiply each anticommuting stab's sign by the pivot's i factor.
+        // The pivot keeps its own i bit for the copy into its destabilizer.
         if pivot_i {
-            self.stab_signs_i[pivot_word] &= !pivot_bit;
             for w in 0..self.words_per_col {
                 let mut anticom = self.stab_col_x[col_base + w];
                 if w == pivot_word {
@@ -524,10 +525,17 @@ impl GpuStab {
             }
         }
 
-        // Step 3: XOR pivot stabilizer into anticommuting destabilizers.
-        // Read from STAB arrays, write to DESTAB arrays. No sign update needed.
+        // Step 3: Multiply anticommuting destabilizers by the pivot stabilizer.
+        // Same phase rule as steps 1 and 2, with STAB arrays read-only.
         for w in 0..self.words_per_col {
             let mut anticomm = self.destab_col_x[col_base + w];
+            if pivot_i {
+                self.destab_signs_minus[w] ^= anticomm & self.destab_signs_i[w];
+                self.destab_signs_i[w] ^= anticomm;
+            }
+            if pivot_minus {
+                self.destab_signs_minus[w] ^= anticomm;
+            }
 
             while anticomm != 0 {
                 let bit = anticomm.trailing_zeros() as usize;
@@ -537,11 +545,14 @@ impl GpuStab {
 
                 for q in 0..self.num_qubits {
                     let base = q * self.words_per_col;
+                    if (self.stab_col_z[base + pivot_word] >> pivot_shift) & 1 == 1 {
+                        // Pivot Z crosses the destination's old X
+                        self.destab_signs_minus[dst_word] ^=
+                            self.destab_col_x[base + dst_word] & dst_bit;
+                        self.destab_col_z[base + dst_word] ^= dst_bit;
+                    }
                     if (self.stab_col_x[base + pivot_word] >> pivot_shift) & 1 == 1 {
                         self.destab_col_x[base + dst_word] ^= dst_bit;
-                    }
-                    if (self.stab_col_z[base + pivot_word] >> pivot_shift) & 1 == 1 {
-                        self.destab_col_z[base + dst_word] ^= dst_bit;
                     }
                 }
 

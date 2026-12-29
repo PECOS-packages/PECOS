@@ -1,11 +1,10 @@
-matplotlib==3.9.2
-pillow>=11.3.0  # CVE-2023-50447 + libwebp; transitive via matplotlib
+# Tools that build the Sphinx documentation. Install quantum-pecos first; it
+# brings in everything that autodoc imports. Sphinx 9.2 needs Python 3.13.
+sphinx~=9.2.0
+pydata-sphinx-theme~=0.25.0
+sphinx-copybutton==0.5.2
+
+# Security floors for transitive dependencies
+docutils>=0.23.1  # CVE-2026-144963, CVE-2026-144966: TeX and HTML injection through image directives
 idna>=3.18  # CVE-2026-45409 (re-fix of CVE-2024-3651): idna.encode() DoS on crafted long inputs
 certifi>=2026.10.19  # PYSEC-2026-4320: bundled emSign root CAs with compromised intermediate keys; transitive via requests
-networkx==3.3
-numpy==1.26.4
-scipy==1.14.1
-
-sphinx~=7.2.4
-pydata-sphinx-theme~=0.14.1
-sphinx-copybutton==0.5.2

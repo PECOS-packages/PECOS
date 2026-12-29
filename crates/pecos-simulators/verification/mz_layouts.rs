@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 //! Equivalence of the packed-row and column actions on the same generators.
 use super::{act, block, crossings, fixed, product, State};
+use crate::dense_views::transposed;
 use crate::mz_selection::{
     check_dispatch, check_fixed, column, complete, entry, fixed_input, overlap, padded, pair,
     paired, row, selected, signatures_match, support, target, width, Label, Tableau,
@@ -11,16 +12,6 @@ use crate::{count_step, dot, scalar, Action};
 use vstd::prelude::*;
 
 verus! {
-
-// A row word stores 64 adjacent sites of one generator. The column
-// model stops at n, so the unused high lanes of each row must be zero.
-spec fn transpose(n: int, rows: Seq<u64>, cols: Seq<u64>) -> bool {
-    let w = width(n);
-    &&& rows.len() == cols.len() == n * w
-    &&& forall|i: int, j: int, k: u32|
-        0 <= i < n && 0 <= j < w && k < 64 ==> #[trigger] bit(rows[i * w + j], k) == (64 * j + k < n
-            && entry(cols, n, 64 * j + k, i))
-}
 
 struct Views {
     n: int,
@@ -32,8 +23,8 @@ struct Views {
 
 spec fn aligned(v: Views) -> bool {
     &&& 0 <= v.n
-    &&& transpose(v.n, v.rx, v.cx)
-    &&& transpose(v.n, v.rz, v.cz)
+    &&& transposed(v.n, v.rx, v.cx)
+    &&& transposed(v.n, v.rz, v.cz)
 }
 
 spec fn agrees(n: int, s: State, a: Action) -> bool {
@@ -248,7 +239,7 @@ proof fn same_product(v: Views, m: Seq<u64>, signs: Seq<u64>, imag: Seq<u64>, wo
 
 // Verification-only caller. Tie the production row kernel to the same
 // signed-Z conclusion as the column kernel and shared singleton shortcut.
-fn check_layouts(
+pub(in crate::mz_selection) fn check_layouts(
     Ghost(t): Ghost<Tableau>,
     q: usize,
     n: usize,
@@ -263,10 +254,11 @@ fn check_layouts(
 ) -> (result: bool)
     requires
         fixed_input(t, q as int, n as int, m@, signs@, imag@, cx@, cz@),
-        transpose(t.n, rx@, cx@),
-        transpose(t.n, rz@, cz@),
+        transposed(t.n, rx@, cx@),
+        transposed(t.n, rz@, cz@),
         old(scratch)@ == Seq::new(m@.len(), |j: int| 0u64),
     ensures
+        final(scratch).len() == old(scratch).len(),
         support(t, m@, t.n) == target(t.n, q as int),
         crate::single(m@, signs@).is_some() ==> crate::single(m@, signs@) == Some(result),
         crate::product(t.n, m@, signs@, imag@, cx@, cz@, m@.len() as int).phase == if result {

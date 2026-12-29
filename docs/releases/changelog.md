@@ -6,6 +6,20 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- **Fixed:** `pecos.slr.qeclib.color488` can be imported without matplotlib,
+  which is in the optional `visualization` extra. Only plotting needs it.
+
+- **Fixed:** CZ now updates destabilizer signs in `DenseStab`, `GpuStab`,
+  `GpuStabOpt` and `GpuStabParallel`. Before, a destabilizer with X on both
+  qubits kept its old sign, so `destab_tableau()` and
+  `DenseStab::to_destabilizer_sequence()` could report the negated operator
+  after a CZ. Stabilizers and measurement outcomes do not change.
+
+- **Fixed:** A random Z measurement now keeps destabilizer phases in `GpuStab`,
+  `GpuStabOpt` and `GpuStabParallel` from `pecos-simulators` (#1954). Before,
+  `destab_tableau()` could report a row with the wrong sign or without its
+  factor of i. Stabilizers and measurement outcomes do not change.
+
 - **Fixed:** The Mast Python bindings and the Selene MAST plugin now report an
   error before applying any gate in a call that would exceed `max_non_clifford`,
   instead of panicking partway through. Set the Selene plugin's per-shot

@@ -90,6 +90,100 @@ Full measurement reports any local basis level. Computational measurement is
 strict: it returns an error when a site has population outside `|0>, |1>`, avoiding
 an implicit device-specific rule for assigning leakage to a detector outcome.
 
+## Signed tableau invariant in `DenseStab`
+
+Run `just verus` to check the [shared driver](verification/dense_mz.rs).
+Initialization, Clifford gates and measurement use the same
+[`valid_dual` predicate](verification/mz_dual.rs). For a nonempty register,
+it requires a complete paired symplectic basis, Hermitian phases for
+both generator families, zero padding in all planes and matching
+row and column views. Each stabilizer anticommutes only with its paired
+destabilizer. Commutators with the full set distinguish every Pauli label.
+
+The [initialization proof](verification/dense_initial.rs) starts with
+arbitrary contents in correctly sized buffers. Construction and reset
+install positive Z stabilizers and positive X destabilizers. Pairing
+with these rows reads the two coordinates at each site, which proves
+completeness. A zero-qubit register has empty, consistent planes and
+no legal gate or measurement site.
+
+The [Clifford proof](verification/dense_clifford.rs) checks the exact
+label and phase of every output generator. The unsigned transformations
+are involutions that preserve the symplectic pairing. Applying the
+inverse to two labels with matching output commutators gives two labels
+with matching input commutators, so completeness is preserved. The
+imaginary phase bit tracks the parity of X and Z overlaps.
+
+| Direct gate | Change to the stored phase in X-before-Z order |
+| --- | --- |
+| X, Y, Z | Negate rows that anticommute with the gate. |
+| H | Negate once per target with both X and Z. |
+| S (`sz`), S† (`szdg`) | Multiply by i or −i on rows with X at the target. |
+| CX | Leave the phase unchanged. |
+| CZ | Negate rows with X at both sites, including destabilizers. |
+
+The [phase kernel](src/dense_stab/phase.rs) updates both families.
+Its [proof](verification/dense_phase.rs) covers carries between phase
+bits and both writes when the CZ targets share a row word. For batched
+CX, the [two-pass proof](verification/dense_cx_batch.rs) pairs prefixes
+of equal length from the stabilizer and destabilizer runs. This recovers
+the signed action in gate order without requiring the pairing to hold
+halfway through a batch.
+
+The `check_bell` example connects initialization, H, CX and either random
+Z branch to a repeated readout without assuming a valid input tableau.
+
+## Clifford circuits in `DenseStab`
+
+The [circuit proof](verification/dense_commands.rs) starts at reset
+or at any valid nonempty register. It covers arbitrarily many batches
+in the order returned by `TickCircuit`. Each batched command extends
+a [history](verification/dense_circuit.rs) of signed states reached by
+the verified kernels. No history is stored by the simulator.
+
+- A capacity error anywhere in the circuit leaves the register unchanged.
+  A rejected command leaves both the register and the existing results
+  unchanged. A later rejection during a run leaves exactly the preceding
+  successful prefix in effect.
+- Validated, in-range circuits of supported fixed gates, preparations
+  and measurements succeed. For each fixed unitary, Verus checks the
+  [ordered list of primitive gates and operands](verification/dense_plan.rs).
+- On success, the result vector contains exactly the public reads in
+  command and operand order, including their determinism flags.
+  MX brackets the Z reads with H. MPZ reports the original outcomes
+  and applies X to precisely the sites that returned one. PZ and QAlloc
+  perform the same correction internally. PX follows it with H. Those
+  preparation reads contribute no public results.
+
+Use `just verus` so the [Python adapter](verification/verify_circuit.py)
+specializes the Rust bodies of `try_apply_gate`, `CircuitExecutor::run`,
+the dispatch matches and the inherited `CliffordGateable` methods.
+Running Verus directly on `dense_mz.rs` omits the specialization.
+The adapter translates selected iterator operations to verified indexed
+loops and removes diagnostics, redundant checks and scalar global phases.
+The proof trusts that translation, actual tick iteration, the shape facts
+from `Gate::validate`, allocation and the simulator's field wiring.
+The checked callers for H, CX, CZ, MZ and the phase update shared by X, Y,
+Z, S and S† model the backend wrappers. The adapter fails if the CZ or
+phase wrapper, including the order of its fields, stops matching the model.
+Native tests check the H, CX and MZ wrappers.
+An arbitrary bit supplies each random branch. For rotations, the driver
+models recognition with symbolic components and checks admission before
+mutation, including on empty batches. It verifies the Rust named dispatch
+matches. The composite rotation loops are modeled separately. Numerical
+angle recognition, the full rotation-to-primitive mapping and sampling
+probabilities remain outside the theorem.
+
+The [two-qubit test](tests/dense_collapse.rs) checks direct gates and
+random Z measurements on all 11,520 signed tableaux in `DenseStab`, its
+single-layout variants and the three `GpuStab` layouts. For all 38 named Cliffords in `DenseStab` it also
+compares `U P` with `P′ U` using canonical matrices for every signed
+nonidentity two-qubit Pauli `P` and its simulated image `P′`. This tests
+whether the decompositions implement the intended unitaries up to global
+phase.
+The [circuit tests](tests/dense_circuit.rs) exercise the concrete Rust
+path, including rotations, spilled batches, errors and qubit reuse.
+
 ## Batched Hadamards in `DenseStab`
 
 Hadamard conjugation exchanges X and Z and negates Y. For each target,
@@ -134,7 +228,7 @@ For a circuit-level comparison that includes X preparation and readout, run
 
 Run `just verus` from the repository root with the toolchain pinned in the
 [Verus workflow](../../.github/workflows/verus.yml). The
-[CX driver](verification/dense_cx.rs) checks both production kernels
+[CX module](verification/dense_cx.rs) checks both production kernels
 against the same column XOR specification and relates the resulting
 Pauli labels to CX conjugation on computational basis states.
 
@@ -161,8 +255,8 @@ use a just-written column as its source.
 For columns of 5–15 words, AVX2 builds give the compiler a constant loop
 length to help it vectorize the XOR. Verus checks both dispatch choices
 against the same contract on every host. This covers the Rust source and
-assumes correct code generation. The separate row XOR used in measurement,
-including its AVX2 implementation, is outside this proof.
+assumes correct code generation. The [random measurement proof](#random-z-measurement)
+covers the separate row XOR used during collapse.
 
 The `cx_preserves_dual_views` test checks public dispatch, both generator
 sets and phase storage. It derives both expected layouts from input rows
@@ -280,6 +374,12 @@ generators. Their product is ±IZ, so the result must follow the second
 generator’s sign. The example has no preconditions and fails verification
 if the shared input contract excludes either case.
 
+The shared [transpose predicate](verification/dense_views.rs) requires
+agreement on live entries and zero row padding. Otherwise two unused
+bits can add a crossing in the last packed word. The signed tableau
+invariant includes both the transpose and zero column padding. The
+caller must still select the correct fields and clear the scratch buffer.
+
 The simulator remains responsible for keeping the views synchronized,
 passing the correct planes, width and valid qubit to the scan, zeroing
 padding and clearing scratch before the row product.
@@ -298,6 +398,12 @@ kani crates/pecos-simulators/verification/dense_mz_scan.rs --output-format terse
 
 The `dense_mz_` tests exercise selection, phases, scratch reuse and
 dispatch. The `col_only_mz_` tests cover additional column-only behavior.
+The [GHZ test](tests/dense_measurement.rs) forces both branches and checks
+the resulting X parity across packed word boundaries. Run it with
+`cargo test --locked -p pecos-simulators --test dense_measurement`.
+Run `just miri-setup` and `just miri` to exercise these public calls and
+the input guards under Miri. This covers the executed paths on the
+selected target. Keep native tests for SIMD code.
 
 ### Random Z measurement
 
@@ -318,38 +424,60 @@ update against addition of phase exponents modulo four. A selected row
 adds the pivot phase and two quarter turns for odd crossing parity.
 Unselected rows retain their phases.
 
-The callers supply the original pivot phase and the affected rows.
-`DenseStab` and `DenseStabColOnly` also share a verified calculation
+`DenseStab` and `DenseStabColOnly` share a verified calculation
 of the crossing parity. For each selected row it XORs the **old**
 destination X bits at the supplied pivot Z sites. A positive X-only
 pivot needs no phase update. The other layouts compute the parity in
 their own row loops.
 The `random_mz_` tests exercise that wiring and the exported Y phase.
 
-In `DenseStab`, both column planes use the verified `xor_support`
-helper. The stabilizer mask includes the pivot, so its support XORs
-with itself and disappears. The paired destabilizer is excluded during
-phase and row multiplication. After its old columns are cleared, adding
-its bit to the column mask copies the old pivot into the empty lane.
-The Z sites from the phase calculation are reused before collecting X.
+Both dense layouts use the same
+[pivot selector](src/dense_stab_variants/mz_pivot.rs). Given a valid site,
+correctly sized planes and a nonempty, zero-padded stabilizer X column,
+the [selection rule](verification/mz_pivot.rs) picks an anticommuting
+row with the fewest X plus Z positions, counting Y twice. The lowest
+index wins ties. A lone candidate needs no score. A score of one is
+already minimal. The [packed cost proof](verification/mz_score.rs)
+shows that counting bits of the transposed rows in `DenseStab` gives
+the same score as scanning live columns in `DenseStabColOnly`.
 
-The Verus caller `check_pivot_support` proves this cancellation and copy
-for any site and pivot lane, assuming the masks include the pivot, the
-site list describes its support without duplicates and the paired lane
-has been cleared. The Rust test `random_mz_replaces_pivot_in_both_views`
-checks pivot rows 127 and 128 on either side of a packed word boundary.
-It checks removal of stale Y support, both forced outcomes and repeat
-measurement. Site collection, clearing the old paired support and the
-full collapse sequence remain outside this proof.
+#### Dual layout
 
-For `DenseStabColOnly`, Verus also checks the
-[pivot selector](src/dense_stab_variants/mz_pivot.rs) against its
-[selection rule](verification/mz_pivot.rs). Given a valid site, correctly
-sized planes and a nonempty, zero-padded stabilizer X column at that site,
-the chosen row anticommutes with Z. To preserve generator order, the
-selector minimizes the number of X positions plus the number of Z
-positions, counting Y twice. The lowest row index wins a tie. A lone
-candidate needs no score, and a score of one is already minimal.
+The [production kernel](src/dense_stab/collapse.rs) first removes stale
+support of the old paired destabilizer from the columns. It collects
+the original stabilizer pivot's X and Z sites in two reusable buffers.
+Both passes use these lists. The first updates the destabilizers and
+copies the pivot into its paired row. The second reads that copy while
+updating the stabilizers. This ordering gives each row XOR a disjoint
+source and destination.
+
+Each pass takes a snapshot of its measured X column. The signed products
+and row XORs exclude the pivot. The column XORs include it, so the cleared
+destabilizer lane receives the old support and the stabilizer lane cancels
+itself. The kernel then installs signed Z in both views.
+
+The [dual-layout proof](verification/mz_dual.rs) verifies the branch
+test, site collection, clearing, mask traversal, signed products, pivot
+transfer and replacement. It establishes the word updates required by
+the [transpose proof](verification/mz_collapse_rows.rs) on all four planes.
+The caller `check_measurement` runs the branch test again after collapse
+and checks the outcome with both deterministic products.
+
+The [row XOR](src/dense_stab/xor.rs) uses safe Rust for the one- and
+two-word cases, four-word blocks and scalar tail. Verus checks every
+destination word for arbitrary equal-length slices. The compiler can
+vectorize the same source on different targets. The proof assumes
+correct compiler and CPU behavior. CI also runs a
+[native test](verification/dense_xor.rs) with optimization enabled on
+widths 0 through 257, varying slice offsets and checking guard words.
+
+`random_mz_replaces_pivot_in_both_views` checks pivot rows 127 and 128
+on either side of a word boundary. `random_mz_vector_blocks_and_tails`
+forces both outcomes with a signed Y product spanning every word. It
+checks exact cancellation in both row families, all four transposes,
+padding and repeatability through widths of 17 words.
+
+#### Column-only layout
 
 The column-only implementation copies the pivot while collecting its
 X and Z sites. Verus checks each plane separately. The paired
@@ -375,10 +503,47 @@ keep their bits. The copy proof establishes the bounds and uniqueness
 of each site list. The `col_only_mz_cancels_signed_y_on_multiple_stabilizers`
 test checks both outcomes with selected rows spanning three words.
 
-The caller still supplies the planes, measured column and old pivot
-phase. The proofs do not cover the full call sequence, replacement of
-the pivot support with Z, tableau validity after collapse or outcome
-probabilities. The dual layout shares the column XOR proof described above.
+### Validity after random collapse
+
+The [preservation theorem](verification/mz_collapse.rs) covers either
+outcome and any stabilizer pivot that anticommutes with Z on the measured
+qubit. A valid input has correctly sized, zero-padded planes and a complete
+basis of Hermitian generators. Stabilizers commute with each other, as do
+destabilizers. Each stabilizer anticommutes with exactly its paired
+destabilizer. Completeness means the commutators with all rows distinguish
+any two different Pauli labels.
+
+The theorem preserves all these properties. For completeness, the old
+pivot survives as a destabilizer, so the commutators with the surviving
+old rows can be recovered. The new Z distinguishes the two possibilities
+left by retiring the old paired destabilizer. The proof also derives
+an empty stabilizer X column and exactly one selected destabilizer at
+the measured site. Its partner is Z with the requested sign.
+
+For `DenseStabColOnly`, Verus checks the [production kernel](src/dense_stab_variants/collapse.rs)
+from pivot selection through both signed products, sparse clearing and
+installation of the new pivot. The [packed proof](verification/mz_packed.rs)
+derives the signed collapse rule from those operations. Its caller
+`check_collapse_and_repeat` applies the deterministic sign helpers to the
+output and proves that an immediate repeat returns the chosen outcome.
+`check_plus` exercises both layouts on a concrete one-qubit |+⟩ input.
+
+Both layouts require correctly sized buffers, an in-range site, a valid
+tableau and a branch outcome. The dual layout also requires matching row
+and column views. Both collapse kernels require a nonempty stabilizer X
+column. Verus checks the dual-layout branch test. The column-only scan
+has the bounded Kani check described above. The initialization and
+gate preservation proofs apply to `DenseStab`. The column-only layout
+still assumes a valid input. Public field wiring, the random draw and
+its probabilities remain outside the collapse proofs. The
+[two-qubit test](tests/dense_collapse.rs) exercises both public forced
+measurement paths on all 11,520 signed tableaux. It composes Pauli
+operators on computational basis states to check the exact signed rows
+and verifies repeatability for both branches of every random Z measurement.
+The same file checks the signed collapse rule on random 70-qubit tableaux,
+where rows and columns cross 32-bit and 64-bit word boundaries. Both tests
+also cover the other layouts, which have no collapse proof.
+Run `cargo test --locked -p pecos-simulators --test dense_collapse`.
 
 ### Benchmarking deterministic Z measurement
 

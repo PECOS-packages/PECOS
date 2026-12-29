@@ -2,6 +2,7 @@
 //
 // Licensed under the Apache License, Version 2.0
 //! Check the dual-layout CX update on the X and Z planes of either generator set.
+use super::dense_views::transposed;
 use super::set_bits::clear_lowest;
 use super::{bit, changed, column_action, conjugated, spans, updated, valid, xor_bit};
 use vstd::prelude::*;
@@ -11,7 +12,7 @@ mod cx;
 
 verus! {
 
-spec fn pos(stride: usize, word: usize, block: usize, k: u32) -> int {
+pub(crate) open spec fn pos(stride: usize, word: usize, block: usize, k: u32) -> int {
     (block * 64 + k) * stride + word
 }
 
@@ -254,7 +255,7 @@ proof fn advance(
 }
 
 // A padded column may subsequently be used as the source of another CX.
-spec fn padded(c: Seq<u64>, n: usize, w: usize, q: usize) -> bool {
+pub(crate) open spec fn padded(c: Seq<u64>, n: usize, w: usize, q: usize) -> bool {
     forall|i: usize, k: u32| i < w && k < 64 && #[trigger] bit(c[q * w + i], k) ==> i * 64 + k < n
 }
 
@@ -329,7 +330,7 @@ proof fn preserve_padding(
 }
 
 // The two packed views agree at every live generator in a column.
-spec fn agrees(rows: Seq<u64>, cols: Seq<u64>, n: usize, w: usize, q: usize) -> bool {
+pub(crate) open spec fn agrees(rows: Seq<u64>, cols: Seq<u64>, n: usize, w: usize, q: usize) -> bool {
     forall|i: usize, k: u32|
         i < w && k < 64 && i * 64 + k < n ==> bit(
             rows[pos(w, (q / 64) as usize, i, k)],
@@ -417,7 +418,7 @@ spec fn applied(
     &&& progress(r, rows, c, w, src, dst, w as int)
 }
 
-spec fn consistent(rows: Seq<u64>, cols: Seq<u64>, n: usize, w: usize) -> bool {
+pub(crate) open spec fn consistent(rows: Seq<u64>, cols: Seq<u64>, n: usize, w: usize) -> bool {
     &&& rows.len() == n * w
     &&& cols.len() == n * w
     &&& forall|q: usize| q < n ==> #[trigger] agrees(rows, cols, n, w, q)
@@ -472,6 +473,51 @@ proof fn finish(
     }
 }
 
+// The live columns already agree by finish. CX only toggles a live
+// destination bit, so zero row padding survives even in its last word.
+proof fn preserve_transpose(
+    before: Seq<u64>,
+    after: Seq<u64>,
+    c: Seq<u64>,
+    d: Seq<u64>,
+    n: usize,
+    w: usize,
+    src: usize,
+    dst: usize,
+)
+    requires
+        src < n,
+        dst < n,
+        w == (n + 63) / 64,
+        transposed(n as int, before, c),
+        applied(before, after, c, d, w, src, dst),
+        consistent(after, d, n, w),
+    ensures
+        transposed(n as int, after, d),
+{
+    assert forall|g: int, j: int, k: u32|
+        0 <= g < n && 0 <= j < w && k < 64 implies
+            #[trigger] bit(after[g * w + j], k) == (64 * j + k < n &&
+                bit(d[(64 * j + k) * w + g / 64], (g % 64) as u32)) by {
+        let block = (g / 64) as usize;
+        let lane = (g % 64) as u32;
+        let q = 64 * j + k;
+        slot(w, block, lane, n, j as usize);
+        assert(pos(w, j as usize, block, lane) == g * w + j);
+        if q < n {
+            assert(agrees(after, d, n, w, q as usize));
+            assert(q / 64 == j && q % 64 == k);
+            assert(bit(after[pos(w, j as usize, block, lane)], k) == bit(d[q * w + block], lane));
+        } else {
+            assert(!bit(before[g * w + j], k));
+            if j == dst / 64 {
+                masked_bit(before[g * w + j], (dst % 64) as u32, k);
+            }
+            assert(!bit(after[pos(w, j as usize, block, lane)], k));
+        }
+    }
+}
+
 // Check the production two-plane kernel. A plane can be used for either
 // stabilizers or destabilizers, with no assumptions about their labels.
 fn check_cx(
@@ -497,6 +543,8 @@ fn check_cx(
         conjugated(old(x)@, old(z)@, final(x)@, final(z)@, w, c, t),
         consistent(final(rx)@, final(x)@, n, w),
         consistent(final(rz)@, final(z)@, n, w),
+        transposed(n as int, old(rx)@, old(x)@) ==> transposed(n as int, final(rx)@, final(x)@),
+        transposed(n as int, old(rz)@, old(z)@) ==> transposed(n as int, final(rz)@, final(z)@),
 {
     proof {
         allocated(old(rx)@, old(x)@, n, w, c, t);
@@ -509,7 +557,29 @@ fn check_cx(
         column_action(old(x)@, old(z)@, x@, z@, w, c, t);
         finish(old(rx)@, rx@, old(x)@, x@, n, w, c, t);
         finish(old(rz)@, rz@, old(z)@, z@, n, w, t, c);
+        if transposed(n as int, old(rx)@, old(x)@) {
+            preserve_transpose(old(rx)@, rx@, old(x)@, x@, n, w, c, t);
+        }
+        if transposed(n as int, old(rz)@, old(z)@) {
+            preserve_transpose(old(rz)@, rz@, old(z)@, z@, n, w, t, c);
+        }
     }
+}
+
+// Project the per-plane postconditions used by the signed tableau proof.
+pub(crate) fn apply(
+    rx: &mut [u64], rz: &mut [u64], x: &mut [u64], z: &mut [u64],
+    n: usize, w: usize, c: usize, t: usize,
+)
+    requires
+        c < n, t < n, c != t, w == (n + 63) / 64,
+        consistent(old(rx)@, old(x)@, n, w), consistent(old(rz)@, old(z)@, n, w),
+        transposed(n as int, old(rx)@, old(x)@), transposed(n as int, old(rz)@, old(z)@),
+    ensures
+        changed(old(x)@, final(x)@, w, c, t), changed(old(z)@, final(z)@, w, t, c),
+        transposed(n as int, final(rx)@, final(x)@), transposed(n as int, final(rz)@, final(z)@),
+{
+    check_cx(rx, rz, x, z, n, w, c, t);
 }
 
 } // verus!

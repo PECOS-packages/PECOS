@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0
 //! Check both storage updates for a packed Hadamard batch.
 use super::bit;
+use super::dense_views::transposed;
 use vstd::prelude::*;
 
 #[path = "../src/dense_stab/h.rs"]
@@ -114,7 +115,7 @@ proof fn exchange(a: u64, b: u64, mask: u64)
 // Stand-in for the transparent pecos_core tuple struct. The production
 // loop only reads the field, with no calls to an unverified conversion.
 #[derive(Copy, Clone)]
-struct QubitId(usize);
+pub(crate) struct QubitId(pub(crate) usize);
 
 fn snapshot(a: &[u64]) -> (s: Ghost<Seq<u64>>)
     ensures
@@ -125,13 +126,13 @@ fn snapshot(a: &[u64]) -> (s: Ghost<Seq<u64>>)
 
 // Reference semantics of the first i targets. A repeated site cancels.
 // H preserves X & Z, so every Y sign can be read from the input columns.
-spec fn odd(t: Seq<QubitId>, i: int, q: int) -> bool
+pub(crate) open spec fn odd(t: Seq<QubitId>, i: int, q: int) -> bool
     decreases i,
 {
     i > 0 && (odd(t, i - 1, q) != (t[i - 1].0 == q))
 }
 
-spec fn signs(x: Seq<u64>, z: Seq<u64>, m: Seq<u64>, t: Seq<QubitId>, i: int, j: int) -> u64
+pub(crate) open spec fn signs(x: Seq<u64>, z: Seq<u64>, m: Seq<u64>, t: Seq<QubitId>, i: int, j: int) -> u64
     decreases i,
 {
     if i <= 0 {
@@ -142,7 +143,7 @@ spec fn signs(x: Seq<u64>, z: Seq<u64>, m: Seq<u64>, t: Seq<QubitId>, i: int, j:
     }
 }
 
-spec fn columns_at(
+pub(crate) open spec fn columns_at(
     x: Seq<u64>,
     z: Seq<u64>,
     a: Seq<u64>,
@@ -160,7 +161,7 @@ spec fn columns_at(
         }
 }
 
-spec fn signs_at(
+pub(crate) open spec fn signs_at(
     x: Seq<u64>,
     z: Seq<u64>,
     m: Seq<u64>,
@@ -254,7 +255,7 @@ proof fn advance_signs(
 
 // A set bit in the pending word accounts for a column swap that has
 // not yet reached the rows. Quantify over all lanes, including padding.
-spec fn rows_at(
+pub(crate) open spec fn rows_at(
     x: Seq<u64>,
     z: Seq<u64>,
     a: Seq<u64>,
@@ -366,7 +367,7 @@ spec fn current(t: Seq<QubitId>, i: int) -> int {
 
 // Relate the packed sign calculation to one generator. Each occurrence
 // of Y contributes a minus, independently of every other site.
-spec fn y_parity(x: Seq<u64>, z: Seq<u64>, t: Seq<QubitId>, i: int, w: int, g: usize) -> bool
+pub(crate) open spec fn y_parity(x: Seq<u64>, z: Seq<u64>, t: Seq<QubitId>, i: int, w: int, g: usize) -> bool
     decreases i,
 {
     if i <= 0 {
@@ -378,7 +379,7 @@ spec fn y_parity(x: Seq<u64>, z: Seq<u64>, t: Seq<QubitId>, i: int, w: int, g: u
     }
 }
 
-proof fn sign_parity(x: Seq<u64>, z: Seq<u64>, m: Seq<u64>, t: Seq<QubitId>, i: int, g: usize)
+pub(crate) proof fn sign_parity(x: Seq<u64>, z: Seq<u64>, m: Seq<u64>, t: Seq<QubitId>, i: int, g: usize)
     requires
         0 <= i <= t.len(),
         g as int / 64 < m.len(),
@@ -407,6 +408,76 @@ spec fn site(plane: Seq<u64>, n: usize, r: usize, q: usize) -> bool {
     bit(plane[r * ((n + 63) / 64) + q / 64], (q % 64) as u32)
 }
 
+// Both views swap the same live sites. Either choice in a padded row
+// lane gives zero because both input planes are zero there.
+proof fn preserve_transpose(
+    rx: Seq<u64>,
+    rz: Seq<u64>,
+    cx: Seq<u64>,
+    cz: Seq<u64>,
+    rows: Seq<u64>,
+    cols: Seq<u64>,
+    targets: Seq<QubitId>,
+    n: usize,
+    w: usize,
+)
+    requires
+        w == (n + 63) / 64,
+        transposed(n as int, rx, cx),
+        transposed(n as int, rz, cz),
+        rows_at(rx, rz, rows, targets, targets.len() as int, n, w, 0, 0),
+        columns_at(cx, cz, cols, targets, targets.len() as int, n, w),
+    ensures
+        transposed(n as int, rows, cols),
+{
+    assert forall|g: int, j: int, k: u32|
+        0 <= g < n && 0 <= j < w && k < 64 implies
+            #[trigger] bit(rows[g * w + j], k) == (64 * j + k < n &&
+                bit(cols[(64 * j + k) * w + g / 64], (g % 64) as u32)) by {
+        assert(!bit(0, k)) by (bit_vector) requires k < 64;
+        let q = 64 * j + k;
+        let lane = (g % 64) as u32;
+        assert(bit(rx[g * w + j], k) == (q < n && bit(cx[q * w + g / 64], lane)));
+        assert(bit(rz[g * w + j], k) == (q < n && bit(cz[q * w + g / 64], lane)));
+    }
+}
+
+// Expose the entire signed batch to the global invariant proof.
+pub(crate) fn apply(
+    rx: &mut [u64],
+    rz: &mut [u64],
+    cx: &mut [u64],
+    cz: &mut [u64],
+    minus: &mut [u64],
+    n: usize,
+    targets: &[QubitId],
+)
+    requires
+        old(minus)@.len() == (n + 63) / 64,
+        old(rx)@.len() == old(rz)@.len() == old(cx)@.len() == old(cz)@.len() == n * old(
+            minus,
+        )@.len(),
+        forall|i: int| 0 <= i < targets@.len() ==> #[trigger] targets@[i].0 < n,
+    ensures
+        columns_at(old(cx)@, old(cz)@, final(cx)@, targets@, targets@.len() as int, n, old(minus).len()),
+        columns_at(old(cz)@, old(cx)@, final(cz)@, targets@, targets@.len() as int, n, old(minus).len()),
+        signs_at(old(cx)@, old(cz)@, old(minus)@, final(minus)@, targets@, targets@.len() as int),
+        rows_at(old(rx)@, old(rz)@, final(rx)@, targets@, targets@.len() as int, n, old(minus).len(), 0, 0),
+        rows_at(old(rz)@, old(rx)@, final(rz)@, targets@, targets@.len() as int, n, old(minus).len(), 0, 0),
+        transposed(n as int, old(rx)@, old(cx)@) && transposed(n as int, old(rz)@, old(cz)@)
+            ==> transposed(n as int, final(rx)@, final(cx)@) && transposed(n as int, final(rz)@, final(cz)@),
+{
+    unsafe {
+        h::batch(rx, rz, cx, cz, minus, n, targets);
+    }
+    proof {
+        if transposed(n as int, old(rx)@, old(cx)@) && transposed(n as int, old(rz)@, old(cz)@) {
+            preserve_transpose(old(rx)@, old(rz)@, old(cx)@, old(cz)@, rx@, cx@, targets@, n, minus.len());
+            preserve_transpose(old(rz)@, old(rx)@, old(cz)@, old(cx)@, rz@, cz@, targets@, n, minus.len());
+        }
+    }
+}
+
 // Check agreement at any site, including sites outside the batch.
 fn check_batch(
     rx: &mut [u64],
@@ -430,6 +501,8 @@ fn check_batch(
         site(old(rx)@, n, g, q) == site(old(cx)@, n, q, g),
         site(old(rz)@, n, g, q) == site(old(cz)@, n, q, g),
     ensures
+        transposed(n as int, old(rx)@, old(cx)@) && transposed(n as int, old(rz)@, old(cz)@)
+            ==> transposed(n as int, final(rx)@, final(cx)@) && transposed(n as int, final(rz)@, final(cz)@),
         site(final(rx)@, n, g, q) == site(final(cx)@, n, q, g),
         site(final(rz)@, n, g, q) == site(final(cz)@, n, q, g),
         bit(final(minus)@[g as int / 64], (g % 64) as u32) == (bit(
@@ -444,9 +517,7 @@ fn check_batch(
             g,
         )),
 {
-    unsafe {
-        h::batch(rx, rz, cx, cz, minus, n, targets);
-    }
+    apply(rx, rz, cx, cz, minus, n, targets);
     proof {
         let lane = (q % 64) as u32;
         assert(!bit(0, lane)) by (bit_vector)

@@ -44,6 +44,7 @@ fn apply_row(x: &[u64], z: &[u64], base: usize, basis: &mut [u64], folded: u64) 
         fits(selected@, signs@, imag@, x@, z@),
         old(basis)@ == Seq::new(selected@.len(), |j:int| 0u64),
     ensures
+        final(basis).len() == old(basis).len(),
         result == (product(selected@, signs@, imag@, x@, z@, selected@.len() as int).phase >= 2)
 ))]
 pub(super) fn product_sign(

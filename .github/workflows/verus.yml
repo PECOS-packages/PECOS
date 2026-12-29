@@ -13,6 +13,13 @@ on:
       - 'crates/pecos-quantum/src/pauli_sequence.rs'
       - 'crates/pecos-quantum/src/pauli_sequence/**'
       - 'crates/pecos-quantum/verification/**'
+      - 'crates/pecos-core/src/gate_type.rs'
+      - 'crates/pecos-core/src/gates.rs'
+      - 'crates/pecos-quantum/src/tick_circuit.rs'
+      - 'crates/pecos-simulators/src/quantum_simulator.rs'
+      - 'crates/pecos-simulators/src/circuit_executor.rs'
+      - 'crates/pecos-simulators/src/clifford_gateable.rs'
+      - 'crates/pecos-simulators/src/clifford_rotation.rs'
       - 'crates/pecos-simulators/src/dense_stab.rs'
       - 'crates/pecos-simulators/src/dense_stab/**'
       - 'crates/pecos-simulators/src/dense_stab_variants.rs'
@@ -29,6 +36,13 @@ on:
       - 'crates/pecos-quantum/src/pauli_sequence.rs'
       - 'crates/pecos-quantum/src/pauli_sequence/**'
       - 'crates/pecos-quantum/verification/**'
+      - 'crates/pecos-core/src/gate_type.rs'
+      - 'crates/pecos-core/src/gates.rs'
+      - 'crates/pecos-quantum/src/tick_circuit.rs'
+      - 'crates/pecos-simulators/src/quantum_simulator.rs'
+      - 'crates/pecos-simulators/src/circuit_executor.rs'
+      - 'crates/pecos-simulators/src/clifford_gateable.rs'
+      - 'crates/pecos-simulators/src/clifford_rotation.rs'
       - 'crates/pecos-simulators/src/dense_stab.rs'
       - 'crates/pecos-simulators/src/dense_stab/**'
       - 'crates/pecos-simulators/src/dense_stab_variants.rs'
@@ -76,3 +90,8 @@ jobs:
           echo "$RUNNER_TEMP/verus-x86-linux" >> "$GITHUB_PATH"
       - name: Verify production kernels
         run: just verus
+      - name: Test optimized dense row XOR on the runner CPU
+        run: |
+          rustc +1.100.1 --edition=2024 --test -O -C target-cpu=native \
+            crates/pecos-simulators/verification/dense_xor.rs -o "$RUNNER_TEMP/dense-xor"
+          "$RUNNER_TEMP/dense-xor"

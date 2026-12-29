@@ -105,6 +105,7 @@ nav:
   - api/api-reference.md
 - Development:
   - development/DEVELOPMENT.md
+  - Verifying Optimizations: development/verification.md
   - Developer Tools CLI: development/dev-tools.md
   - Documentation Testing: development/doc-testing.md
   - SLR and QECLib: development/slr-qeclib.md

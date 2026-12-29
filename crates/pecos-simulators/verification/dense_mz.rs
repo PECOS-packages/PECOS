@@ -1,7 +1,9 @@
 // Copyright 2026 The PECOS Developers
 //
 // Licensed under the Apache License, Version 2.0
-//! Generator selection, signed row products and pivot transfer for Z measurement.
+//! Shared driver for dense initialization, Clifford gates, deterministic Z
+//! readout, signed random collapse and repeat measurement. Run through
+//! verify_circuit.py (just verus) to include the public circuit bodies.
 #![feature(proc_macro_hygiene)]
 use vstd::prelude::*;
 
@@ -10,6 +12,8 @@ mod mz;
 mod mz_selection;
 #[path = "../src/dense_stab/pivot.rs"]
 mod pivot;
+mod dense_cx;
+mod dense_views;
 mod set_bits;
 use set_bits::{bit, clear_lowest};
 
@@ -379,13 +383,17 @@ proof fn support_step(
         orig[q * width + k]
     } by {
         let idx = q * width + k;
-        assert((idx == i) == (q == sites[j] && k == w)) by (nonlinear_arith)
-            requires
-                idx == q * width + k,
-                i == sites[j] * width + w,
-                0 <= k < width,
-                0 <= w < width,
-        ;
+        // Different sites occupy disjoint ranges of width words.
+        if q < sites[j] {
+            vstd::arithmetic::mul::lemma_mul_inequality(q + 1, sites[j] as int, width);
+            assert((q + 1) * width == q * width + width) by (nonlinear_arith);
+            assert(idx < i);
+        } else if sites[j] < q {
+            vstd::arithmetic::mul::lemma_mul_inequality(sites[j] + 1, q as int, width);
+            assert((sites[j] + 1) * width == sites[j] * width + width) by (nonlinear_arith);
+            assert(i < idx);
+        }
+        assert((idx == i) == (q == sites[j] && k == w));
         assert(plane[idx] == if listed(sites, j + (k < w) as int, q) {
             orig[idx] ^ mask[k]
         } else {

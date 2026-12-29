@@ -849,6 +849,7 @@ impl<R: Rng> SparseStateVecAoS<R> {
     }
 
     fn apply_canonical_clifford(&mut self, gate: Clifford, qubits: &[QubitId]) -> &mut Self {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits, "SparseStateVecAoS");
         let matrix = gate
             .canonical_1q_matrix()
             .expect("single-qubit Clifford must have a canonical matrix");
@@ -886,7 +887,12 @@ impl<R: Rng + Debug> QuantumSimulator for SparseStateVecAoS<R> {
 // =============================================================================
 
 impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits(), "SparseStateVecAoS");
+    }
+
     fn apply_global_phase(&mut self, phase: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let unit_phase = Complex64::from_polar(1.0, phase.to_radians_signed());
         let mut global_phase = Complex64::new(1.0, 0.0);
         for _ in qubits {
@@ -903,6 +909,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     // -------------------------------------------------------------------------
 
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.ensure_sorted();
             self.apply_h_simd(q.0);
@@ -931,6 +938,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if qubits.is_empty() {
             return self;
         }
@@ -953,6 +961,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         // Y|0⟩ = i|1⟩, Y|1⟩ = -i|0⟩
         // Batched: flip bits (like X) + phase = i^k * (-1)^n_ones
         // where k = number of qubits, n_ones = count of bits that were 1
@@ -997,6 +1006,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         // Z only affects phase of |1⟩ states - can do in-place
         // Optimization: single pass with combined mask instead of one pass per qubit
         // Z(q0) * Z(q1) * ... negates if odd number of specified qubits are |1⟩
@@ -1026,6 +1036,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         // S gate: |1⟩ -> i|1⟩
         // Batched: i^(count_ones) where count is over combined mask
         // i^0=1, i^1=i, i^2=-1, i^3=-i (cycle of 4)
@@ -1059,6 +1070,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn szdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         // S-dagger: |1⟩ -> -i|1⟩
         // Batched: (-i)^(count_ones)
         // (-i)^0=1, (-i)^1=-i, (-i)^2=-1, (-i)^3=i (cycle of 4)
@@ -1091,6 +1103,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn sx(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let a = Complex64::new(0.5, 0.5);
         let b = Complex64::new(0.5, -0.5);
 
@@ -1102,6 +1115,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn sxdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let a = Complex64::new(0.5, -0.5);
         let b = Complex64::new(0.5, 0.5);
 
@@ -1113,6 +1127,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn sy(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let a = Complex64::new(0.5, 0.5);
         let b = Complex64::new(-0.5, -0.5);
         let c = Complex64::new(0.5, 0.5);
@@ -1125,6 +1140,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn sydg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let a = Complex64::new(0.5, -0.5);
         let b = Complex64::new(0.5, -0.5);
         let c = Complex64::new(-0.5, 0.5);
@@ -1173,7 +1189,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     // -------------------------------------------------------------------------
 
     fn sxx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SXX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SXX");
         for &(q1, q2) in pairs {
             self.apply_two_qubit_pauli_root(q1.0, q2.0, false, false);
         }
@@ -1181,7 +1197,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn sxxdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SXXDG");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SXXDG");
         for &(q1, q2) in pairs {
             self.apply_two_qubit_pauli_root(q1.0, q2.0, false, true);
         }
@@ -1189,7 +1205,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn syy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SYY");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SYY");
         for &(q1, q2) in pairs {
             self.apply_two_qubit_pauli_root(q1.0, q2.0, true, false);
         }
@@ -1197,7 +1213,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn syydg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SYYDG");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SYYDG");
         for &(q1, q2) in pairs {
             self.apply_two_qubit_pauli_root(q1.0, q2.0, true, true);
         }
@@ -1205,7 +1221,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn szz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SZZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SZZ");
         for &(q1, q2) in pairs {
             self.apply_szz_root(q1.0, q2.0, false);
         }
@@ -1213,7 +1229,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn szzdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SZZDG");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SZZDG");
         for &(q1, q2) in pairs {
             self.apply_szz_root(q1.0, q2.0, true);
         }
@@ -1221,7 +1237,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         if pairs.len() == 1 {
             // Single pair: relabel the affected support indices in O(k).
             self.ensure_sorted();
@@ -1249,7 +1265,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CZ");
         if pairs.len() == 1 {
             // Single pair: simple path
             let q1_mask = 1usize << pairs[0].0.0;
@@ -1283,7 +1299,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn cy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CY");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CY");
         // CY: if control=1, apply Y to target
         // Y|0⟩ = i|1⟩, Y|1⟩ = -i|0⟩
 
@@ -1331,7 +1347,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn swap(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SWAP");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SWAP");
         if pairs.len() == 1 {
             // Single SWAP: simple path
             let mask1 = 1usize << pairs[0].0.0;
@@ -1372,7 +1388,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn iswap(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "ISWAP");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "ISWAP");
         // iSWAP: |00⟩→|00⟩, |01⟩→i|10⟩, |10⟩→i|01⟩, |11⟩→|11⟩
         // Swaps bits when they differ, multiplies by i for each swap
 
@@ -1432,6 +1448,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     // -------------------------------------------------------------------------
 
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         if qubits.is_empty() {
             return Vec::new();
         }
@@ -1551,6 +1568,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     // bits in the measured positions.
 
     fn pz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if qubits.is_empty() {
             return self;
         }
@@ -1575,6 +1593,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn pnz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if qubits.is_empty() {
             return self;
         }
@@ -1603,6 +1622,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     // -------------------------------------------------------------------------
 
     fn mpz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         if qubits.is_empty() {
             return Vec::new();
         }
@@ -1628,6 +1648,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
     }
 
     fn mpnz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         if qubits.is_empty() {
             return Vec::new();
         }
@@ -1657,6 +1678,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecAoS<R> {
 
 impl<R: Rng + Debug> ArbitraryRotationGateable for SparseStateVecAoS<R> {
     fn rx(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         let cos = (theta / 2.0).cos();
         let sin = (theta / 2.0).sin();
@@ -1672,6 +1694,7 @@ impl<R: Rng + Debug> ArbitraryRotationGateable for SparseStateVecAoS<R> {
     }
 
     fn rz(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         let half = theta / 2.0;
         let cos = half.cos();
@@ -1693,7 +1716,7 @@ impl<R: Rng + Debug> ArbitraryRotationGateable for SparseStateVecAoS<R> {
     }
 
     fn rzz(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "RZZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RZZ");
         let theta = theta.to_radians_signed();
         let half = theta / 2.0;
         // Same parity: e^{-i*theta/2}, different parity: e^{i*theta/2}
@@ -1723,6 +1746,7 @@ impl<R: Rng + Debug> ArbitraryRotationGateable for SparseStateVecAoS<R> {
         lambda: Angle64,
         qubits: &[QubitId],
     ) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         let phi = phi.to_radians_signed();
         let lambda = lambda.to_radians_signed();

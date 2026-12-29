@@ -20,6 +20,7 @@
 #![allow(clippy::missing_panics_doc)]
 
 use crate::ArbitraryRotationGateable;
+use crate::clifford_test_utils::{assert_rejects_qubit, out_of_range_batches, out_of_range_pairs};
 use pecos_core::{Angle64, QubitId, qid};
 use std::f64::consts::PI;
 
@@ -1136,4 +1137,49 @@ macro_rules! rotation_test_suite {
             }
         }
     };
+}
+
+// --- Register bounds ---
+
+/// Verify that every [`ArbitraryRotationGateable`] method of a fixed-register
+/// simulator rejects a qubit outside the register.
+///
+/// The arguments are those of
+/// [`verify_clifford_register_bounds`](crate::clifford_test_utils::verify_clifford_register_bounds).
+pub fn verify_rotation_register_bounds<S: ArbitraryRotationGateable>(
+    simulator: &str,
+    registers: &[(usize, usize)],
+    new: impl Fn(usize) -> S,
+) {
+    // Not a Clifford angle, so no simulator can take a tableau shortcut.
+    let angle = Angle64::QUARTER_TURN / 3u64;
+    macro_rules! check {
+        ($batches:expr => $($method:ident($($arg:expr),*))*) => {$(
+            for &case in registers {
+                for batch in $batches(case) {
+                    let mut sim = new(case.0);
+                    assert_rejects_qubit(simulator, stringify!($method), case, || {
+                        sim.$method($($arg,)* &batch);
+                    });
+                }
+            }
+        )*};
+    }
+    check!(out_of_range_batches =>
+        rx(angle) ry(angle) rz(angle) t() tdg() rxy1q(angle, angle) u(angle, angle, angle)
+    );
+    check!(out_of_range_pairs =>
+        ch() cs() csdg() rxx(angle) ryy(angle) rzz(angle) rxyxy2q(angle, angle)
+        rxxryyrzz(angle, angle, angle)
+        u2q([[angle; 3]; 2], [angle; 3], [[angle; 3]; 2])
+    );
+    let triples = |(num_qubits, index): (usize, usize)| {
+        let (a, b, invalid) = (QubitId(0), QubitId(1), QubitId(index));
+        if num_qubits > 2 {
+            vec![[(invalid, a, b)], [(a, invalid, b)], [(a, b, invalid)]]
+        } else {
+            vec![[(invalid, a, b)]]
+        }
+    };
+    check!(triples => ccx() ccz());
 }

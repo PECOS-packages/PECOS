@@ -6,9 +6,21 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
-- **Fixed:** Measuring an out-of-range qubit on `DenseStabColOnly` now panics
-  with the qubit index and register size. Before, a register with no qubits
-  returned a deterministic result. Other registers gave a raw slice index error.
+- **Fixed:** `SparseColOnly` and `SparseRowOnly` give correct results for
+  registers above 65,536 qubits. Before, qubit indices wrapped at 16 bits, so a
+  gate or measurement could act on the wrong qubit without an error.
+
+- **Fixed:** The fixed-register simulators in `pecos-simulators`, and
+  `CppSparseStab`, now reject a gate or measurement on a qubit outside the
+  register with a panic that names the qubit index and the register size.
+  Before, `DenseStabRowOnly`, `SparseRowOnly`, `GpuStabParallel`,
+  `StateVecAoS`, `SparseStateVecAoS`, `CoinToss` and others could ignore the
+  gate and return a normal-looking measurement result, `Mast` could act on one
+  of its ancilla qubits, and `CppSparseStab` read out of bounds. Most of the
+  other simulators gave a raw slice index error.
+
+- **Fixed:** `CppSparseStab` two-qubit gates now panic when a pair names one
+  qubit twice, as the other simulators do.
 
 - **Fixed:** `pecos.slr.qeclib.color488` can be imported without matplotlib,
   which is in the optional `visualization` extra. Only plotting needs it.

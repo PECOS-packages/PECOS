@@ -559,6 +559,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     pub fn apply_depolarizing_noise(&mut self, qubit: usize, probability: f64) -> &mut Self {
+        self.validate_qubits(&[QubitId(qubit)]);
         // Ensure probability is in valid range
         let p = probability.clamp(0.0, 1.0);
 
@@ -667,6 +668,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     pub fn apply_amplitude_damping(&mut self, qubit: usize, gamma: f64) -> &mut Self {
+        self.validate_qubits(&[QubitId(qubit)]);
         let gamma = gamma.clamp(0.0, 1.0);
         if gamma < f64::EPSILON {
             return self;
@@ -724,6 +726,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     pub fn apply_phase_damping(&mut self, qubit: usize, lambda: f64) -> &mut Self {
+        self.validate_qubits(&[QubitId(qubit)]);
         let lambda = lambda.clamp(0.0, 1.0);
         if lambda < f64::EPSILON {
             return self;
@@ -774,6 +777,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     pub fn apply_bit_flip(&mut self, qubit: usize, probability: f64) -> &mut Self {
+        self.validate_qubits(&[QubitId(qubit)]);
         // Ensure probability is in valid range
         let p = probability.clamp(0.0, 1.0);
 
@@ -825,6 +829,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     pub fn apply_phase_flip(&mut self, qubit: usize, probability: f64) -> &mut Self {
+        self.validate_qubits(&[QubitId(qubit)]);
         // Ensure probability is in valid range
         let p = probability.clamp(0.0, 1.0);
 
@@ -1089,6 +1094,10 @@ impl<R> CliffordGateable for DensityMatrix<R>
 where
     R: Rng + SeedableRng + Debug + Clone,
 {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits(), "DensityMatrix");
+    }
+
     /// Apply the Hadamard gate to the given qubits
     ///
     /// # Arguments
@@ -1098,6 +1107,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let n = self.num_physical_qubits;
 
         for &q in qubits {
@@ -1121,6 +1131,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let n = self.num_physical_qubits;
 
         for &q in qubits {
@@ -1145,7 +1156,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         let n = self.num_physical_qubits;
 
         for &(control, target) in pairs {
@@ -1174,6 +1185,7 @@ where
     /// * `Vec<MeasurementResult>` - Contains the outcome and whether it was deterministic for each qubit
     #[inline]
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         let mut results = Vec::with_capacity(qubits.len());
 
         for &q in qubits {
@@ -1269,6 +1281,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     fn rx(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let n = self.num_physical_qubits;
 
         for &q in qubits {
@@ -1299,6 +1312,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     fn ry(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let n = self.num_physical_qubits;
 
         for &q in qubits {
@@ -1327,6 +1341,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     fn rz(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let n = self.num_physical_qubits;
 
         for &q in qubits {
@@ -1357,7 +1372,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     fn rzz(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "RZZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RZZ");
         let n = self.num_physical_qubits;
 
         for &(q1, q2) in pairs {

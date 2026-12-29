@@ -464,6 +464,7 @@ where
 
     #[inline]
     pub fn mz_forced(&mut self, q: usize, forced_outcome: bool) -> MeasurementResult {
+        self.validate_qubits(&[QubitId(q)]);
         if self.stabs.col_x[q].is_empty() {
             self.deterministic_meas(q)
         } else {
@@ -473,6 +474,7 @@ where
 
     #[inline]
     pub fn pz_forced(&mut self, q: usize, forced_outcome: bool) -> &mut Self {
+        self.validate_qubits(&[QubitId(q)]);
         let result = self.mz_forced(q, forced_outcome);
         if result.outcome {
             self.x(&[QubitId(q)]);
@@ -514,20 +516,14 @@ where
     R: SeedableRng + Rng + Debug,
 {
     fn validate_qubits(&self, qubits: &[QubitId]) {
-        for &qubit in qubits {
-            assert!(
-                qubit.index() < self.num_qubits,
-                "qubit {} is outside the {}-qubit sparse stabilizer register",
-                qubit.index(),
-                self.num_qubits
-            );
-        }
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits, "SparseStabY");
     }
 
     /// Pauli X gate. X -> X, Z -> -Z
     /// Same as W-convention.
     #[inline]
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.signs_minus.xor_assign(&self.stabs.col_z[qu]);
@@ -542,6 +538,7 @@ where
     /// Same as W-convention.
     #[inline]
     fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.col_x[qu]
@@ -560,6 +557,7 @@ where
     /// Same as W-convention.
     #[inline]
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.stabs
                 .signs_minus
@@ -582,6 +580,7 @@ where
     /// (no `signs_i` update needed!)
     #[inline]
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -610,6 +609,7 @@ where
     /// Y-convention sign: `signs_minus` ^= `col_x`[q] AND `col_z`[q] (same as W-convention)
     #[inline]
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -645,6 +645,7 @@ where
     /// Sign: toggle minus for `col_x` \ `col_z` (only X generators, not Y).
     #[inline]
     fn szdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.signs_minus.xor_assign(&self.stabs.col_x[qu]);
@@ -669,6 +670,7 @@ where
     /// Sign: toggle minus for `col_z` \ `col_x` (only Z generators, not Y).
     #[inline]
     fn sx(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.signs_minus.xor_assign(&self.stabs.col_z[qu]);
@@ -693,6 +695,7 @@ where
     /// Sign: toggle minus for `col_x` ∩ `col_z` (only Y generators).
     #[inline]
     fn sxdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.col_x[qu]
@@ -715,6 +718,7 @@ where
     /// Sign: toggle minus for `col_x` \ `col_z` (only X generators).
     #[inline]
     fn sy(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.signs_minus.xor_assign(&self.stabs.col_x[qu]);
@@ -748,6 +752,7 @@ where
     /// Sign: toggle minus for `col_z` \ `col_x` (only Z generators).
     #[inline]
     fn sydg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.signs_minus.xor_assign(&self.stabs.col_z[qu]);
@@ -781,6 +786,7 @@ where
     /// Sign: toggle minus for all non-identity generators.
     #[inline]
     fn h2(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.col_x[qu]
@@ -818,6 +824,7 @@ where
     /// Sign: toggle minus for `col_z` \ `col_x` (only Z generators).
     #[inline]
     fn h3(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.signs_minus.xor_assign(&self.stabs.col_z[qu]);
@@ -842,6 +849,7 @@ where
     /// Sign: toggle minus for all non-identity generators.
     #[inline]
     fn h4(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.col_x[qu]
@@ -870,6 +878,7 @@ where
     /// Sign: toggle minus for `col_x` \ `col_z` (only X generators).
     #[inline]
     fn h5(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.signs_minus.xor_assign(&self.stabs.col_x[qu]);
@@ -894,6 +903,7 @@ where
     /// Sign: toggle minus for all non-identity generators.
     #[inline]
     fn h6(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.col_x[qu]
@@ -922,6 +932,7 @@ where
     /// Sign: none (all images positive).
     #[inline]
     fn f(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             // Data: col_z ^= col_x, then swap col_x ↔ col_z.
@@ -953,6 +964,7 @@ where
     /// Sign: none (all images positive).
     #[inline]
     fn fdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             // Data: col_x ^= col_z, then swap col_x ↔ col_z.
@@ -984,6 +996,7 @@ where
     /// Sign: toggle minus for `col_x` (= {X,Y}).
     #[inline]
     fn f2(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.signs_minus.xor_assign(&self.stabs.col_x[qu]);
@@ -1018,6 +1031,7 @@ where
     /// Sign: toggle minus for `col_x` ⊕ `col_z` (= {X,Z}).
     #[inline]
     fn f2dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.col_x[qu]
@@ -1056,6 +1070,7 @@ where
     /// Sign: toggle minus for `col_z` (= {Z,Y}).
     #[inline]
     fn f3(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.signs_minus.xor_assign(&self.stabs.col_z[qu]);
@@ -1090,6 +1105,7 @@ where
     /// Sign: toggle minus for `col_x` ⊕ `col_z` (= {X,Z}).
     #[inline]
     fn f3dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.col_x[qu]
@@ -1128,6 +1144,7 @@ where
     /// Sign: toggle minus for `col_z` (= {Z,Y}).
     #[inline]
     fn f4(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.signs_minus.xor_assign(&self.stabs.col_z[qu]);
@@ -1162,6 +1179,7 @@ where
     /// Sign: toggle minus for `col_x` (= {X,Y}).
     #[inline]
     fn f4dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.signs_minus.xor_assign(&self.stabs.col_x[qu]);
@@ -1524,6 +1542,7 @@ where
     /// Measures qubits in the Z basis.
     #[inline]
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         let mut results = Vec::with_capacity(qubits.len());
 
         for &q in qubits {

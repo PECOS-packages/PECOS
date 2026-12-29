@@ -30,6 +30,7 @@
 use num_complex::Complex64;
 use pecos_core::{Angle64, QubitId};
 use pecos_random::{PecosRng, RngManageable};
+use pecos_simulators::clifford_gateable::validate_operand_pairs;
 #[cfg(test)]
 use pecos_simulators::stab_tn::stab_mps::coordinate_tableau::{
     CoordinateDecomposition, MeasurementCase,
@@ -267,19 +268,27 @@ impl QuantumSimulator for StabActive {
 }
 
 impl CliffordGateable for StabActive {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        pecos_simulators::qubit_validation::check_qubits(qubits, self.num_qubits(), "StabActive");
+    }
+
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self.structure.sz(qubits);
         self
     }
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self.structure.h(qubits);
         self
     }
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        validate_operand_pairs(self, pairs, "CX");
         self.structure.cx(pairs);
         self
     }
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         qubits
             .iter()
             .map(|q| self.measure(q.index(), None))
@@ -293,6 +302,7 @@ impl ArbitraryRotationGateable for StabActive {
     /// # Panics
     /// Panics on invalid qubits or when `active width W exceeds limit L`.
     fn rx(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for q in qubits {
             self.pauli_rotation(theta, &[(q.index(), PauliKindForDecomp::X)]);
         }
@@ -303,6 +313,7 @@ impl ArbitraryRotationGateable for StabActive {
     /// # Panics
     /// Panics on invalid qubits or when `active width W exceeds limit L`.
     fn rz(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for q in qubits {
             self.pauli_rotation(theta, &[(q.index(), PauliKindForDecomp::Z)]);
         }
@@ -313,6 +324,7 @@ impl ArbitraryRotationGateable for StabActive {
     /// # Panics
     /// Panics on invalid qubits or when `active width W exceeds limit L`.
     fn rzz(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        validate_operand_pairs(self, pairs, "RZZ");
         for (a, b) in pairs {
             self.pauli_rotation(
                 theta,
@@ -328,6 +340,7 @@ impl ArbitraryRotationGateable for StabActive {
 
 impl ForcedMeasurement for StabActive {
     fn mz_forced(&mut self, qubit: usize, forced_outcome: bool) -> MeasurementResult {
+        self.validate_qubits(&[QubitId(qubit)]);
         self.measure(qubit, Some(forced_outcome))
     }
 }

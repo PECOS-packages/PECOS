@@ -486,23 +486,32 @@ impl QuantumSimulator for StabMpsCompile {
 }
 
 impl CliffordGateable for StabMpsCompile {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits(), "StabMpsCompile");
+    }
+
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self.tableau.sz(qubits);
         self
     }
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self.tableau.h(qubits);
         self
     }
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         self.tableau.cx(pairs);
         self
     }
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CZ");
         self.tableau.cz(pairs);
         self
     }
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         // Compile mode: delegate to tableau (no MPS needed for measurement).
         self.tableau.mz(qubits)
     }
@@ -517,6 +526,7 @@ impl ArbitraryRotationGateable for StabMpsCompile {
     }
 
     fn rz(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             // Handle Clifford angles as Cliffords.
             if theta == Angle64::ZERO {
@@ -541,6 +551,7 @@ impl ArbitraryRotationGateable for StabMpsCompile {
     }
 
     fn rzz(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RZZ");
         for &(q0, q1) in pairs {
             self.cx(&[(q0, q1)]);
             self.rz(theta, &[q1]);

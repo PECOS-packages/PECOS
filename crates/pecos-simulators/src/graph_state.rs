@@ -509,9 +509,14 @@ impl<R: SeedableRng + Rng + Debug> RngManageable for GraphStateSim<R> {
 }
 
 impl<R: SeedableRng + Rng + Debug> CliffordGateable for GraphStateSim<R> {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits(), "GraphStateSim");
+    }
+
     // -- Single-qubit gates: O(1) VOP composition --
 
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.vops[q.index()] = self.vops[q.index()].compose(CliffordFrame::X);
         }
@@ -519,6 +524,7 @@ impl<R: SeedableRng + Rng + Debug> CliffordGateable for GraphStateSim<R> {
     }
 
     fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.vops[q.index()] = self.vops[q.index()].compose(CliffordFrame::Y);
         }
@@ -526,6 +532,7 @@ impl<R: SeedableRng + Rng + Debug> CliffordGateable for GraphStateSim<R> {
     }
 
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.vops[q.index()] = self.vops[q.index()].compose(CliffordFrame::Z);
         }
@@ -533,6 +540,7 @@ impl<R: SeedableRng + Rng + Debug> CliffordGateable for GraphStateSim<R> {
     }
 
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.vops[q.index()] = self.vops[q.index()].compose(CliffordFrame::SZ);
         }
@@ -540,6 +548,7 @@ impl<R: SeedableRng + Rng + Debug> CliffordGateable for GraphStateSim<R> {
     }
 
     fn szdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.vops[q.index()] = self.vops[q.index()].compose(CliffordFrame::SZDG);
         }
@@ -547,6 +556,7 @@ impl<R: SeedableRng + Rng + Debug> CliffordGateable for GraphStateSim<R> {
     }
 
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.vops[q.index()] = self.vops[q.index()].compose(CliffordFrame::H);
         }
@@ -554,6 +564,7 @@ impl<R: SeedableRng + Rng + Debug> CliffordGateable for GraphStateSim<R> {
     }
 
     fn sx(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.vops[q.index()] = self.vops[q.index()].compose(CliffordFrame::SX);
         }
@@ -561,6 +572,7 @@ impl<R: SeedableRng + Rng + Debug> CliffordGateable for GraphStateSim<R> {
     }
 
     fn sxdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.vops[q.index()] = self.vops[q.index()].compose(CliffordFrame::SXDG);
         }
@@ -568,6 +580,7 @@ impl<R: SeedableRng + Rng + Debug> CliffordGateable for GraphStateSim<R> {
     }
 
     fn sy(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.vops[q.index()] = self.vops[q.index()].compose(CliffordFrame::SY);
         }
@@ -575,6 +588,7 @@ impl<R: SeedableRng + Rng + Debug> CliffordGateable for GraphStateSim<R> {
     }
 
     fn sydg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.vops[q.index()] = self.vops[q.index()].compose(CliffordFrame::SYDG);
         }
@@ -584,7 +598,7 @@ impl<R: SeedableRng + Rng + Debug> CliffordGateable for GraphStateSim<R> {
     // -- Two-qubit gates --
 
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         for &(ctrl, targ) in pairs {
             let ctrl = ctrl.index();
             let targ = targ.index();
@@ -597,7 +611,7 @@ impl<R: SeedableRng + Rng + Debug> CliffordGateable for GraphStateSim<R> {
     }
 
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CZ");
         for &(q0, q1) in pairs {
             self.cz_internal(q0.index(), q1.index());
         }
@@ -607,6 +621,7 @@ impl<R: SeedableRng + Rng + Debug> CliffordGateable for GraphStateSim<R> {
     // -- Measurement --
 
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         qubits
             .iter()
             .map(|&q| self.measure_z_internal(q.index(), None))
@@ -620,6 +635,7 @@ impl<R: SeedableRng + Rng + Debug> CliffordGateable for GraphStateSim<R> {
 
 impl<R: SeedableRng + Rng + Debug> ForcedMeasurement for GraphStateSim<R> {
     fn mz_forced(&mut self, qubit: usize, forced_outcome: bool) -> MeasurementResult {
+        self.validate_qubits(&[QubitId(qubit)]);
         self.measure_z_internal(qubit, Some(forced_outcome))
     }
 }

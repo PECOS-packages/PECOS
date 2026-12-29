@@ -58,7 +58,7 @@ pub trait ArbitraryRotationGateable: CliffordGateable {
     ///
     /// # Panics
     /// Panics before applying gates if an element repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn ch(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "CH");
@@ -90,7 +90,7 @@ pub trait ArbitraryRotationGateable: CliffordGateable {
     ///
     /// # Panics
     /// Panics before applying gates if an element repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn cs(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "CS");
@@ -120,7 +120,7 @@ pub trait ArbitraryRotationGateable: CliffordGateable {
     ///
     /// # Panics
     /// Panics before applying gates if an element repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn csdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "CSDG");
@@ -150,7 +150,7 @@ pub trait ArbitraryRotationGateable: CliffordGateable {
     ///
     /// # Panics
     /// Panics before applying gates if an element repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn ccx(&mut self, triples: &[(QubitId, QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_triples(triples, "CCX");
@@ -191,7 +191,7 @@ pub trait ArbitraryRotationGateable: CliffordGateable {
     ///
     /// # Panics
     /// Panics before applying gates if an element repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn ccz(&mut self, triples: &[(QubitId, QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_triples(triples, "CCZ");
@@ -221,7 +221,7 @@ pub trait ArbitraryRotationGateable: CliffordGateable {
     /// A mutable reference to `Self` for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     fn rx(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self;
 
     /// Applies a rotation around the Y-axis by an angle `theta`.
@@ -242,7 +242,7 @@ pub trait ArbitraryRotationGateable: CliffordGateable {
     /// A mutable reference to `Self` for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn ry(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -269,7 +269,7 @@ pub trait ArbitraryRotationGateable: CliffordGateable {
     /// A mutable reference to `Self` for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     fn rz(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self;
 
     /// Applies a general single-qubit unitary U(theta, phi, lambda) gate.
@@ -292,7 +292,7 @@ pub trait ArbitraryRotationGateable: CliffordGateable {
     /// A mutable reference to `Self` for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn u(
         &mut self,
@@ -320,7 +320,7 @@ pub trait ArbitraryRotationGateable: CliffordGateable {
     ///
     /// # Panics
     /// Panics before applying any gates if a pair repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn rxyxy2q(&mut self, theta: Angle64, phi: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "RXYXY2Q");
@@ -358,7 +358,7 @@ pub trait ArbitraryRotationGateable: CliffordGateable {
     /// A mutable reference to `Self` for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn rxy1q(&mut self, theta: Angle64, phi: Angle64, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -382,7 +382,7 @@ pub trait ArbitraryRotationGateable: CliffordGateable {
     /// A mutable reference to `Self` for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn t(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -401,7 +401,7 @@ pub trait ArbitraryRotationGateable: CliffordGateable {
     /// A mutable reference to `Self` for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn tdg(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -424,7 +424,7 @@ pub trait ArbitraryRotationGateable: CliffordGateable {
     ///
     /// # Panics
     /// The default implementation panics if both operands name the same qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn rxx(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "RXX");
@@ -457,7 +457,7 @@ pub trait ArbitraryRotationGateable: CliffordGateable {
     ///
     /// # Panics
     /// The default implementation panics if both operands name the same qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn ryy(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "RYY");
@@ -505,7 +505,7 @@ pub trait ArbitraryRotationGateable: CliffordGateable {
     /// # Panics
     /// Pairs must name two distinct qubits. The simulators in this crate panic before
     /// applying any gates if a pair repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     fn rzz(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self;
 
     /// Applies a composite rotation gate using RXX, RYY, and RZZ gates.
@@ -522,7 +522,7 @@ pub trait ArbitraryRotationGateable: CliffordGateable {
     ///
     /// # Panics
     /// Panics before applying any gates if a pair repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn rxxryyrzz(
         &mut self,
@@ -552,7 +552,7 @@ pub trait ArbitraryRotationGateable: CliffordGateable {
     ///
     /// # Panics
     /// Panics before applying any gates if a pair repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn u2q(
         &mut self,

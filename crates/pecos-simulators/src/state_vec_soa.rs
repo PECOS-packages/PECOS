@@ -2145,6 +2145,7 @@ where
         u10: Complex64,
         u11: Complex64,
     ) -> &mut Self {
+        self.validate_qubits(&[QubitId(qubit)]);
         let step = 1 << qubit;
         for i in (0..self.real.len()).step_by(2 * step) {
             for offset in 0..step {
@@ -2186,6 +2187,7 @@ where
         qubit2: usize,
         matrix: [[Complex64; 4]; 4],
     ) -> &mut Self {
+        self.validate_qubits(&[QubitId(qubit1), QubitId(qubit2)]);
         // Flush pending gates for both qubits
         self.flush_two_qubit(qubit1, qubit2);
 
@@ -2637,7 +2639,12 @@ impl<R> CliffordGateable for StateVecSoA<R>
 where
     R: Rng,
 {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits(), "StateVecSoA");
+    }
+
     fn apply_global_phase(&mut self, phase: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let unit_phase = Complex64::from_polar(1.0, phase.to_radians_signed());
         let mut global_phase = Complex64::new(1.0, 0.0);
         for _ in qubits {
@@ -2653,6 +2660,7 @@ where
 
     #[inline]
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::H);
@@ -2667,6 +2675,7 @@ where
 
     #[inline]
     fn h2(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::H2);
@@ -2681,6 +2690,7 @@ where
 
     #[inline]
     fn h3(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::H3);
@@ -2695,6 +2705,7 @@ where
 
     #[inline]
     fn h4(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::H4);
@@ -2709,6 +2720,7 @@ where
 
     #[inline]
     fn h5(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::H5);
@@ -2723,6 +2735,7 @@ where
 
     #[inline]
     fn h6(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::H6);
@@ -2737,6 +2750,7 @@ where
 
     #[inline]
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::X);
@@ -2751,6 +2765,7 @@ where
 
     #[inline]
     fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::Y);
@@ -2765,6 +2780,7 @@ where
 
     #[inline]
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::Z);
@@ -2779,6 +2795,7 @@ where
 
     #[inline]
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::SZ);
@@ -2793,6 +2810,7 @@ where
 
     #[inline]
     fn szdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::SZDG);
@@ -2807,6 +2825,7 @@ where
 
     #[inline]
     fn sx(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::SX);
@@ -2821,6 +2840,7 @@ where
 
     #[inline]
     fn sxdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::SXDG);
@@ -2835,6 +2855,7 @@ where
 
     #[inline]
     fn sy(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::SY);
@@ -2849,6 +2870,7 @@ where
 
     #[inline]
     fn sydg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::SYDG);
@@ -2863,6 +2885,7 @@ where
 
     #[inline]
     fn f(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::F);
@@ -2877,6 +2900,7 @@ where
 
     #[inline]
     fn fdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::FDG);
@@ -2891,6 +2915,7 @@ where
 
     #[inline]
     fn f2(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::F2);
@@ -2905,6 +2930,7 @@ where
 
     #[inline]
     fn f2dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::F2DG);
@@ -2919,6 +2945,7 @@ where
 
     #[inline]
     fn f3(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::F3);
@@ -2933,6 +2960,7 @@ where
 
     #[inline]
     fn f3dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::F3DG);
@@ -2947,6 +2975,7 @@ where
 
     #[inline]
     fn f4(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::F4);
@@ -2961,6 +2990,7 @@ where
 
     #[inline]
     fn f4dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.fusion_enabled {
             for &q in qubits {
                 self.queue_gate(q.index(), &gate_matrices::F4DG);
@@ -2975,7 +3005,7 @@ where
 
     #[inline]
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         for &(q0, q1) in pairs {
             let control = q0.index();
             let target = q1.index();
@@ -3059,7 +3089,7 @@ where
 
     #[inline]
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CZ");
         for &(qa, qb) in pairs {
             let q1 = qa.index();
             let q2 = qb.index();
@@ -3120,7 +3150,7 @@ where
 
     #[inline]
     fn swap(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SWAP");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SWAP");
         for &(qa, qb) in pairs {
             let q1 = qa.index();
             let q2 = qb.index();
@@ -3184,7 +3214,7 @@ where
 
     #[inline]
     fn cy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CY");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CY");
         for &(q0, q1) in pairs {
             let control = q0.index();
             let target = q1.index();
@@ -3283,7 +3313,7 @@ where
     #[inline]
     fn sxx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         const HALF: f64 = 0.5;
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SXX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SXX");
 
         for &(qa, qb) in pairs {
             let q1 = qa.index();
@@ -3393,7 +3423,7 @@ where
     #[inline]
     fn sxxdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         const HALF: f64 = 0.5;
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SXXDG");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SXXDG");
 
         for &(qa, qb) in pairs {
             let q1 = qa.index();
@@ -3502,7 +3532,7 @@ where
     #[inline]
     fn syy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         const HALF: f64 = 0.5;
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SYY");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SYY");
 
         for &(qa, qb) in pairs {
             let q1 = qa.index();
@@ -3611,7 +3641,7 @@ where
     #[inline]
     fn syydg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         const HALF: f64 = 0.5;
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SYYDG");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SYYDG");
 
         for &(qa, qb) in pairs {
             let q1 = qa.index();
@@ -3719,7 +3749,7 @@ where
 
     #[inline]
     fn szz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SZZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SZZ");
         // SZZ = diag(1, i, i, 1). Only the odd-parity amplitudes change.
 
         for &(qa, qb) in pairs {
@@ -3788,7 +3818,7 @@ where
 
     #[inline]
     fn szzdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SZZDG");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SZZDG");
         // SZZdg = diag(1, -i, -i, 1). Only the odd-parity amplitudes change.
 
         for &(qa, qb) in pairs {
@@ -3857,7 +3887,7 @@ where
 
     #[inline]
     fn iswap(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "ISWAP");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "ISWAP");
         // iSWAP matrix:
         // [[1, 0, 0, 0],
         //  [0, 0, i, 0],
@@ -3951,7 +3981,7 @@ where
 
     #[inline]
     fn g(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "G");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "G");
         // G = CZ.H(q1).H(q2).CZ
         // Traced through the decomposition, the actual matrix is:
         // [[1,  1,  1, -1],
@@ -4082,6 +4112,7 @@ where
 
     #[inline]
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         // Flush all pending gates before measurement
         self.flush();
 
@@ -4200,6 +4231,7 @@ where
     /// - outcome 1: move |1⟩ amplitudes to |0⟩ positions with normalization, zero |1⟩
     #[inline]
     fn mpz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         self.flush();
 
         let mut results = Vec::with_capacity(qubits.len());
@@ -4296,6 +4328,7 @@ where
 {
     #[inline]
     fn rx(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         if self.fusion_enabled {
             let cos = (theta / 2.0).cos();
@@ -4323,6 +4356,7 @@ where
 
     #[inline]
     fn ry(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         if self.fusion_enabled {
             let cos = (theta / 2.0).cos();
@@ -4350,6 +4384,7 @@ where
 
     #[inline]
     fn rz(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         if self.fusion_enabled {
             let half = theta / 2.0;
@@ -4378,6 +4413,7 @@ where
 
     #[inline]
     fn rxy1q(&mut self, theta: Angle64, phi: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         let phi = phi.to_radians_signed();
         let cos = (theta / 2.0).cos();
@@ -4403,7 +4439,7 @@ where
 
     #[inline]
     fn rzz(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "RZZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RZZ");
         let theta = theta.to_radians_signed();
         let cos_pos = (theta / 2.0).cos();
         let sin_pos = (theta / 2.0).sin();
@@ -4472,7 +4508,7 @@ where
 
     #[inline]
     fn rxx(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "RXX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RXX");
         let theta = theta.to_radians_signed();
         let cos = (theta / 2.0).cos();
         let sin = (theta / 2.0).sin();
@@ -4543,7 +4579,7 @@ where
 
     #[inline]
     fn ryy(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "RYY");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RYY");
         let theta = theta.to_radians_signed();
         let cos = (theta / 2.0).cos();
         let sin = (theta / 2.0).sin();
@@ -4620,6 +4656,7 @@ where
         lambda: Angle64,
         qubits: &[QubitId],
     ) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         let phi = phi.to_radians_signed();
         let lambda = lambda.to_radians_signed();
@@ -4689,6 +4726,7 @@ where
     /// This is ~1.5x faster than calling `h()` then `z()` separately.
     #[inline]
     pub fn hz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let k = std::f64::consts::FRAC_1_SQRT_2;
         let m = Complex2x2 {
             a_re: k,
@@ -4712,6 +4750,7 @@ where
     /// Matrix: H*Z = 1/√2 [[1, -1], [1, 1]] (rightmost applied first)
     #[inline]
     pub fn zh(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let k = std::f64::consts::FRAC_1_SQRT_2;
         let m = Complex2x2 {
             a_re: k,
@@ -4735,6 +4774,7 @@ where
     /// Matrix: S*H = 1/√2 [[1, 1], [i, -i]] (rightmost applied first)
     #[inline]
     pub fn hs(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let k = std::f64::consts::FRAC_1_SQRT_2;
         let m = Complex2x2 {
             a_re: k,
@@ -4758,6 +4798,7 @@ where
     /// Matrix: H*S = 1/√2 [[1, i], [1, -i]] (rightmost applied first)
     #[inline]
     pub fn sh(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let k = std::f64::consts::FRAC_1_SQRT_2;
         let m = Complex2x2 {
             a_re: k,
@@ -4781,6 +4822,7 @@ where
     /// Matrix: X*H = 1/√2 [[1, -1], [1, 1]] (rightmost applied first)
     #[inline]
     pub fn hx(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let k = std::f64::consts::FRAC_1_SQRT_2;
         // Same as zh
         let m = Complex2x2 {
@@ -4805,6 +4847,7 @@ where
     /// Matrix: H*X = 1/√2 [[1, 1], [-1, 1]] (rightmost applied first)
     #[inline]
     pub fn xh(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let k = std::f64::consts::FRAC_1_SQRT_2;
         // Same as hz
         let m = Complex2x2 {
@@ -4830,6 +4873,7 @@ where
     /// The H and CX operate on the same target qubit, allowing some optimization.
     #[inline]
     pub fn h_then_cx(&mut self, control: QubitId, target: QubitId) -> &mut Self {
+        crate::clifford_gateable::validate_operand_pairs(self, &[(control, target)], "CX");
         // Apply H to target first
         self.h(&[target]);
         // Then apply CX - these can't be fully fused since they have different structure

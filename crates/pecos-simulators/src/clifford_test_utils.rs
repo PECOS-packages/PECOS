@@ -32,7 +32,8 @@
 #![allow(clippy::missing_panics_doc)]
 
 use crate::CliffordGateable;
-use pecos_core::{QubitId, qid};
+use pecos_core::{Angle64, QubitId, qid};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 // --- Helper: deterministic measurement assertion ---
 
@@ -1647,4 +1648,97 @@ macro_rules! clifford_test_suite {
             }
         }
     };
+}
+
+// --- Register bounds ---
+
+/// Register sizes, each with a qubit index outside that register.
+///
+/// They reach empty storage, the unused bits of a partly filled 64-bit word, the
+/// word after it, and the unused bits of a second word.
+pub const OUT_OF_RANGE_QUBITS: [(usize, usize); 4] = [(0, 5), (3, 3), (3, 64), (65, 100)];
+
+/// Assert that `apply` panics with the diagnostic of
+/// [`check_qubit`](crate::qubit_validation::check_qubit).
+pub fn assert_rejects_qubit(
+    simulator: &str,
+    method: &str,
+    (num_qubits, index): (usize, usize),
+    apply: impl FnOnce(),
+) {
+    let Err(panic) = catch_unwind(AssertUnwindSafe(apply)) else {
+        panic!("{simulator}::{method} accepted qubit {index} of a {num_qubits}-qubit register");
+    };
+    let message = panic
+        .downcast_ref::<String>()
+        .map_or("a panic without a formatted message", String::as_str);
+    let expected =
+        format!("{simulator}: qubit {index} is out of range for a {num_qubits}-qubit register");
+    assert!(
+        message.starts_with(&expected),
+        "{simulator}::{method}: expected {expected:?}, got {message:?}"
+    );
+}
+
+/// Batches that name `index` alone and after a valid qubit.
+pub(crate) fn out_of_range_batches((num_qubits, index): (usize, usize)) -> Vec<Vec<QubitId>> {
+    let mut batches = vec![vec![QubitId(index)]];
+    if num_qubits > 0 {
+        batches.push(vec![QubitId(0), QubitId(index)]);
+    }
+    batches
+}
+
+/// Pair batches that name `index` in either position, alone and after a valid pair.
+pub(crate) fn out_of_range_pairs(
+    (num_qubits, index): (usize, usize),
+) -> Vec<Vec<(QubitId, QubitId)>> {
+    let invalid = QubitId(index);
+    let mut batches = vec![vec![(invalid, QubitId(0))]];
+    if num_qubits > 2 {
+        batches.push(vec![(QubitId(0), invalid)]);
+        batches.push(vec![(QubitId(0), QubitId(1)), (invalid, QubitId(2))]);
+        batches.push(vec![(QubitId(0), QubitId(1)), (QubitId(2), invalid)]);
+    }
+    batches
+}
+
+/// Verify that every [`CliffordGateable`] method of a fixed-register simulator
+/// rejects a qubit outside the register.
+///
+/// `simulator` is the name used in the diagnostic, `registers` holds sizes with an
+/// invalid index as in [`OUT_OF_RANGE_QUBITS`], and `new` builds a register.
+pub fn verify_clifford_register_bounds<S: CliffordGateable>(
+    simulator: &str,
+    registers: &[(usize, usize)],
+    new: impl Fn(usize) -> S,
+) {
+    macro_rules! check {
+        ($batches:ident: $($method:ident)*) => {$(
+            for &case in registers {
+                for batch in $batches(case) {
+                    let mut sim = new(case.0);
+                    assert_rejects_qubit(simulator, stringify!($method), case, || {
+                        let _ = sim.$method(&batch);
+                    });
+                }
+            }
+        )*};
+    }
+    check!(out_of_range_batches:
+        validate_qubits identity x y z sx sxdg sy sydg sz szdg h h2 h3 h4 h5 h6
+        f fdg f2 f2dg f3 f3dg f4 f4dg
+        mx mnx my mny mz mnz px pnx py pny pz pnz mpx mpnx mpy mpny mpz mpnz
+    );
+    check!(out_of_range_pairs:
+        cx cy cz sxx sxxdg syy syydg szz szzdg swap iswap iswapdg g gdg
+    );
+    for &case in registers {
+        for batch in out_of_range_batches(case) {
+            let mut sim = new(case.0);
+            assert_rejects_qubit(simulator, "apply_global_phase", case, || {
+                sim.apply_global_phase(Angle64::QUARTER_TURN, &batch);
+            });
+        }
+    }
 }

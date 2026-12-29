@@ -253,20 +253,27 @@ impl<R> CliffordGateable for CoinToss<R>
 where
     R: Rng + SeedableRng + Debug,
 {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits(), "CoinToss");
+    }
+
     // All quantum gates are no-ops in CoinToss - they all return self for chaining
-    fn h(&mut self, _qubits: &[QubitId]) -> &mut Self {
+    fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self
     }
-    fn sz(&mut self, _qubits: &[QubitId]) -> &mut Self {
+    fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self
     }
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         self
     }
 
     // Measurement returns random results based on the configured probability
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         qubits
             .iter()
             .map(|_| MeasurementResult {
@@ -282,14 +289,16 @@ where
     R: Rng + SeedableRng + Debug,
 {
     // All rotation gates are no-ops in CoinToss - they all return self for chaining
-    fn rx(&mut self, _theta: Angle64, _qubits: &[QubitId]) -> &mut Self {
+    fn rx(&mut self, _theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self
     }
-    fn rz(&mut self, _theta: Angle64, _qubits: &[QubitId]) -> &mut Self {
+    fn rz(&mut self, _theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self
     }
     fn rzz(&mut self, _theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "RZZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RZZ");
         self
     }
 }

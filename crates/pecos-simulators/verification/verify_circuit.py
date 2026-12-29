@@ -141,10 +141,13 @@ def _methods() -> Iterator[str]:
     # default must appear in the specialization, including the sign of S.
     primitives = {"h", "cx", "cz", "mz"}
     overrides = set(_method_names(dense))
-    if overrides != primitives | {"x", "y", "z", "sz", "szdg"}:
+    if overrides != primitives | {"validate_qubits", "x", "y", "z", "sz", "szdg"}:
         msg = f"Review DenseStab overrides: {overrides}"
         raise ValueError(msg)
-    if "fn validate_qubits(&self, _qubits: &[QubitId]) {}" not in trait:
+    # The hook may only reject operands that the preconditions below exclude.
+    if _unique(dense, r"^    fn validate_qubits\(&self, qubits: &\[QubitId\]\) \{(.*?)^    \}").strip() != (
+        'crate::qubit_validation::check_qubits(qubits, self.num_qubits, "DenseStab");'
+    ):
         msg = "Review bounds hook"
         raise ValueError(msg)
     if _unique(trait, r"^    fn apply_global_phase\([^\n]*\{(.*?)^    \}").split() != [
@@ -205,8 +208,9 @@ def _methods() -> Iterator[str]:
 
 
 def _adapt_default(body: str) -> str:
-    # Operands already satisfy the public preconditions. The projective
-    # DenseStab backend inherits the two no-op hooks checked above.
+    # Operands already satisfy the public preconditions, so the bounds hook
+    # checked above returns. The projective DenseStab backend inherits the
+    # no-op global phase hook.
     body = body.replace("        self.validate_qubits(qubits);\n", "")
     body = re.sub(r'        crate::clifford_gateable::validate_distinct_pairs\(pairs, "[A-Z0-9]+"\);\n', "", body)
     body = body.replace(

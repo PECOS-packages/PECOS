@@ -353,7 +353,6 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
     }
 
     fn deterministic_meas(&self, qubit: usize) -> Option<MeasurementResult> {
-        crate::qubit_validation::check_qubit(qubit, self.num_qubits, "DenseStabColOnly");
         let destab_mask = mz_scan::fixed_mask(
             &self.stab_col_x,
             &self.destab_col_x,
@@ -419,6 +418,7 @@ impl<R: SeedableRng + Rng + Debug> DenseStabColOnly<R> {
     /// # Panics
     /// Panics if `qubit` is outside the register.
     pub fn mz_forced(&mut self, qubit: usize, forced_outcome: bool) -> MeasurementResult {
+        crate::qubit_validation::check_qubit(qubit, self.num_qubits, "DenseStabColOnly");
         if let Some(result) = self.deterministic_meas(qubit) {
             return result;
         }
@@ -454,7 +454,12 @@ impl<R: SeedableRng + Rng + Debug + Clone> RngManageable for DenseStabColOnly<R>
 }
 
 impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStabColOnly<R> {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits, "DenseStabColOnly");
+    }
+
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.apply_h(q.index());
         }
@@ -462,6 +467,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStabColOnly
     }
 
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.apply_sz(q.index());
         }
@@ -470,7 +476,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStabColOnly
 
     #[inline(always)]
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         if let [(control, target)] = pairs {
             self.apply_cx(control.index(), target.index());
         } else {
@@ -480,6 +486,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStabColOnly
     }
 
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         qubits.iter().map(|q| self.mz_internal(q.index())).collect()
     }
 }
@@ -960,6 +967,7 @@ impl<R: SeedableRng + Rng + Debug> DenseStabRowOnly<R> {
 
     /// Measure qubit with forced outcome for non-deterministic cases.
     pub fn mz_forced(&mut self, qubit: usize, forced_outcome: bool) -> MeasurementResult {
+        crate::qubit_validation::check_qubit(qubit, self.num_qubits, "DenseStabRowOnly");
         if let Some(result) = self.deterministic_meas(qubit) {
             return result;
         }
@@ -995,7 +1003,12 @@ impl<R: SeedableRng + Rng + Debug + Clone> RngManageable for DenseStabRowOnly<R>
 }
 
 impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStabRowOnly<R> {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits, "DenseStabRowOnly");
+    }
+
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.apply_h(q.index());
         }
@@ -1003,6 +1016,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStabRowOnly
     }
 
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.apply_sz(q.index());
         }
@@ -1010,7 +1024,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStabRowOnly
     }
 
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         for &(control, target) in pairs {
             self.apply_cx(control.index(), target.index());
         }
@@ -1018,6 +1032,7 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStabRowOnly
     }
 
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         qubits.iter().map(|q| self.mz_internal(q.index())).collect()
     }
 }
@@ -1040,10 +1055,10 @@ impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStabRowOnly
 pub struct SparseColOnly {
     num_qubits: usize,
     // For each qubit, which stabilizers have X (sorted)
-    stab_col_x: Vec<SmallVec<[u16; 8]>>,
-    stab_col_z: Vec<SmallVec<[u16; 8]>>,
-    destab_col_x: Vec<SmallVec<[u16; 8]>>,
-    destab_col_z: Vec<SmallVec<[u16; 8]>>,
+    stab_col_x: Vec<SmallVec<[usize; 8]>>,
+    stab_col_z: Vec<SmallVec<[usize; 8]>>,
+    destab_col_x: Vec<SmallVec<[usize; 8]>>,
+    destab_col_z: Vec<SmallVec<[usize; 8]>>,
     // Signs as dense bitvector (always need O(n) signs)
     stab_signs_minus: Vec<u64>,
     stab_signs_i: Vec<u64>,
@@ -1095,10 +1110,8 @@ impl SparseColOnly {
 
         // Initialize: stabilizer[i] = Z_i, destabilizer[i] = X_i
         for i in 0..num_qubits {
-            #[allow(clippy::cast_possible_truncation)] // qubit index fits in u16
-            stab_col_z[i].push(i as u16);
-            #[allow(clippy::cast_possible_truncation)] // qubit index fits in u16
-            destab_col_x[i].push(i as u16);
+            stab_col_z[i].push(i);
+            destab_col_x[i].push(i);
         }
 
         Self {
@@ -1117,7 +1130,7 @@ impl SparseColOnly {
 
     /// Toggle generator `g` in a sorted column.
     #[inline(always)]
-    fn toggle_in_col(col: &mut SmallVec<[u16; 8]>, g: u16) {
+    fn toggle_in_col(col: &mut SmallVec<[usize; 8]>, g: usize) {
         match col.binary_search(&g) {
             Ok(pos) => {
                 col.remove(pos);
@@ -1130,28 +1143,28 @@ impl SparseColOnly {
 
     /// Check if generator `g` is in a sorted column.
     #[inline(always)]
-    fn contains(col: &SmallVec<[u16; 8]>, g: u16) -> bool {
+    fn contains(col: &SmallVec<[usize; 8]>, g: usize) -> bool {
         col.binary_search(&g).is_ok()
     }
 
     fn apply_cx(&mut self, control: usize, target: usize) {
         // CX: X_c -> X_c X_t, Z_t -> Z_c Z_t
         // X propagates: control -> target
-        let gens_x: SmallVec<[u16; 8]> = self.stab_col_x[control].clone();
+        let gens_x: SmallVec<[usize; 8]> = self.stab_col_x[control].clone();
         for &g in &gens_x {
             Self::toggle_in_col(&mut self.stab_col_x[target], g);
         }
-        let gens_x: SmallVec<[u16; 8]> = self.destab_col_x[control].clone();
+        let gens_x: SmallVec<[usize; 8]> = self.destab_col_x[control].clone();
         for &g in &gens_x {
             Self::toggle_in_col(&mut self.destab_col_x[target], g);
         }
 
         // Z propagates: target -> control
-        let gens_z: SmallVec<[u16; 8]> = self.stab_col_z[target].clone();
+        let gens_z: SmallVec<[usize; 8]> = self.stab_col_z[target].clone();
         for &g in &gens_z {
             Self::toggle_in_col(&mut self.stab_col_z[control], g);
         }
-        let gens_z: SmallVec<[u16; 8]> = self.destab_col_z[target].clone();
+        let gens_z: SmallVec<[usize; 8]> = self.destab_col_z[target].clone();
         for &g in &gens_z {
             Self::toggle_in_col(&mut self.destab_col_z[control], g);
         }
@@ -1167,12 +1180,12 @@ impl SparseColOnly {
         // After swap, these are now in both columns
         for &g in &self.stab_col_x[qubit] {
             if Self::contains(&self.stab_col_z[qubit], g) {
-                toggle_sign(&mut self.stab_signs_minus, g as usize);
+                toggle_sign(&mut self.stab_signs_minus, g);
             }
         }
         for &g in &self.destab_col_x[qubit] {
             if Self::contains(&self.destab_col_z[qubit], g) {
-                toggle_sign(&mut self.destab_signs_minus, g as usize);
+                toggle_sign(&mut self.destab_signs_minus, g);
             }
         }
     }
@@ -1180,25 +1193,23 @@ impl SparseColOnly {
     fn apply_sz(&mut self, qubit: usize) {
         // S/SZ gate: X -> iXZ (Y), Y -> -X, Z -> Z
         // The i-phase tracking handles all phase changes
-        let gens_x: SmallVec<[u16; 8]> = self.stab_col_x[qubit].clone();
+        let gens_x: SmallVec<[usize; 8]> = self.stab_col_x[qubit].clone();
         for &g in &gens_x {
-            let g_usize = g as usize;
             // i*i = -1: toggle minus if has both i and X
-            if get_sign(&self.stab_signs_i, g_usize) {
-                toggle_sign(&mut self.stab_signs_minus, g_usize);
+            if get_sign(&self.stab_signs_i, g) {
+                toggle_sign(&mut self.stab_signs_minus, g);
             }
             // Toggle i for X generators
-            toggle_sign(&mut self.stab_signs_i, g_usize);
+            toggle_sign(&mut self.stab_signs_i, g);
             // Toggle Z
             Self::toggle_in_col(&mut self.stab_col_z[qubit], g);
         }
-        let gens_x: SmallVec<[u16; 8]> = self.destab_col_x[qubit].clone();
+        let gens_x: SmallVec<[usize; 8]> = self.destab_col_x[qubit].clone();
         for &g in &gens_x {
-            let g_usize = g as usize;
-            if get_sign(&self.destab_signs_i, g_usize) {
-                toggle_sign(&mut self.destab_signs_minus, g_usize);
+            if get_sign(&self.destab_signs_i, g) {
+                toggle_sign(&mut self.destab_signs_minus, g);
             }
-            toggle_sign(&mut self.destab_signs_i, g_usize);
+            toggle_sign(&mut self.destab_signs_i, g);
             Self::toggle_in_col(&mut self.destab_col_z[qubit], g);
         }
     }
@@ -1211,7 +1222,7 @@ impl SparseColOnly {
 
         // Deterministic measurement: compute product of stabilizers indexed by
         // destabilizers that have X on this qubit.
-        let destab_ids: SmallVec<[u16; 8]> = self.destab_col_x[qubit].clone();
+        let destab_ids: SmallVec<[usize; 8]> = self.destab_col_x[qubit].clone();
 
         if destab_ids.is_empty() {
             // No destabilizer has X on this qubit - return default |0>
@@ -1225,10 +1236,10 @@ impl SparseColOnly {
         let mut num_minuses: usize = 0;
         let mut num_is: usize = 0;
         for &g in &destab_ids {
-            if get_sign(&self.stab_signs_minus, g as usize) {
+            if get_sign(&self.stab_signs_minus, g) {
                 num_minuses += 1;
             }
-            if get_sign(&self.stab_signs_i, g as usize) {
+            if get_sign(&self.stab_signs_i, g) {
                 num_is += 1;
             }
         }
@@ -1269,7 +1280,7 @@ impl SparseColOnly {
     }
 
     /// XOR generator `src` into generator `dst` in all columns.
-    fn xor_generator(&mut self, src: u16, dst: u16) {
+    fn xor_generator(&mut self, src: usize, dst: usize) {
         for q in 0..self.num_qubits {
             if Self::contains(&self.stab_col_x[q], src) {
                 Self::toggle_in_col(&mut self.stab_col_x[q], dst);
@@ -1283,30 +1294,28 @@ impl SparseColOnly {
     #[allow(clippy::too_many_lines)]
     fn nondeterministic_meas(&mut self, qubit: usize, outcome: bool) -> MeasurementResult {
         let pivot = self.stab_col_x[qubit][0];
-        let pivot_id = pivot as usize;
 
-        let pivot_sign_minus = get_sign(&self.stab_signs_minus, pivot_id);
-        let pivot_sign_i = get_sign(&self.stab_signs_i, pivot_id);
+        let pivot_sign_minus = get_sign(&self.stab_signs_minus, pivot);
+        let pivot_sign_i = get_sign(&self.stab_signs_i, pivot);
 
         // Handle pivot's i-phase contribution
         if pivot_sign_i {
-            let gens_with_x: SmallVec<[u16; 8]> = self.stab_col_x[qubit].clone();
+            let gens_with_x: SmallVec<[usize; 8]> = self.stab_col_x[qubit].clone();
             for &g in &gens_with_x {
                 if g == pivot {
                     continue;
                 }
-                let g_id = g as usize;
                 // Toggle minus for anticom stabs that have i (i * i = -1)
-                if get_sign(&self.stab_signs_i, g_id) {
-                    toggle_sign(&mut self.stab_signs_minus, g_id);
+                if get_sign(&self.stab_signs_i, g) {
+                    toggle_sign(&mut self.stab_signs_minus, g);
                 }
                 // Toggle i for all anticom stabs
-                toggle_sign(&mut self.stab_signs_i, g_id);
+                toggle_sign(&mut self.stab_signs_i, g);
             }
         }
 
         // XOR other stabilizers with X on this qubit into pivot
-        let gens_with_x: SmallVec<[u16; 8]> = self.stab_col_x[qubit].clone();
+        let gens_with_x: SmallVec<[usize; 8]> = self.stab_col_x[qubit].clone();
         for &g in &gens_with_x {
             if g != pivot {
                 // Phase: count Z_pivot & X_g overlaps
@@ -1319,17 +1328,17 @@ impl SparseColOnly {
                     }
                 }
                 if count & 1 != 0 {
-                    toggle_sign(&mut self.stab_signs_minus, g as usize);
+                    toggle_sign(&mut self.stab_signs_minus, g);
                 }
                 if pivot_sign_minus {
-                    toggle_sign(&mut self.stab_signs_minus, g as usize);
+                    toggle_sign(&mut self.stab_signs_minus, g);
                 }
                 self.xor_generator(pivot, g);
             }
         }
 
         // Step 2b (Aaronson-Gottesman): XOR pivot stab into anti-commuting destabilizers
-        let anticom_destabs: SmallVec<[u16; 8]> = self.destab_col_x[qubit].clone();
+        let anticom_destabs: SmallVec<[usize; 8]> = self.destab_col_x[qubit].clone();
         for &g in &anticom_destabs {
             if g != pivot {
                 let mut crossed = false;
@@ -1345,7 +1354,7 @@ impl SparseColOnly {
                 pivot::multiply_row(
                     &mut self.destab_signs_minus,
                     &mut self.destab_signs_i,
-                    g as usize,
+                    g,
                     crossed,
                     (pivot_sign_minus, pivot_sign_i),
                 );
@@ -1390,7 +1399,7 @@ impl SparseColOnly {
             &mut self.stab_signs_i,
             &mut self.destab_signs_minus,
             &mut self.destab_signs_i,
-            pivot_id,
+            pivot,
             outcome,
         );
 
@@ -1410,6 +1419,7 @@ impl SparseColOnly {
 
     /// Measure qubit with forced outcome for non-deterministic cases.
     pub fn mz_forced(&mut self, qubit: usize, forced_outcome: bool) -> MeasurementResult {
+        crate::qubit_validation::check_qubit(qubit, self.num_qubits, "SparseColOnly");
         if let Some(result) = self.deterministic_meas(qubit) {
             return result;
         }
@@ -1427,11 +1437,9 @@ impl QuantumSimulator for SparseColOnly {
         for q in 0..n {
             self.stab_col_x[q].clear();
             self.stab_col_z[q].clear();
-            #[allow(clippy::cast_possible_truncation)] // qubit index fits in u16
-            self.stab_col_z[q].push(q as u16);
+            self.stab_col_z[q].push(q);
             self.destab_col_x[q].clear();
-            #[allow(clippy::cast_possible_truncation)] // qubit index fits in u16
-            self.destab_col_x[q].push(q as u16);
+            self.destab_col_x[q].push(q);
             self.destab_col_z[q].clear();
         }
         self.stab_signs_minus.fill(0);
@@ -1459,7 +1467,12 @@ impl RngManageable for SparseColOnly {
 }
 
 impl CliffordGateable for SparseColOnly {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits, "SparseColOnly");
+    }
+
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for q in qubits {
             self.apply_sz(q.index());
         }
@@ -1467,6 +1480,7 @@ impl CliffordGateable for SparseColOnly {
     }
 
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for q in qubits {
             self.apply_h(q.index());
         }
@@ -1474,7 +1488,7 @@ impl CliffordGateable for SparseColOnly {
     }
 
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         for &(control, target) in pairs {
             self.apply_cx(control.index(), target.index());
         }
@@ -1482,6 +1496,7 @@ impl CliffordGateable for SparseColOnly {
     }
 
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         qubits.iter().map(|q| self.mz_internal(q.index())).collect()
     }
 }
@@ -1504,10 +1519,10 @@ impl CliffordGateable for SparseColOnly {
 pub struct SparseRowOnly {
     num_qubits: usize,
     // For each generator, which qubits have X/Z (sorted)
-    stab_row_x: Vec<SmallVec<[u16; 8]>>,
-    stab_row_z: Vec<SmallVec<[u16; 8]>>,
-    destab_row_x: Vec<SmallVec<[u16; 8]>>,
-    destab_row_z: Vec<SmallVec<[u16; 8]>>,
+    stab_row_x: Vec<SmallVec<[usize; 8]>>,
+    stab_row_z: Vec<SmallVec<[usize; 8]>>,
+    destab_row_x: Vec<SmallVec<[usize; 8]>>,
+    destab_row_z: Vec<SmallVec<[usize; 8]>>,
     // Signs as dense bitvector (always need O(n) signs)
     stab_signs_minus: Vec<u64>,
     stab_signs_i: Vec<u64>,
@@ -1559,10 +1574,8 @@ impl SparseRowOnly {
 
         // Initialize: stabilizer[i] = Z_i, destabilizer[i] = X_i
         for i in 0..num_qubits {
-            #[allow(clippy::cast_possible_truncation)] // qubit index fits in u16
-            stab_row_z[i].push(i as u16);
-            #[allow(clippy::cast_possible_truncation)] // qubit index fits in u16
-            destab_row_x[i].push(i as u16);
+            stab_row_z[i].push(i);
+            destab_row_x[i].push(i);
         }
 
         Self {
@@ -1581,7 +1594,7 @@ impl SparseRowOnly {
 
     /// Toggle qubit `q` in a sorted row.
     #[inline(always)]
-    fn toggle_in_row(row: &mut SmallVec<[u16; 8]>, q: u16) {
+    fn toggle_in_row(row: &mut SmallVec<[usize; 8]>, q: usize) {
         match row.binary_search(&q) {
             Ok(pos) => {
                 row.remove(pos);
@@ -1594,13 +1607,11 @@ impl SparseRowOnly {
 
     /// Check if qubit `q` is in a sorted row.
     #[inline(always)]
-    fn contains(row: &SmallVec<[u16; 8]>, q: u16) -> bool {
+    fn contains(row: &SmallVec<[usize; 8]>, q: usize) -> bool {
         row.binary_search(&q).is_ok()
     }
 
-    fn apply_h(&mut self, qubit: usize) {
-        #[allow(clippy::cast_possible_truncation)] // qubit index fits in u16
-        let q = qubit as u16;
+    fn apply_h(&mut self, q: usize) {
         // H: X -> Z, Z -> X, Y -> -Y
         for g in 0..self.num_qubits {
             let has_x = Self::contains(&self.stab_row_x[g], q);
@@ -1626,9 +1637,7 @@ impl SparseRowOnly {
         }
     }
 
-    fn apply_sz(&mut self, qubit: usize) {
-        #[allow(clippy::cast_possible_truncation)] // qubit index fits in u16
-        let q = qubit as u16;
+    fn apply_sz(&mut self, q: usize) {
         // S/SZ gate: X -> iXZ (Y), Y -> -X, Z -> Z
         for g in 0..self.num_qubits {
             if Self::contains(&self.stab_row_x[g], q) {
@@ -1650,11 +1659,7 @@ impl SparseRowOnly {
         }
     }
 
-    fn apply_cx(&mut self, control: usize, target: usize) {
-        #[allow(clippy::cast_possible_truncation)] // qubit index fits in u16
-        let c = control as u16;
-        #[allow(clippy::cast_possible_truncation)] // qubit index fits in u16
-        let t = target as u16;
+    fn apply_cx(&mut self, c: usize, t: usize) {
         // CX: X_c -> X_c X_t, Z_t -> Z_c Z_t
         for g in 0..self.num_qubits {
             if Self::contains(&self.stab_row_x[g], c) {
@@ -1674,10 +1679,7 @@ impl SparseRowOnly {
         }
     }
 
-    fn deterministic_meas(&self, qubit: usize) -> Option<MeasurementResult> {
-        #[allow(clippy::cast_possible_truncation)] // qubit index fits in u16
-        let q = qubit as u16;
-
+    fn deterministic_meas(&self, q: usize) -> Option<MeasurementResult> {
         // Check if any stabilizer has X on this qubit
         for row in self.stab_row_x.iter().take(self.num_qubits) {
             if Self::contains(row, q) {
@@ -1718,14 +1720,14 @@ impl SparseRowOnly {
         for &g in &destab_ids {
             // Count overlap: where this stabilizer has Z and cumulative has X
             for &zq in &self.stab_row_z[g] {
-                if cumulative_x[zq as usize] {
+                if cumulative_x[zq] {
                     num_minuses += 1;
                 }
             }
 
             // XOR this stabilizer's X into cumulative
             for &xq in &self.stab_row_x[g] {
-                cumulative_x[xq as usize] = !cumulative_x[xq as usize];
+                cumulative_x[xq] = !cumulative_x[xq];
             }
         }
 
@@ -1741,10 +1743,7 @@ impl SparseRowOnly {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn nondeterministic_meas(&mut self, qubit: usize, outcome: bool) -> MeasurementResult {
-        #[allow(clippy::cast_possible_truncation)] // qubit index fits in u16
-        let q = qubit as u16;
-
+    fn nondeterministic_meas(&mut self, q: usize, outcome: bool) -> MeasurementResult {
         // Find anti-commuting stabilizers and minimum weight one
         let mut anticom_stabs: SmallVec<[usize; 8]> = SmallVec::new();
         let mut min_weight = usize::MAX;
@@ -1778,8 +1777,8 @@ impl SparseRowOnly {
         }
 
         // Clone pivot rows for use in XOR operations
-        let pivot_row_x: SmallVec<[u16; 8]> = self.stab_row_x[pivot_id].clone();
-        let pivot_row_z: SmallVec<[u16; 8]> = self.stab_row_z[pivot_id].clone();
+        let pivot_row_x: SmallVec<[usize; 8]> = self.stab_row_x[pivot_id].clone();
+        let pivot_row_z: SmallVec<[usize; 8]> = self.stab_row_z[pivot_id].clone();
 
         // XOR pivot into other anti-commuting stabilizers
         for &g in &anticom_stabs {
@@ -1868,6 +1867,7 @@ impl SparseRowOnly {
 
     /// Measure qubit with forced outcome for non-deterministic cases.
     pub fn mz_forced(&mut self, qubit: usize, forced_outcome: bool) -> MeasurementResult {
+        crate::qubit_validation::check_qubit(qubit, self.num_qubits, "SparseRowOnly");
         if let Some(result) = self.deterministic_meas(qubit) {
             return result;
         }
@@ -1885,11 +1885,9 @@ impl QuantumSimulator for SparseRowOnly {
         for g in 0..n {
             self.stab_row_x[g].clear();
             self.stab_row_z[g].clear();
-            #[allow(clippy::cast_possible_truncation)] // qubit index fits in u16
-            self.stab_row_z[g].push(g as u16);
+            self.stab_row_z[g].push(g);
             self.destab_row_x[g].clear();
-            #[allow(clippy::cast_possible_truncation)] // qubit index fits in u16
-            self.destab_row_x[g].push(g as u16);
+            self.destab_row_x[g].push(g);
             self.destab_row_z[g].clear();
         }
         self.stab_signs_minus.fill(0);
@@ -1917,7 +1915,12 @@ impl RngManageable for SparseRowOnly {
 }
 
 impl CliffordGateable for SparseRowOnly {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits, "SparseRowOnly");
+    }
+
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for q in qubits {
             self.apply_sz(q.index());
         }
@@ -1925,6 +1928,7 @@ impl CliffordGateable for SparseRowOnly {
     }
 
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for q in qubits {
             self.apply_h(q.index());
         }
@@ -1932,7 +1936,7 @@ impl CliffordGateable for SparseRowOnly {
     }
 
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         for &(control, target) in pairs {
             self.apply_cx(control.index(), target.index());
         }
@@ -1940,6 +1944,7 @@ impl CliffordGateable for SparseRowOnly {
     }
 
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         qubits.iter().map(|q| self.mz_internal(q.index())).collect()
     }
 }
@@ -2093,11 +2098,11 @@ impl StabilizerTableauSimulator for SparseColOnly {
     }
 }
 
-/// Build a tableau string from sparse column storage (`SmallVec`<[u16; 8]>).
+/// Build a tableau string from sparse column storage (`SmallVec`<[usize; 8]>).
 fn sparse_col_tableau_string(
     num_qubits: usize,
-    col_x: &[SmallVec<[u16; 8]>],
-    col_z: &[SmallVec<[u16; 8]>],
+    col_x: &[SmallVec<[usize; 8]>],
+    col_z: &[SmallVec<[usize; 8]>],
     signs_minus: &[u64],
     signs_i: &[u64],
 ) -> String {
@@ -2112,11 +2117,9 @@ fn sparse_col_tableau_string(
             result.push('i');
         }
 
-        #[allow(clippy::cast_possible_truncation)] // generator index fits in u16
-        let g16 = g as u16;
         for qubit in 0..num_qubits {
-            let in_x = col_x[qubit].binary_search(&g16).is_ok();
-            let in_z = col_z[qubit].binary_search(&g16).is_ok();
+            let in_x = col_x[qubit].binary_search(&g).is_ok();
+            let in_z = col_z[qubit].binary_search(&g).is_ok();
             let ch = match (in_x, in_z) {
                 (false, false) => 'I',
                 (true, false) => 'X',
@@ -2130,11 +2133,11 @@ fn sparse_col_tableau_string(
     result
 }
 
-/// Build a tableau string from sparse row storage (`SmallVec`<[u16; 8]>).
+/// Build a tableau string from sparse row storage (`SmallVec`<[usize; 8]>).
 fn sparse_row_tableau_string(
     num_qubits: usize,
-    row_x: &[SmallVec<[u16; 8]>],
-    row_z: &[SmallVec<[u16; 8]>],
+    row_x: &[SmallVec<[usize; 8]>],
+    row_z: &[SmallVec<[usize; 8]>],
     signs_minus: &[u64],
     signs_i: &[u64],
 ) -> String {
@@ -2150,10 +2153,8 @@ fn sparse_row_tableau_string(
         }
 
         for qubit in 0..num_qubits {
-            #[allow(clippy::cast_possible_truncation)] // qubit index fits in u16
-            let q = qubit as u16;
-            let in_x = row_x[g].binary_search(&q).is_ok();
-            let in_z = row_z[g].binary_search(&q).is_ok();
+            let in_x = row_x[g].binary_search(&qubit).is_ok();
+            let in_z = row_z[g].binary_search(&qubit).is_ok();
             let ch = match (in_x, in_z) {
                 (false, false) => 'I',
                 (true, false) => 'X',

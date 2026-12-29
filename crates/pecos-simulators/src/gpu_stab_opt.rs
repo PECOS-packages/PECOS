@@ -775,7 +775,12 @@ impl QuantumSimulator for GpuStabOpt {
 }
 
 impl CliffordGateable for GpuStabOpt {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits, "GpuStabOpt");
+    }
+
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.apply_h(q.index());
         }
@@ -783,6 +788,7 @@ impl CliffordGateable for GpuStabOpt {
     }
 
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.apply_x(q.index());
         }
@@ -790,6 +796,7 @@ impl CliffordGateable for GpuStabOpt {
     }
 
     fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.apply_y(q.index());
         }
@@ -797,6 +804,7 @@ impl CliffordGateable for GpuStabOpt {
     }
 
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.apply_z(q.index());
         }
@@ -804,6 +812,7 @@ impl CliffordGateable for GpuStabOpt {
     }
 
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.apply_s(q.index());
         }
@@ -811,6 +820,7 @@ impl CliffordGateable for GpuStabOpt {
     }
 
     fn szdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.apply_sdg(q.index());
         }
@@ -818,7 +828,7 @@ impl CliffordGateable for GpuStabOpt {
     }
 
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         for &(control, target) in pairs {
             self.apply_cx(control.index(), target.index());
         }
@@ -826,7 +836,7 @@ impl CliffordGateable for GpuStabOpt {
     }
 
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CZ");
         for &(q0, q1) in pairs {
             self.apply_cz(q0.index(), q1.index());
         }
@@ -834,6 +844,7 @@ impl CliffordGateable for GpuStabOpt {
     }
 
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         let mut results = Vec::with_capacity(qubits.len());
 
         for &q in qubits {
@@ -941,6 +952,7 @@ use crate::stabilizer_test_utils::{ForcedMeasurement, StabilizerSimulator};
 
 impl ForcedMeasurement for GpuStabOpt {
     fn mz_forced(&mut self, qubit: usize, forced_outcome: bool) -> MeasurementResult {
+        self.validate_qubits(&[QubitId(qubit)]);
         if self.is_deterministic(qubit) {
             self.deterministic_meas(qubit)
         } else {

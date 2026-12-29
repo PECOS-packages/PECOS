@@ -1,16 +1,40 @@
 //! Register-bound validation for simulator operands.
 
+use pecos_core::QubitId;
+
 /// Check an operand before narrowing it or accessing simulator state.
 ///
 /// # Panics
 /// Panics if `index >= num_qubits`, naming the simulator, index, capacity and remedy.
 #[inline]
 pub fn check_qubit(index: usize, num_qubits: usize, simulator: &str) {
-    assert!(
-        index < num_qubits,
+    if index >= num_qubits {
+        reject_qubit(index, num_qubits, simulator);
+    }
+}
+
+/// Keep the diagnostic out of the gate paths that inline [`check_qubit`].
+#[cold]
+#[inline(never)]
+fn reject_qubit(index: usize, num_qubits: usize, simulator: &str) -> ! {
+    panic!(
         "{simulator}: qubit {index} is out of range for a {num_qubits}-qubit register; {}",
         qubit_index_remedy(index, num_qubits)
     );
+}
+
+/// Check every operand of a gate or measurement batch with [`check_qubit`].
+///
+/// Fixed-register backends call this from
+/// [`CliffordGateable::validate_qubits`](crate::CliffordGateable::validate_qubits).
+///
+/// # Panics
+/// Panics on the first operand outside the register.
+#[inline]
+pub fn check_qubits(qubits: &[QubitId], num_qubits: usize, simulator: &str) {
+    for qubit in qubits {
+        check_qubit(qubit.index(), num_qubits, simulator);
+    }
 }
 
 /// Explain how to correct an invalid operand for this register size.

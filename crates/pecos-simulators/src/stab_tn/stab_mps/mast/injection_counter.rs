@@ -96,11 +96,17 @@ impl QuantumSimulator for MastInjectionCounter {
 }
 
 impl CliffordGateable for MastInjectionCounter {
-    fn sz(&mut self, _qubits: &[QubitId]) -> &mut Self {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits(), "MastInjectionCounter");
+    }
+
+    fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self
     }
 
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for q in qubits {
             self.flush_pending_rz(q.index());
         }
@@ -108,6 +114,7 @@ impl CliffordGateable for MastInjectionCounter {
     }
 
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         for (control, target) in pairs {
             self.flush_pending_rz(control.index());
             self.flush_pending_rz(target.index());
@@ -115,11 +122,13 @@ impl CliffordGateable for MastInjectionCounter {
         self
     }
 
-    fn cz(&mut self, _pairs: &[(QubitId, QubitId)]) -> &mut Self {
+    fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CZ");
         self
     }
 
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         // PZ, PX and Selene reset conditionally apply X only to the just-flushed
         // qubit. Neither outcome can change the injection cost of that branch.
         qubits
@@ -141,6 +150,7 @@ impl ArbitraryRotationGateable for MastInjectionCounter {
     }
 
     fn rz(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if self.merge_rz {
             for q in qubits {
                 // Only Clifford rotations are applied immediately when merging.
@@ -159,6 +169,7 @@ impl ArbitraryRotationGateable for MastInjectionCounter {
         _lambda: Angle64,
         qubits: &[QubitId],
     ) -> &mut Self {
+        self.validate_qubits(qubits);
         // U decomposes even the pending rotation without an injection.
         if self.merge_rz {
             for q in qubits {
@@ -169,6 +180,7 @@ impl ArbitraryRotationGateable for MastInjectionCounter {
     }
 
     fn rzz(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RZZ");
         for &(q0, q1) in pairs {
             self.cx(&[(q0, q1)]).rz(theta, &[q1]).cx(&[(q0, q1)]);
         }

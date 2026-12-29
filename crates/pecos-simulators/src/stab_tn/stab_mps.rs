@@ -2768,6 +2768,7 @@ impl StabMps {
     }
 
     fn inject_pauli_in_frame(&mut self, q: usize, kind: PauliKind) {
+        self.validate_qubits(&[QubitId(q)]);
         let frame = self.pauli_frame.as_mut().expect(PAULI_FRAME_DISABLED);
         // The pending angle is physical: P RZ(theta) = RZ(-theta) P
         // for X/Y. Its later application conjugates by the then-current frame.
@@ -2917,6 +2918,7 @@ impl StabMps {
     ///
     /// Returns `true` iff the X was applied (either to state or frame).
     pub fn apply_bit_flip(&mut self, q: QubitId, p: f64) -> bool {
+        self.validate_qubits(&[q]);
         if p <= 0.0 {
             return false;
         }
@@ -2936,6 +2938,7 @@ impl StabMps {
     /// No-op when `p == 0.0`. Models pure dephasing. Uses frame-injection
     /// path when `pauli_frame_tracking` is on.
     pub fn apply_phase_flip(&mut self, q: QubitId, p: f64) -> bool {
+        self.validate_qubits(&[q]);
         if p <= 0.0 {
             return false;
         }
@@ -2962,6 +2965,7 @@ impl StabMps {
     /// Returns the applied Pauli kind, or `None` if no error.
     /// Standard QEC depolarizing channel.
     pub fn apply_depolarizing(&mut self, q: QubitId, p: f64) -> Option<PauliKind> {
+        self.validate_qubits(&[q]);
         if p <= 0.0 {
             return None;
         }
@@ -3007,6 +3011,7 @@ impl StabMps {
     /// memory-error channel applied to multiple qubits per timestep
     /// (e.g., ion-trap idle decoherence).
     pub fn apply_depolarizing_all(&mut self, qubits: &[QubitId], p: f64) {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let _ = self.apply_depolarizing(q, p);
         }
@@ -3385,7 +3390,12 @@ impl pecos_random::RngManageable for StabMps {
 }
 
 impl CliffordGateable for StabMps {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits(), "StabMps");
+    }
+
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         // SZ commutes with RZ: skip `flush_pending_rz`. The pending RZ
         // angle stays valid; applying it later yields the same physical
         // state as flushing first and then applying SZ (since RZ(θ)·SZ =
@@ -3402,6 +3412,7 @@ impl CliffordGateable for StabMps {
     }
 
     fn szdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         // SZdg commutes with RZ: skip flush. Same reasoning as sz().
         self.tableau.szdg(qubits);
         for &q in qubits {
@@ -3411,6 +3422,7 @@ impl CliffordGateable for StabMps {
     }
 
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         // Z commutes with RZ: skip flush.
         self.tableau.z(qubits);
         for &q in qubits {
@@ -3420,6 +3432,7 @@ impl CliffordGateable for StabMps {
     }
 
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         // H does NOT commute with RZ (it swaps Z and X axes). Flush.
         for &q in qubits {
             self.flush_pending_rz(q.index());
@@ -3432,6 +3445,7 @@ impl CliffordGateable for StabMps {
     }
 
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         // X anticommutes with RZ: X·RZ(θ) = RZ(-θ)·X, so applying X
         // after a pending RZ(θ) is equivalent to applying X first then
         // RZ(-θ). Flip sign of pending_rz and skip flush.
@@ -3449,6 +3463,7 @@ impl CliffordGateable for StabMps {
     }
 
     fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         // Y anticommutes with RZ (same as X for this purpose): flip
         // pending_rz sign, skip flush.
         for &q in qubits {
@@ -3465,6 +3480,7 @@ impl CliffordGateable for StabMps {
     }
 
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         // CX does not commute with RZ on arbitrary qubits (mixes bases).
         // Flush pending RZ on both control and target.
         for &(c, t) in pairs {
@@ -3479,6 +3495,7 @@ impl CliffordGateable for StabMps {
     }
 
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CZ");
         // CZ IS diagonal and commutes with RZ on either qubit. Skip flush.
         self.tableau.cz(pairs);
         for &(a, b) in pairs {
@@ -3488,6 +3505,7 @@ impl CliffordGateable for StabMps {
     }
 
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         qubits.iter().map(|&q| self.measure_qubit(q)).collect()
     }
 }
@@ -3502,6 +3520,7 @@ impl ArbitraryRotationGateable for StabMps {
     }
 
     fn rz(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let q_idx = q.index();
             if !self.flags.merge_rz() {
@@ -3542,6 +3561,7 @@ impl ArbitraryRotationGateable for StabMps {
     }
 
     fn rzz(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RZZ");
         // RZZ(theta) = CX * RZ_target(theta) * CX
         for &(q0, q1) in pairs {
             self.cx(&[(q0, q1)]);

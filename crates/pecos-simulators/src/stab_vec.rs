@@ -1467,7 +1467,12 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> QuantumSimulator for Sta
 }
 
 impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for StabVecGeneric<S, R> {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits(), "StabVec");
+    }
+
     fn apply_global_phase(&mut self, phase: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if let Some(dense) = &mut self.dense {
             dense.apply_global_phase(phase, qubits);
             return self;
@@ -1484,6 +1489,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     // anticommute with Z, or flush pending_rz if they don't simply negate.
 
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if let Some(dense) = &mut self.dense {
             dense.x(qubits);
             return self;
@@ -1497,6 +1503,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     }
 
     fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if let Some(dense) = &mut self.dense {
             dense.y(qubits);
             return self;
@@ -1510,6 +1517,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     }
 
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if let Some(dense) = &mut self.dense {
             dense.z(qubits);
             return self;
@@ -1523,6 +1531,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     }
 
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if let Some(dense) = &mut self.dense {
             dense.sz(qubits);
             return self;
@@ -1536,6 +1545,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     }
 
     fn szdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if let Some(dense) = &mut self.dense {
             dense.szdg(qubits);
             return self;
@@ -1548,6 +1558,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     }
 
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if let Some(dense) = &mut self.dense {
             dense.h(qubits);
             return self;
@@ -1574,6 +1585,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     }
 
     fn h3(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if let Some(dense) = &mut self.dense {
             dense.h3(qubits);
             return self;
@@ -1594,6 +1606,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     }
 
     fn h4(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if let Some(dense) = &mut self.dense {
             dense.h4(qubits);
             return self;
@@ -1614,6 +1627,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     }
 
     fn h6(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if let Some(dense) = &mut self.dense {
             dense.h6(qubits);
             return self;
@@ -1629,7 +1643,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     // Non-Pauli frames must be flushed.
 
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         if let Some(dense) = &mut self.dense {
             dense.cx(pairs);
             return self;
@@ -1661,7 +1675,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     }
 
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CZ");
         if let Some(dense) = &mut self.dense {
             dense.cz(pairs);
             return self;
@@ -1690,7 +1704,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     }
 
     fn szz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SZZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SZZ");
         if let Some(dense) = &mut self.dense {
             dense.szz(pairs);
             return self;
@@ -1719,7 +1733,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     }
 
     fn szzdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SZZDG");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SZZDG");
         if let Some(dense) = &mut self.dense {
             dense.szzdg(pairs);
             return self;
@@ -1749,7 +1763,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     }
 
     fn sxx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SXX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SXX");
         if let Some(dense) = &mut self.dense {
             dense.sxx(pairs);
             return self;
@@ -1780,7 +1794,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     }
 
     fn sxxdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SXXDG");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SXXDG");
         if let Some(dense) = &mut self.dense {
             dense.sxxdg(pairs);
             return self;
@@ -1810,7 +1824,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     }
 
     fn syy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SYY");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SYY");
         if let Some(dense) = &mut self.dense {
             dense.syy(pairs);
             return self;
@@ -1848,7 +1862,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     }
 
     fn syydg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SYYDG");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SYYDG");
         if let Some(dense) = &mut self.dense {
             dense.syydg(pairs);
             return self;
@@ -1885,7 +1899,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     }
 
     fn cy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CY");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CY");
         if let Some(dense) = &mut self.dense {
             dense.cy(pairs);
             return self;
@@ -1916,6 +1930,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     }
 
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         if let Some(dense) = &mut self.dense {
             return dense.mz(qubits);
         }
@@ -1926,6 +1941,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> CliffordGateable for Sta
     }
 
     fn mnz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         if let Some(dense) = &mut self.dense {
             return dense.mnz(qubits);
         }
@@ -1943,6 +1959,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> ArbitraryRotationGateabl
     for StabVecGeneric<S, R>
 {
     fn rx(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if let Some(dense) = &mut self.dense {
             dense.rx(theta, qubits);
             return self;
@@ -1955,6 +1972,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> ArbitraryRotationGateabl
     }
 
     fn ry(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if let Some(dense) = &mut self.dense {
             dense.ry(theta, qubits);
             return self;
@@ -1969,6 +1987,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> ArbitraryRotationGateabl
     }
 
     fn rz(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         if let Some(dense) = &mut self.dense {
             dense.rz(theta, qubits);
             return self;
@@ -1989,7 +2008,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> ArbitraryRotationGateabl
     }
 
     fn rzz(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "RZZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RZZ");
         if let Some(dense) = &mut self.dense {
             dense.rzz(theta, pairs);
             return self;
@@ -2019,7 +2038,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> ArbitraryRotationGateabl
     }
 
     fn rxx(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "RXX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RXX");
         if let Some(dense) = &mut self.dense {
             dense.rxx(theta, pairs);
             return self;
@@ -2051,7 +2070,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> ArbitraryRotationGateabl
     }
 
     fn ryy(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "RYY");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RYY");
         if let Some(dense) = &mut self.dense {
             dense.ryy(theta, pairs);
             return self;

@@ -657,15 +657,15 @@ fn platform_maximum_active_width() {
 #[test]
 fn rejects_out_of_range_qubits() {
     use pecos_simulators::clifford_test_utils::{
-        OUT_OF_RANGE_QUBITS, assert_rejects_qubit, verify_clifford_register_bounds,
+        OUT_OF_RANGE_QUBITS, assert_rejects_unchanged, verify_clifford_register_bounds,
     };
     use pecos_simulators::rotation_test_utils::verify_rotation_register_bounds;
     let new = |n| StabActive::with_seed(n, 42);
-    verify_clifford_register_bounds("StabActive", &OUT_OF_RANGE_QUBITS, new);
+    verify_clifford_register_bounds("StabActive", &OUT_OF_RANGE_QUBITS, true, new);
     verify_rotation_register_bounds("StabActive", &OUT_OF_RANGE_QUBITS, new);
     for case in OUT_OF_RANGE_QUBITS {
-        assert_rejects_qubit("StabActive", "mz_forced", case, || {
-            let _ = new(case.0).mz_forced(case.1, true);
+        assert_rejects_unchanged("StabActive", "mz_forced", case, new, |sim| {
+            let _ = sim.mz_forced(case.1, true);
         });
     }
 }

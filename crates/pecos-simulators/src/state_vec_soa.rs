@@ -279,7 +279,7 @@ where
     /// Creates a new state vector with a custom RNG.
     #[must_use]
     pub fn with_rng(num_qubits: usize, rng: R) -> Self {
-        let size = 1 << num_qubits;
+        let size = crate::qubit_validation::basis_size(num_qubits, "StateVecSoA");
         let mut real = vec![0.0; size];
         let imag = vec![0.0; size];
         real[0] = 1.0; // |0...0⟩ state
@@ -2180,6 +2180,9 @@ where
     /// ```
     ///
     /// where rows/columns correspond to basis states |00⟩, |01⟩, |10⟩, |11⟩.
+    ///
+    /// # Panics
+    /// Panics if the two qubits are equal or if one is outside the register.
     #[inline]
     pub fn two_qubit_unitary(
         &mut self,
@@ -2187,7 +2190,11 @@ where
         qubit2: usize,
         matrix: [[Complex64; 4]; 4],
     ) -> &mut Self {
-        self.validate_qubits(&[QubitId(qubit1), QubitId(qubit2)]);
+        crate::clifford_gateable::validate_operand_pairs(
+            self,
+            &[(QubitId(qubit1), QubitId(qubit2))],
+            "two_qubit_unitary",
+        );
         // Flush pending gates for both qubits
         self.flush_two_qubit(qubit1, qubit2);
 

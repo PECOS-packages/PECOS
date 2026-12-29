@@ -580,7 +580,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
     /// Reuses a single scratch `BitSet` to avoid per-amplitude allocation.
     #[must_use]
     pub fn state_vector(&self) -> Vec<num_complex::Complex64> {
-        let dim = 1 << self.num_qubits;
+        let dim = crate::qubit_validation::basis_size(self.num_qubits, "CHForm");
         let mut scratch = S::with_capacity(self.num_qubits);
         (0..dim)
             .map(|x| self.amplitude_with_scratch(x, &mut scratch))
@@ -595,6 +595,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
     /// or not (expectation value 0).
     #[must_use]
     pub fn expectation_value_zq(&self, q: usize) -> f64 {
+        crate::qubit_validation::check_qubit(q, self.num_qubits, "CHForm");
         for j in self.g.row(q).iter() {
             if self.v.contains(j) {
                 return 0.0; // non-deterministic
@@ -620,6 +621,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
     /// Compute `<self| Z_q |other>` without cloning other.
     #[must_use]
     pub fn inner_product_z(&self, other: &mut Self, q: usize) -> num_complex::Complex64 {
+        crate::qubit_validation::check_qubit(q, self.num_qubits, "CHForm");
         other.gamma[q] = (other.gamma[q] + 2) & 3;
         let result = self.inner_product(other);
         other.gamma[q] = (other.gamma[q] + 2) & 3;
@@ -991,6 +993,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
         other: &Self,
         z_qubit: usize,
     ) -> (num_complex::Complex64, num_complex::Complex64) {
+        crate::qubit_validation::check_qubit(z_qubit, self.num_qubits, "CHForm");
         self.inner_product_fast(
             other,
             Some(z_qubit),
@@ -1028,6 +1031,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
         other: &Self,
         z_qubit: usize,
     ) -> (num_complex::Complex64, num_complex::Complex64) {
+        crate::qubit_validation::check_qubit(z_qubit, self.num_qubits, "CHForm");
         self.inner_product_fast(
             other,
             Some(z_qubit),

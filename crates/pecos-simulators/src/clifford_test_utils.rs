@@ -1656,7 +1656,7 @@ macro_rules! clifford_test_suite {
 ///
 /// They reach empty storage, the unused bits of a partly filled 64-bit word, the
 /// word after it, and the unused bits of a second word.
-pub const OUT_OF_RANGE_QUBITS: [(usize, usize); 4] = [(0, 5), (3, 3), (3, 64), (65, 100)];
+pub const OUT_OF_RANGE_QUBITS: [(usize, usize); 4] = [(0, 5), (4, 4), (4, 64), (65, 100)];
 
 /// Assert that `apply` panics with the diagnostic of
 /// [`check_qubit`](crate::qubit_validation::check_qubit).
@@ -1677,6 +1677,52 @@ pub fn assert_rejects_qubit(
     assert!(
         message.starts_with(&expected),
         "{simulator}::{method}: expected {expected:?}, got {message:?}"
+    );
+}
+
+/// Assert that `apply` is rejected as in [`assert_rejects_qubit`] before it changes
+/// the simulator or draws from its random number generator.
+///
+/// `new` must build the same simulator each time, including its seed.
+pub fn assert_rejects_unchanged<S: CliffordGateable>(
+    simulator: &str,
+    method: &str,
+    case: (usize, usize),
+    new: impl Fn(usize) -> S,
+    apply: impl FnOnce(&mut S),
+) {
+    // Half of each Bell pair stays outside the gates on qubits 0 and 1, so every
+    // such gate changes the state.
+    let pairs = [(QubitId(0), QubitId(2)), (QubitId(1), QubitId(3))];
+    let qubits = [0, 1, 2, 3].map(QubitId);
+    let entangled = || {
+        let mut sim = new(case.0);
+        if case.0 > 0 {
+            sim.h(&qubits[..2]).cx(&pairs);
+        }
+        sim
+    };
+    let read = |mut sim: S| {
+        let mut results = Vec::new();
+        if case.0 > 0 {
+            sim.cx(&pairs).h(&qubits[..2]);
+            results = sim.mz(&qubits);
+            // Random outcomes show whether the generator moved.
+            for _ in 0..8 {
+                results.extend(sim.h(&qubits).mz(&qubits));
+            }
+        }
+        results
+            .iter()
+            .map(|r| (r.outcome, r.is_deterministic))
+            .collect::<Vec<_>>()
+    };
+    let mut rejected = entangled();
+    assert_rejects_qubit(simulator, method, case, || apply(&mut rejected));
+    assert_eq!(
+        read(rejected),
+        read(entangled()),
+        "{simulator}::{method} changed the simulator before it rejected {case:?}"
     );
 }
 
@@ -1707,37 +1753,49 @@ pub(crate) fn out_of_range_pairs(
 /// rejects a qubit outside the register.
 ///
 /// `simulator` is the name used in the diagnostic, `registers` holds sizes with an
-/// invalid index as in [`OUT_OF_RANGE_QUBITS`], and `new` builds a register.
+/// invalid index as in [`OUT_OF_RANGE_QUBITS`], and `new` builds a seeded register.
+/// `atomic` states that a rejected batch leaves the simulator unchanged. Pair
+/// batches must do so in any case.
 pub fn verify_clifford_register_bounds<S: CliffordGateable>(
     simulator: &str,
     registers: &[(usize, usize)],
+    atomic: bool,
     new: impl Fn(usize) -> S,
 ) {
     macro_rules! check {
-        ($batches:ident: $($method:ident)*) => {$(
+        ($batches:ident, $atomic:expr => $($method:ident)*) => {$(
             for &case in registers {
                 for batch in $batches(case) {
-                    let mut sim = new(case.0);
-                    assert_rejects_qubit(simulator, stringify!($method), case, || {
-                        let _ = sim.$method(&batch);
-                    });
+                    let method = stringify!($method);
+                    if $atomic {
+                        assert_rejects_unchanged(simulator, method, case, &new, |sim| {
+                            let _ = sim.$method(&batch);
+                        });
+                    } else {
+                        let mut sim = new(case.0);
+                        assert_rejects_qubit(simulator, method, case, || {
+                            let _ = sim.$method(&batch);
+                        });
+                    }
                 }
             }
         )*};
     }
-    check!(out_of_range_batches:
-        validate_qubits identity x y z sx sxdg sy sydg sz szdg h h2 h3 h4 h5 h6
+    check!(out_of_range_batches, atomic =>
+        identity x y z sx sxdg sy sydg sz szdg h h2 h3 h4 h5 h6
         f fdg f2 f2dg f3 f3dg f4 f4dg
         mx mnx my mny mz mnz px pnx py pny pz pnz mpx mpnx mpy mpny mpz mpnz
     );
-    check!(out_of_range_pairs:
+    check!(out_of_range_pairs, true =>
         cx cy cz sxx sxxdg syy syydg szz szzdg swap iswap iswapdg g gdg
     );
     for &case in registers {
         for batch in out_of_range_batches(case) {
-            let mut sim = new(case.0);
+            assert_rejects_qubit(simulator, "validate_qubits", case, || {
+                new(case.0).validate_qubits(&batch);
+            });
             assert_rejects_qubit(simulator, "apply_global_phase", case, || {
-                sim.apply_global_phase(Angle64::QUARTER_TURN, &batch);
+                new(case.0).apply_global_phase(Angle64::QUARTER_TURN, &batch);
             });
         }
     }

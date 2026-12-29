@@ -129,6 +129,7 @@ impl<R: Rng> SparseStateVecSoA<R> {
     /// Create with a custom RNG
     #[must_use]
     pub fn with_rng(num_qubits: usize, rng: R) -> Self {
+        crate::qubit_validation::check_register_size(num_qubits, usize::BITS as usize, "StateVec");
         let cap = Self::INITIAL_CAPACITY;
 
         // Initialize buffer A with |0⟩ state
@@ -190,7 +191,7 @@ impl<R: Rng> SparseStateVecSoA<R> {
     #[must_use]
     #[allow(clippy::cast_precision_loss)] // sparsity ratio
     pub fn sparsity(&self) -> f64 {
-        self.len as f64 / (1usize << self.num_qubits) as f64
+        self.len as f64 / (self.num_qubits as f64).exp2()
     }
 
     /// Flush all non-identity Clifford frames by physically applying them.
@@ -1660,7 +1661,8 @@ impl<R: Rng> SparseStateVecSoA<R> {
     pub fn state(&mut self) -> Vec<Complex64> {
         self.flush_all_frames();
         self.ensure_sorted();
-        let mut full = vec![Complex64::new(0.0, 0.0); 1 << self.num_qubits];
+        let size = crate::qubit_validation::basis_size(self.num_qubits, "StateVec");
+        let mut full = vec![Complex64::new(0.0, 0.0); size];
         let (indices, real, imag) = self.active_buffers();
         for i in 0..self.len {
             full[indices[i]] = Complex64::new(real[i], imag[i]);
@@ -1709,7 +1711,7 @@ impl<R: Rng> SparseStateVecSoA<R> {
         }
         self.needs_sort = false;
 
-        let size = 1 << self.num_qubits;
+        let size = crate::qubit_validation::basis_size(self.num_qubits, "StateVec");
         let factor = 1.0 / (size as f64).sqrt();
 
         // Ensure buffers are large enough
@@ -1748,16 +1750,19 @@ impl<R: Rng> SparseStateVecSoA<R> {
     ///
     /// The matrix is indexed as `matrix[output_basis][input_basis]` where
     /// basis index = (`qubit1_bit` << 1) | `qubit2_bit`.
+    ///
+    /// # Panics
+    /// Panics if the two qubits are equal or if one is outside the register.
     pub fn two_qubit_unitary(
         &mut self,
         qubit1: usize,
         qubit2: usize,
         matrix: [[Complex64; 4]; 4],
     ) -> &mut Self {
-        crate::qubit_validation::check_qubits(
-            &[QubitId(qubit1), QubitId(qubit2)],
-            self.num_qubits,
-            "StateVec",
+        crate::clifford_gateable::validate_pairs(
+            &[(QubitId(qubit1), QubitId(qubit2))],
+            "two_qubit_unitary",
+            |a, b| crate::qubit_validation::check_qubit(a.max(b), self.num_qubits, "StateVec"),
         );
         self.flush_frame(qubit1);
         self.flush_frame(qubit2);
@@ -2711,11 +2716,11 @@ impl<R: Rng + Debug> ArbitraryRotationGateable for SparseStateVecSoA<R> {
     }
 
     fn t(&mut self, qubits: &[QubitId]) -> &mut Self {
+        const FRAC_1_SQRT_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
         self.validate_qubits(qubits);
         // T = diag(1, e^{i*pi/4}). With a live X/Y frame P,
         // T P = e^{i*pi/4} P Tdg, so retain P, apply Tdg physically, and
         // record the scalar as one eighth-root phase step.
-        const FRAC_1_SQRT_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
         for &q in qubits {
             let sin = if self.frames[q.0].is_pauli() {
                 let (has_x, _) = self.frames[q.0].pauli_xz_bits();
@@ -2735,9 +2740,9 @@ impl<R: Rng + Debug> ArbitraryRotationGateable for SparseStateVecSoA<R> {
     }
 
     fn tdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        const FRAC_1_SQRT_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
         self.validate_qubits(qubits);
         // Tdg P = e^{-i*pi/4} P T for a live X/Y frame P.
-        const FRAC_1_SQRT_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
         for &q in qubits {
             let sin = if self.frames[q.0].is_pauli() {
                 let (has_x, _) = self.frames[q.0].pauli_xz_bits();

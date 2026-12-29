@@ -37,6 +37,21 @@ pub fn check_qubits(qubits: &[QubitId], num_qubits: usize, simulator: &str) {
     }
 }
 
+/// Check that a register's basis-state indices fit the simulator's index type.
+pub(crate) fn check_register_size(num_qubits: usize, max_qubits: usize, simulator: &str) {
+    assert!(
+        num_qubits <= max_qubits,
+        "{simulator}: a {num_qubits}-qubit register is too large; \
+         its basis-state indices allow at most {max_qubits} qubits"
+    );
+}
+
+/// Number of basis states of a register, for storage with one amplitude per state.
+pub(crate) fn basis_size(num_qubits: usize, simulator: &str) -> usize {
+    check_register_size(num_qubits, usize::BITS as usize - 1, simulator);
+    1 << num_qubits
+}
+
 /// Explain how to correct an invalid operand for this register size.
 /// Called only when constructing an error, outside successful gate paths.
 #[must_use]

@@ -169,6 +169,11 @@ where
     #[must_use]
     pub fn with_rng(num_physical_qubits: usize, rng: R) -> Self {
         // Create a state vector with twice the number of qubits
+        crate::qubit_validation::check_register_size(
+            num_physical_qubits,
+            usize::BITS as usize / 2,
+            "DensityMatrix",
+        );
         let state_vector = StateVec::with_rng(2 * num_physical_qubits, rng);
 
         DensityMatrix {

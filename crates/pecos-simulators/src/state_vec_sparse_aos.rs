@@ -115,6 +115,11 @@ impl<R: Rng> SparseStateVecAoS<R> {
     /// Create with a custom RNG
     #[must_use]
     pub fn with_rng(num_qubits: usize, rng: R) -> Self {
+        crate::qubit_validation::check_register_size(
+            num_qubits,
+            usize::BITS as usize,
+            "SparseStateVecAoS",
+        );
         // Start in |0...0⟩ state - single amplitude at index 0
         let amplitudes = vec![(0usize, Complex64::new(1.0, 0.0))];
 
@@ -159,7 +164,7 @@ impl<R: Rng> SparseStateVecAoS<R> {
     #[must_use]
     #[allow(clippy::cast_precision_loss)] // sparsity ratio
     pub fn sparsity(&self) -> f64 {
-        self.amplitudes.len() as f64 / (1usize << self.num_qubits) as f64
+        self.amplitudes.len() as f64 / (self.num_qubits as f64).exp2()
     }
 
     /// Check if this state would be more efficient as dense
@@ -170,7 +175,7 @@ impl<R: Rng> SparseStateVecAoS<R> {
         // Dense entry: 16 bytes (Complex64)
         // Sparse is worse when: k * 24 > 2^n * 16
         // i.e., k > 2^n * 0.67
-        self.amplitudes.len() > ((1usize << self.num_qubits) * 2 / 3)
+        self.sparsity() > 2.0 / 3.0
     }
 
     /// Get amplitude at a specific basis state index (binary search)

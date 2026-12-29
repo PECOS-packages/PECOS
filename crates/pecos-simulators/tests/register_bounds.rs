@@ -2,28 +2,30 @@
 //! sparse layouts index every qubit of a register above 65,536 qubits.
 
 use num_complex::Complex64;
-use pecos_core::QubitId;
+use pecos_core::{Angle64, QubitId};
 use pecos_simulators::clifford_test_utils::{
-    OUT_OF_RANGE_QUBITS, assert_rejects_qubit, verify_clifford_register_bounds,
+    OUT_OF_RANGE_QUBITS, assert_rejects_qubit, assert_rejects_unchanged,
+    verify_clifford_register_bounds,
 };
 use pecos_simulators::rotation_test_utils::verify_rotation_register_bounds;
-use pecos_simulators::stab_tn::stab_mps::compile::StabMpsCompile;
+use pecos_simulators::stab_tn::stab_mps::PauliKind;
 use pecos_simulators::{
-    CHForm, CliffordGateable, CoinToss, DenseStab, DenseStabColOnly, DenseStabRowOnly,
-    DensityMatrix, ForcedMeasurement, GpuStab, GpuStabOpt, GpuStabParallel, GraphStateSim, Mast,
-    SparseColOnly, SparseRowOnly, SparseStab, SparseStabHybrid, SparseStabY, SparseStateVecAoS,
-    StabMps, StabVec, Stabilizer, StabilizerSimulator, StateVec, StateVecAoS, StateVecSoA,
-    StateVecSoA32,
+    ArbitraryRotationGateable, CHForm, CliffordGateable, CoinToss, DenseStab, DenseStabColOnly,
+    DenseStabRowOnly, DensityMatrix, ForcedMeasurement, GpuStab, GpuStabOpt, GpuStabParallel,
+    GraphStateSim, Mast, SparseColOnly, SparseRowOnly, SparseStab, SparseStabHybrid, SparseStabY,
+    SparseStateVecAoS, StabMps, StabVec, Stabilizer, StabilizerSimulator, StateVec, StateVecAoS,
+    StateVecSoA, StateVecSoA32,
 };
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 /// Amplitude arrays cannot hold the 65-qubit register.
 const STATE_VECTOR_CASES: &[(usize, usize)] = OUT_OF_RANGE_QUBITS.split_at(3).0;
 
 /// Forced measurement is not a [`CliffordGateable`] method.
-fn verify_forced<S: ForcedMeasurement>(name: &str, new: impl Fn(usize) -> S) {
+fn verify_forced<S: CliffordGateable + ForcedMeasurement>(name: &str, new: impl Fn(usize) -> S) {
     for case in OUT_OF_RANGE_QUBITS {
-        assert_rejects_qubit(name, "mz_forced", case, || {
-            let _ = new(case.0).mz_forced(case.1, true);
+        assert_rejects_unchanged(name, "mz_forced", case, &new, |sim| {
+            let _ = sim.mz_forced(case.1, true);
         });
     }
 }
@@ -32,13 +34,16 @@ fn verify_stabilizer<S: CliffordGateable + ForcedMeasurement>(
     name: &str,
     new: impl Fn(usize) -> S,
 ) {
-    verify_clifford_register_bounds(name, &OUT_OF_RANGE_QUBITS, &new);
+    verify_clifford_register_bounds(name, &OUT_OF_RANGE_QUBITS, true, &new);
     verify_forced(name, &new);
 }
 
 #[test]
 fn dense_and_word_layouts_reject_out_of_range_qubits() {
-    verify_stabilizer("DenseStab", |n| DenseStab::with_seed(n, 42));
+    // Its single-qubit batches check each operand as they reach it.
+    let dense = |n| DenseStab::with_seed(n, 42);
+    verify_clifford_register_bounds("DenseStab", &OUT_OF_RANGE_QUBITS, false, dense);
+    verify_forced("DenseStab", dense);
     verify_stabilizer("DenseStabColOnly", |n| DenseStabColOnly::with_seed(n, 42));
     verify_stabilizer("DenseStabRowOnly", |n| DenseStabRowOnly::with_seed(n, 42));
     verify_stabilizer("GpuStab", |n| GpuStab::with_seed(n, 42));
@@ -73,16 +78,35 @@ fn preparation_with_a_forced_outcome_rejects_out_of_range_qubits() {
     }
 }
 
+/// A `StabVec` in |0...0> that uses its state-vector representation.
+fn dense_stab_vec(num_qubits: usize) -> StabVec {
+    let mut sim = StabVec::new_with_seed(num_qubits, 42);
+    let qubits: Vec<_> = (0..num_qubits).map(QubitId).collect();
+    let angle = Angle64::QUARTER_TURN / 3u64;
+    for _ in 0..4 {
+        sim.h(&qubits).rz(angle, &qubits);
+    }
+    for _ in 0..4 {
+        sim.rz(-angle, &qubits).h(&qubits);
+    }
+    assert!(sim.is_dense());
+    sim
+}
+
 #[test]
 fn structured_representations_reject_out_of_range_qubits() {
     verify_stabilizer("GraphStateSim", |n| GraphStateSim::with_seed(n, 42));
     verify_stabilizer("CHForm", |n| {
         <CHForm as StabilizerSimulator>::with_seed(n, 42)
     });
-    verify_clifford_register_bounds("StabVec", &OUT_OF_RANGE_QUBITS, StabVec::new);
-    verify_rotation_register_bounds("StabVec", &OUT_OF_RANGE_QUBITS, StabVec::new);
+    let stab_vec = |n| StabVec::new_with_seed(n, 42);
+    verify_clifford_register_bounds("StabVec", &OUT_OF_RANGE_QUBITS, true, stab_vec);
+    verify_rotation_register_bounds("StabVec", &OUT_OF_RANGE_QUBITS, stab_vec);
+    let dense_cases = &OUT_OF_RANGE_QUBITS[1..3];
+    verify_clifford_register_bounds("StabVec", dense_cases, true, dense_stab_vec);
+    verify_rotation_register_bounds("StabVec", dense_cases, dense_stab_vec);
     let coin_toss = |n| CoinToss::with_seed(n, Some(42));
-    verify_clifford_register_bounds("CoinToss", &OUT_OF_RANGE_QUBITS, coin_toss);
+    verify_clifford_register_bounds("CoinToss", &OUT_OF_RANGE_QUBITS, true, coin_toss);
     verify_rotation_register_bounds("CoinToss", &OUT_OF_RANGE_QUBITS, coin_toss);
 }
 
@@ -91,47 +115,69 @@ fn tensor_network_simulators_reject_out_of_range_qubits() {
     let cases = &OUT_OF_RANGE_QUBITS[1..];
     for merge_rz in [false, true] {
         let stab_mps = |n| StabMps::builder(n).seed(42).merge_rz(merge_rz).build();
-        verify_clifford_register_bounds("StabMps", cases, stab_mps);
+        verify_clifford_register_bounds("StabMps", cases, true, stab_mps);
         verify_rotation_register_bounds("StabMps", cases, stab_mps);
         // The ancilla sites follow the data qubits, so an unchecked data index
         // would reach an ancilla.
         let mast = |n| Mast::with_seed(n, 4, 42).with_merge_rz(merge_rz);
-        verify_clifford_register_bounds("Mast", cases, mast);
+        verify_clifford_register_bounds("Mast", cases, true, mast);
         verify_rotation_register_bounds("Mast", cases, mast);
         let counter = |n| mast(n).injection_counter();
-        verify_clifford_register_bounds("MastInjectionCounter", cases, counter);
+        verify_clifford_register_bounds("MastInjectionCounter", cases, true, counter);
         verify_rotation_register_bounds("MastInjectionCounter", cases, counter);
     }
-    verify_clifford_register_bounds("StabMpsCompile", cases, StabMpsCompile::new);
-    verify_rotation_register_bounds("StabMpsCompile", cases, StabMpsCompile::new);
 }
 
 #[test]
-fn stab_mps_noise_rejects_out_of_range_qubits() {
-    let (case, qubit) = ((3, 3), QubitId(3));
-    // Zero probability: the operand must be checked before the early return.
-    assert_rejects_qubit("StabMps", "apply_bit_flip", case, || {
-        StabMps::new(3).apply_bit_flip(qubit, 0.0);
-    });
-    assert_rejects_qubit("StabMps", "apply_phase_flip", case, || {
-        StabMps::new(3).apply_phase_flip(qubit, 0.0);
-    });
-    assert_rejects_qubit("StabMps", "apply_depolarizing", case, || {
-        StabMps::new(3).apply_depolarizing(qubit, 0.0);
-    });
-    assert_rejects_qubit("StabMps", "apply_depolarizing_all", case, || {
-        StabMps::new(3).apply_depolarizing_all(&[QubitId(0), qubit], 0.0);
-    });
-    let framed = || StabMps::builder(3).pauli_frame_tracking(true).build();
-    for inject in [
-        StabMps::inject_x_in_frame,
-        StabMps::inject_y_in_frame,
-        StabMps::inject_z_in_frame,
-    ] {
-        assert_rejects_qubit("StabMps", "inject_pauli_in_frame", case, || {
-            inject(&mut framed(), qubit);
+fn stab_mps_noise_and_syndromes_reject_out_of_range_qubits() {
+    let (case, valid, invalid) = ((4, 4), QubitId(0), QubitId(4));
+    let framed = |n| {
+        let mut sim = StabMps::builder(n)
+            .seed(42)
+            .merge_rz(true)
+            .pauli_frame_tracking(true)
+            .build();
+        // An X error on qubit 0 would negate this pending rotation.
+        sim.rz(Angle64::QUARTER_TURN / 3u64, &[QubitId(0)]);
+        sim
+    };
+    let rejects = |method: &str, apply: &dyn Fn(&mut StabMps)| {
+        assert_rejects_unchanged("StabMps", method, case, framed, apply);
+    };
+    // At zero probability the operand must be checked before the early return.
+    for p in [0.0, 1.0] {
+        rejects("apply_bit_flip", &|sim| {
+            sim.apply_bit_flip(invalid, p);
+        });
+        rejects("apply_phase_flip", &|sim| {
+            sim.apply_phase_flip(invalid, p);
+        });
+        rejects("apply_depolarizing", &|sim| {
+            sim.apply_depolarizing(invalid, p);
+        });
+        rejects("apply_depolarizing_all", &|sim| {
+            sim.apply_depolarizing_all(&[valid, invalid], p);
         });
     }
+    rejects("inject_x_in_frame", &|sim| sim.inject_x_in_frame(invalid));
+    rejects("inject_y_in_frame", &|sim| sim.inject_y_in_frame(invalid));
+    rejects("inject_z_in_frame", &|sim| sim.inject_z_in_frame(invalid));
+    rejects("inject_paulis_in_frame", &|sim| {
+        sim.inject_paulis_in_frame(&[(valid, PauliKind::X), (invalid, PauliKind::Z)]);
+    });
+    let check = |data: QubitId| vec![(data.index(), PauliKind::Z)];
+    rejects("extract_syndromes", &|sim| {
+        sim.extract_syndromes(&[check(valid), check(invalid)], &[QubitId(1), QubitId(2)]);
+    });
+    rejects("extract_syndromes", &|sim| {
+        sim.extract_syndromes(&[check(valid), check(valid)], &[QubitId(1), invalid]);
+    });
+}
+
+#[test]
+#[should_panic(expected = "extract_syndromes: ancilla 1 overlaps with generator data qubit")]
+fn stab_mps_rejects_a_generator_on_its_own_ancilla() {
+    StabMps::with_seed(2, 42).extract_syndromes(&[vec![(1, PauliKind::Z)]], &[QubitId(1)]);
 }
 
 #[test]
@@ -139,7 +185,7 @@ fn state_vectors_reject_out_of_range_qubits() {
     macro_rules! verify {
         ($($simulator:ident),*) => {$(
             let new = |n| $simulator::with_seed(n, 42);
-            verify_clifford_register_bounds(stringify!($simulator), STATE_VECTOR_CASES, new);
+            verify_clifford_register_bounds(stringify!($simulator), STATE_VECTOR_CASES, true, new);
             verify_rotation_register_bounds(stringify!($simulator), STATE_VECTOR_CASES, new);
         )*};
     }
@@ -154,35 +200,55 @@ fn state_vectors_reject_out_of_range_qubits() {
 }
 
 #[test]
-fn unitary_and_fused_gates_reject_out_of_range_qubits() {
+fn unitary_and_fused_gates_reject_invalid_operands() {
     let (zero, one) = (Complex64::new(0.0, 0.0), Complex64::new(1.0, 0.0));
     let mut identity = [[zero; 4]; 4];
     for (i, row) in identity.iter_mut().enumerate() {
         row[i] = one;
     }
-    let (case, qubit) = ((3, 3), QubitId(3));
-    assert_rejects_qubit("StateVecAoS", "single_qubit_rotation", case, || {
-        StateVecAoS::new(3).single_qubit_rotation(3, one, zero, zero, one);
+    let (case, valid, invalid) = ((4, 4), QubitId(0), QubitId(4));
+    let aos = |n| StateVecAoS::with_seed(n, 42);
+    let soa = |n| StateVecSoA::with_seed(n, 42);
+    assert_rejects_unchanged("StateVecAoS", "single_qubit_rotation", case, aos, |sim| {
+        sim.single_qubit_rotation(4, one, zero, zero, one);
     });
-    assert_rejects_qubit("StateVecSoA", "single_qubit_unitary", case, || {
-        StateVecSoA::new(3).single_qubit_unitary(3, one, zero, zero, one);
+    assert_rejects_unchanged("StateVecSoA", "single_qubit_unitary", case, soa, |sim| {
+        sim.single_qubit_unitary(4, one, zero, zero, one);
     });
-    for (a, b) in [(0, 3), (3, 0)] {
+    for (a, b) in [(0, 4), (4, 0)] {
         assert_rejects_qubit("StateVecAoS", "two_qubit_unitary", case, || {
-            StateVecAoS::new(3).two_qubit_unitary(a, b, identity);
+            aos(4).two_qubit_unitary(a, b, identity);
         });
         assert_rejects_qubit("StateVecSoA", "two_qubit_unitary", case, || {
-            StateVecSoA::new(3).two_qubit_unitary(a, b, identity);
+            soa(4).two_qubit_unitary(a, b, identity);
         });
         assert_rejects_qubit("StateVec", "two_qubit_unitary", case, || {
-            StateVec::new(3).two_qubit_unitary(a, b, identity);
+            StateVec::new(4).two_qubit_unitary(a, b, identity);
         });
-        assert_rejects_qubit("StateVecSoA", "h_then_cx", case, || {
-            StateVecSoA::new(3).h_then_cx(QubitId(a), QubitId(b));
+        assert_rejects_unchanged("StateVecSoA", "h_then_cx", case, soa, |sim| {
+            sim.h_then_cx(QubitId(a), QubitId(b));
         });
-        assert_rejects_qubit("StateVecSoA", "cx_then_h", case, || {
-            StateVecSoA::new(3).cx_then_h(QubitId(a), QubitId(b));
+        assert_rejects_unchanged("StateVecSoA", "cx_then_h", case, soa, |sim| {
+            sim.cx_then_h(QubitId(a), QubitId(b));
         });
+    }
+    let repeated: [(&str, &dyn Fn()); 3] = [
+        ("StateVecAoS", &|| {
+            aos(4).two_qubit_unitary(1, 1, identity);
+        }),
+        ("StateVecSoA", &|| {
+            soa(4).two_qubit_unitary(1, 1, identity);
+        }),
+        ("StateVec", &|| {
+            StateVec::new(4).two_qubit_unitary(1, 1, identity);
+        }),
+    ];
+    for (name, apply) in repeated {
+        let message = panic_message(apply);
+        assert!(
+            message.contains("two_qubit_unitary requires distinct qubits; repeated qubit 1"),
+            "{name}: {message}"
+        );
     }
     for fused in [
         StateVecSoA::hz,
@@ -192,8 +258,81 @@ fn unitary_and_fused_gates_reject_out_of_range_qubits() {
         StateVecSoA::hx,
         StateVecSoA::xh,
     ] {
-        assert_rejects_qubit("StateVecSoA", "fused gate", case, || {
-            fused(&mut StateVecSoA::new(3), &[qubit]);
+        assert_rejects_unchanged("StateVecSoA", "fused gate", case, soa, |sim| {
+            fused(sim, &[valid, invalid]);
+        });
+    }
+}
+
+fn panic_message(apply: impl Fn()) -> String {
+    let panic = catch_unwind(AssertUnwindSafe(apply)).expect_err("invalid input was accepted");
+    *panic.downcast::<String>().expect("missing diagnostic")
+}
+
+/// A state vector cannot index the basis states of a register wider than `usize`.
+#[test]
+fn state_vectors_reject_registers_wider_than_their_index() {
+    let bits = usize::BITS as usize;
+    macro_rules! verify {
+        ($($simulator:ident: $max:expr),*) => {$(
+            // Three sizes: just too large, a valid size after a wrapped shift, and a
+            // size that wraps when doubled.
+            for n in [$max + 1, bits + 3, bits / 2 + bits + 1, usize::MAX / 2 + 1] {
+                let name = stringify!($simulator);
+                let max = $max;
+                assert_eq!(
+                    panic_message(|| drop($simulator::with_seed(n, 42))),
+                    format!(
+                        "{name}: a {n}-qubit register is too large; \
+                         its basis-state indices allow at most {max} qubits"
+                    )
+                );
+            }
+        )*};
+    }
+    verify!(
+        StateVec: bits, SparseStateVecAoS: bits, DensityMatrix: bits / 2,
+        StateVecAoS: bits - 1, StateVecSoA: bits - 1, StateVecSoA32: bits - 1
+    );
+}
+
+#[test]
+fn sparse_state_vectors_use_every_index_bit() {
+    let last = QubitId(usize::BITS as usize - 1);
+    let mut aos = SparseStateVecAoS::with_seed(last.index() + 1, 42);
+    let mut soa = StateVec::with_seed(last.index() + 1, 42);
+    let outcomes = [
+        aos.x(&[last]).mz(&[QubitId(0), last]),
+        soa.x(&[last]).mz(&[QubitId(0), last]),
+    ];
+    for result in outcomes {
+        assert!(!result[0].outcome && result[1].outcome);
+    }
+    let one_amplitude = (-f64::from(usize::BITS)).exp2();
+    assert_eq!(aos.sparsity().to_bits(), one_amplitude.to_bits());
+    assert_eq!(soa.sparsity().to_bits(), one_amplitude.to_bits());
+    assert!(!aos.should_convert_to_dense());
+}
+
+#[test]
+fn ch_form_observables_reject_out_of_range_qubits() {
+    let state = || <CHForm as StabilizerSimulator>::with_seed(4, 42);
+    for case in [(4, 4), (4, 64)] {
+        let q = case.1;
+        assert_rejects_qubit("CHForm", "expectation_value_zq", case, || {
+            let _ = state().expectation_value_zq(q);
+        });
+        assert_rejects_qubit("CHForm", "prob_z_zero", case, || {
+            let _ = state().prob_z_zero(q);
+        });
+        assert_rejects_qubit("CHForm", "inner_product_z", case, || {
+            let _ = state().inner_product_z(&mut state(), q);
+        });
+        assert_rejects_qubit("CHForm", "inner_product_pair", case, || {
+            let _ = state().inner_product_pair(&state(), q);
+        });
+        assert_rejects_qubit("CHForm", "inner_product_pair_shared", case, || {
+            let _ = state().inner_product_pair_shared(&state(), q);
         });
     }
 }
@@ -209,8 +348,8 @@ fn density_matrix_channels_reject_out_of_range_qubits() {
     ] {
         // Zero probability: the operand must be checked before the early return.
         for probability in [0.0, 0.25] {
-            assert_rejects_qubit("DensityMatrix", "channel", (3, 3), || {
-                channel(&mut DensityMatrix::new(3), 3, probability);
+            assert_rejects_qubit("DensityMatrix", "channel", (4, 4), || {
+                channel(&mut DensityMatrix::new(4), 4, probability);
             });
         }
     }

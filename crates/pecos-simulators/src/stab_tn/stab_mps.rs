@@ -2789,6 +2789,9 @@ impl StabMps {
     /// Panics if `pauli_frame_tracking` is disabled or the qubit index is out of range.
     pub fn inject_paulis_in_frame(&mut self, paulis: &[(QubitId, PauliKind)]) {
         self.pauli_frame.as_ref().expect(PAULI_FRAME_DISABLED);
+        for &(q, _) in paulis {
+            self.validate_qubits(&[q]);
+        }
         for &(q, kind) in paulis {
             match kind {
                 PauliKind::X => self.inject_x_in_frame(q),
@@ -3147,7 +3150,8 @@ impl StabMps {
     ///
     /// # Panics
     ///
-    /// Panics if `generators.len() != ancilla_qubits.len()`.
+    /// Panics if `generators.len() != ancilla_qubits.len()`, if a qubit is outside
+    /// the register, or if a generator acts on its own ancilla.
     pub fn extract_syndromes(
         &mut self,
         generators: &[Vec<(usize, PauliKind)>],
@@ -3158,13 +3162,19 @@ impl StabMps {
             ancilla_qubits.len(),
             "extract_syndromes: one ancilla per generator required"
         );
+        self.validate_qubits(ancilla_qubits);
+        for (generator, &anc) in generators.iter().zip(ancilla_qubits) {
+            for &(q, _) in generator {
+                self.validate_qubits(&[QubitId(q)]);
+                assert_ne!(
+                    q,
+                    anc.index(),
+                    "extract_syndromes: ancilla {q} overlaps with generator data qubit"
+                );
+            }
+        }
         let mut syndrome = Vec::with_capacity(generators.len());
         for (generator, &anc) in generators.iter().zip(ancilla_qubits.iter()) {
-            debug_assert!(
-                !generator.iter().any(|&(q, _)| q == anc.index()),
-                "extract_syndromes: ancilla {} overlaps with generator data qubit",
-                anc.index()
-            );
             self.px(anc);
             for &(q, kind) in generator {
                 let data = QubitId(q);

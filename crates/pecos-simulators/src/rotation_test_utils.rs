@@ -20,7 +20,9 @@
 #![allow(clippy::missing_panics_doc)]
 
 use crate::ArbitraryRotationGateable;
-use crate::clifford_test_utils::{assert_rejects_qubit, out_of_range_batches, out_of_range_pairs};
+use crate::clifford_test_utils::{
+    assert_rejects_unchanged, out_of_range_batches, out_of_range_pairs,
+};
 use pecos_core::{Angle64, QubitId, qid};
 use std::f64::consts::PI;
 
@@ -1144,7 +1146,7 @@ macro_rules! rotation_test_suite {
 /// Verify that every [`ArbitraryRotationGateable`] method of a fixed-register
 /// simulator rejects a qubit outside the register.
 ///
-/// The arguments are those of
+/// A rejected batch must leave the simulator unchanged. The arguments are those of
 /// [`verify_clifford_register_bounds`](crate::clifford_test_utils::verify_clifford_register_bounds).
 pub fn verify_rotation_register_bounds<S: ArbitraryRotationGateable>(
     simulator: &str,
@@ -1157,8 +1159,7 @@ pub fn verify_rotation_register_bounds<S: ArbitraryRotationGateable>(
         ($batches:expr => $($method:ident($($arg:expr),*))*) => {$(
             for &case in registers {
                 for batch in $batches(case) {
-                    let mut sim = new(case.0);
-                    assert_rejects_qubit(simulator, stringify!($method), case, || {
+                    assert_rejects_unchanged(simulator, stringify!($method), case, &new, |sim| {
                         sim.$method($($arg,)* &batch);
                     });
                 }
@@ -1174,12 +1175,14 @@ pub fn verify_rotation_register_bounds<S: ArbitraryRotationGateable>(
         u2q([[angle; 3]; 2], [angle; 3], [[angle; 3]; 2])
     );
     let triples = |(num_qubits, index): (usize, usize)| {
-        let (a, b, invalid) = (QubitId(0), QubitId(1), QubitId(index));
+        let (a, b, c, invalid) = (QubitId(0), QubitId(1), QubitId(2), QubitId(index));
+        let mut batches = vec![vec![(invalid, a, b)]];
         if num_qubits > 2 {
-            vec![[(invalid, a, b)], [(a, invalid, b)], [(a, b, invalid)]]
-        } else {
-            vec![[(invalid, a, b)]]
+            batches.push(vec![(a, invalid, b)]);
+            batches.push(vec![(a, b, invalid)]);
+            batches.push(vec![(a, b, c), (a, b, invalid)]);
         }
+        batches
     };
     check!(triples => ccx() ccz());
 }

@@ -799,4 +799,16 @@ mod tests {
         assert_eq!(advice.deferred_ancillas_required, 1);
         assert_eq!(advice.deferred_feasible, Some(true));
     }
+
+    #[test]
+    fn rejects_out_of_range_qubits() {
+        use crate::clifford_test_utils::{OUT_OF_RANGE_QUBITS, verify_clifford_register_bounds};
+        use crate::rotation_test_utils::verify_rotation_register_bounds;
+        let new = |n| StabMpsCompile {
+            tableau: SparseStabY::with_seed(n, 42).with_destab_sign_tracking(),
+            ..StabMpsCompile::new(n)
+        };
+        verify_clifford_register_bounds("StabMpsCompile", &OUT_OF_RANGE_QUBITS, true, new);
+        verify_rotation_register_bounds("StabMpsCompile", &OUT_OF_RANGE_QUBITS, new);
+    }
 }

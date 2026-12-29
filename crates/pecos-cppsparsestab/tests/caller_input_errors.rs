@@ -5,7 +5,7 @@ use pecos_core::QubitId;
 use pecos_cppsparsestab::CppSparseStab;
 use pecos_simulators::CliffordGateable;
 use pecos_simulators::clifford_test_utils::{
-    OUT_OF_RANGE_QUBITS, assert_rejects_qubit, verify_clifford_register_bounds,
+    OUT_OF_RANGE_QUBITS, assert_rejects_unchanged, verify_clifford_register_bounds,
 };
 use std::panic::catch_unwind;
 
@@ -17,23 +17,27 @@ const INHERENT_PAIR_GATES: [PairGate; 3] =
 #[test]
 fn rejects_out_of_range_qubits() {
     let new = |n| CppSparseStab::with_seed(n, 42);
-    verify_clifford_register_bounds("CppSparseStab", &OUT_OF_RANGE_QUBITS, new);
+    verify_clifford_register_bounds("CppSparseStab", &OUT_OF_RANGE_QUBITS, true, new);
+    let rejects = |method, case, apply: &dyn Fn(&mut CppSparseStab)| {
+        assert_rejects_unchanged("CppSparseStab", method, case, new, apply);
+    };
     for case in OUT_OF_RANGE_QUBITS {
-        let (n, qubit) = (case.0, QubitId(case.1));
-        assert_rejects_qubit("CppSparseStab", "force_measure", case, || {
-            new(n).force_measure(&[qubit], true);
+        let invalid = QubitId(case.1);
+        // An empty register has no valid operand to put first.
+        let first = if case.0 == 0 { invalid } else { QubitId(0) };
+        rejects("force_measure", case, &|sim| {
+            sim.force_measure(&[first, invalid], true);
         });
-        assert_rejects_qubit("CppSparseStab", "peek_measure", case, || {
-            new(n).peek_measure(&[qubit]);
+        rejects("peek_measure", case, &|sim| {
+            sim.peek_measure(&[first, invalid]);
         });
         for gate in INHERENT_PAIR_GATES {
-            for pair in [(qubit, QubitId(0)), (QubitId(0), qubit)] {
-                // Both operands are invalid in an empty register.
-                if n == 0 && pair.0 != qubit {
-                    continue;
-                }
-                assert_rejects_qubit("CppSparseStab", "inherent pair gate", case, || {
-                    gate(&mut new(n), &[pair]);
+            rejects("inherent pair gate", case, &|sim| {
+                gate(sim, &[(invalid, QubitId(0))]);
+            });
+            if case.0 > 0 {
+                rejects("inherent pair gate", case, &|sim| {
+                    gate(sim, &[(first, QubitId(1)), (QubitId(2), invalid)]);
                 });
             }
         }

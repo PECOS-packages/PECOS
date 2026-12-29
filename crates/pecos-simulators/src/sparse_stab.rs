@@ -1180,7 +1180,6 @@ where
     /// Preparation of the +`Z_q` operator where random outcomes are forced to a particular value.
     #[inline]
     pub fn pz_forced(&mut self, q: usize, forced_outcome: bool) -> &mut Self {
-        self.validate_qubits(&[QubitId(q)]);
         let result = self.mz_forced(q, forced_outcome);
         if result.outcome {
             // Inline X gate: X -> X, Z -> -Z
@@ -2959,7 +2958,6 @@ where
     /// Preparation of the +`Z_q` operator where random outcomes are forced to a particular value.
     #[inline]
     pub fn pz_forced(&mut self, q: usize, forced_outcome: bool) -> &mut Self {
-        self.validate_qubits(&[QubitId(q)]);
         let result = self.mz_forced(q, forced_outcome);
         if result.outcome {
             // Cross-type: BitSet signs_minus XOR with VecSet col_z (optimized slice)

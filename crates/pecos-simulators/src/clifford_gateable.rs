@@ -196,7 +196,9 @@ pub trait CliffordGateable: QuantumSimulator {
     /// are permitted by this bounds hook; pair distinctness is checked at gate entry.
     ///
     /// Every default method calls this hook first. A fixed-register backend must
-    /// make the same check itself in the methods it implements or overrides.
+    /// make the same check itself in the methods it implements or overrides. It should
+    /// check the whole batch before it changes state. `DenseStab` instead checks each
+    /// operand of a single-qubit gate or measurement batch as it reaches it.
     ///
     /// # Panics
     /// Backends that override this hook panic if an operand is outside their register.

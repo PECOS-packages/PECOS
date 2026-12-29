@@ -840,7 +840,7 @@ where
     /// Create with specific RNG.
     #[must_use]
     pub fn with_rng(num_qubits: usize, rng: R) -> Self {
-        let size = 1 << num_qubits;
+        let size = crate::qubit_validation::basis_size(num_qubits, "StateVecSoA32");
         let mut real = vec![0.0f32; size];
         real[0] = 1.0;
         Self {

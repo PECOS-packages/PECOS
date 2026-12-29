@@ -134,7 +134,7 @@ where
     #[inline]
     #[must_use]
     pub fn with_rng(num_qubits: usize, rng: R) -> Self {
-        let size = 1 << num_qubits; // 2^n
+        let size = crate::qubit_validation::basis_size(num_qubits, "StateVecAoS");
         let mut state = vec![Complex64::new(0.0, 0.0); size];
         state[0] = Complex64::new(1.0, 0.0); // Prep |0...0>
         StateVecAoS {
@@ -432,11 +432,8 @@ where
     /// assert!((prob - 1.0).abs() < 1e-10);
     /// ```
     ///
-    /// # Safety
-    /// This function assumes that:
-    /// - `qubit1` and `qubit2` are valid qubit indices (i.e., `< number of qubits`).
-    /// - `qubit1 != qubit2`.
-    /// - These conditions must be ensured by the caller or a higher-level component.
+    /// # Panics
+    /// Panics if the two qubits are equal or if one is outside the register.
     #[inline]
     pub fn two_qubit_unitary(
         &mut self,
@@ -444,7 +441,11 @@ where
         qubit2: usize,
         matrix: [[Complex64; 4]; 4],
     ) -> &mut Self {
-        self.validate_qubits(&[QubitId(qubit1), QubitId(qubit2)]);
+        crate::clifford_gateable::validate_operand_pairs(
+            self,
+            &[(QubitId(qubit1), QubitId(qubit2))],
+            "two_qubit_unitary",
+        );
         let n = self.num_qubits;
         let size = 1 << n;
 
@@ -814,10 +815,8 @@ where
     /// assert_eq!(results[0].outcome, results[1].outcome);
     /// ```
     ///
-    /// # Safety
-    /// This function assumes that:
-    /// - All qubit indices are valid (i.e., `< number of qubits`).
-    /// - These conditions must be ensured by the caller or a higher-level component.
+    /// # Panics
+    /// Panics if a qubit is outside the register.
     #[inline]
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
         self.validate_qubits(qubits);
@@ -887,10 +886,8 @@ where
     /// state.rx(Angle64::QUARTER_TURN, &[QubitId(0)]);  // Creates (|0> - i|1>)/sqrt(2)
     /// ```
     ///
-    /// # Safety
-    /// This function assumes that:
-    /// - All qubit indices are valid (i.e., `< number of qubits`).
-    /// - These conditions must be ensured by the caller or a higher-level component.
+    /// # Panics
+    /// Panics if a qubit is outside the register.
     #[inline]
     fn rx(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -926,10 +923,8 @@ where
     /// state.ry(Angle64::QUARTER_TURN, &[QubitId(0)]);  // Creates (|0> + |1>)/sqrt(2)
     /// ```
     ///
-    /// # Safety
-    /// This function assumes that:
-    /// - All qubit indices are valid (i.e., `< number of qubits`).
-    /// - These conditions must be ensured by the caller or a higher-level component.
+    /// # Panics
+    /// Panics if a qubit is outside the register.
     #[inline]
     fn ry(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -965,10 +960,8 @@ where
     /// state.h(&[QubitId(0)]).rz(Angle64::from_turn_ratio(1, 8), &[QubitId(0)]);  // T up to global phase
     /// ```
     ///
-    /// # Safety
-    /// This function assumes that:
-    /// - All qubit indices are valid (i.e., `< number of qubits`).
-    /// - These conditions must be ensured by the caller or a higher-level component.
+    /// # Panics
+    /// Panics if a qubit is outside the register.
     fn rz(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
@@ -1004,10 +997,8 @@ where
     /// state.u(Angle64::QUARTER_TURN, Angle64::ZERO, Angle64::QUARTER_TURN, &[QubitId(0)]);
     /// ```
     ///
-    /// # Safety
-    /// This function assumes that:
-    /// - All qubit indices are valid (i.e., `< number of qubits`).
-    /// - These conditions must be ensured by the caller or a higher-level component.
+    /// # Panics
+    /// Panics if a qubit is outside the register.
     #[inline]
     fn u(
         &mut self,
@@ -1052,10 +1043,8 @@ where
     /// state.rxy1q(Angle64::QUARTER_TURN, Angle64::QUARTER_TURN, &[QubitId(0)]);
     /// ```
     ///
-    /// # Safety
-    /// This function assumes that:
-    /// - All qubit indices are valid (i.e., `< number of qubits`).
-    /// - These conditions must be ensured by the caller or a higher-level component.
+    /// # Panics
+    /// Panics if a qubit is outside the register.
     #[inline]
     fn rxy1q(&mut self, theta: Angle64, phi: Angle64, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);

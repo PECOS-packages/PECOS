@@ -474,7 +474,6 @@ where
 
     #[inline]
     pub fn pz_forced(&mut self, q: usize, forced_outcome: bool) -> &mut Self {
-        self.validate_qubits(&[QubitId(q)]);
         let result = self.mz_forced(q, forced_outcome);
         if result.outcome {
             self.x(&[QubitId(q)]);

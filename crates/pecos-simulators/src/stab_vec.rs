@@ -597,7 +597,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug + Clone> StabVecGeneric<S, R> {
 
     /// Compute state vector without flushing pending RZ (internal use).
     fn state_vector_no_flush(&self) -> Vec<Complex64> {
-        let dim = 1 << self.num_qubits;
+        let dim = crate::qubit_validation::basis_size(self.num_qubits, "StabVec");
         let mut sv = vec![Complex64::new(0.0, 0.0); dim];
         for (coeff, ch) in &self.terms {
             for (x, sv_x) in sv.iter_mut().enumerate() {

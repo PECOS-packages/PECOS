@@ -37,7 +37,10 @@ pub fn check_qubits(qubits: &[QubitId], num_qubits: usize, simulator: &str) {
     }
 }
 
-/// Check that a register's basis-state indices fit the simulator's index type.
+/// Largest register whose number of basis states fits in `usize`.
+pub(crate) const MAX_STATE_VECTOR_QUBITS: usize = usize::BITS as usize - 1;
+
+/// Check that a simulator can index every basis state of a register.
 pub(crate) fn check_register_size(num_qubits: usize, max_qubits: usize, simulator: &str) {
     assert!(
         num_qubits <= max_qubits,
@@ -48,7 +51,7 @@ pub(crate) fn check_register_size(num_qubits: usize, max_qubits: usize, simulato
 
 /// Number of basis states of a register, for storage with one amplitude per state.
 pub(crate) fn basis_size(num_qubits: usize, simulator: &str) -> usize {
-    check_register_size(num_qubits, usize::BITS as usize - 1, simulator);
+    check_register_size(num_qubits, MAX_STATE_VECTOR_QUBITS, simulator);
     1 << num_qubits
 }
 

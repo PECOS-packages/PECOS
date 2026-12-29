@@ -168,12 +168,8 @@ where
     #[inline]
     #[must_use]
     pub fn with_rng(num_physical_qubits: usize, rng: R) -> Self {
+        check_register_size(num_physical_qubits);
         // Create a state vector with twice the number of qubits
-        crate::qubit_validation::check_register_size(
-            num_physical_qubits,
-            usize::BITS as usize / 2,
-            "DensityMatrix",
-        );
         let state_vector = StateVec::with_rng(2 * num_physical_qubits, rng);
 
         DensityMatrix {
@@ -948,6 +944,15 @@ where
     }
 }
 
+/// The matrix is stored as a state vector on twice as many qubits.
+fn check_register_size(num_physical_qubits: usize) {
+    crate::qubit_validation::check_register_size(
+        num_physical_qubits,
+        crate::qubit_validation::MAX_STATE_VECTOR_QUBITS / 2,
+        "DensityMatrix",
+    );
+}
+
 impl<R> From<&StateVecSoA<R>> for DensityMatrix<R>
 where
     R: Rng + SeedableRng + Debug + Clone,
@@ -957,6 +962,7 @@ where
         let amplitudes = state.state();
         let dim = amplitudes.len();
         let num_physical_qubits = dim.trailing_zeros() as usize;
+        check_register_size(num_physical_qubits);
         let mut purification = vec![Complex64::new(0.0, 0.0); dim * dim];
 
         for (row, amplitude) in amplitudes.iter().enumerate() {

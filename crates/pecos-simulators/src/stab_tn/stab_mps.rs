@@ -3137,8 +3137,8 @@ impl StabMps {
     /// Extract the syndrome bits of a stabilizer code using one ancilla per
     /// generator. `generators[i]` describes the `i`-th Pauli stabilizer as
     /// a list `(data_qubit, Pauli)`. `ancilla_qubits[i]` is the ancilla for
-    /// generator `i`; must be distinct from data qubits and from each
-    /// other. Returns a `bool` per generator (syndrome bit).
+    /// generator `i`. It must not be a data qubit of any generator, but it may
+    /// serve several generators. Returns a `bool` per generator (syndrome bit).
     ///
     /// Protocol (works for arbitrary Pauli generators including mixed
     /// X/Y/Z on the same generator):
@@ -3151,7 +3151,7 @@ impl StabMps {
     /// # Panics
     ///
     /// Panics if `generators.len() != ancilla_qubits.len()`, if a qubit is outside
-    /// the register, or if a generator acts on its own ancilla.
+    /// the register, or if an ancilla is a data qubit of a generator.
     pub fn extract_syndromes(
         &mut self,
         generators: &[Vec<(usize, PauliKind)>],
@@ -3163,15 +3163,12 @@ impl StabMps {
             "extract_syndromes: one ancilla per generator required"
         );
         self.validate_qubits(ancilla_qubits);
-        for (generator, &anc) in generators.iter().zip(ancilla_qubits) {
-            for &(q, _) in generator {
-                self.validate_qubits(&[QubitId(q)]);
-                assert_ne!(
-                    q,
-                    anc.index(),
-                    "extract_syndromes: ancilla {q} overlaps with generator data qubit"
-                );
-            }
+        for &(q, _) in generators.iter().flatten() {
+            self.validate_qubits(&[QubitId(q)]);
+            assert!(
+                !ancilla_qubits.contains(&QubitId(q)),
+                "extract_syndromes: ancilla {q} is also a data qubit of a generator"
+            );
         }
         let mut syndrome = Vec::with_capacity(generators.len());
         for (generator, &anc) in generators.iter().zip(ancilla_qubits.iter()) {

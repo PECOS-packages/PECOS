@@ -132,14 +132,11 @@ fn tensor_network_simulators_reject_out_of_range_qubits() {
 fn stab_mps_noise_and_syndromes_reject_out_of_range_qubits() {
     let (case, valid, invalid) = ((4, 4), QubitId(0), QubitId(4));
     let framed = |n| {
-        let mut sim = StabMps::builder(n)
+        StabMps::builder(n)
             .seed(42)
             .merge_rz(true)
             .pauli_frame_tracking(true)
-            .build();
-        // An X error on qubit 0 would negate this pending rotation.
-        sim.rz(Angle64::QUARTER_TURN / 3u64, &[QubitId(0)]);
-        sim
+            .build()
     };
     let rejects = |method: &str, apply: &dyn Fn(&mut StabMps)| {
         assert_rejects_unchanged("StabMps", method, case, framed, apply);
@@ -174,10 +171,30 @@ fn stab_mps_noise_and_syndromes_reject_out_of_range_qubits() {
     });
 }
 
+/// An X error in the frame negates a pending rotation.
 #[test]
-#[should_panic(expected = "extract_syndromes: ancilla 1 overlaps with generator data qubit")]
-fn stab_mps_rejects_a_generator_on_its_own_ancilla() {
-    StabMps::with_seed(2, 42).extract_syndromes(&[vec![(1, PauliKind::Z)]], &[QubitId(1)]);
+fn a_rejected_frame_batch_keeps_the_pending_rotation() {
+    let mut sim = StabMps::builder(4)
+        .seed(42)
+        .merge_rz(true)
+        .pauli_frame_tracking(true)
+        .build();
+    sim.h(&[QubitId(0)]);
+    sim.rz(Angle64::QUARTER_TURN / 3u64, &[QubitId(0)]);
+    assert_rejects_qubit("StabMps", "inject_paulis_in_frame", (4, 4), || {
+        sim.inject_paulis_in_frame(&[(QubitId(0), PauliKind::X), (QubitId(4), PauliKind::Z)]);
+    });
+    sim.flush();
+    let y = sim.pauli_expectation(&[(0, PauliKind::Y)]);
+    assert!((y - 0.5).abs() < 1e-12, "{y}");
+}
+
+#[test]
+#[should_panic(expected = "extract_syndromes: ancilla 1 is also a data qubit of a generator")]
+fn stab_mps_rejects_an_ancilla_that_is_a_data_qubit() {
+    // Qubit 1 is the ancilla of the first generator and data of the second.
+    let generators = [0, 1].map(|q| vec![(q, PauliKind::Z)]);
+    StabMps::with_seed(3, 42).extract_syndromes(&generators, &[QubitId(1), QubitId(2)]);
 }
 
 #[test]
@@ -269,49 +286,56 @@ fn panic_message(apply: impl Fn()) -> String {
     *panic.downcast::<String>().expect("missing diagnostic")
 }
 
-/// A state vector cannot index the basis states of a register wider than `usize`.
+/// The number of basis states must fit in `usize`.
 #[test]
 fn state_vectors_reject_registers_wider_than_their_index() {
-    let bits = usize::BITS as usize;
+    let max = usize::BITS as usize - 1;
     macro_rules! verify {
-        ($($simulator:ident: $max:expr),*) => {$(
-            // Three sizes: just too large, a valid size after a wrapped shift, and a
-            // size that wraps when doubled.
-            for n in [$max + 1, bits + 3, bits / 2 + bits + 1, usize::MAX / 2 + 1] {
-                let name = stringify!($simulator);
-                let max = $max;
+        ($max:expr => $($simulator:ident)*) => {$(
+            // Just too large, sizes whose shift wraps to a small one, and a size
+            // that wraps to zero when doubled.
+            for n in [$max + 1, max + 1, max + 4, usize::MAX / 2 + 1] {
                 assert_eq!(
                     panic_message(|| drop($simulator::with_seed(n, 42))),
                     format!(
-                        "{name}: a {n}-qubit register is too large; \
-                         its basis-state indices allow at most {max} qubits"
+                        "{}: a {n}-qubit register is too large; \
+                         its basis-state indices allow at most {} qubits",
+                        stringify!($simulator),
+                        $max
                     )
                 );
             }
         )*};
     }
-    verify!(
-        StateVec: bits, SparseStateVecAoS: bits, DensityMatrix: bits / 2,
-        StateVecAoS: bits - 1, StateVecSoA: bits - 1, StateVecSoA32: bits - 1
-    );
+    verify!(max => StateVec SparseStateVecAoS StateVecAoS StateVecSoA StateVecSoA32);
+    verify!(max / 2 => DensityMatrix);
 }
 
 #[test]
-fn sparse_state_vectors_use_every_index_bit() {
-    let last = QubitId(usize::BITS as usize - 1);
+fn sparse_state_vectors_accept_the_widest_register() {
+    let last = QubitId(usize::BITS as usize - 2);
     let mut aos = SparseStateVecAoS::with_seed(last.index() + 1, 42);
     let mut soa = StateVec::with_seed(last.index() + 1, 42);
-    let outcomes = [
+    for result in [
         aos.x(&[last]).mz(&[QubitId(0), last]),
         soa.x(&[last]).mz(&[QubitId(0), last]),
-    ];
-    for result in outcomes {
+    ] {
         assert!(!result[0].outcome && result[1].outcome);
     }
-    let one_amplitude = (-f64::from(usize::BITS)).exp2();
-    assert_eq!(aos.sparsity().to_bits(), one_amplitude.to_bits());
-    assert_eq!(soa.sparsity().to_bits(), one_amplitude.to_bits());
+    // One amplitude in 2^63 is sparse.
     assert!(!aos.should_convert_to_dense());
+}
+
+/// The check must come before the pending gates expand into terms.
+#[test]
+fn stab_vec_rejects_a_state_vector_export_that_cannot_be_indexed() {
+    let mut sim = StabVec::new_with_seed(usize::BITS as usize, 42);
+    sim.h(&[QubitId(0)]);
+    let message = panic_message(|| drop(sim.clone().state_vector()));
+    assert!(
+        message.starts_with("StabVec: a 64-qubit register"),
+        "{message}"
+    );
 }
 
 #[test]
@@ -334,6 +358,24 @@ fn ch_form_observables_reject_out_of_range_qubits() {
         assert_rejects_qubit("CHForm", "inner_product_pair_shared", case, || {
             let _ = state().inner_product_pair_shared(&state(), q);
         });
+    }
+}
+
+#[test]
+fn ch_form_inner_products_reject_unequal_registers() {
+    let new = |n| <CHForm as StabilizerSimulator>::with_seed(n, 42);
+    let (narrow, wide) = (new(2), new(3));
+    let products: [&dyn Fn() -> Complex64; 4] = [
+        &|| wide.inner_product(&narrow),
+        &|| wide.inner_product_z(&mut narrow.clone(), 0),
+        &|| wide.inner_product_pair(&narrow, 0).1,
+        &|| wide.inner_product_pair_shared(&narrow, 0).1,
+    ];
+    for product in products {
+        let message = panic_message(|| {
+            let _ = product();
+        });
+        assert!(message.contains("registers of equal size"), "{message}");
     }
 }
 

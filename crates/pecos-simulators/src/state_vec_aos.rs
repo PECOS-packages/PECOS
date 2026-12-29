@@ -218,8 +218,9 @@ where
     /// state.prepare_plus_state();
     /// ```
     #[inline]
+    #[allow(clippy::cast_precision_loss)] // a power of two is exact
     pub fn prepare_plus_state(&mut self) -> &mut Self {
-        let factor = Complex64::new(1.0 / f64::from(1 << self.num_qubits).sqrt(), 0.0);
+        let factor = Complex64::new(1.0 / (self.state.len() as f64).sqrt(), 0.0);
         self.state.fill(factor);
         self
     }

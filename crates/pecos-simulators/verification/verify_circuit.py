@@ -105,8 +105,11 @@ def _check_adapters() -> None:
             'crate::qubit_validation::check_qubit(qubit, self.num_qubits, "DenseStab");',
         ),
     ]:
+        source = _source(name)
         indent = " " * (len(signature) - len(signature.lstrip()))
-        body = _unique(_source(name), rf"^{re.escape(signature)} \{{\n(.*?)^{indent}\}}")
+        body = _unique(source, rf"^{re.escape(signature)} \{{\n(.*?)^{indent}\}}")
+        # A second definition would be a conditional alternative.
+        _unique(source, rf"\bfn ({re.search(r'fn (\w+)', signature)[1]})\b")
         if _compact(body) != _compact(expected):
             msg = f"Review {signature}"
             raise ValueError(msg)
@@ -185,7 +188,7 @@ def _method_names(block: str) -> list[str]:
 def _methods() -> Iterator[str]:
     trait = _unique(_source("clifford_gateable.rs"), r"^pub trait CliffordGateable: QuantumSimulator \{(.*?)^\}")
     dense = _unique(_source("dense_stab.rs"), r"CliffordGateable for DenseStab<R> \{(.*?)^\}")
-    if "#[cfg" in trait or "#[cfg" in dense:
+    if re.search(r"#\s*\[\s*cfg", trait + dense):
         msg = "Review conditional methods"
         raise ValueError(msg)
     # These methods have checked kernel callers. Every other override and

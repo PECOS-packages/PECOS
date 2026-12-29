@@ -2106,8 +2106,9 @@ where
     /// This operation prepares the state (1/√2^n)(|0...0⟩ + |0...1⟩ + ... + |1...1⟩)
     /// where n is the number of qubits.
     #[inline]
+    #[allow(clippy::cast_precision_loss)] // a power of two is exact
     pub fn prepare_plus_state(&mut self) -> &mut Self {
-        let factor = 1.0 / f64::from(1 << self.num_qubits).sqrt();
+        let factor = 1.0 / (self.real.len() as f64).sqrt();
         self.real.fill(factor);
         self.imag.fill(0.0);
         self

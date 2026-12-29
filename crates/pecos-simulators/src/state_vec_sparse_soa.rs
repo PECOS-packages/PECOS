@@ -129,7 +129,11 @@ impl<R: Rng> SparseStateVecSoA<R> {
     /// Create with a custom RNG
     #[must_use]
     pub fn with_rng(num_qubits: usize, rng: R) -> Self {
-        crate::qubit_validation::check_register_size(num_qubits, usize::BITS as usize, "StateVec");
+        crate::qubit_validation::check_register_size(
+            num_qubits,
+            crate::qubit_validation::MAX_STATE_VECTOR_QUBITS,
+            "StateVec",
+        );
         let cap = Self::INITIAL_CAPACITY;
 
         // Initialize buffer A with |0⟩ state
@@ -191,7 +195,7 @@ impl<R: Rng> SparseStateVecSoA<R> {
     #[must_use]
     #[allow(clippy::cast_precision_loss)] // sparsity ratio
     pub fn sparsity(&self) -> f64 {
-        self.len as f64 / (self.num_qubits as f64).exp2()
+        self.len as f64 / (1usize << self.num_qubits) as f64
     }
 
     /// Flush all non-identity Clifford frames by physically applying them.
@@ -1661,8 +1665,7 @@ impl<R: Rng> SparseStateVecSoA<R> {
     pub fn state(&mut self) -> Vec<Complex64> {
         self.flush_all_frames();
         self.ensure_sorted();
-        let size = crate::qubit_validation::basis_size(self.num_qubits, "StateVec");
-        let mut full = vec![Complex64::new(0.0, 0.0); size];
+        let mut full = vec![Complex64::new(0.0, 0.0); 1 << self.num_qubits];
         let (indices, real, imag) = self.active_buffers();
         for i in 0..self.len {
             full[indices[i]] = Complex64::new(real[i], imag[i]);
@@ -1711,7 +1714,7 @@ impl<R: Rng> SparseStateVecSoA<R> {
         }
         self.needs_sort = false;
 
-        let size = crate::qubit_validation::basis_size(self.num_qubits, "StateVec");
+        let size = 1 << self.num_qubits;
         let factor = 1.0 / (size as f64).sqrt();
 
         // Ensure buffers are large enough

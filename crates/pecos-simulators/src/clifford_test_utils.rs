@@ -1683,7 +1683,9 @@ pub fn assert_rejects_qubit(
 /// Assert that `apply` is rejected as in [`assert_rejects_qubit`] before it changes
 /// the simulator or draws from its random number generator.
 ///
-/// `new` must build the same simulator each time, including its seed.
+/// `new` must build the same simulator each time, including its seed. The register
+/// must be empty or have at least four qubits. The comparison uses measurements of
+/// qubits 0 to 3, so it does not see a global phase or a resource counter.
 pub fn assert_rejects_unchanged<S: CliffordGateable>(
     simulator: &str,
     method: &str,
@@ -1691,6 +1693,11 @@ pub fn assert_rejects_unchanged<S: CliffordGateable>(
     new: impl Fn(usize) -> S,
     apply: impl FnOnce(&mut S),
 ) {
+    assert!(
+        case.0 == 0 || case.0 >= 4,
+        "unsupported register size {}",
+        case.0
+    );
     // Half of each Bell pair stays outside the gates on qubits 0 and 1, so every
     // such gate changes the state.
     let pairs = [(QubitId(0), QubitId(2)), (QubitId(1), QubitId(3))];

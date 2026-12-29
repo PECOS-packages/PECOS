@@ -593,6 +593,9 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
     ///
     /// For a stabilizer state, `Z_q` is either a stabilizer element (eigenvalue +-1)
     /// or not (expectation value 0).
+    ///
+    /// # Panics
+    /// Panics if the qubit is outside the register.
     #[must_use]
     pub fn expectation_value_zq(&self, q: usize) -> f64 {
         crate::qubit_validation::check_qubit(q, self.num_qubits, "CHForm");
@@ -613,15 +616,25 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
     /// Compute `Pr(qubit q = 0)` for a single CH-form state.
     ///
     /// Returns 0.0, 0.5, or 1.0. O(n) time.
+    ///
+    /// # Panics
+    /// Panics if the qubit is outside the register.
     #[must_use]
     pub fn prob_z_zero(&self, q: usize) -> f64 {
         0.5 * (1.0 + self.expectation_value_zq(q))
     }
 
     /// Compute `<self| Z_q |other>` without cloning other.
+    ///
+    /// # Panics
+    /// Panics if the registers differ in size or the qubit is outside them.
     #[must_use]
     pub fn inner_product_z(&self, other: &mut Self, q: usize) -> num_complex::Complex64 {
         crate::qubit_validation::check_qubit(q, self.num_qubits, "CHForm");
+        assert_eq!(
+            self.num_qubits, other.num_qubits,
+            "CHForm: inner products need registers of equal size"
+        );
         other.gamma[q] = (other.gamma[q] + 2) & 3;
         let result = self.inner_product(other);
         other.gamma[q] = (other.gamma[q] + 2) & 3;
@@ -987,6 +1000,9 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
     }
 
     /// Compute both `<self|other>` and `<self|Z_q|other>` sharing one Gaussian elimination.
+    ///
+    /// # Panics
+    /// Panics if the registers differ in size or the qubit is outside them.
     #[must_use]
     pub fn inner_product_pair(
         &self,
@@ -1025,6 +1041,9 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
 
     /// Like `inner_product_pair` but for states sharing F, M, v, s (only gamma/omega differ).
     /// Q[p,q]=0 and J=0 when structure is shared, so O(n^2) J loop is skipped.
+    ///
+    /// # Panics
+    /// Panics if the registers differ in size or the qubit is outside them.
     #[must_use]
     pub fn inner_product_pair_shared(
         &self,
@@ -1042,6 +1061,9 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
     }
 
     /// Compute the inner product `<self|other>`.
+    ///
+    /// # Panics
+    /// Panics if the registers differ in size.
     #[must_use]
     pub fn inner_product(&self, other: &Self) -> num_complex::Complex64 {
         self.inner_product_fast(
@@ -1165,7 +1187,10 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
     ) -> (num_complex::Complex64, num_complex::Complex64) {
         use super::quadratic_form::QuadraticForm;
         let n = self.num_qubits;
-        debug_assert_eq!(n, other.num_qubits);
+        assert_eq!(
+            n, other.num_qubits,
+            "CHForm: inner products need registers of equal size"
+        );
 
         // Fast path: shared structure + v = all ones -> O(n) product formula.
         // When shared_structure=true, Q[p,q]=0 for all p,q, so J=0.

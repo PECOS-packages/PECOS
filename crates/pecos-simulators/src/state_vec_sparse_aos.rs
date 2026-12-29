@@ -117,7 +117,7 @@ impl<R: Rng> SparseStateVecAoS<R> {
     pub fn with_rng(num_qubits: usize, rng: R) -> Self {
         crate::qubit_validation::check_register_size(
             num_qubits,
-            usize::BITS as usize,
+            crate::qubit_validation::MAX_STATE_VECTOR_QUBITS,
             "SparseStateVecAoS",
         );
         // Start in |0...0⟩ state - single amplitude at index 0
@@ -164,7 +164,7 @@ impl<R: Rng> SparseStateVecAoS<R> {
     #[must_use]
     #[allow(clippy::cast_precision_loss)] // sparsity ratio
     pub fn sparsity(&self) -> f64 {
-        self.amplitudes.len() as f64 / (self.num_qubits as f64).exp2()
+        self.amplitudes.len() as f64 / (1usize << self.num_qubits) as f64
     }
 
     /// Check if this state would be more efficient as dense

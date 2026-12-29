@@ -16,9 +16,8 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   the shot's weights (#1923). Previously only the matching used those weights.
   `SolverType::Legacy` now runs the Serial solver, which uses the same matching,
   and still ignores `max_tree_size`. On graphs with parallel edges, Legacy
-  now shares Serial's behavior (#1930). An erasure or dynamic weight on any
-  parallel edge except the last one added can change corrections for later
-  shots on the same decoder. `pecos.qec.surface` decoding no longer rebuilds the
+  now also reports the cheapest edge for shots with erasures or dynamic
+  weights, as Serial does (#1930). `pecos.qec.surface` decoding no longer rebuilds the
   Fusion Blossom solver for every shot, and `FusionBlossomDecoder.clear()` is
   documented as dropping the cached solver; decodes need no `clear()` between
   shots.
@@ -26,6 +25,21 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 - **Fixed:** Python `run_gate` on `Mast`, `StabMps`, and `StabMpsCompile` now
   validates all locations before applying any gate. Overlapping locations and
   mixed one- and two-qubit locations raise `ValueError`.
+
+- **Fixed:** Fusion Blossom now reports the cheapest parallel edge for each
+  shot and uses its observable flips (#1930). Before, it reported the last
+  edge added between the same two nodes whatever its weight, and an erasure or
+  dynamic weight on a parallel edge could change the results of later shots.
+  Ties go to the first edge added. Debug builds no longer panic on parallel
+  edges. Predictions change for graphs with parallel edges, which come from
+  repeated `add_edge` / `add_boundary_edge` calls (including through the
+  builder), duplicate columns in `from_check_matrix`, caller-built
+  `DemMatchingGraph`s with duplicate edges passed to `from_matching_graph` /
+  `from_matching_graph_with_solver_type`, and the constructors
+  that keep one edge per DEM mechanism: `from_dem_correlated`,
+  `from_dem_correlated_with_solver_type`, `from_check_matrix_correlated`, the
+  decoder specs built on them (such as `perturbed_fb_corr`), and Python
+  `FusionBlossomDecoder.from_dem(..., correlated=True)`.
 
 - **Fixed:** Fusion Blossom now handles zero static weights, erasures and zero
   dynamic weights without panicking and preserves zero costs exactly (#1908).

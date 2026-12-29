@@ -223,6 +223,14 @@ class TestFusionBlossomDecoder:
         decoder = FusionBlossomDecoder(num_nodes=4, num_observables=1)
         assert decoder.num_nodes == 4
 
+    def test_correlated_parallel_mechanisms(self) -> None:
+        """Only the cheaper parallel mechanism flips its observable."""
+        from pecos_rslib.decoders import FusionBlossomDecoder
+
+        dem = "error(0.1) D0 D1 L0\nerror(0.01) D0 D1 L1"
+        decoder = FusionBlossomDecoder.from_dem(dem, correlated=True)
+        assert list(decoder.decode_syndrome([1, 1]).observable_flips) == [True, False]
+
     def test_from_check_matrix(self) -> None:
         """Test construction from check matrix."""
         from pecos_rslib.decoders import FusionBlossomDecoder

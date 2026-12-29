@@ -846,9 +846,13 @@ impl PyFusionBlossomDecoder {
     /// # Arguments
     ///
     /// * `dem` - Detector error model string in Stim format
-    /// * `correlated` - Exploit X-Z correlations from decomposed mechanisms
-    /// * `solver_type` - "serial" or "legacy". Both use Serial decoding.
-    ///   Neither changes the DEM-derived memory footprint
+    /// * `correlated` - Keep parallel graphlike mechanisms as separate edges.
+    ///   The lowest-weight member for the shot supplies the observable flips.
+    ///   Ties go to the first mechanism in the DEM. Mechanisms touching more
+    ///   than two detectors after combining `^` components are skipped.
+    /// * `solver_type` - "serial" (default) or "legacy". Both use Serial
+    ///   decoding and support parallel edges. Neither changes the DEM-derived
+    ///   memory footprint
     ///
     /// # Example
     ///
@@ -997,7 +1001,9 @@ impl PyFusionBlossomDecoder {
             .map_err(decoder_runtime_error_to_py)
     }
 
-    /// Add an edge between two nodes.
+    /// Add an edge between two nodes. Parallel edges in either orientation
+    /// have separate indices. The cheapest for the shot supplies the observable
+    /// flips, with ties going to the first added.
     #[pyo3(signature = (node1, node2, observables, weight=None))]
     fn add_edge(
         &mut self,
@@ -1011,7 +1017,9 @@ impl PyFusionBlossomDecoder {
             .map_err(decoder_runtime_error_to_py)
     }
 
-    /// Add a boundary edge from a node.
+    /// Add a boundary edge from a node. Parallel boundary edges have separate
+    /// indices. The cheapest for the shot supplies the observable flips, with
+    /// ties going to the first added.
     #[pyo3(signature = (node, observables, weight=None))]
     fn add_boundary_edge(
         &mut self,
@@ -1051,7 +1059,8 @@ impl PyFusionBlossomDecoder {
     /// # Arguments
     ///
     /// * `defects` - List of detector indices with detection events
-    /// * `erasures` - Optional list of erasure edge indices
+    /// * `erasures` - Public edge indices to set to zero weight for this shot.
+    ///   Parallel edges retain their individual indices in insertion order.
     #[pyo3(signature = (defects, erasures=None))]
     fn decode_from_defects(
         &mut self,

@@ -835,10 +835,8 @@ fn bench_measurement_pattern<M: Measurement>(c: &mut Criterion<M>) {
                         for (m, &needs_random) in is_random.iter().enumerate() {
                             results[m] = if needs_random {
                                 $random_fn(&mut rng)
-                            } else if m > 0 {
-                                results[m - 1]
                             } else {
-                                false
+                                m > 0 && results[m - 1]
                             };
                         }
                     }

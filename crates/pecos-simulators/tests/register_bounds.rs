@@ -332,10 +332,14 @@ fn stab_vec_rejects_a_state_vector_export_that_cannot_be_indexed() {
     let mut sim = StabVec::new_with_seed(usize::BITS as usize, 42);
     sim.h(&[QubitId(0)]);
     let message = panic_message(|| drop(sim.clone().state_vector()));
-    assert!(
-        message.starts_with("StabVec: a 64-qubit register"),
-        "{message}"
-    );
+    let expected = format!("StabVec: a {}-qubit register is too large", usize::BITS);
+    assert!(message.starts_with(&expected), "{message}");
+}
+
+#[test]
+#[should_panic(expected = "StateVec: basis state 8 is out of range for a 3-qubit register")]
+fn sparse_state_vector_rejects_a_basis_state_outside_the_register() {
+    StateVec::with_seed(3, 42).prepare_computational_basis(8);
 }
 
 #[test]

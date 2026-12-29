@@ -12,7 +12,8 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 - **Fixed:** The fixed-register simulators in `pecos-simulators`, and
   `CppSparseStab`, now reject a gate or measurement on a qubit outside the
-  register with a panic that names the qubit index and the register size.
+  register with a panic that names the qubit index and the register size. A pair
+  that repeats a qubit is still reported as a repeated qubit.
   Before, `DenseStabRowOnly`, `SparseRowOnly`, `GpuStabParallel`,
   `StateVecAoS`, `SparseStateVecAoS`, `CoinToss` and others could ignore the
   gate and return a normal-looking measurement result, `Mast` could act on one
@@ -33,6 +34,9 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   limit is 63 qubits, or 31 for `DensityMatrix`. Before, a release build wrapped
   the index, so gates could act on the wrong qubit, and `StateVecSoA` with
   parallel execution could access memory out of bounds.
+
+- **Fixed:** `StateVec::prepare_computational_basis` now panics for a basis state
+  outside the register, as it does on the dense state vectors.
 
 - **Fixed:** `prepare_plus_state` on `StateVecAoS` and `StateVecSoA` is normalized
   for registers above 30 qubits.

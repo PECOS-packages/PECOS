@@ -1676,7 +1676,15 @@ impl<R: Rng> SparseStateVecSoA<R> {
     /// Prepare a specific computational basis state |`basis_state`>.
     ///
     /// Resets the sparse state to contain exactly one amplitude at the given index.
+    ///
+    /// # Panics
+    /// Panics if `basis_state` is not a basis state of the register.
     pub fn prepare_computational_basis(&mut self, basis_state: usize) -> &mut Self {
+        assert!(
+            basis_state < 1 << self.num_qubits,
+            "StateVec: basis state {basis_state} is out of range for a {}-qubit register",
+            self.num_qubits
+        );
         // Reset all frames to identity
         for f in &mut self.frames {
             *f = CliffordFrame::IDENTITY;

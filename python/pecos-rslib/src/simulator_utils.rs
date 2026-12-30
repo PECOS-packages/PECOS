@@ -17,12 +17,12 @@
 //! This module provides `GateBindingsDict` and `TableauWrapper` classes
 //! that were previously implemented in Python.
 
+use pecos_core::gate_type::GateType;
 use pyo3::exceptions::PyKeyError;
 use pyo3::ffi::c_str;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyDict, PyModule};
-use std::cell::OnceCell;
 use std::collections::HashMap;
 
 use crate::dtypes::AngleParam;
@@ -225,6 +225,7 @@ pub(crate) enum Symbol {
 pub(crate) enum ParameterMode {
     None,
     Angle,
+    Radians,
     Angles2,
     Angles3,
     /// Required on forcing simulators; accepted without effect by PauliProp.
@@ -238,6 +239,7 @@ impl ParameterMode {
         match self {
             Self::None => "none",
             Self::Angle => "angle",
+            Self::Radians => "radians",
             Self::Angles2 => "angles:2",
             Self::Angles3 => "angles:3",
             Self::ForcedOutcome => "forced_outcome",
@@ -324,7 +326,7 @@ pub(crate) fn surface_test_params<'py>(py: Python<'py>, entry: &SymbolEntry) -> 
     let params = pyo3::types::PyDict::new(py);
     match entry.parameter_mode {
         ParameterMode::None => {}
-        ParameterMode::Angle => {
+        ParameterMode::Angle | ParameterMode::Radians => {
             params
                 .set_item("angle", std::f64::consts::FRAC_PI_2)
                 .unwrap();
@@ -915,9 +917,9 @@ pub(crate) const SYMBOL_ENTRIES: &[SymbolEntry] = symbol_entries! {
     RxxRyyRzz, Angles3, ["RXXRYYRZZ", "RZZRYYRXX", "R2XXYYZZ", "RXXYYZZ"];
     Ii, None, ["II"];
     // Boundary spellings lowered before simulator dispatch.
-    Crx, Angle, ["CRX"];
-    Cry, Angle, ["CRY"];
-    Crz, Angle, ["CRZ"];
+    Crx, Radians, ["CRX"];
+    Cry, Radians, ["CRY"];
+    Crz, Radians, ["CRZ"];
 };
 
 pub(crate) fn resolve_symbol(spelling: &str) -> Option<&'static SymbolEntry> {
@@ -1239,82 +1241,218 @@ impl ValidatedLocations {
     }
 }
 
-/// Caller parameters of one gate call, each read from Python at most once.
-///
-/// Every location in a batch dispatches the same symbol through the same arm,
-/// and each arm reads its parameters before it mutates the simulator. The first
-/// location therefore converts (or rejects) every parameter before any mutation,
-/// and later locations reuse the native values, so caller `__float__` or
-/// `__index__` code cannot fail or change its answer partway through a batch.
-pub(crate) struct GateParams<'a, 'py> {
-    params: Option<&'a Bound<'py, PyDict>>,
-    angle: OnceCell<Angle64>,
-    angles: OnceCell<Vec<Angle64>>,
-    radians: OnceCell<f64>,
-    forced_outcome: OnceCell<Option<bool>>,
+/// Native values for one gate, shared by all its targets. An absent outer
+/// option means dispatch must never request that parameter.
+#[derive(Default)]
+pub(crate) struct PreparedParams {
+    angle: Option<Angle64>,
+    angles: Option<Vec<Angle64>>,
+    radians: Option<f64>,
+    forced_outcome: Option<ForcedOutcome>,
 }
 
-impl<'a, 'py> GateParams<'a, 'py> {
-    pub(crate) fn new(params: Option<&'a Bound<'py, PyDict>>) -> Self {
-        Self {
-            params,
-            angle: OnceCell::new(),
-            angles: OnceCell::new(),
-            radians: OnceCell::new(),
-            forced_outcome: OnceCell::new(),
+/// A prepared Z outcome. None requests randomness, including the -1 sentinel.
+struct ForcedOutcome(Option<bool>);
+
+fn missing_parameter(gate: &str, parameter: &str) -> PyErr {
+    pyo3::exceptions::PyRuntimeError::new_err(format!(
+        "Internal invariant: prepare and dispatch disagree on {gate} parameter {parameter}"
+    ))
+}
+
+impl PreparedParams {
+    pub(crate) fn angle(&self, gate: &str) -> PyResult<Angle64> {
+        self.angle.ok_or_else(|| missing_parameter(gate, "angle"))
+    }
+
+    pub(crate) fn angles(&self, gate: &str, count: usize) -> PyResult<&[Angle64]> {
+        self.angles
+            .as_deref()
+            .filter(|angles| angles.len() == count)
+            .ok_or_else(|| missing_parameter(gate, "angles"))
+    }
+
+    pub(crate) fn radians(&self, gate: &str) -> PyResult<f64> {
+        self.radians
+            .ok_or_else(|| missing_parameter(gate, "radians"))
+    }
+
+    pub(crate) fn forced_outcome(&self, gate: &str) -> PyResult<Option<bool>> {
+        self.forced_outcome
+            .as_ref()
+            .map(|outcome| outcome.0)
+            .ok_or_else(|| missing_parameter(gate, "forced_outcome"))
+    }
+}
+
+impl Symbol {
+    fn rotation_kind(self) -> GateType {
+        match self {
+            Self::Rx => GateType::RX,
+            Self::Ry => GateType::RY,
+            Self::Rz => GateType::RZ,
+            Self::Rxy1q => GateType::RXY1Q,
+            Self::U => GateType::U,
+            Self::Rxx => GateType::RXX,
+            Self::Ryy => GateType::RYY,
+            Self::Rzz => GateType::RZZ,
+            Self::Rxyxy2q => GateType::RXYXY2Q,
+            Self::RxxRyyRzz => GateType::RXXRYYRZZ,
+            _ => unreachable!("every angle parameter mode must identify a rotation"),
+        }
+    }
+}
+
+/// Everything dispatch needs, independent of subsequent changes to Python inputs.
+pub(crate) struct PreparedGate {
+    pub(crate) symbol: &'static str,
+    pub(crate) locations: ValidatedLocations,
+    pub(crate) params: PreparedParams,
+    pub(crate) skip: bool,
+    pub(crate) batch: bool,
+}
+
+/// The dispatch capabilities of one binding, shared by direct and high-level calls.
+pub(crate) struct GatePreparation {
+    pub(crate) supports: fn(&SymbolEntry) -> bool,
+    pub(crate) reads_forced_outcome: bool,
+    pub(crate) clifford_only: bool,
+    pub(crate) batch_dispatch: bool,
+}
+
+impl GatePreparation {
+    fn prepare_params(
+        &self,
+        entry: &SymbolEntry,
+        params: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PreparedParams> {
+        let mut prepared = PreparedParams::default();
+        match entry.parameter_mode {
+            ParameterMode::None => {}
+            ParameterMode::Angle | ParameterMode::Angles2 | ParameterMode::Angles3 => {
+                let kind = entry.symbol.rotation_kind();
+                let name = kind.to_string();
+                let angles = if entry.parameter_mode == ParameterMode::Angle {
+                    std::slice::from_ref(prepared.angle.insert(extract_angle(params, &name)?))
+                } else {
+                    prepared
+                        .angles
+                        .insert(extract_angles(params, &name, kind.angle_arity())?)
+                        .as_slice()
+                };
+                if self.clifford_only {
+                    pecos_simulators::clifford_rotation::check_clifford_rotation(kind, angles)
+                        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                }
+            }
+            ParameterMode::Radians => prepared.radians = Some(extract_radians(params)?),
+            ParameterMode::ForcedOutcome | ParameterMode::OptionalForcedOutcome => {
+                if self.reads_forced_outcome {
+                    let required = entry.parameter_mode == ParameterMode::ForcedOutcome;
+                    let outcome = extract_forced_outcome(params, entry.spelling, required)?;
+                    prepared.forced_outcome = Some(ForcedOutcome(outcome));
+                }
+            }
+        }
+        Ok(prepared)
+    }
+
+    /// Leave unsupported symbols and wrong arities to the direct dispatch arm,
+    /// which has its own error text.
+    pub(crate) fn direct_params(
+        &self,
+        symbol: &str,
+        arity: u8,
+        params: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PreparedParams> {
+        match resolve_symbol(symbol)
+            .filter(|entry| (self.supports)(entry) && entry.qubit_count() == arity)
+        {
+            Some(entry) => self.prepare_params(entry, params),
+            None => Ok(PreparedParams::default()),
         }
     }
 
-    /// The `"angle"` parameter.
-    pub(crate) fn angle(&self, gate_name: &str) -> PyResult<Angle64> {
-        cached(&self.angle, || extract_angle(self.params, gate_name)).copied()
+    pub(crate) fn prepare_gate(
+        &self,
+        symbol: &str,
+        locations: &Bound<'_, PyAny>,
+        params: Option<&Bound<'_, PyDict>>,
+        capacity: Option<usize>,
+    ) -> PyResult<PreparedGate> {
+        let locations_set: Bound<PySet> = locations.clone().cast_into()?;
+        let (entry, locations) =
+            validate_gate_locations(symbol, &locations_set, self.supports, capacity)?;
+        let mut gate = PreparedGate {
+            symbol: entry.spelling,
+            locations,
+            params: PreparedParams::default(),
+            skip: false,
+            batch: false,
+        };
+        if let Some(p) = params
+            && let Ok(Some(sg)) = p.get_item("simulate_gate")
+            && let Ok(false) = sg.extract::<bool>()
+        {
+            gate.skip = true;
+        } else if gate.locations.is_empty() {
+            // Non-batching bindings still call apply_all with zero targets.
+            gate.skip = self.batch_dispatch;
+        } else {
+            if self.batch_dispatch {
+                let has_special_params = params.is_some_and(|p| !p.is_empty());
+                gate.batch = !has_special_params;
+            }
+            gate.params = self.prepare_params(entry, params)?;
+        }
+        Ok(gate)
     }
 
-    /// Exactly `count` angles from the `"angles"` parameter.
-    pub(crate) fn angles(&self, gate_name: &str, count: usize) -> PyResult<&[Angle64]> {
-        let angles = cached(&self.angles, || {
-            extract_angles(self.params, gate_name, count)
-        })?;
-        debug_assert_eq!(
-            angles.len(),
-            count,
-            "every location of one call reads the same angle count"
-        );
-        Ok(angles)
-    }
-
-    /// The `"angle"` parameter as finite radians, for controlled-rotation lowering.
-    pub(crate) fn radians(&self) -> PyResult<f64> {
-        cached(&self.radians, || extract_radians(self.params)).copied()
-    }
-
-    /// The `"forced_outcome"` parameter: -1 is random, 0/1 force a branch.
-    pub(crate) fn forced_outcome(&self, gate_name: &str, required: bool) -> PyResult<Option<bool>> {
-        cached(&self.forced_outcome, || {
-            extract_forced_outcome(self.params, gate_name, required)
-        })
-        .copied()
+    /// Finish each item before advancing the iterator to preserve first-error order.
+    pub(crate) fn prepare_circuit(
+        &self,
+        circuit: &Bound<'_, PyAny>,
+        removed_locations: Option<&Bound<'_, PySet>>,
+        capacity: Option<usize>,
+    ) -> PyResult<Vec<PreparedGate>> {
+        let mut gates = Vec::new();
+        for item in circuit.call_method0("items")?.try_iter()? {
+            let tuple = item?.cast_into::<PyTuple>()?;
+            let symbol: String = tuple.get_item(0)?.extract()?;
+            let locations = tuple.get_item(1)?.cast_into::<PySet>()?;
+            let params = tuple.get_item(2)?.cast_into::<PyDict>()?;
+            let final_locations = if let Some(removed) = removed_locations {
+                locations.call_method1("__sub__", (removed,))?
+            } else {
+                locations.into_any()
+            };
+            gates.push(self.prepare_gate(&symbol, &final_locations, Some(&params), capacity)?);
+        }
+        Ok(gates)
     }
 }
 
-/// Return the cached value, converting and caching it on first use.
-/// A failed conversion caches nothing.
-fn cached<T>(cell: &OnceCell<T>, convert: impl FnOnce() -> PyResult<T>) -> PyResult<&T> {
-    if let Some(value) = cell.get() {
-        return Ok(value);
+/// Gate results are exact dicts keyed by native integers or tuples of integers.
+pub(crate) fn apply_circuit(
+    py: Python<'_>,
+    gates: &[PreparedGate],
+    mut apply: impl FnMut(&PreparedGate) -> PyResult<Py<PyDict>>,
+) -> PyResult<Py<PyDict>> {
+    let results = PyDict::new(py);
+    for gate in gates {
+        results.update(apply(gate)?.bind(py).as_mapping())?;
     }
-    let value = convert()?;
-    Ok(cell.get_or_init(|| value))
+    Ok(results.unbind())
 }
 
 /// Validate the symbol and its entire location set before any dispatch.
 /// Both batch and per-location paths, including circuit/fault replay, enter here.
-pub(crate) fn validate_gate_locations(
+fn validate_gate_locations(
     symbol: &str,
     locations: &Bound<'_, PySet>,
     supports: fn(&SymbolEntry) -> bool,
     capacity: Option<usize>,
-) -> PyResult<ValidatedLocations> {
+) -> PyResult<(&'static SymbolEntry, ValidatedLocations)> {
     // Snapshot the members before converting any of them: a conversion can run
     // caller code (`__index__`) that mutates the set. For an exact `set`, taking
     // the snapshot runs no caller code; a subclass's `__iter__` may run, and any
@@ -1324,11 +1462,14 @@ pub(crate) fn validate_gate_locations(
         .collect::<PyResult<Vec<Bound<'_, PyAny>>>>()?;
     if let Some(entry) = resolve_symbol(symbol).filter(|entry| supports(entry)) {
         if entry.qubit_count() == 2 {
-            return Ok(ValidatedLocations {
-                qubits: Vec::new(),
-                tuple_qubits: Vec::new(),
-                pairs: Some(collect_validated_pairs(symbol, &locations, capacity)?),
-            });
+            return Ok((
+                entry,
+                ValidatedLocations {
+                    qubits: Vec::new(),
+                    tuple_qubits: Vec::new(),
+                    pairs: Some(collect_validated_pairs(symbol, &locations, capacity)?),
+                },
+            ));
         }
         let (qubits, tuple_qubits): (Vec<_>, Vec<_>) = locations
             .iter()
@@ -1337,11 +1478,14 @@ pub(crate) fn validate_gate_locations(
             .into_iter()
             .unzip();
         validate_distinct_qubits(symbol, qubits.iter().copied())?;
-        return Ok(ValidatedLocations {
-            qubits,
-            tuple_qubits,
-            pairs: None,
-        });
+        return Ok((
+            entry,
+            ValidatedLocations {
+                qubits,
+                tuple_qubits,
+                pairs: None,
+            },
+        ));
     }
 
     let arity = locations.first().map_or(1, |location| {

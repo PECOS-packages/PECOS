@@ -667,6 +667,7 @@ def test_bindings_measurement_returns_outcome_for_index_only_location(simulator_
 
 FORCING_CLASSES = (SparseStab, Stabilizer)
 PLAIN_PARAMS = {
+    "radians": {"angle": math.pi / 2},
     "angle": {"angle": math.pi / 2},
     "angles:2": {"angles": [math.pi / 2, math.pi / 2]},
     "angles:3": {"angles": [math.pi / 2, math.pi / 2, math.pi / 2]},

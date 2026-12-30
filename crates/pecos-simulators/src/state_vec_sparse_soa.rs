@@ -1712,9 +1712,14 @@ impl<R: Rng> SparseStateVecSoA<R> {
     /// Replace every term of the state. The two buffers can have different
     /// lengths, so the terms go into an emptied buffer.
     fn replace_terms(&mut self, terms: impl IntoIterator<Item = (usize, Complex64)>) {
+        let terms = terms.into_iter();
+        let (num_terms, _) = terms.size_hint();
         self.indices_a.clear();
         self.real_a.clear();
         self.imag_a.clear();
+        self.indices_a.reserve(num_terms);
+        self.real_a.reserve(num_terms);
+        self.imag_a.reserve(num_terms);
         for (index, amplitude) in terms {
             self.indices_a.push(index);
             self.real_a.push(amplitude.re);

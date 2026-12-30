@@ -49,7 +49,11 @@ fn with_flat_pairs<F, R>(
 where
     F: FnMut(&[(QubitId, QubitId)]) -> R,
 {
-    debug_assert_eq!(qubits.len() % 2, 0);
+    debug_assert_eq!(
+        qubits.len() % 2,
+        0,
+        "Gate::validate admits only whole pairs"
+    );
 
     if qubits.len() == 2 {
         let pair = [(qubits[0], qubits[1])];

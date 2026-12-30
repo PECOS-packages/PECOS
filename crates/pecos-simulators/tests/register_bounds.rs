@@ -420,9 +420,27 @@ fn dense_state_vector_rejects_a_basis_state_before_applying_pending_gates() {
 /// Each flushed H swaps the two buffers and leaves them with different lengths.
 #[test]
 fn sparse_state_vector_replaces_all_terms_whatever_the_buffers_hold() {
+    type ApplyGates = fn(&mut StateVec);
     let half = Complex64::new(0.5, 0.0);
+    let half_i = Complex64::new(0.0, 0.5);
     let (o, h) = (Complex64::default(), Complex64::new(FRAC_1_SQRT_2, 0.0));
-    let h_on_first = [[h, o, h, o], [o, h, o, h], [h, o, -h, o], [o, h, o, -h]];
+    // The first unitary doubles the number of terms. The second one acts on both
+    // qubits and is not symmetric.
+    let unitaries: [([[Complex64; 4]; 4], ApplyGates); 2] = [
+        (
+            [[h, o, h, o], [o, h, o, h], [h, o, -h, o], [o, h, o, -h]],
+            |sim| _ = sim.h(&[QubitId(0)]),
+        ),
+        (
+            [
+                [half, half, half, half],
+                [half_i, -half_i, half_i, -half_i],
+                [half, half, -half, -half],
+                [half_i, -half_i, -half_i, half_i],
+            ],
+            |sim| _ = sim.h(&[QubitId(0), QubitId(1)]).sz(&[QubitId(1)]),
+        ),
+    ];
     for prepare_first in [false, true] {
         for num_flushes in 0..6 {
             let new = || {
@@ -441,18 +459,44 @@ fn sparse_state_vector_replaces_all_terms_whatever_the_buffers_hold() {
             };
             let mut plus = new();
             plus.prepare_plus_state();
-            let (mut unitary, mut gates) = (new(), new());
-            unitary.two_qubit_unitary(0, 1, h_on_first);
-            gates.h(&[QubitId(0)]);
             for index in 0..4 {
                 assert!((plus.get_amplitude(index) - half).norm() < 1e-12);
-                let difference = unitary.get_amplitude(index) - gates.get_amplitude(index);
-                assert!(
-                    difference.norm() < 1e-12,
-                    "{num_flushes} flushes, index {index}"
-                );
+            }
+            for (matrix, apply_gates) in unitaries {
+                let (mut unitary, mut gates) = (new(), new());
+                unitary.two_qubit_unitary(0, 1, matrix);
+                apply_gates(&mut gates);
+                for index in 0..4 {
+                    let difference = unitary.get_amplitude(index) - gates.get_amplitude(index);
+                    assert!(
+                        difference.norm() < 1e-12,
+                        "{num_flushes} flushes, index {index}"
+                    );
+                }
             }
         }
+    }
+}
+
+/// Each flushed H moves the terms to the other buffer. The last X stays pending.
+#[test]
+fn sparse_state_vector_rejects_a_plus_state_that_cannot_be_stored() {
+    let mut expected = 1.0;
+    for num_flushes in 0..3 {
+        let mut sim = StateVec::with_seed(usize::BITS as usize - 1, 42);
+        for flush in 0..num_flushes {
+            sim.h(&[QubitId(flush)]);
+            sim.flush_all_frames();
+        }
+        sim.x(&[QubitId(5)]);
+        catch_unwind(AssertUnwindSafe(|| _ = sim.prepare_plus_state()))
+            .expect_err("a state with 2^63 terms was accepted");
+        let probability = sim.probability(1 << 5);
+        assert!(
+            (probability - expected).abs() < 1e-12,
+            "{num_flushes} flushes: {probability}"
+        );
+        expected /= 2.0;
     }
 }
 

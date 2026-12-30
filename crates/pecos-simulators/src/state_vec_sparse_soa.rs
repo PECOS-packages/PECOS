@@ -1688,9 +1688,9 @@ impl<R: Rng> SparseStateVecSoA<R> {
     /// Panics if `basis_state` is not a basis state of the register.
     pub fn prepare_computational_basis(&mut self, basis_state: usize) -> &mut Self {
         crate::qubit_validation::check_basis_state(basis_state, self.num_qubits, "StateVec");
+        self.replace_terms([(basis_state, Complex64::new(1.0, 0.0))]);
         self.frames.fill(CliffordFrame::IDENTITY);
         self.frame_phases.fill(0);
-        self.replace_terms([(basis_state, Complex64::new(1.0, 0.0))]);
         self.needs_sort = false;
         self
     }
@@ -1698,13 +1698,17 @@ impl<R: Rng> SparseStateVecSoA<R> {
     /// Prepare all qubits in the |+> state, creating an equal superposition of all basis states.
     ///
     /// Creates a dense state with 2^n amplitudes, each equal to 1/sqrt(2^n).
+    ///
+    /// # Panics
+    /// Panics if 2^n amplitudes need more than `isize::MAX` bytes. The state does
+    /// not change then.
     #[allow(clippy::cast_precision_loss)] // normalization factor
     pub fn prepare_plus_state(&mut self) -> &mut Self {
-        self.frames.fill(CliffordFrame::IDENTITY);
-        self.frame_phases.fill(0);
         let size = 1 << self.num_qubits;
         let amplitude = Complex64::new(1.0 / (size as f64).sqrt(), 0.0);
         self.replace_terms((0..size).map(|index| (index, amplitude)));
+        self.frames.fill(CliffordFrame::IDENTITY);
+        self.frame_phases.fill(0);
         self.needs_sort = false;
         self
     }
@@ -1713,13 +1717,15 @@ impl<R: Rng> SparseStateVecSoA<R> {
     /// lengths, so the terms go into an emptied buffer.
     fn replace_terms(&mut self, terms: impl IntoIterator<Item = (usize, Complex64)>) {
         let terms = terms.into_iter();
-        let (num_terms, _) = terms.size_hint();
+        // Reserve before the first change, so that too many terms leave the
+        // state as it was.
+        let additional = terms.size_hint().0.saturating_sub(self.indices_a.len());
+        self.indices_a.reserve(additional);
+        self.real_a.reserve(additional);
+        self.imag_a.reserve(additional);
         self.indices_a.clear();
         self.real_a.clear();
         self.imag_a.clear();
-        self.indices_a.reserve(num_terms);
-        self.real_a.reserve(num_terms);
-        self.imag_a.reserve(num_terms);
         for (index, amplitude) in terms {
             self.indices_a.push(index);
             self.real_a.push(amplitude.re);

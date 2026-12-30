@@ -47,6 +47,11 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   longer panic when earlier gates left the two internal buffers with different
   lengths.
 
+- **Fixed:** `StateVecSoA::prepare_plus_state` now discards the single-qubit gates
+  that are still queued, and `StateVecSoA::single_qubit_unitary` applies them
+  first. Before, queued gates ran after the call, so the state could be wrong
+  without an error.
+
 - **Fixed:** `prepare_plus_state` on `StateVecAoS` and `StateVecSoA` is normalized
   for registers above 30 qubits.
 

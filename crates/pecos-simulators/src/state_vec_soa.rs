@@ -2125,6 +2125,8 @@ where
     #[allow(clippy::cast_precision_loss)] // a power of two is exact
     pub fn prepare_plus_state(&mut self) -> &mut Self {
         let factor = 1.0 / (self.real.len() as f64).sqrt();
+        // The new state replaces the effect of any queued gate.
+        self.pending_gates.fill(None);
         self.real.fill(factor);
         self.imag.fill(0.0);
         self
@@ -2163,6 +2165,7 @@ where
         u11: Complex64,
     ) -> &mut Self {
         self.validate_qubits(&[QubitId(qubit)]);
+        self.flush_qubit(qubit);
         let step = 1 << qubit;
         for i in (0..self.real.len()).step_by(2 * step) {
             for offset in 0..step {
@@ -5960,6 +5963,24 @@ mod tests {
         opt2.x(&[QubitId(0)]);
 
         assert_opts_match(&mut opt, &mut opt2, "single_qubit_unitary (X)");
+    }
+
+    #[test]
+    fn test_prepare_plus_state_discards_queued_gates() {
+        let (mut sim, mut expected) = (StateVecSoA::new(2), StateVecSoA::new(2));
+        sim.h(&[QubitId(0)]).prepare_plus_state();
+        expected.prepare_plus_state();
+        assert_eq!(sim.state(), expected.state());
+    }
+
+    #[test]
+    fn test_single_qubit_unitary_applies_after_queued_gates() {
+        let (zero, one) = (Complex64::new(0.0, 0.0), Complex64::new(1.0, 0.0));
+        let (mut sim, mut expected) = (StateVecSoA::new(2), StateVecSoA::new(2));
+        sim.h(&[QubitId(1)])
+            .single_qubit_unitary(1, one, zero, zero, -one);
+        expected.h(&[QubitId(1)]).z(&[QubitId(1)]);
+        assert_opts_match(&mut sim, &mut expected, "single_qubit_unitary (Z after H)");
     }
 
     #[test]

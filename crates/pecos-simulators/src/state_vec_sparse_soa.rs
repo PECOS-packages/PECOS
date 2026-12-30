@@ -3102,6 +3102,23 @@ mod tests {
     }
 
     #[test]
+    fn test_preparation_discards_deferred_frames() {
+        let preparations: [fn(&mut SparseStateVecSoA); 2] = [
+            |sim| _ = sim.prepare_plus_state(),
+            |sim| _ = sim.prepare_computational_basis(1),
+        ];
+        for prepare in preparations {
+            let (mut sim, mut expected) = (SparseStateVecSoA::new(2), SparseStateVecSoA::new(2));
+            // Y leaves both a frame and a phase.
+            sim.y(&[QubitId(0)]);
+            assert!(sim.frames[0] != CliffordFrame::IDENTITY && sim.frame_phases[0] != 0);
+            prepare(&mut sim);
+            prepare(&mut expected);
+            assert_eq!(sim.state(), expected.state());
+        }
+    }
+
+    #[test]
     fn test_sparsity_includes_deferred_frames() {
         let mut sim = SparseStateVecSoA::new(2);
         sim.h(&[QubitId(0)]);

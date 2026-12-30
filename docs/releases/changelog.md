@@ -10,10 +10,11 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   registers above 65,536 qubits. Before, qubit indices wrapped at 16 bits, so a
   gate or measurement could act on the wrong qubit without an error.
 
-- **Fixed:** The fixed-register simulators in `pecos-simulators`, and
-  `CppSparseStab`, now reject a gate or measurement on a qubit outside the
-  register with a panic that names the qubit index and the register size. A pair
-  that repeats a qubit is still reported as a repeated qubit.
+- **Fixed:** The gates, measurements and preparations of the fixed-register qubit
+  simulators in `pecos-simulators`, and of `CppSparseStab`, now panic for a qubit
+  outside the register. The message names the qubit index and the register size.
+  A pair that repeats a qubit is still reported as a repeated qubit, and methods
+  that return a `Result`, such as `sample_z`, still return an error.
   Before, `DenseStabRowOnly`, `SparseRowOnly`, `GpuStabParallel`,
   `StateVecAoS`, `SparseStateVecAoS`, `CoinToss` and others could ignore the
   gate and return a normal-looking measurement result, `Mast` could act on one
@@ -23,8 +24,8 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 - **Fixed:** The two-qubit gates of `CppSparseStab`, `SymbolicSparseStab` and
   `SymbolicSparseStabVecSet`, and `two_qubit_unitary` on `StateVec`,
   `StateVecAoS` and `StateVecSoA`, now explicitly reject a pair that names one
-  qubit twice, before they change the state. Before, `SymbolicSparseStab`
-  continued with a corrupted tableau.
+  qubit twice, before they change the state. Before, a repeated qubit in
+  `SymbolicSparseStab::cx` corrupted the tableau without an error.
 
 - **Fixed:** `StabMps::inject_paulis_in_frame` and `StabMps::extract_syndromes`
   check every qubit before they change the state. Before, an invalid qubit late

@@ -16,7 +16,7 @@ import math
 import re
 
 import pytest
-from pecos_rslib import SparseStab, Stabilizer, StabVec, StateVec
+from pecos_rslib import PauliProp, SparseStab, Stabilizer, StabVec, StateVec
 
 SIMULATORS = [StateVec, Stabilizer, SparseStab, StabVec]
 
@@ -174,17 +174,18 @@ def test_later_conversion_cannot_change_earlier_gate(simulator_class):
     class MutatingAngle:
         def __float__(self):
             rotation["angle"] = 0.0
-            measurement["simulate_gate"] = True
+            measurement["simulate_gate"] = False
             return math.pi / 2
 
     def circuit(angle):
-        return _Circuit(("RX", {0}, rotation), ("MZ", {1}, measurement), ("RY", {1}, {"angle": angle}))
+        return _Circuit(("RX", {0}, rotation), ("MZ", {0, 1}, measurement), ("RY", {1}, {"angle": angle}))
 
     simulator, twin = _twins(simulator_class)
     expected = twin.run_circuit(circuit(math.pi / 2))
+    assert expected[0] == 1
     assert simulator.run_circuit(circuit(MutatingAngle())) == expected
     assert rotation["angle"] == 0.0
-    assert measurement == {"simulate_gate": True}
+    assert measurement == {"simulate_gate": False}
     assert _state(simulator) == _state(twin)
 
 
@@ -231,16 +232,27 @@ def test_success_matches_individual_gates(simulator_class):
     assert _measurements(simulator) == _measurements(twin)
 
 
+@pytest.mark.parametrize("simulator_class", [*SIMULATORS, PauliProp])
 @pytest.mark.parametrize(
-    ("method", "symbol", "location", "params", "arity"),
+    ("method", "symbol", "location", "arity"),
     [
-        ("run_1q_gate", "RXX", 0, None, "single"),
-        ("run_2q_gate", "RX", (0, 1), {"angle": 0.3}, "two"),
-        ("run_gate_internal", "RXX", (0,), None, "single"),
-        ("run_gate_internal", "RX", (0, 1), {"angle": _BrokenAngle()}, "two"),
-        ("run_2q_gate", "CRX", (0, 1), None, "two"),
+        ("run_1q_gate", "RXX", 0, "single"),
+        ("run_2q_gate", "RX", (0, 1), "two"),
+        ("run_gate_internal", "RXX", (0,), "single"),
+        ("run_gate_internal", "RX", (0, 1), "two"),
     ],
 )
-def test_direct_unsupported_gate_precedes_parameter_conversion(method, symbol, location, params, arity):
-    with pytest.raises(ValueError, match=rf"^Unsupported {arity}-qubit gate$"):
-        getattr(Stabilizer(2), method)(symbol, location, params)
+def test_direct_unsupported_gate_precedes_parameter_conversion(simulator_class, method, symbol, location, arity):
+    simulator = PauliProp() if simulator_class is PauliProp else simulator_class(2)
+    suffix = f": {symbol}" if simulator_class is StabVec else ""
+    with pytest.raises(ValueError, match=rf"^Unsupported {arity}-qubit gate{suffix}$"):
+        getattr(simulator, method)(symbol, location, {"angle": _BrokenAngle()})
+
+
+@pytest.mark.parametrize("simulator_class", [Stabilizer, SparseStab, StabVec, PauliProp])
+@pytest.mark.parametrize("params", [None, {"angle": _BrokenAngle()}])
+def test_direct_unsupported_controlled_rotation(simulator_class, params):
+    simulator = PauliProp() if simulator_class is PauliProp else simulator_class(2)
+    suffix = ": CRX" if simulator_class is StabVec else ""
+    with pytest.raises(ValueError, match=rf"^Unsupported two-qubit gate{suffix}$"):
+        simulator.run_2q_gate("CRX", (0, 1), params)

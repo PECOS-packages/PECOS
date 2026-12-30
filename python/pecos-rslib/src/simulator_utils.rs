@@ -358,10 +358,10 @@ pub(crate) fn surface_test_measurement(output: &Bound<'_, PyDict>) -> u8 {
 #[cfg(test)]
 macro_rules! direct_surface_test {
     ($name:ident, $simulator:expr, ignored_forcing = ($seeded:expr, $snapshot:expr)) => {
-        $crate::simulator_utils::direct_surface_test!($name, $simulator, supports_forcing = false);
+        $crate::simulator_utils::direct_surface_test!($name, $simulator);
         $crate::simulator_utils::ignored_forced_surface_test!($seeded, $snapshot);
     };
-    ($name:ident, $simulator:expr, supports_forcing = $supports_forcing:literal) => {
+    ($name:ident, $simulator:expr) => {
         #[test]
         fn $name() {
             pyo3::Python::initialize();
@@ -439,7 +439,7 @@ macro_rules! direct_surface_test {
                             0,
                             (!params.is_empty()).then_some(&params),
                         );
-                        if $supports_forcing
+                        if PREPARATION.reads_forced_outcome
                             && entry.parameter_mode == ParameterMode::ForcedOutcome
                             && forced.is_none()
                         {
@@ -449,7 +449,9 @@ macro_rules! direct_surface_test {
                             assert!(error.to_string().contains(entry.spelling));
                         } else {
                             let outcome = result.unwrap();
-                            if $supports_forcing && let Some(forced) = forced {
+                            if PREPARATION.reads_forced_outcome
+                                && let Some(forced) = forced
+                            {
                                 assert_eq!(
                                     outcome,
                                     if entry.is_measurement() {
@@ -1303,6 +1305,24 @@ impl Symbol {
     }
 }
 
+#[test]
+fn rotation_parameter_modes_match_angle_arity() {
+    for entry in SYMBOL_ENTRIES {
+        let expected = match entry.parameter_mode {
+            ParameterMode::Angle => 1,
+            ParameterMode::Angles2 => 2,
+            ParameterMode::Angles3 => 3,
+            _ => continue,
+        };
+        assert_eq!(
+            entry.symbol.rotation_kind().angle_arity(),
+            expected,
+            "{}",
+            entry.spelling
+        );
+    }
+}
+
 /// Everything dispatch needs, independent of subsequent changes to Python inputs.
 pub(crate) struct PreparedGate {
     pub(crate) symbol: &'static str,
@@ -1317,7 +1337,6 @@ pub(crate) struct GatePreparation {
     pub(crate) supports: fn(&SymbolEntry) -> bool,
     pub(crate) reads_forced_outcome: bool,
     pub(crate) clifford_only: bool,
-    pub(crate) batch_dispatch: bool,
 }
 
 impl GatePreparation {
@@ -1331,13 +1350,12 @@ impl GatePreparation {
             ParameterMode::None => {}
             ParameterMode::Angle | ParameterMode::Angles2 | ParameterMode::Angles3 => {
                 let kind = entry.symbol.rotation_kind();
-                let name = kind.to_string();
                 let angles = if entry.parameter_mode == ParameterMode::Angle {
-                    std::slice::from_ref(prepared.angle.insert(extract_angle(params, &name)?))
+                    std::slice::from_ref(prepared.angle.insert(extract_angle(params, kind)?))
                 } else {
                     prepared
                         .angles
-                        .insert(extract_angles(params, &name, kind.angle_arity())?)
+                        .insert(extract_angles(params, kind)?)
                         .as_slice()
                 };
                 if self.clifford_only {
@@ -1383,29 +1401,27 @@ impl GatePreparation {
         let locations_set: Bound<PySet> = locations.clone().cast_into()?;
         let (entry, locations) =
             validate_gate_locations(symbol, &locations_set, self.supports, capacity)?;
-        let mut gate = PreparedGate {
-            symbol: entry.spelling,
-            locations,
-            params: PreparedParams::default(),
-            skip: false,
-            batch: false,
-        };
-        if let Some(p) = params
+        let skip = if let Some(p) = params
             && let Ok(Some(sg)) = p.get_item("simulate_gate")
             && let Ok(false) = sg.extract::<bool>()
         {
-            gate.skip = true;
-        } else if gate.locations.is_empty() {
-            // Non-batching bindings still call apply_all with zero targets.
-            gate.skip = self.batch_dispatch;
+            true
         } else {
-            if self.batch_dispatch {
-                let has_special_params = params.is_some_and(|p| !p.is_empty());
-                gate.batch = !has_special_params;
-            }
-            gate.params = self.prepare_params(entry, params)?;
-        }
-        Ok(gate)
+            locations.is_empty()
+        };
+        let batch = params.is_none_or(pyo3::types::PyDictMethods::is_empty);
+        let params = if skip {
+            PreparedParams::default()
+        } else {
+            self.prepare_params(entry, params)?
+        };
+        Ok(PreparedGate {
+            symbol: entry.spelling,
+            locations,
+            params,
+            skip,
+            batch,
+        })
     }
 
     /// Finish each item before advancing the iterator to preserve first-error order.
@@ -1533,7 +1549,7 @@ fn extract_forced_outcome(
 }
 
 /// Extract one angle from the `"angle"` parameter.
-fn extract_angle(params: Option<&Bound<'_, PyDict>>, gate_name: &str) -> PyResult<Angle64> {
+fn extract_angle(params: Option<&Bound<'_, PyDict>>, gate_name: GateType) -> PyResult<Angle64> {
     let params = params.ok_or_else(|| {
         pyo3::exceptions::PyValueError::new_err(format!("{gate_name} requires params with 'angle'"))
     })?;
@@ -1551,12 +1567,12 @@ fn extract_angle(params: Option<&Bound<'_, PyDict>>, gate_name: &str) -> PyResul
     Ok(angle.0)
 }
 
-/// Extract exactly `count` angles from the `"angles"` parameter.
+/// Extract the required number of angles from the `"angles"` parameter.
 fn extract_angles(
     params: Option<&Bound<'_, PyDict>>,
-    gate_name: &str,
-    count: usize,
+    gate_name: GateType,
 ) -> PyResult<Vec<Angle64>> {
+    let count = gate_name.angle_arity();
     let params = params.ok_or_else(|| {
         pyo3::exceptions::PyValueError::new_err(format!(
             "{gate_name} requires params with 'angles'"

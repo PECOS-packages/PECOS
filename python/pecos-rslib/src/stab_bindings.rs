@@ -26,11 +26,9 @@ pub struct PyStabilizer {
 }
 
 #[cfg(test)]
-crate::simulator_utils::direct_surface_test!(
-    direct_surface_matches_predicate,
-    { PyStabilizer::new(2, None) },
-    supports_forcing = true
-);
+crate::simulator_utils::direct_surface_test!(direct_surface_matches_predicate, {
+    PyStabilizer::new(2, None)
+});
 
 #[cfg(test)]
 crate::simulator_utils::forced_z_surface_test!(
@@ -79,7 +77,6 @@ const PREPARATION: GatePreparation = GatePreparation {
     supports,
     reads_forced_outcome: true,
     clifford_only: true,
-    batch_dispatch: true,
 };
 
 fn supports(entry: &SymbolEntry) -> bool {

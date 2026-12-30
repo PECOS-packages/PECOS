@@ -56,7 +56,6 @@ const PREPARATION: GatePreparation = GatePreparation {
     supports,
     reads_forced_outcome: false,
     clifford_only: true,
-    batch_dispatch: true,
 };
 
 fn supports(entry: &SymbolEntry) -> bool {

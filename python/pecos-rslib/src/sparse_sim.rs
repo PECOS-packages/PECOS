@@ -24,11 +24,9 @@ pub struct SparseSim {
 }
 
 #[cfg(test)]
-crate::simulator_utils::direct_surface_test!(
-    direct_surface_matches_predicate,
-    { SparseSim::new(2) },
-    supports_forcing = true
-);
+crate::simulator_utils::direct_surface_test!(direct_surface_matches_predicate, {
+    SparseSim::new(2)
+});
 
 #[cfg(test)]
 crate::simulator_utils::forced_z_surface_test!(
@@ -229,7 +227,6 @@ const PREPARATION: GatePreparation = GatePreparation {
     supports,
     reads_forced_outcome: true,
     clifford_only: false,
-    batch_dispatch: false,
 };
 
 fn supports(entry: &SymbolEntry) -> bool {

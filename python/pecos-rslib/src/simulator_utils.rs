@@ -1329,6 +1329,8 @@ pub(crate) struct PreparedGate {
     pub(crate) locations: ValidatedLocations,
     pub(crate) params: PreparedParams,
     pub(crate) skip: bool,
+    /// The params dict was absent or empty. Only the bindings with a Clifford batch fast path
+    /// read this; the others always dispatch per location.
     pub(crate) batch: bool,
 }
 
@@ -1401,14 +1403,10 @@ impl GatePreparation {
         let locations_set: Bound<PySet> = locations.clone().cast_into()?;
         let (entry, locations) =
             validate_gate_locations(symbol, &locations_set, self.supports, capacity)?;
-        let skip = if let Some(p) = params
-            && let Ok(Some(sg)) = p.get_item("simulate_gate")
-            && let Ok(false) = sg.extract::<bool>()
-        {
-            true
-        } else {
-            locations.is_empty()
-        };
+        let simulate_gate_false = params
+            .and_then(|p| p.get_item("simulate_gate").ok().flatten())
+            .is_some_and(|sg| matches!(sg.extract::<bool>(), Ok(false)));
+        let skip = simulate_gate_false || locations.is_empty();
         let batch = params.is_none_or(pyo3::types::PyDictMethods::is_empty);
         let params = if skip {
             PreparedParams::default()
@@ -1549,49 +1547,40 @@ fn extract_forced_outcome(
 }
 
 /// Extract one angle from the `"angle"` parameter.
-fn extract_angle(params: Option<&Bound<'_, PyDict>>, gate_name: GateType) -> PyResult<Angle64> {
+fn extract_angle(params: Option<&Bound<'_, PyDict>>, kind: GateType) -> PyResult<Angle64> {
     let params = params.ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err(format!("{gate_name} requires params with 'angle'"))
+        pyo3::exceptions::PyValueError::new_err(format!("{kind} requires params with 'angle'"))
     })?;
     let value = params.get_item("angle")?.ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err(format!(
-            "{gate_name} requires an 'angle' parameter"
-        ))
+        pyo3::exceptions::PyValueError::new_err(format!("{kind} requires an 'angle' parameter"))
     })?;
     let angle = value.extract::<AngleParam>().or_else(|error| {
         let supplied = value.repr()?.to_string();
         Err::<AngleParam, _>(pyo3::exceptions::PyValueError::new_err(format!(
-            "Expected a valid angle parameter for {gate_name}, got {supplied}: {error}; supply a finite angle"
+            "Expected a valid angle parameter for {kind}, got {supplied}: {error}; supply a finite angle"
         )))
     })?;
     Ok(angle.0)
 }
 
 /// Extract the required number of angles from the `"angles"` parameter.
-fn extract_angles(
-    params: Option<&Bound<'_, PyDict>>,
-    gate_name: GateType,
-) -> PyResult<Vec<Angle64>> {
-    let count = gate_name.angle_arity();
+fn extract_angles(params: Option<&Bound<'_, PyDict>>, kind: GateType) -> PyResult<Vec<Angle64>> {
+    let count = kind.angle_arity();
     let params = params.ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err(format!(
-            "{gate_name} requires params with 'angles'"
-        ))
+        pyo3::exceptions::PyValueError::new_err(format!("{kind} requires params with 'angles'"))
     })?;
     let value = params.get_item("angles")?.ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err(format!(
-            "{gate_name} requires an 'angles' parameter"
-        ))
+        pyo3::exceptions::PyValueError::new_err(format!("{kind} requires an 'angles' parameter"))
     })?;
     let angles = value.extract::<Vec<AngleParam>>().or_else(|error| {
         let supplied = value.repr()?.to_string();
         Err::<Vec<AngleParam>, _>(pyo3::exceptions::PyValueError::new_err(format!(
-            "Expected valid angle parameters for {gate_name}, got {supplied}: {error}; supply a list of finite angles"
+            "Expected valid angle parameters for {kind}, got {supplied}: {error}; supply a list of finite angles"
         )))
     })?;
     if angles.len() != count {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "Gate {gate_name} expected {count} angle parameters, got {}",
+            "Gate {kind} expected {count} angle parameters, got {}",
             angles.len()
         )));
     }

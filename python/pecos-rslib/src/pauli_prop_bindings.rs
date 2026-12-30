@@ -1,7 +1,7 @@
 // Copyright 2026 The PECOS Developers
 use crate::prelude::*;
 use crate::simulator_utils::{
-    SymbolEntry, extract_angle, extract_angles, supports_exact, validate_gate_locations,
+    GateParams, GateTarget, SymbolEntry, supports_exact, validate_gate_locations,
 };
 //
 // Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
@@ -190,7 +190,6 @@ impl PyPauliProp {
         self.inner.reset();
     }
 
-    #[expect(clippy::too_many_lines)]
     #[pyo3(signature = (symbol, location, params=None))]
     fn run_1q_gate(
         &mut self,
@@ -199,170 +198,7 @@ impl PyPauliProp {
         params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Option<u8>> {
         crate::simulator_utils::validate_qubit(symbol, location, self.inner.qubit_capacity())?;
-        let q = &[QubitId(location)];
-        match symbol {
-            "I" => Ok(None),
-            "X" => {
-                self.inner.x(q);
-                Ok(None)
-            }
-            "Y" => {
-                self.inner.y(q);
-                Ok(None)
-            }
-            "Z" => {
-                self.inner.z(q);
-                Ok(None)
-            }
-            "H" | "H1" | "H+z+x" => {
-                self.inner.h(q);
-                Ok(None)
-            }
-            "H2" | "H-z-x" => {
-                self.inner.h2(q);
-                Ok(None)
-            }
-            "H3" | "H+y-z" => {
-                self.inner.h3(q);
-                Ok(None)
-            }
-            "H4" | "H-y-z" => {
-                self.inner.h4(q);
-                Ok(None)
-            }
-            "H5" | "H-x+y" => {
-                self.inner.h5(q);
-                Ok(None)
-            }
-            "H6" | "H-x-y" => {
-                self.inner.h6(q);
-                Ok(None)
-            }
-            "F" | "F1" => {
-                self.inner.f(q);
-                Ok(None)
-            }
-            "Fdg" | "F1d" | "F1dg" => {
-                self.inner.fdg(q);
-                Ok(None)
-            }
-            "F2" => {
-                self.inner.f2(q);
-                Ok(None)
-            }
-            "F2dg" | "F2d" => {
-                self.inner.f2dg(q);
-                Ok(None)
-            }
-            "F3" => {
-                self.inner.f3(q);
-                Ok(None)
-            }
-            "F3dg" | "F3d" => {
-                self.inner.f3dg(q);
-                Ok(None)
-            }
-            "F4" => {
-                self.inner.f4(q);
-                Ok(None)
-            }
-            "F4dg" | "F4d" => {
-                self.inner.f4dg(q);
-                Ok(None)
-            }
-            "Q" | "SX" | "SqrtX" => {
-                self.inner.sx(q);
-                Ok(None)
-            }
-            "Qd" | "SXdg" | "SqrtXd" | "SqrtXdg" => {
-                self.inner.sxdg(q);
-                Ok(None)
-            }
-            "R" | "SY" | "SqrtY" => {
-                self.inner.sy(q);
-                Ok(None)
-            }
-            "Rd" | "SYdg" | "SqrtYd" | "SqrtYdg" => {
-                self.inner.sydg(q);
-                Ok(None)
-            }
-            "S" | "SZ" | "SqrtZ" => {
-                self.inner.sz(q);
-                Ok(None)
-            }
-            "Sd" | "SZdg" | "SqrtZd" | "SqrtZdg" => {
-                self.inner.szdg(q);
-                Ok(None)
-            }
-            "RX" => {
-                let angle = extract_angle(params, "RX")?;
-                self.inner
-                    .try_rx(angle, q)
-                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
-                Ok(None)
-            }
-            "RY" => {
-                let angle = extract_angle(params, "RY")?;
-                self.inner
-                    .try_ry(angle, q)
-                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
-                Ok(None)
-            }
-            "RZ" => {
-                let angle = extract_angle(params, "RZ")?;
-                self.inner
-                    .try_rz(angle, q)
-                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
-                Ok(None)
-            }
-            "RXY1Q" | "R1XY" => {
-                let angles = extract_angles(params, "RXY1Q", GateType::RXY1Q.angle_arity())?;
-                self.inner
-                    .try_rxy1q(angles[0], angles[1], q)
-                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
-                Ok(None)
-            }
-            "U" => {
-                let angles = extract_angles(params, "U", GateType::U.angle_arity())?;
-                self.inner
-                    .try_u(angles[0], angles[1], angles[2], q)
-                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
-                Ok(None)
-            }
-            "PZ" | "PZForced" | "Init" | "Init +Z" | "init |0>" | "leak" | "leak |0>"
-            | "unleak |0>" => {
-                self.inner.pz(q);
-                Ok(None)
-            }
-            "PNZ" | "Init -Z" | "init |1>" | "leak |1>" | "unleak |1>" => {
-                self.inner.pnz(q);
-                Ok(None)
-            }
-            "PX" | "Init +X" | "init |+>" => {
-                self.inner.px(q);
-                Ok(None)
-            }
-            "PNX" | "Init -X" | "init |->" => {
-                self.inner.pnx(q);
-                Ok(None)
-            }
-            "PY" | "Init +Y" | "init |+i>" => {
-                self.inner.py(q);
-                Ok(None)
-            }
-            "PNY" | "Init -Y" | "init |-i>" => {
-                self.inner.pny(q);
-                Ok(None)
-            }
-            "MZ" | "MZForced" | "Measure" | "measure Z" | "Measure +Z" => {
-                Ok(Some(u8::from(self.inner.mz(q)[0].outcome)))
-            }
-            "MX" | "Measure +X" | "measure X" => Ok(Some(u8::from(self.inner.mx(q)[0].outcome))),
-            "MY" | "Measure +Y" | "measure Y" => Ok(Some(u8::from(self.inner.my(q)[0].outcome))),
-            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "Unsupported single-qubit gate",
-            )),
-        }
+        self.dispatch_1q_gate(symbol, location, &GateParams::new(params))
     }
 
     #[pyo3(signature = (symbol, location, params=None))]
@@ -379,7 +215,7 @@ impl PyPauliProp {
             pair.1.0,
             self.inner.qubit_capacity(),
         )?;
-        self.dispatch_2q_gate(symbol, pair, params)
+        self.dispatch_2q_gate(symbol, pair, &GateParams::new(params))
     }
 
     #[pyo3(signature = (symbol, location, params=None))]
@@ -427,7 +263,7 @@ impl PyPauliProp {
         }
 
         let locations_set: Bound<PySet> = locations.clone().cast_into()?;
-        let crate::simulator_utils::ValidatedLocations { qubits, pairs } = validate_gate_locations(
+        let locations = validate_gate_locations(
             symbol,
             &locations_set,
             supports,
@@ -441,7 +277,7 @@ impl PyPauliProp {
             return Ok(output.into());
         }
 
-        if locations_set.is_empty() {
+        if locations.is_empty() {
             return Ok(output.into());
         }
 
@@ -450,32 +286,18 @@ impl PyPauliProp {
             && let Some(result) = crate::simulator_utils::try_clifford_batch_dispatch(
                 &mut self.inner,
                 symbol,
-                &qubits,
-                pairs.as_deref(),
+                &locations,
                 py,
             )?
         {
             return Ok(result);
         }
 
-        if let Some(pairs) = pairs {
-            for pair in pairs {
-                if let Some(value) = self.dispatch_2q_gate(symbol, pair, params)? {
-                    output.set_item((pair.0.0, pair.1.0), value)?;
-                }
-            }
-            return Ok(output.into());
-        }
-
-        for (&qubit, location) in qubits.iter().zip(locations_set.iter()) {
-            let result = self.run_1q_gate(symbol, qubit, params)?;
-
-            if let Some(value) = result {
-                output.set_item(location, value)?;
-            }
-        }
-
-        Ok(output.into())
+        let params = GateParams::new(params);
+        locations.apply_all(py, |target| match target {
+            GateTarget::Single(qubit) => self.dispatch_1q_gate(symbol, qubit, &params),
+            GateTarget::Pair(pair) => self.dispatch_2q_gate(symbol, pair, &params),
+        })
     }
 
     /// Check if a qubit has an X operator
@@ -523,32 +345,8 @@ impl PyPauliProp {
     /// Args:
     ///     paulis: Dictionary with keys "X", "Y", "Z" mapping to sets of qubit indices
     pub fn add_paulis(&mut self, paulis: &Bound<'_, PyDict>) -> PyResult<()> {
-        let mut btree_map = BTreeMap::new();
-
-        // Convert Python dict to BTreeMap<String, VecSet<usize>>
-        for (key, value) in paulis.iter() {
-            let key_str: String = key.extract()?;
-
-            if let Ok(py_set) = value.cast::<PySet>() {
-                let mut vec_set = VecSet::new();
-                for item in py_set.iter() {
-                    let qubit: usize = item.extract()?;
-                    vec_set.insert(qubit);
-                }
-                btree_map.insert(key_str, vec_set);
-            } else {
-                // Try to handle it as a Python set-like object
-                let iter = value.call_method0("__iter__")?;
-                let mut vec_set = VecSet::new();
-                while let Ok(item) = iter.call_method0("__next__") {
-                    let qubit: usize = item.extract()?;
-                    vec_set.insert(qubit);
-                }
-                btree_map.insert(key_str, vec_set);
-            }
-        }
-
-        self.inner.add_paulis(&btree_map);
+        let paulis = convert_paulis(paulis)?;
+        self.inner.add_paulis(&paulis);
         Ok(())
     }
 
@@ -732,11 +530,12 @@ impl PyPauliProp {
         self.build_faults_dict(py)
     }
 
-    /// Set faults by clearing and adding new ones
+    /// Replace the faults; a mapping that fails conversion leaves them unchanged
     pub fn set_faults(&mut self, paulis: Option<&Bound<'_, PyDict>>) -> PyResult<()> {
+        let paulis = paulis.map(convert_paulis).transpose()?;
         self.reset();
-        if let Some(p) = paulis {
-            self.add_paulis(p)?;
+        if let Some(paulis) = paulis {
+            self.inner.add_paulis(&paulis);
         }
         Ok(())
     }
@@ -827,13 +626,214 @@ impl PyPauliProp {
     }
 }
 
+/// Convert a `{"X"|"Y"|"Z": qubits}` mapping before any of it is applied.
+fn convert_paulis(paulis: &Bound<'_, PyDict>) -> PyResult<BTreeMap<String, VecSet<usize>>> {
+    let mut btree_map = BTreeMap::new();
+
+    // Iterate a snapshot of the items: iterating a qubit collection can run
+    // caller code that mutates the mapping, and PyO3's dict iterator panics on
+    // a size change. Iteration errors propagate, so a failing iterable never
+    // yields a truncated mapping.
+    for item in paulis.items() {
+        let (key, value): (Bound<'_, PyAny>, Bound<'_, PyAny>) = item.extract()?;
+        let key_str: String = key.extract()?;
+        if !matches!(key_str.as_str(), "X" | "Y" | "Z") {
+            return Err(pyo3::exceptions::PyValueError::new_err(format!(
+                "unsupported Pauli key {key_str:?}; use \"X\", \"Y\", or \"Z\""
+            )));
+        }
+        let mut vec_set = VecSet::new();
+        for qubit in value.try_iter()? {
+            let qubit: usize = qubit?.extract()?;
+            vec_set.insert(qubit);
+        }
+        btree_map.insert(key_str, vec_set);
+    }
+
+    Ok(btree_map)
+}
+
 impl PyPauliProp {
+    // The location has already been validated for the entire batch.
+    #[expect(clippy::too_many_lines)]
+    fn dispatch_1q_gate(
+        &mut self,
+        symbol: &str,
+        location: usize,
+        params: &GateParams<'_, '_>,
+    ) -> PyResult<Option<u8>> {
+        let q = &[QubitId(location)];
+        match symbol {
+            "I" => Ok(None),
+            "X" => {
+                self.inner.x(q);
+                Ok(None)
+            }
+            "Y" => {
+                self.inner.y(q);
+                Ok(None)
+            }
+            "Z" => {
+                self.inner.z(q);
+                Ok(None)
+            }
+            "H" | "H1" | "H+z+x" => {
+                self.inner.h(q);
+                Ok(None)
+            }
+            "H2" | "H-z-x" => {
+                self.inner.h2(q);
+                Ok(None)
+            }
+            "H3" | "H+y-z" => {
+                self.inner.h3(q);
+                Ok(None)
+            }
+            "H4" | "H-y-z" => {
+                self.inner.h4(q);
+                Ok(None)
+            }
+            "H5" | "H-x+y" => {
+                self.inner.h5(q);
+                Ok(None)
+            }
+            "H6" | "H-x-y" => {
+                self.inner.h6(q);
+                Ok(None)
+            }
+            "F" | "F1" => {
+                self.inner.f(q);
+                Ok(None)
+            }
+            "Fdg" | "F1d" | "F1dg" => {
+                self.inner.fdg(q);
+                Ok(None)
+            }
+            "F2" => {
+                self.inner.f2(q);
+                Ok(None)
+            }
+            "F2dg" | "F2d" => {
+                self.inner.f2dg(q);
+                Ok(None)
+            }
+            "F3" => {
+                self.inner.f3(q);
+                Ok(None)
+            }
+            "F3dg" | "F3d" => {
+                self.inner.f3dg(q);
+                Ok(None)
+            }
+            "F4" => {
+                self.inner.f4(q);
+                Ok(None)
+            }
+            "F4dg" | "F4d" => {
+                self.inner.f4dg(q);
+                Ok(None)
+            }
+            "Q" | "SX" | "SqrtX" => {
+                self.inner.sx(q);
+                Ok(None)
+            }
+            "Qd" | "SXdg" | "SqrtXd" | "SqrtXdg" => {
+                self.inner.sxdg(q);
+                Ok(None)
+            }
+            "R" | "SY" | "SqrtY" => {
+                self.inner.sy(q);
+                Ok(None)
+            }
+            "Rd" | "SYdg" | "SqrtYd" | "SqrtYdg" => {
+                self.inner.sydg(q);
+                Ok(None)
+            }
+            "S" | "SZ" | "SqrtZ" => {
+                self.inner.sz(q);
+                Ok(None)
+            }
+            "Sd" | "SZdg" | "SqrtZd" | "SqrtZdg" => {
+                self.inner.szdg(q);
+                Ok(None)
+            }
+            "RX" => {
+                let angle = params.angle("RX")?;
+                self.inner
+                    .try_rx(angle, q)
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                Ok(None)
+            }
+            "RY" => {
+                let angle = params.angle("RY")?;
+                self.inner
+                    .try_ry(angle, q)
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                Ok(None)
+            }
+            "RZ" => {
+                let angle = params.angle("RZ")?;
+                self.inner
+                    .try_rz(angle, q)
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                Ok(None)
+            }
+            "RXY1Q" | "R1XY" => {
+                let angles = params.angles("RXY1Q", GateType::RXY1Q.angle_arity())?;
+                self.inner
+                    .try_rxy1q(angles[0], angles[1], q)
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                Ok(None)
+            }
+            "U" => {
+                let angles = params.angles("U", GateType::U.angle_arity())?;
+                self.inner
+                    .try_u(angles[0], angles[1], angles[2], q)
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                Ok(None)
+            }
+            "PZ" | "PZForced" | "Init" | "Init +Z" | "init |0>" | "leak" | "leak |0>"
+            | "unleak |0>" => {
+                self.inner.pz(q);
+                Ok(None)
+            }
+            "PNZ" | "Init -Z" | "init |1>" | "leak |1>" | "unleak |1>" => {
+                self.inner.pnz(q);
+                Ok(None)
+            }
+            "PX" | "Init +X" | "init |+>" => {
+                self.inner.px(q);
+                Ok(None)
+            }
+            "PNX" | "Init -X" | "init |->" => {
+                self.inner.pnx(q);
+                Ok(None)
+            }
+            "PY" | "Init +Y" | "init |+i>" => {
+                self.inner.py(q);
+                Ok(None)
+            }
+            "PNY" | "Init -Y" | "init |-i>" => {
+                self.inner.pny(q);
+                Ok(None)
+            }
+            "MZ" | "MZForced" | "Measure" | "measure Z" | "Measure +Z" => {
+                Ok(Some(u8::from(self.inner.mz(q)[0].outcome)))
+            }
+            "MX" | "Measure +X" | "measure X" => Ok(Some(u8::from(self.inner.mx(q)[0].outcome))),
+            "MY" | "Measure +Y" | "measure Y" => Ok(Some(u8::from(self.inner.my(q)[0].outcome))),
+            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "Unsupported single-qubit gate",
+            )),
+        }
+    }
+
     // Operands have already been extracted and validated for the entire batch.
     fn dispatch_2q_gate(
         &mut self,
         symbol: &str,
         operands: (QubitId, QubitId),
-        params: Option<&Bound<'_, PyDict>>,
+        params: &GateParams<'_, '_>,
     ) -> PyResult<Option<u8>> {
         let pair = &[operands];
         match symbol {
@@ -894,36 +894,35 @@ impl PyPauliProp {
                 Ok(None)
             }
             "RXX" => {
-                let angle = extract_angle(params, "RXX")?;
+                let angle = params.angle("RXX")?;
                 self.inner
                     .try_rxx(angle, pair)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;
                 Ok(None)
             }
             "RYY" => {
-                let angle = extract_angle(params, "RYY")?;
+                let angle = params.angle("RYY")?;
                 self.inner
                     .try_ryy(angle, pair)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;
                 Ok(None)
             }
             "RXYXY2Q" => {
-                let angles = extract_angles(params, "RXYXY2Q", GateType::RXYXY2Q.angle_arity())?;
+                let angles = params.angles("RXYXY2Q", GateType::RXYXY2Q.angle_arity())?;
                 self.inner
                     .try_rxyxy2q(angles[0], angles[1], pair)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;
                 Ok(None)
             }
             "RZZ" => {
-                let angle = extract_angle(params, "RZZ")?;
+                let angle = params.angle("RZZ")?;
                 self.inner
                     .try_rzz(angle, pair)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;
                 Ok(None)
             }
             "RXXRYYRZZ" | "RZZRYYRXX" | "R2XXYYZZ" | "RXXYYZZ" => {
-                let angles =
-                    extract_angles(params, "RXXRYYRZZ", GateType::RXXRYYRZZ.angle_arity())?;
+                let angles = params.angles("RXXRYYRZZ", GateType::RXXRYYRZZ.angle_arity())?;
                 self.inner
                     .try_rxxryyrzz(angles[0], angles[1], angles[2], pair)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;

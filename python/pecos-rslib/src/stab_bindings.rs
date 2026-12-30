@@ -1,8 +1,7 @@
 // Copyright 2026 The PECOS Developers
 use crate::prelude::*;
 use crate::simulator_utils::{
-    SymbolEntry, extract_angle, extract_angles, extract_forced_outcome, supports_exact,
-    validate_gate_locations,
+    GateParams, GateTarget, SymbolEntry, supports_exact, validate_gate_locations,
 };
 use pecos_simulators::clifford_rotation::CliffordRotation;
 use pecos_simulators::{ForcedMeasurement, Stabilizer, StabilizerTableauSimulator};
@@ -181,7 +180,6 @@ impl PyStabilizer {
         self.inner.num_qubits()
     }
 
-    #[allow(clippy::too_many_lines)]
     #[pyo3(signature = (symbol, location, params=None))]
     fn run_1q_gate(
         &mut self,
@@ -190,6 +188,226 @@ impl PyStabilizer {
         params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Option<u8>> {
         crate::simulator_utils::validate_qubit(symbol, location, self.inner.qubit_capacity())?;
+        self.dispatch_1q_gate(symbol, location, &GateParams::new(params))
+    }
+
+    #[pyo3(signature = (symbol, location, params))]
+    fn run_2q_gate(
+        &mut self,
+        symbol: &str,
+        location: &Bound<'_, PyAny>,
+        params: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Option<u8>> {
+        let pair = crate::simulator_utils::extract_pair(symbol, location)?;
+        crate::simulator_utils::validate_pair(
+            symbol,
+            pair.0.0,
+            pair.1.0,
+            self.inner.qubit_capacity(),
+        )?;
+        self.dispatch_2q_gate(symbol, pair, &GateParams::new(params))
+    }
+
+    /// Internal gate dispatcher (tuple-based) - for internal use
+    #[pyo3(signature = (symbol, location, params=None))]
+    fn run_gate_internal(
+        &mut self,
+        symbol: &str,
+        location: &Bound<'_, PyTuple>,
+        params: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Option<u8>> {
+        match location.len() {
+            1 => {
+                let qubit: usize = location.get_item(0)?.extract()?;
+                self.run_1q_gate(symbol, qubit, params)
+            }
+            2 => self.run_2q_gate(symbol, location, params),
+            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "Gate location must be specified for either 1 or 2 qubits",
+            )),
+        }
+    }
+
+    /// High-level `run_gate` that accepts a set of locations (Python wrapper compatible).
+    /// Unsupported symbols raise for empty locations; supported symbols return an empty result.
+    #[pyo3(signature = (symbol, locations, **params))]
+    fn run_gate(
+        &mut self,
+        symbol: &str,
+        locations: &Bound<'_, PyAny>,
+        params: Option<&Bound<'_, PyDict>>,
+        py: Python<'_>,
+    ) -> PyResult<Py<PyDict>> {
+        self.run_gate_highlevel(symbol, locations, params, py)
+    }
+
+    /// High-level `run_gate` method that accepts a set of locations.
+    ///
+    /// Uses shared batch dispatch for common Clifford gates to avoid per-location
+    /// overhead. Falls back to per-location dispatch for parameterized gates.
+    #[pyo3(signature = (symbol, locations, **params))]
+    fn run_gate_highlevel(
+        &mut self,
+        symbol: &str,
+        locations: &Bound<'_, PyAny>,
+        params: Option<&Bound<'_, PyDict>>,
+        py: Python<'_>,
+    ) -> PyResult<Py<PyDict>> {
+        let output = PyDict::new(py);
+        let locations_set: Bound<PySet> = locations.clone().cast_into()?;
+        let locations = validate_gate_locations(
+            symbol,
+            &locations_set,
+            supports,
+            self.inner.qubit_capacity(),
+        )?;
+
+        // Check if simulate_gate is False
+        if let Some(p) = params
+            && let Ok(Some(sg)) = p.get_item("simulate_gate")
+            && let Ok(false) = sg.extract::<bool>()
+        {
+            return Ok(output.into());
+        }
+
+        if locations.is_empty() {
+            return Ok(output.into());
+        }
+
+        // Fast path: batch dispatch for common gates without special params
+        let has_special_params = params.is_some_and(|p| !p.is_empty());
+        if !has_special_params
+            && let Some(result) = crate::simulator_utils::try_clifford_batch_dispatch(
+                &mut self.inner,
+                symbol,
+                &locations,
+                py,
+            )?
+        {
+            return Ok(result);
+        }
+
+        // Fallback: per-location dispatch
+        let params = GateParams::new(params);
+        locations.apply_all(py, |target| match target {
+            GateTarget::Single(qubit) => self.dispatch_1q_gate(symbol, qubit, &params),
+            GateTarget::Pair(pair) => self.dispatch_2q_gate(symbol, pair, &params),
+        })
+    }
+
+    /// Execute a quantum circuit
+    #[pyo3(signature = (circuit, removed_locations=None))]
+    fn run_circuit(
+        &mut self,
+        circuit: &Bound<'_, PyAny>,
+        removed_locations: Option<&Bound<'_, PySet>>,
+        py: Python<'_>,
+    ) -> PyResult<Py<PyDict>> {
+        let results = PyDict::new(py);
+
+        // Iterate over circuit items
+        for item in circuit.call_method0("items")?.try_iter()? {
+            let item = item?;
+            let tuple: Bound<PyTuple> = item.clone().cast_into()?;
+
+            let symbol: String = tuple.get_item(0)?.extract()?;
+            let locations_item = tuple.get_item(1)?;
+            let locations: Bound<PySet> = locations_item.clone().cast_into()?;
+            let params_item = tuple.get_item(2)?;
+            let params: Bound<PyDict> = params_item.clone().cast_into()?;
+
+            // Subtract removed_locations if provided
+            let final_locations = if let Some(removed) = removed_locations {
+                locations.call_method1("__sub__", (removed,))?
+            } else {
+                locations.clone().into_any()
+            };
+
+            // Run the gate
+            let gate_results =
+                self.run_gate_highlevel(&symbol, &final_locations, Some(&params), py)?;
+
+            // Update results
+            results.call_method1("update", (gate_results,))?;
+        }
+
+        Ok(results.into())
+    }
+
+    /// Add faults by running a circuit
+    #[pyo3(signature = (circuit, removed_locations=None))]
+    fn add_faults(
+        &mut self,
+        circuit: &Bound<'_, PyAny>,
+        removed_locations: Option<&Bound<'_, PySet>>,
+        py: Python<'_>,
+    ) -> PyResult<()> {
+        self.run_circuit(circuit, removed_locations, py)?;
+        Ok(())
+    }
+
+    fn stab_tableau(&self) -> String {
+        self.inner.stab_tableau()
+    }
+
+    fn destab_tableau(&self) -> String {
+        self.inner.destab_tableau()
+    }
+
+    #[pyo3(name = "_gens_data")]
+    fn gens_data(&self, is_stab: bool) -> crate::simulator_utils::GensData {
+        self.inner.gens_data(is_stab)
+    }
+
+    #[getter]
+    fn stabs(slf: PyRef<'_, Self>) -> PyResult<crate::simulator_utils::TableauWrapper> {
+        let py = slf.py();
+        let sim_obj: Py<PyAny> = slf.into_bound_py_any(py)?.unbind();
+        Ok(crate::simulator_utils::TableauWrapper::new(sim_obj, true))
+    }
+
+    #[getter]
+    fn destabs(slf: PyRef<'_, Self>) -> PyResult<crate::simulator_utils::TableauWrapper> {
+        let py = slf.py();
+        let sim_obj: Py<PyAny> = slf.into_bound_py_any(py)?.unbind();
+        Ok(crate::simulator_utils::TableauWrapper::new(sim_obj, false))
+    }
+
+    #[getter]
+    fn gens(
+        slf: PyRef<'_, Self>,
+    ) -> PyResult<(
+        crate::simulator_utils::TableauWrapper,
+        crate::simulator_utils::TableauWrapper,
+    )> {
+        let py = slf.py();
+        let sim_obj_stab: Py<PyAny> = slf.into_bound_py_any(py)?.unbind();
+        let sim_obj_destab = sim_obj_stab.clone_ref(py);
+        Ok((
+            crate::simulator_utils::TableauWrapper::new(sim_obj_stab, true),
+            crate::simulator_utils::TableauWrapper::new(sim_obj_destab, false),
+        ))
+    }
+
+    #[getter]
+    fn bindings(slf: PyRef<'_, Self>) -> PyResult<crate::simulator_utils::GateBindingsDict> {
+        let py = slf.py();
+        let sim_obj: Py<PyAny> = slf.into_bound_py_any(py)?.unbind();
+        Ok(crate::simulator_utils::GateBindingsDict::new(
+            sim_obj, supports,
+        ))
+    }
+}
+
+impl PyStabilizer {
+    // The location has already been validated for the entire batch.
+    #[allow(clippy::too_many_lines)]
+    fn dispatch_1q_gate(
+        &mut self,
+        symbol: &str,
+        location: usize,
+        params: &GateParams<'_, '_>,
+    ) -> PyResult<Option<u8>> {
         let q = &[QubitId(location)];
         match symbol {
             // No-op gates
@@ -307,35 +525,35 @@ impl PyStabilizer {
                 Ok(None)
             }
             "RX" => {
-                let angle = extract_angle(params, "RX")?;
+                let angle = params.angle("RX")?;
                 self.inner
                     .try_rx(angle, q)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;
                 Ok(None)
             }
             "RY" => {
-                let angle = extract_angle(params, "RY")?;
+                let angle = params.angle("RY")?;
                 self.inner
                     .try_ry(angle, q)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;
                 Ok(None)
             }
             "RZ" => {
-                let angle = extract_angle(params, "RZ")?;
+                let angle = params.angle("RZ")?;
                 self.inner
                     .try_rz(angle, q)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;
                 Ok(None)
             }
             "RXY1Q" | "R1XY" => {
-                let angles = extract_angles(params, "RXY1Q", GateType::RXY1Q.angle_arity())?;
+                let angles = params.angles("RXY1Q", GateType::RXY1Q.angle_arity())?;
                 self.inner
                     .try_rxy1q(angles[0], angles[1], q)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;
                 Ok(None)
             }
             "U" => {
-                let angles = extract_angles(params, "U", GateType::U.angle_arity())?;
+                let angles = params.angles("U", GateType::U.angle_arity())?;
                 self.inner
                     .try_u(angles[0], angles[1], angles[2], q)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;
@@ -344,9 +562,7 @@ impl PyStabilizer {
             // Initialization aliases
             "PZ" | "PZForced" | "Init" | "Init +Z" | "init |0>" | "leak" | "leak |0>"
             | "unleak |0>" => {
-                if let Some(forced_value) =
-                    extract_forced_outcome(params, symbol, symbol == "PZForced")?
-                {
+                if let Some(forced_value) = params.forced_outcome(symbol, symbol == "PZForced")? {
                     // Select the measurement branch, then prepare |0>.
                     let result = self.inner.mz_forced(location, forced_value);
                     if result.outcome {
@@ -379,9 +595,7 @@ impl PyStabilizer {
             }
             // Measurement aliases
             "MZ" | "MZForced" | "Measure" | "measure Z" | "Measure +Z" => {
-                if let Some(forced_value) =
-                    extract_forced_outcome(params, symbol, symbol == "MZForced")?
-                {
+                if let Some(forced_value) = params.forced_outcome(symbol, symbol == "MZForced")? {
                     let result = self.inner.mz_forced(location, forced_value);
                     return Ok(Some(u8::from(result.outcome)));
                 }
@@ -417,235 +631,12 @@ impl PyStabilizer {
         }
     }
 
-    #[pyo3(signature = (symbol, location, params))]
-    fn run_2q_gate(
-        &mut self,
-        symbol: &str,
-        location: &Bound<'_, PyAny>,
-        params: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<Option<u8>> {
-        let pair = crate::simulator_utils::extract_pair(symbol, location)?;
-        crate::simulator_utils::validate_pair(
-            symbol,
-            pair.0.0,
-            pair.1.0,
-            self.inner.qubit_capacity(),
-        )?;
-        self.dispatch_2q_gate(symbol, pair, params)
-    }
-
-    /// Internal gate dispatcher (tuple-based) - for internal use
-    #[pyo3(signature = (symbol, location, params=None))]
-    fn run_gate_internal(
-        &mut self,
-        symbol: &str,
-        location: &Bound<'_, PyTuple>,
-        params: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<Option<u8>> {
-        match location.len() {
-            1 => {
-                let qubit: usize = location.get_item(0)?.extract()?;
-                self.run_1q_gate(symbol, qubit, params)
-            }
-            2 => self.run_2q_gate(symbol, location, params),
-            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "Gate location must be specified for either 1 or 2 qubits",
-            )),
-        }
-    }
-
-    /// High-level `run_gate` that accepts a set of locations (Python wrapper compatible).
-    /// Unsupported symbols raise for empty locations; supported symbols return an empty result.
-    #[pyo3(signature = (symbol, locations, **params))]
-    fn run_gate(
-        &mut self,
-        symbol: &str,
-        locations: &Bound<'_, PyAny>,
-        params: Option<&Bound<'_, PyDict>>,
-        py: Python<'_>,
-    ) -> PyResult<Py<PyDict>> {
-        self.run_gate_highlevel(symbol, locations, params, py)
-    }
-
-    /// High-level `run_gate` method that accepts a set of locations.
-    ///
-    /// Uses shared batch dispatch for common Clifford gates to avoid per-location
-    /// overhead. Falls back to per-location dispatch for parameterized gates.
-    #[pyo3(signature = (symbol, locations, **params))]
-    fn run_gate_highlevel(
-        &mut self,
-        symbol: &str,
-        locations: &Bound<'_, PyAny>,
-        params: Option<&Bound<'_, PyDict>>,
-        py: Python<'_>,
-    ) -> PyResult<Py<PyDict>> {
-        let output = PyDict::new(py);
-        let locations_set: Bound<PySet> = locations.clone().cast_into()?;
-        let crate::simulator_utils::ValidatedLocations { qubits, pairs } = validate_gate_locations(
-            symbol,
-            &locations_set,
-            supports,
-            self.inner.qubit_capacity(),
-        )?;
-
-        // Check if simulate_gate is False
-        if let Some(p) = params
-            && let Ok(Some(sg)) = p.get_item("simulate_gate")
-            && let Ok(false) = sg.extract::<bool>()
-        {
-            return Ok(output.into());
-        }
-
-        if locations_set.is_empty() {
-            return Ok(output.into());
-        }
-
-        // Fast path: batch dispatch for common gates without special params
-        let has_special_params = params.is_some_and(|p| !p.is_empty());
-        if !has_special_params
-            && let Some(result) = crate::simulator_utils::try_clifford_batch_dispatch(
-                &mut self.inner,
-                symbol,
-                &qubits,
-                pairs.as_deref(),
-                py,
-            )?
-        {
-            return Ok(result);
-        }
-
-        // Fallback: per-location dispatch
-        if let Some(pairs) = pairs {
-            for pair in pairs {
-                if let Some(value) = self.dispatch_2q_gate(symbol, pair, params)? {
-                    output.set_item((pair.0.0, pair.1.0), value)?;
-                }
-            }
-            return Ok(output.into());
-        }
-
-        for (&qubit, location) in qubits.iter().zip(locations_set.iter()) {
-            let result = self.run_1q_gate(symbol, qubit, params)?;
-
-            if let Some(value) = result {
-                output.set_item(location, value)?;
-            }
-        }
-
-        Ok(output.into())
-    }
-
-    /// Execute a quantum circuit
-    #[pyo3(signature = (circuit, removed_locations=None))]
-    fn run_circuit(
-        &mut self,
-        circuit: &Bound<'_, PyAny>,
-        removed_locations: Option<&Bound<'_, PySet>>,
-        py: Python<'_>,
-    ) -> PyResult<Py<PyDict>> {
-        let results = PyDict::new(py);
-
-        // Iterate over circuit items
-        for item in circuit.call_method0("items")?.try_iter()? {
-            let item = item?;
-            let tuple: Bound<PyTuple> = item.clone().cast_into()?;
-
-            let symbol: String = tuple.get_item(0)?.extract()?;
-            let locations_item = tuple.get_item(1)?;
-            let locations: Bound<PySet> = locations_item.clone().cast_into()?;
-            let params_item = tuple.get_item(2)?;
-            let params: Bound<PyDict> = params_item.clone().cast_into()?;
-
-            // Subtract removed_locations if provided
-            let final_locations = if let Some(removed) = removed_locations {
-                locations.call_method1("__sub__", (removed,))?
-            } else {
-                locations.clone().into_any()
-            };
-
-            // Run the gate
-            let gate_results =
-                self.run_gate_highlevel(&symbol, &final_locations, Some(&params), py)?;
-
-            // Update results
-            results.call_method1("update", (gate_results,))?;
-        }
-
-        Ok(results.into())
-    }
-
-    /// Add faults by running a circuit
-    #[pyo3(signature = (circuit, removed_locations=None))]
-    fn add_faults(
-        &mut self,
-        circuit: &Bound<'_, PyAny>,
-        removed_locations: Option<&Bound<'_, PySet>>,
-        py: Python<'_>,
-    ) -> PyResult<()> {
-        self.run_circuit(circuit, removed_locations, py)?;
-        Ok(())
-    }
-
-    fn stab_tableau(&self) -> String {
-        self.inner.stab_tableau()
-    }
-
-    fn destab_tableau(&self) -> String {
-        self.inner.destab_tableau()
-    }
-
-    #[pyo3(name = "_gens_data")]
-    fn gens_data(&self, is_stab: bool) -> crate::simulator_utils::GensData {
-        self.inner.gens_data(is_stab)
-    }
-
-    #[getter]
-    fn stabs(slf: PyRef<'_, Self>) -> PyResult<crate::simulator_utils::TableauWrapper> {
-        let py = slf.py();
-        let sim_obj: Py<PyAny> = slf.into_bound_py_any(py)?.unbind();
-        Ok(crate::simulator_utils::TableauWrapper::new(sim_obj, true))
-    }
-
-    #[getter]
-    fn destabs(slf: PyRef<'_, Self>) -> PyResult<crate::simulator_utils::TableauWrapper> {
-        let py = slf.py();
-        let sim_obj: Py<PyAny> = slf.into_bound_py_any(py)?.unbind();
-        Ok(crate::simulator_utils::TableauWrapper::new(sim_obj, false))
-    }
-
-    #[getter]
-    fn gens(
-        slf: PyRef<'_, Self>,
-    ) -> PyResult<(
-        crate::simulator_utils::TableauWrapper,
-        crate::simulator_utils::TableauWrapper,
-    )> {
-        let py = slf.py();
-        let sim_obj_stab: Py<PyAny> = slf.into_bound_py_any(py)?.unbind();
-        let sim_obj_destab = sim_obj_stab.clone_ref(py);
-        Ok((
-            crate::simulator_utils::TableauWrapper::new(sim_obj_stab, true),
-            crate::simulator_utils::TableauWrapper::new(sim_obj_destab, false),
-        ))
-    }
-
-    #[getter]
-    fn bindings(slf: PyRef<'_, Self>) -> PyResult<crate::simulator_utils::GateBindingsDict> {
-        let py = slf.py();
-        let sim_obj: Py<PyAny> = slf.into_bound_py_any(py)?.unbind();
-        Ok(crate::simulator_utils::GateBindingsDict::new(
-            sim_obj, supports,
-        ))
-    }
-}
-
-impl PyStabilizer {
     // Operands have already been extracted and validated for the entire batch.
     fn dispatch_2q_gate(
         &mut self,
         symbol: &str,
         operands: (QubitId, QubitId),
-        params: Option<&Bound<'_, PyDict>>,
+        params: &GateParams<'_, '_>,
     ) -> PyResult<Option<u8>> {
         let pair = &[operands];
         match symbol {
@@ -706,36 +697,35 @@ impl PyStabilizer {
                 Ok(None)
             }
             "RXX" => {
-                let angle = extract_angle(params, "RXX")?;
+                let angle = params.angle("RXX")?;
                 self.inner
                     .try_rxx(angle, pair)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;
                 Ok(None)
             }
             "RYY" => {
-                let angle = extract_angle(params, "RYY")?;
+                let angle = params.angle("RYY")?;
                 self.inner
                     .try_ryy(angle, pair)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;
                 Ok(None)
             }
             "RXYXY2Q" => {
-                let angles = extract_angles(params, "RXYXY2Q", GateType::RXYXY2Q.angle_arity())?;
+                let angles = params.angles("RXYXY2Q", GateType::RXYXY2Q.angle_arity())?;
                 self.inner
                     .try_rxyxy2q(angles[0], angles[1], pair)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;
                 Ok(None)
             }
             "RZZ" => {
-                let angle = extract_angle(params, "RZZ")?;
+                let angle = params.angle("RZZ")?;
                 self.inner
                     .try_rzz(angle, pair)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;
                 Ok(None)
             }
             "RXXRYYRZZ" | "RZZRYYRXX" | "R2XXYYZZ" | "RXXYYZZ" => {
-                let angles =
-                    extract_angles(params, "RXXRYYRZZ", GateType::RXXRYYRZZ.angle_arity())?;
+                let angles = params.angles("RXXRYYRZZ", GateType::RXXRYYRZZ.angle_arity())?;
                 self.inner
                     .try_rxxryyrzz(angles[0], angles[1], angles[2], pair)
                     .map_err(pyo3::exceptions::PyValueError::new_err)?;

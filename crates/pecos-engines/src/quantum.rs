@@ -110,11 +110,8 @@ impl ChannelDispatch for DensityMatrix {
     }
 }
 
-/// Capacity guard: an emitted qubit id past the simulator's size (e.g. a
-/// program allocating per loop iteration beyond the configured qubit
-/// count) must fail with the op and the capacity named, not deep inside
-/// the simulator. Called for every dispatched command, INCLUDING commands
-/// consumed by MZ-batching lookahead.
+/// Engines check capacity during admission, before applying any command.
+/// Report the operation, offending qubit and configured capacity together.
 fn check_qubit_capacity(
     gate_type: pecos_core::gate_type::GateType,
     qubits: &[QubitId],
@@ -999,7 +996,6 @@ where
         let mut cmd_idx = 0;
         while cmd_idx < batch.len() {
             let cmd = &batch[cmd_idx];
-            // Gate::validate during decoding makes all qubit-count errors below unreachable.
             match cmd.gate_type {
                 GateType::DetectLeaked | GateType::DetectLost | GateType::DetectLeakedLost => {
                     measurements.extend(std::iter::repeat_n(0, cmd.qubits.len()));
@@ -1045,45 +1041,21 @@ where
                     self.simulator.tdg(&cmd.qubits);
                 }
                 GateType::CX => {
-                    if cmd.qubits.len() % 2 != 0 {
-                        return Err(quantum_error(format!(
-                            "CX gate requires even number of qubits, got {}",
-                            cmd.qubits.len()
-                        )));
-                    }
                     debug!("Processing CX gate on qubits {:?}", cmd.qubits);
                     let pairs = flat_to_pairs(&cmd.qubits);
                     self.simulator.cx(&pairs);
                 }
                 GateType::CY => {
-                    if cmd.qubits.len() % 2 != 0 {
-                        return Err(quantum_error(format!(
-                            "CY gate requires even number of qubits, got {}",
-                            cmd.qubits.len()
-                        )));
-                    }
                     debug!("Processing CY gate on qubits {:?}", cmd.qubits);
                     let pairs = flat_to_pairs(&cmd.qubits);
                     self.simulator.cy(&pairs);
                 }
                 GateType::CZ => {
-                    if cmd.qubits.len() % 2 != 0 {
-                        return Err(quantum_error(format!(
-                            "CZ gate requires even number of qubits, got {}",
-                            cmd.qubits.len()
-                        )));
-                    }
                     debug!("Processing CZ gate on qubits {:?}", cmd.qubits);
                     let pairs = flat_to_pairs(&cmd.qubits);
                     self.simulator.cz(&pairs);
                 }
                 GateType::CH => {
-                    if cmd.qubits.len() % 2 != 0 {
-                        return Err(quantum_error(format!(
-                            "CH gate requires even number of qubits, got {}",
-                            cmd.qubits.len()
-                        )));
-                    }
                     for qubits in cmd.qubits.as_chunks::<2>().0 {
                         debug!(
                             "Processing CH gate with control {:?} and target {:?}",
@@ -1093,35 +1065,17 @@ where
                     self.simulator.ch(&flat_to_pairs(&cmd.qubits));
                 }
                 GateType::RZZ => {
-                    if cmd.qubits.len() % 2 != 0 {
-                        return Err(quantum_error(format!(
-                            "RZZ gate requires even number of qubits, got {}",
-                            cmd.qubits.len()
-                        )));
-                    }
                     let angle = cmd.angles[0];
                     debug!("Processing RZZ gate on qubits {:?}", cmd.qubits);
                     let pairs = flat_to_pairs(&cmd.qubits);
                     self.simulator.rzz(angle, &pairs);
                 }
                 GateType::SZZ => {
-                    if cmd.qubits.len() % 2 != 0 {
-                        return Err(quantum_error(format!(
-                            "SZZ gate requires even number of qubits, got {}",
-                            cmd.qubits.len()
-                        )));
-                    }
                     debug!("Processing SZZ gate on qubits {:?}", cmd.qubits);
                     let pairs = flat_to_pairs(&cmd.qubits);
                     self.simulator.szz(&pairs);
                 }
                 GateType::SZZdg => {
-                    if cmd.qubits.len() % 2 != 0 {
-                        return Err(quantum_error(format!(
-                            "SZZdg gate requires even number of qubits, got {}",
-                            cmd.qubits.len()
-                        )));
-                    }
                     debug!("Processing SZZdg gate on qubits {:?}", cmd.qubits);
                     let pairs = flat_to_pairs(&cmd.qubits);
                     self.simulator.szzdg(&pairs);
@@ -1143,56 +1097,26 @@ where
                     self.simulator.sydg(&cmd.qubits);
                 }
                 GateType::SXX => {
-                    if cmd.qubits.len() % 2 != 0 {
-                        return Err(quantum_error(format!(
-                            "SXX gate requires even number of qubits, got {}",
-                            cmd.qubits.len()
-                        )));
-                    }
                     debug!("Processing SXX gate on qubits {:?}", cmd.qubits);
                     let pairs = flat_to_pairs(&cmd.qubits);
                     self.simulator.sxx(&pairs);
                 }
                 GateType::SXXdg => {
-                    if cmd.qubits.len() % 2 != 0 {
-                        return Err(quantum_error(format!(
-                            "SXXdg gate requires even number of qubits, got {}",
-                            cmd.qubits.len()
-                        )));
-                    }
                     debug!("Processing SXXdg gate on qubits {:?}", cmd.qubits);
                     let pairs = flat_to_pairs(&cmd.qubits);
                     self.simulator.sxxdg(&pairs);
                 }
                 GateType::SYY => {
-                    if cmd.qubits.len() % 2 != 0 {
-                        return Err(quantum_error(format!(
-                            "SYY gate requires even number of qubits, got {}",
-                            cmd.qubits.len()
-                        )));
-                    }
                     debug!("Processing SYY gate on qubits {:?}", cmd.qubits);
                     let pairs = flat_to_pairs(&cmd.qubits);
                     self.simulator.syy(&pairs);
                 }
                 GateType::SYYdg => {
-                    if cmd.qubits.len() % 2 != 0 {
-                        return Err(quantum_error(format!(
-                            "SYYdg gate requires even number of qubits, got {}",
-                            cmd.qubits.len()
-                        )));
-                    }
                     debug!("Processing SYYdg gate on qubits {:?}", cmd.qubits);
                     let pairs = flat_to_pairs(&cmd.qubits);
                     self.simulator.syydg(&pairs);
                 }
                 GateType::SWAP => {
-                    if cmd.qubits.len() % 2 != 0 {
-                        return Err(quantum_error(format!(
-                            "SWAP gate requires even number of qubits, got {}",
-                            cmd.qubits.len()
-                        )));
-                    }
                     debug!("Processing SWAP gate on qubits {:?}", cmd.qubits);
                     let pairs = flat_to_pairs(&cmd.qubits);
                     self.simulator.swap(&pairs);
@@ -1204,12 +1128,6 @@ where
                     self.simulator.csdg(&flat_to_pairs(&cmd.qubits));
                 }
                 GateType::CCX | GateType::CCZ => {
-                    if cmd.qubits.len() % 3 != 0 {
-                        return Err(quantum_error(format!(
-                            "CCX gate requires a multiple of 3 qubits, got {}",
-                            cmd.qubits.len()
-                        )));
-                    }
                     for qubits in cmd.qubits.as_chunks::<3>().0 {
                         debug!(
                             "Processing CCX gate with controls {:?}, {:?} and target {:?}",
@@ -1248,12 +1166,6 @@ where
                     self.simulator.rz(angle, &cmd.qubits);
                 }
                 GateType::RXYXY2Q => {
-                    if cmd.qubits.len() % 2 != 0 {
-                        return Err(quantum_error(format!(
-                            "RXYXY2Q gate requires even number of qubits, got {}",
-                            cmd.qubits.len()
-                        )));
-                    }
                     let pairs = flat_to_pairs(&cmd.qubits);
                     self.simulator.rxyxy2q(cmd.angles[0], cmd.angles[1], &pairs);
                 }
@@ -1354,24 +1266,12 @@ where
                     // Custom is a no-op placeholder (actual gate name is in metadata)
                 }
                 GateType::RXX => {
-                    if cmd.qubits.len() % 2 != 0 {
-                        return Err(quantum_error(format!(
-                            "RXX gate requires even number of qubits, got {}",
-                            cmd.qubits.len()
-                        )));
-                    }
                     let angle = cmd.angles[0];
                     debug!("Processing RXX gate on qubits {:?}", cmd.qubits);
                     let pairs = flat_to_pairs(&cmd.qubits);
                     self.simulator.rxx(angle, &pairs);
                 }
                 GateType::RYY => {
-                    if cmd.qubits.len() % 2 != 0 {
-                        return Err(quantum_error(format!(
-                            "RYY gate requires even number of qubits, got {}",
-                            cmd.qubits.len()
-                        )));
-                    }
                     let angle = cmd.angles[0];
                     debug!("Processing RYY gate on qubits {:?}", cmd.qubits);
                     let pairs = flat_to_pairs(&cmd.qubits);
@@ -1408,12 +1308,6 @@ where
                     self.simulator.u(theta, phi, lambda, &cmd.qubits);
                 }
                 GateType::RXXRYYRZZ => {
-                    if cmd.qubits.len() % 2 != 0 {
-                        return Err(quantum_error(format!(
-                            "RXXRYYRZZ gate requires even number of qubits, got {}",
-                            cmd.qubits.len()
-                        )));
-                    }
                     let alpha = cmd.angles[0];
                     let beta = cmd.angles[1];
                     let gamma = cmd.angles[2];
@@ -1422,12 +1316,6 @@ where
                     self.simulator.rxxryyrzz(alpha, beta, gamma, &pairs);
                 }
                 GateType::U2q => {
-                    if cmd.qubits.len() % 2 != 0 {
-                        return Err(quantum_error(format!(
-                            "U2q gate requires even number of qubits, got {}",
-                            cmd.qubits.len()
-                        )));
-                    }
                     let before = [
                         [cmd.angles[0], cmd.angles[1], cmd.angles[2]],
                         [cmd.angles[3], cmd.angles[4], cmd.angles[5]],
@@ -1862,7 +1750,7 @@ impl Engine for CoinTossEngine {
     fn process(&mut self, message: Self::Input) -> Result<Self::Output, PecosError> {
         let batch = message.quantum_ops()?;
         for cmd in &batch {
-            check_qubit_capacity(cmd.gate_type, &cmd.qubits, self.simulator.num_qubits())?;
+            admit_dispatch_gate(cmd, self.simulator.num_qubits())?;
         }
 
         let mut measurements = Vec::new();

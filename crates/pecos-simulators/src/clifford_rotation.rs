@@ -122,7 +122,7 @@ fn rotation_error(kind: GateType, angles: &[Angle64]) -> String {
                 "RXXRYYRZZ(alpha={alpha}, beta={beta}, gamma={gamma}) is not a Clifford rotation"
             )
         }
-        (GateType::U2q, _) => u2q_error(),
+        (GateType::U2q, _) if angles.len() == kind.angle_arity() => u2q_error(),
         _ => format!(
             "Unsupported Clifford rotation {kind} with {} angles",
             angles.len()
@@ -414,6 +414,8 @@ impl<T: CliffordGateable> CliffordRotation for T {
             after,
         } = simplify_u2q_clifford(before, interaction, after).ok_or_else(u2q_error)?;
 
+        // U2q = (U3(before[0]) x U3(before[1])) * RXXRYYRZZ(interaction) * (U3(after[0]) x U3(after[1]))
+        // Applied right-to-left: after first, then interaction, then before.
         for &(q0, q1) in pairs {
             dispatch_u_decomposition(self, after[0], &[q0]).map_err(|_| u2q_error())?;
             dispatch_u_decomposition(self, after[1], &[q1]).map_err(|_| u2q_error())?;
@@ -437,7 +439,6 @@ fn simplify_u2q_clifford(
     interaction: [Angle64; 3],
     after: [[Angle64; 3]; 2],
 ) -> Option<U2qDecomposition> {
-    // Applied right-to-left: after first, then interaction, then before.
     Some(U2qDecomposition {
         after: [
             simplify_u_clifford(after[0])?,
@@ -757,18 +758,71 @@ mod tests {
     }
 
     #[test]
+    fn non_clifford_rotation_error_messages() {
+        let eighth = Angle64::from_turn_ratio(1, 8);
+        let quarter = Angle64::QUARTER_TURN;
+        let half = Angle64::HALF_TURN;
+        assert_eq!(
+            check_clifford_rotation(GateType::RX, &[eighth]).unwrap_err(),
+            format!("RX({eighth}) is not a Clifford rotation")
+        );
+        assert_eq!(
+            check_clifford_rotation(GateType::RY, &[eighth]).unwrap_err(),
+            format!("RY({eighth}) is not a Clifford rotation")
+        );
+        assert_eq!(
+            check_clifford_rotation(GateType::RZ, &[eighth]).unwrap_err(),
+            format!("RZ({eighth}) is not a Clifford rotation")
+        );
+        assert_eq!(
+            check_clifford_rotation(GateType::RXX, &[eighth]).unwrap_err(),
+            format!("RXX({eighth}) is not a Clifford rotation")
+        );
+        assert_eq!(
+            check_clifford_rotation(GateType::RYY, &[eighth]).unwrap_err(),
+            format!("RYY({eighth}) is not a Clifford rotation")
+        );
+        assert_eq!(
+            check_clifford_rotation(GateType::RZZ, &[eighth]).unwrap_err(),
+            format!("RZZ({eighth}) is not a Clifford rotation")
+        );
+        assert_eq!(
+            check_clifford_rotation(GateType::RXY1Q, &[quarter, eighth]).unwrap_err(),
+            format!("RXY1Q(theta={quarter}, phi={eighth}) is not a Clifford rotation")
+        );
+        assert_eq!(
+            check_clifford_rotation(GateType::RXYXY2Q, &[quarter, eighth]).unwrap_err(),
+            format!("RXYXY2Q(theta={quarter}, phi={eighth}) is not a supported Clifford rotation")
+        );
+        assert_eq!(
+            check_clifford_rotation(GateType::U, &[quarter, eighth, half]).unwrap_err(),
+            format!("U(theta={quarter}, phi={eighth}, lambda={half}) is not a Clifford rotation")
+        );
+        assert_eq!(
+            check_clifford_rotation(GateType::RXXRYYRZZ, &[quarter, eighth, half]).unwrap_err(),
+            format!(
+                "RXXRYYRZZ(alpha={quarter}, beta={eighth}, gamma={half}) is not a Clifford rotation"
+            )
+        );
+        assert_eq!(
+            check_clifford_rotation(GateType::U2q, &[eighth; 15]).unwrap_err(),
+            "U2q is not a Clifford rotation"
+        );
+    }
+
+    #[test]
     fn rotation_check_rejects_wrong_arity_and_non_rotations() {
         for kind in (0..=u8::MAX).filter_map(|b| GateType::try_from(b).ok()) {
             let arity = kind.angle_arity();
-            if arity == 0 {
-                assert!(check_clifford_rotation(kind, &[]).is_err(), "{kind:?}");
-            } else {
-                let angles = vec![Angle64::ZERO; arity + 1];
-                assert!(
-                    check_clifford_rotation(kind, &angles[..arity - 1]).is_err(),
-                    "{kind:?}"
+            for count in 0..=arity + 1 {
+                if count == arity && arity != 0 {
+                    continue;
+                }
+                let angles = vec![Angle64::ZERO; count];
+                assert_eq!(
+                    check_clifford_rotation(kind, &angles).unwrap_err(),
+                    format!("Unsupported Clifford rotation {kind} with {count} angles")
                 );
-                assert!(check_clifford_rotation(kind, &angles).is_err(), "{kind:?}");
             }
         }
     }

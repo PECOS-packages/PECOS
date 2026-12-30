@@ -199,3 +199,13 @@ fn coin_toss_capacity_preserves_rng() {
         capacity_error(GateType::H),
     );
 }
+
+#[test]
+fn coin_toss_custom_angles_preserve_rng() {
+    let custom = Gate::with_angles(GateType::Custom, vec![Angle64::ZERO], vec![QubitId(0)]);
+    assert_atomic(
+        CoinTossEngine::with_seed,
+        &[custom],
+        PecosError::Processing("Gate Custom expected 0 angle parameters, got 1".into()),
+    );
+}

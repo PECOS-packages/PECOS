@@ -10,7 +10,10 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   `DensityMatrixEngine`, the state-vector engines and `CoinTossEngine`) now check every
   command of a message before applying any. A message with an unsupported gate, a
   non-Clifford angle or an out-of-range qubit returns the same error as before, but
-  leaves the simulator and its random state unchanged (#1937).
+  leaves the engine's simulator and its random state unchanged (#1937). A noise model
+  in front of the engine may still have drawn its own randomness for that message.
+  `CoinTossEngine` now also rejects a `Custom` gate that carries angles, as the other
+  engines already did.
 
 - **Fixed:** Measuring an out-of-range qubit on `DenseStabColOnly` now panics
   with the qubit index and register size. Before, a register with no qubits

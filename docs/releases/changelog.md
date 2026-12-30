@@ -43,6 +43,10 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 - **Fixed:** `StateVec::prepare_computational_basis` no longer panics when
   truncation has removed every term of the state.
 
+- **Fixed:** `StateVec::prepare_plus_state` and `StateVec::two_qubit_unitary` no
+  longer panic when earlier gates left the two internal buffers with different
+  lengths.
+
 - **Fixed:** `prepare_plus_state` on `StateVecAoS` and `StateVecSoA` is normalized
   for registers above 30 qubits.
 

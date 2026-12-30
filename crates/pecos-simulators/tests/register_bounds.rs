@@ -398,6 +398,67 @@ fn state_vectors_reject_a_basis_state_outside_the_register() {
     );
 }
 
+/// The state is the same after a flush, so only the stored amplitudes show one.
+#[test]
+fn dense_state_vector_rejects_a_basis_state_before_applying_pending_gates() {
+    let mut sim = StateVecSoA::with_seed(3, 42);
+    sim.h(&[QubitId(0)]);
+    let stored = sim.state_no_flush();
+    for access in [
+        |sim: &mut StateVecSoA| _ = sim.probability(8),
+        |sim: &mut StateVecSoA| _ = sim.get_amplitude(8),
+        |sim: &mut StateVecSoA| sim.set_amplitude(8, Complex64::new(1.0, 0.0)),
+    ] {
+        catch_unwind(AssertUnwindSafe(|| access(&mut sim))).expect_err("index 8 was accepted");
+        assert_eq!(sim.state_no_flush(), stored);
+    }
+    let _ = sim.probability(0);
+    assert_ne!(sim.state_no_flush(), stored);
+}
+
+/// Each flushed H swaps the two buffers and leaves them with different lengths.
+#[test]
+fn sparse_state_vector_replaces_all_terms_whatever_the_buffers_hold() {
+    let half = Complex64::new(0.5, 0.0);
+    let h_on_both = [
+        [half, half, half, half],
+        [half, -half, half, -half],
+        [half, half, -half, -half],
+        [half, -half, -half, half],
+    ];
+    for prepare_first in [false, true] {
+        for num_flushes in 0..6 {
+            let new = || {
+                let mut sim = StateVec::with_seed(2, 42);
+                sim.set_epsilon(1e-12);
+                if prepare_first {
+                    sim.h(&[QubitId(0)]);
+                    sim.flush_all_frames();
+                    sim.prepare_computational_basis(0);
+                }
+                for flush in 0..num_flushes {
+                    sim.h(&[QubitId(flush % 2)]);
+                    sim.flush_all_frames();
+                }
+                sim
+            };
+            let mut plus = new();
+            plus.prepare_plus_state();
+            let (mut unitary, mut gates) = (new(), new());
+            unitary.two_qubit_unitary(0, 1, h_on_both);
+            gates.h(&[QubitId(0), QubitId(1)]);
+            for index in 0..4 {
+                assert!((plus.get_amplitude(index) - half).norm() < 1e-12);
+                let difference = unitary.get_amplitude(index) - gates.get_amplitude(index);
+                assert!(
+                    difference.norm() < 1e-12,
+                    "{num_flushes} flushes, index {index}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn sparse_state_vector_prepares_a_basis_state_after_truncation_removed_every_term() {
     let mut sim = StateVec::with_seed(1, 42);

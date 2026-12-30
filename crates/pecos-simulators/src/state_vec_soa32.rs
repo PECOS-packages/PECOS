@@ -1562,4 +1562,18 @@ mod tests {
         assert!(sim.real[0].abs() < 1e-5);
         assert!((sim.real[1] - 1.0).abs() < 1e-5);
     }
+
+    #[test]
+    fn rejects_a_basis_state_before_applying_pending_gates() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let mut sim: StateVecSoA32 = StateVecSoA32::new(3);
+        sim.h(&qid(0));
+        for access in [
+            |sim: &mut StateVecSoA32| _ = sim.probability(8),
+            |sim: &mut StateVecSoA32| _ = sim.get_amplitude(8),
+        ] {
+            catch_unwind(AssertUnwindSafe(|| access(&mut sim))).expect_err("index 8 was accepted");
+            assert!(sim.pending_gates[0].is_some());
+        }
+    }
 }

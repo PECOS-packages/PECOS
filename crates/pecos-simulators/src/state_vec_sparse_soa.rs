@@ -1688,17 +1688,10 @@ impl<R: Rng> SparseStateVecSoA<R> {
     /// Panics if `basis_state` is not a basis state of the register.
     pub fn prepare_computational_basis(&mut self, basis_state: usize) -> &mut Self {
         crate::qubit_validation::check_basis_state(basis_state, self.num_qubits, "StateVec");
-        self.indices_a.clear();
-        self.real_a.clear();
-        self.imag_a.clear();
-        self.indices_a.push(basis_state);
-        self.real_a.push(1.0);
-        self.imag_a.push(0.0);
-        self.active_a = true;
-        self.len = 1;
-        self.needs_sort = false;
         self.frames.fill(CliffordFrame::IDENTITY);
         self.frame_phases.fill(0);
+        self.replace_terms([(basis_state, Complex64::new(1.0, 0.0))]);
+        self.needs_sort = false;
         self
     }
 
@@ -1707,48 +1700,28 @@ impl<R: Rng> SparseStateVecSoA<R> {
     /// Creates a dense state with 2^n amplitudes, each equal to 1/sqrt(2^n).
     #[allow(clippy::cast_precision_loss)] // normalization factor
     pub fn prepare_plus_state(&mut self) -> &mut Self {
-        // Reset all frames to identity
-        for f in &mut self.frames {
-            *f = CliffordFrame::IDENTITY;
-        }
-        for p in &mut self.frame_phases {
-            *p = 0;
-        }
-        self.needs_sort = false;
-
+        self.frames.fill(CliffordFrame::IDENTITY);
+        self.frame_phases.fill(0);
         let size = 1 << self.num_qubits;
-        let factor = 1.0 / (size as f64).sqrt();
-
-        // Ensure buffers are large enough
-        if self.indices_a.len() < size {
-            self.indices_a.resize(size, 0);
-            self.real_a.resize(size, 0.0);
-            self.imag_a.resize(size, 0.0);
-            self.indices_b.resize(size, 0);
-            self.real_b.resize(size, 0.0);
-            self.imag_b.resize(size, 0.0);
-        }
-
-        let (indices, real, imag) = if self.active_a {
-            (
-                &mut self.indices_a[..],
-                &mut self.real_a[..],
-                &mut self.imag_a[..],
-            )
-        } else {
-            (
-                &mut self.indices_b[..],
-                &mut self.real_b[..],
-                &mut self.imag_b[..],
-            )
-        };
-        for i in 0..size {
-            indices[i] = i;
-            real[i] = factor;
-            imag[i] = 0.0;
-        }
-        self.len = size;
+        let amplitude = Complex64::new(1.0 / (size as f64).sqrt(), 0.0);
+        self.replace_terms((0..size).map(|index| (index, amplitude)));
+        self.needs_sort = false;
         self
+    }
+
+    /// Replace every term of the state. The two buffers can have different
+    /// lengths, so the terms go into an emptied buffer.
+    fn replace_terms(&mut self, terms: impl IntoIterator<Item = (usize, Complex64)>) {
+        self.indices_a.clear();
+        self.real_a.clear();
+        self.imag_a.clear();
+        for (index, amplitude) in terms {
+            self.indices_a.push(index);
+            self.real_a.push(amplitude.re);
+            self.imag_a.push(amplitude.im);
+        }
+        self.active_a = true;
+        self.len = self.indices_a.len();
     }
 
     /// Apply a general 2-qubit unitary gate given by a 4x4 complex matrix.
@@ -1812,41 +1785,11 @@ impl<R: Rng> SparseStateVecSoA<R> {
 
         // Filter out near-zero entries and write back
         let eps_sq = self.epsilon * self.epsilon;
-        let results: Vec<(usize, Complex64)> = output_map
-            .into_iter()
-            .filter(|(_, c)| c.norm_sqr() > eps_sq)
-            .collect();
-
-        let new_len = results.len();
-        // Ensure buffers are large enough
-        if self.indices_a.len() < new_len {
-            self.indices_a.resize(new_len, 0);
-            self.real_a.resize(new_len, 0.0);
-            self.imag_a.resize(new_len, 0.0);
-            self.indices_b.resize(new_len, 0);
-            self.real_b.resize(new_len, 0.0);
-            self.imag_b.resize(new_len, 0.0);
-        }
-
-        let (out_indices, out_real, out_imag) = if self.active_a {
-            (
-                &mut self.indices_a[..],
-                &mut self.real_a[..],
-                &mut self.imag_a[..],
-            )
-        } else {
-            (
-                &mut self.indices_b[..],
-                &mut self.real_b[..],
-                &mut self.imag_b[..],
-            )
-        };
-        for (i, (idx, c)) in results.iter().enumerate() {
-            out_indices[i] = *idx;
-            out_real[i] = c.re;
-            out_imag[i] = c.im;
-        }
-        self.len = new_len;
+        self.replace_terms(
+            output_map
+                .into_iter()
+                .filter(|(_, c)| c.norm_sqr() > eps_sq),
+        );
         self.needs_sort = true;
         self
     }

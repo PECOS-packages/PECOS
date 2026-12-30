@@ -779,7 +779,11 @@ where
     // =========================================================================
 
     /// Get probability of a basis state.
+    ///
+    /// # Panics
+    /// Panics if `basis_state` is not a basis state of the register.
     pub fn probability(&mut self, basis_state: usize) -> f64 {
+        crate::qubit_validation::check_basis_state(basis_state, self.num_qubits, "StateVecSoA32");
         self.flush();
         let re = f64::from(self.real[basis_state]);
         let im = f64::from(self.imag[basis_state]);
@@ -787,7 +791,11 @@ where
     }
 
     /// Get amplitude of a basis state.
+    ///
+    /// # Panics
+    /// Panics if `basis_state` is not a basis state of the register.
     pub fn get_amplitude(&mut self, basis_state: usize) -> Complex32 {
+        crate::qubit_validation::check_basis_state(basis_state, self.num_qubits, "StateVecSoA32");
         self.flush();
         Complex32::new(self.real[basis_state], self.imag[basis_state])
     }

@@ -207,8 +207,12 @@ impl<R: Rng> SparseStateVecSoA<R> {
 
     /// Get amplitude at a specific basis state index (binary search).
     /// Flushes all Clifford frames first to ensure the physical state is current.
+    ///
+    /// # Panics
+    /// Panics if `index` is not a basis state of the register.
     #[must_use]
     pub fn get_amplitude(&mut self, index: usize) -> Complex64 {
+        crate::qubit_validation::check_basis_state(index, self.num_qubits, "StateVec");
         self.flush_all_frames();
         self.ensure_sorted();
         let (indices, real, imag) = self.active_buffers();
@@ -220,6 +224,9 @@ impl<R: Rng> SparseStateVecSoA<R> {
 
     /// Get probability of measuring a specific basis state.
     /// Flushes all Clifford frames first.
+    ///
+    /// # Panics
+    /// Panics if `index` is not a basis state of the register.
     #[inline]
     #[must_use]
     pub fn probability(&mut self, index: usize) -> f64 {
@@ -1680,31 +1687,18 @@ impl<R: Rng> SparseStateVecSoA<R> {
     /// # Panics
     /// Panics if `basis_state` is not a basis state of the register.
     pub fn prepare_computational_basis(&mut self, basis_state: usize) -> &mut Self {
-        assert!(
-            basis_state < 1 << self.num_qubits,
-            "StateVec: basis state {basis_state} is out of range for a {}-qubit register",
-            self.num_qubits
-        );
-        // Reset all frames to identity
-        for f in &mut self.frames {
-            *f = CliffordFrame::IDENTITY;
-        }
-        for p in &mut self.frame_phases {
-            *p = 0;
-        }
-        self.needs_sort = false;
-
-        // Set single amplitude in active buffer
-        if self.active_a {
-            self.indices_a[0] = basis_state;
-            self.real_a[0] = 1.0;
-            self.imag_a[0] = 0.0;
-        } else {
-            self.indices_b[0] = basis_state;
-            self.real_b[0] = 1.0;
-            self.imag_b[0] = 0.0;
-        }
+        crate::qubit_validation::check_basis_state(basis_state, self.num_qubits, "StateVec");
+        self.indices_a.clear();
+        self.real_a.clear();
+        self.imag_a.clear();
+        self.indices_a.push(basis_state);
+        self.real_a.push(1.0);
+        self.imag_a.push(0.0);
+        self.active_a = true;
         self.len = 1;
+        self.needs_sort = false;
+        self.frames.fill(CliffordFrame::IDENTITY);
+        self.frame_phases.fill(0);
         self
     }
 
@@ -1933,19 +1927,7 @@ impl<R: Rng + Debug> QuantumSimulator for SparseStateVecSoA<R> {
     }
 
     fn reset(&mut self) -> &mut Self {
-        // Reset to |0⟩ state in buffer A
-        self.indices_a.clear();
-        self.real_a.clear();
-        self.imag_a.clear();
-        self.indices_a.push(0);
-        self.real_a.push(1.0);
-        self.imag_a.push(0.0);
-        self.active_a = true;
-        self.len = 1;
-        self.needs_sort = false;
-        self.frames.fill(CliffordFrame::IDENTITY);
-        self.frame_phases.fill(0);
-        self
+        self.prepare_computational_basis(0)
     }
 }
 

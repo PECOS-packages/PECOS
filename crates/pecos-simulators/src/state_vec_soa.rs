@@ -1968,8 +1968,12 @@ where
     }
 
     /// Prepare a specific computational basis state |n⟩.
+    ///
+    /// # Panics
+    /// Panics if `basis_state` is not a basis state of the register.
     #[inline]
     pub fn prepare_computational_basis(&mut self, basis_state: usize) -> &mut Self {
+        crate::qubit_validation::check_basis_state(basis_state, self.num_qubits, "StateVecSoA");
         // Clear pending gates (state is being reset anyway)
         for pg in &mut self.pending_gates {
             *pg = None;
@@ -1995,9 +1999,13 @@ where
     ///
     /// The probability is calculated as |amplitude|^2 for the given basis state.
     /// This method auto-flushes any pending gates before returning the probability.
+    ///
+    /// # Panics
+    /// Panics if `basis_state` is not a basis state of the register.
     #[inline]
     #[must_use]
     pub fn probability(&mut self, basis_state: usize) -> f64 {
+        crate::qubit_validation::check_basis_state(basis_state, self.num_qubits, "StateVecSoA");
         self.flush();
         let re = self.real[basis_state];
         let im = self.imag[basis_state];
@@ -2006,17 +2014,25 @@ where
 
     /// Returns the amplitude at the given basis state index as a Complex64.
     /// This method auto-flushes any pending gates before returning the amplitude.
+    ///
+    /// # Panics
+    /// Panics if `index` is not a basis state of the register.
     #[inline]
     #[must_use]
     pub fn get_amplitude(&mut self, index: usize) -> Complex64 {
+        crate::qubit_validation::check_basis_state(index, self.num_qubits, "StateVecSoA");
         self.flush();
         Complex64::new(self.real[index], self.imag[index])
     }
 
     /// Sets the amplitude at the given basis state index.
     /// This method auto-flushes any pending gates before setting the amplitude.
+    ///
+    /// # Panics
+    /// Panics if `index` is not a basis state of the register.
     #[inline]
     pub fn set_amplitude(&mut self, index: usize, value: Complex64) {
+        crate::qubit_validation::check_basis_state(index, self.num_qubits, "StateVecSoA");
         self.flush();
         self.real[index] = value.re;
         self.imag[index] = value.im;

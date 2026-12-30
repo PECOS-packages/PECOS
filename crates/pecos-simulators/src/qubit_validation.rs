@@ -55,6 +55,15 @@ pub(crate) fn basis_size(num_qubits: usize, simulator: &str) -> usize {
     1 << num_qubits
 }
 
+/// Check a basis-state index. Call before changing or reading the state.
+#[inline]
+pub(crate) fn check_basis_state(basis_state: usize, num_qubits: usize, simulator: &str) {
+    assert!(
+        basis_state < 1 << num_qubits,
+        "{simulator}: basis state {basis_state} is out of range for a {num_qubits}-qubit register"
+    );
+}
+
 /// Explain how to correct an invalid operand for this register size.
 /// Called only when constructing an error, outside successful gate paths.
 #[must_use]

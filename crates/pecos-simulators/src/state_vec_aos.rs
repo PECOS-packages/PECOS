@@ -200,7 +200,7 @@ where
     /// Code will panic if `basis_state` >= `2^num_qubits` (i.e., if the basis state index is too large for the number of qubits)
     #[inline]
     pub fn prepare_computational_basis(&mut self, basis_state: usize) -> &mut Self {
-        assert!(basis_state < 1 << self.num_qubits);
+        crate::qubit_validation::check_basis_state(basis_state, self.num_qubits, "StateVecAoS");
         self.state.fill(Complex64::new(0.0, 0.0));
         self.state[basis_state] = Complex64::new(1.0, 0.0);
         self
@@ -292,7 +292,7 @@ where
     #[inline]
     #[must_use]
     pub fn probability(&self, basis_state: usize) -> f64 {
-        assert!(basis_state < 1 << self.num_qubits);
+        crate::qubit_validation::check_basis_state(basis_state, self.num_qubits, "StateVecAoS");
         self.state[basis_state].norm_sqr()
     }
 

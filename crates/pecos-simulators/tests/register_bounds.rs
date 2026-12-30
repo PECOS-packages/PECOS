@@ -336,10 +336,76 @@ fn stab_vec_rejects_a_state_vector_export_that_cannot_be_indexed() {
     assert!(message.starts_with(&expected), "{message}");
 }
 
+/// A rejected index must leave the prepared basis state 5 in place.
+macro_rules! assert_rejects_basis_state {
+    ($name:literal, $new:expr, [$($method:ident($($arg:expr)?)),+]) => {$(
+        let mut sim = $new;
+        sim.x(&[QubitId(0), QubitId(2)]);
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = sim.$method(8 $(, $arg)?);
+        }))
+        .expect_err(concat!($name, "::", stringify!($method)));
+        assert_eq!(
+            panic.downcast_ref::<String>().map(String::as_str),
+            Some(concat!($name, ": basis state 8 is out of range for a 3-qubit register")),
+            stringify!($method)
+        );
+        assert!((sim.probability(5) - 1.0).abs() < 1e-6, stringify!($method));
+    )+};
+}
+
 #[test]
-#[should_panic(expected = "StateVec: basis state 8 is out of range for a 3-qubit register")]
-fn sparse_state_vector_rejects_a_basis_state_outside_the_register() {
-    StateVec::with_seed(3, 42).prepare_computational_basis(8);
+fn state_vectors_reject_a_basis_state_outside_the_register() {
+    let one = Complex64::new(1.0, 0.0);
+    assert_rejects_basis_state!(
+        "StateVec",
+        StateVec::with_seed(3, 42),
+        [
+            prepare_computational_basis(),
+            get_amplitude(),
+            probability()
+        ]
+    );
+    assert_rejects_basis_state!(
+        "SparseStateVecAoS",
+        SparseStateVecAoS::with_seed(3, 42),
+        [get_amplitude(), probability()]
+    );
+    assert_rejects_basis_state!(
+        "StateVecSoA",
+        StateVecSoA::with_seed(3, 42),
+        [
+            prepare_computational_basis(),
+            get_amplitude(),
+            probability(),
+            set_amplitude(one)
+        ]
+    );
+    assert_rejects_basis_state!(
+        "StateVecSoA32",
+        StateVecSoA32::with_seed(3, 42),
+        [get_amplitude(), probability()]
+    );
+    assert_rejects_basis_state!(
+        "StateVecAoS",
+        StateVecAoS::with_seed(3, 42),
+        [prepare_computational_basis(), probability()]
+    );
+    assert_rejects_basis_state!(
+        "DensityMatrix",
+        DensityMatrix::with_seed(3, 42),
+        [prepare_computational_basis(), probability()]
+    );
+}
+
+#[test]
+fn sparse_state_vector_prepares_a_basis_state_after_truncation_removed_every_term() {
+    let mut sim = StateVec::with_seed(1, 42);
+    sim.set_epsilon(0.75);
+    sim.h(&[QubitId(0)]);
+    sim.flush_all_frames();
+    sim.prepare_computational_basis(1);
+    assert!((sim.probability(1) - 1.0).abs() < 1e-12);
 }
 
 #[test]

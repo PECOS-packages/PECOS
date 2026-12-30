@@ -179,9 +179,13 @@ impl<R: Rng> SparseStateVecAoS<R> {
     }
 
     /// Get amplitude at a specific basis state index (binary search)
+    ///
+    /// # Panics
+    /// Panics if `index` is not a basis state of the register.
     #[inline]
     #[must_use]
     pub fn get_amplitude(&mut self, index: usize) -> Complex64 {
+        crate::qubit_validation::check_basis_state(index, self.num_qubits, "SparseStateVecAoS");
         self.ensure_sorted();
         match self.amplitudes.binary_search_by_key(&index, |&(i, _)| i) {
             Ok(pos) => self.amplitudes[pos].1,
@@ -190,6 +194,9 @@ impl<R: Rng> SparseStateVecAoS<R> {
     }
 
     /// Get probability of measuring a specific basis state
+    ///
+    /// # Panics
+    /// Panics if `index` is not a basis state of the register.
     #[inline]
     #[must_use]
     pub fn probability(&mut self, index: usize) -> f64 {

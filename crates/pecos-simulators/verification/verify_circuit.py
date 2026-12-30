@@ -109,7 +109,8 @@ def _check_adapters() -> None:
         indent = " " * (len(signature) - len(signature.lstrip()))
         body = _unique(source, rf"^{re.escape(signature)} \{{\n(.*?)^{indent}\}}")
         # A second definition would be a conditional alternative.
-        _unique(source, rf"\bfn\s+({re.search(r'fn (\w+)', signature)[1]})\b")
+        code = re.sub(r"//[^\n]*|/\*.*?\*/", "", source, flags=re.S)
+        _unique(code, rf"\bfn\s+(?:r#)?({re.search(r'fn (\w+)', signature)[1]})\b")
         if _compact(body) != _compact(expected):
             msg = f"Review {signature}"
             raise ValueError(msg)

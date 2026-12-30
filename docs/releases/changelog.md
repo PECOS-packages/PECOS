@@ -35,8 +35,13 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   the index, so gates could act on the wrong qubit, and `StateVecSoA` with
   parallel execution could access memory out of bounds.
 
-- **Fixed:** `StateVec::prepare_computational_basis` now panics for a basis state
-  outside the register, as it does on the dense state vectors.
+- **Fixed:** The state vector and density matrix methods that take a basis-state
+  index now reject an index outside the register before they change the state.
+  Before, `StateVec` and `SparseStateVecAoS` returned zero for it, and a rejected
+  `StateVecSoA::prepare_computational_basis` left an all-zero state.
+
+- **Fixed:** `StateVec::prepare_computational_basis` no longer panics when
+  truncation has removed every term of the state.
 
 - **Fixed:** `prepare_plus_state` on `StateVecAoS` and `StateVecSoA` is normalized
   for registers above 30 qubits.

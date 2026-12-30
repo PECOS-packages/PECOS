@@ -410,7 +410,11 @@ where
     #[inline]
     #[must_use]
     pub fn probability(&mut self, basis_state: usize) -> f64 {
-        assert!(basis_state < 1 << self.num_physical_qubits);
+        crate::qubit_validation::check_basis_state(
+            basis_state,
+            self.num_physical_qubits,
+            "DensityMatrix",
+        );
 
         // In the Choi representation, the diagonal elements of the density matrix
         // correspond to specific elements in the state vector
@@ -475,7 +479,11 @@ where
     /// Code will panic if `basis_state` >= `2^num_qubits` (i.e., if the basis state index is too large for the number of qubits)
     #[inline]
     pub fn prepare_computational_basis(&mut self, basis_state: usize) -> &mut Self {
-        assert!(basis_state < 1 << self.num_physical_qubits);
+        crate::qubit_validation::check_basis_state(
+            basis_state,
+            self.num_physical_qubits,
+            "DensityMatrix",
+        );
 
         // Reset the state vector
         let n = self.num_physical_qubits;

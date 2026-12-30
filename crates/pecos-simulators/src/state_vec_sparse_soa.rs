@@ -190,12 +190,13 @@ impl<R: Rng> SparseStateVecSoA<R> {
         self.len
     }
 
-    /// Get the sparsity ratio
+    /// Get the sparsity ratio (`num_amplitudes` / `2^num_qubits`).
+    /// Flushes any deferred Clifford frames first.
     #[inline]
     #[must_use]
     #[allow(clippy::cast_precision_loss)] // sparsity ratio
-    pub fn sparsity(&self) -> f64 {
-        self.len as f64 / (1usize << self.num_qubits) as f64
+    pub fn sparsity(&mut self) -> f64 {
+        self.num_amplitudes() as f64 / (1usize << self.num_qubits) as f64
     }
 
     /// Flush all non-identity Clifford frames by physically applying them.
@@ -1700,8 +1701,9 @@ impl<R: Rng> SparseStateVecSoA<R> {
     /// Creates a dense state with 2^n amplitudes, each equal to 1/sqrt(2^n).
     ///
     /// # Panics
-    /// Panics if 2^n amplitudes need more than `isize::MAX` bytes. The state does
-    /// not change then.
+    /// Panics if the register is too large for a vector to hold one number per basis
+    /// state, which is 60 qubits or more on 64-bit platforms. The state does not
+    /// change then.
     #[allow(clippy::cast_precision_loss)] // normalization factor
     pub fn prepare_plus_state(&mut self) -> &mut Self {
         let size = 1 << self.num_qubits;
@@ -3097,6 +3099,13 @@ mod tests {
         flushed.t(&qubits);
 
         assert_amplitudes_equal(&framed.state(), &flushed.state());
+    }
+
+    #[test]
+    fn test_sparsity_includes_deferred_frames() {
+        let mut sim = SparseStateVecSoA::new(2);
+        sim.h(&[QubitId(0)]);
+        assert!((sim.sparsity() - 0.5).abs() < 1e-12);
     }
 
     #[test]

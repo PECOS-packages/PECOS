@@ -478,25 +478,27 @@ fn sparse_state_vector_replaces_all_terms_whatever_the_buffers_hold() {
     }
 }
 
-/// Each flushed H moves the terms to the other buffer. The last X stays pending.
+/// Each flushed H moves the terms to the other buffer. The last Y stays pending.
 #[test]
 fn sparse_state_vector_rejects_a_plus_state_that_cannot_be_stored() {
-    let mut expected = 1.0;
     for num_flushes in 0..3 {
         let mut sim = StateVec::with_seed(usize::BITS as usize - 1, 42);
         for flush in 0..num_flushes {
             sim.h(&[QubitId(flush)]);
             sim.flush_all_frames();
         }
-        sim.x(&[QubitId(5)]);
+        sim.y(&[QubitId(5)]);
+        let mut expected = sim.clone();
         catch_unwind(AssertUnwindSafe(|| _ = sim.prepare_plus_state()))
             .expect_err("a state with 2^63 terms was accepted");
-        let probability = sim.probability(1 << 5);
-        assert!(
-            (probability - expected).abs() < 1e-12,
-            "{num_flushes} flushes: {probability}"
-        );
-        expected /= 2.0;
+        for index in 0..1 << 6 {
+            assert_eq!(
+                sim.get_amplitude(index),
+                expected.get_amplitude(index),
+                "{num_flushes} flushes, index {index}"
+            );
+        }
+        assert!(sim.probability(1 << 5) > 0.2);
     }
 }
 

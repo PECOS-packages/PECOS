@@ -234,15 +234,6 @@ where
         Self::density_matrix_from_state_vec(&sv, self.num_physical_qubits)
     }
 
-    /// Get the density matrix without flushing pending gates.
-    ///
-    /// This method is used for Display since Display requires &self.
-    /// WARNING: May return stale data if gates are pending.
-    fn get_density_matrix_no_flush(&self) -> Vec<Vec<Complex64>> {
-        let sv = self.state_vector.state_no_flush();
-        Self::density_matrix_from_state_vec(&sv, self.num_physical_qubits)
-    }
-
     /// Helper to compute density matrix from a state vector.
     fn density_matrix_from_state_vec(
         sv: &[Complex64],
@@ -306,13 +297,6 @@ where
     #[must_use]
     pub fn density_matrix_to_string(&mut self, precision: usize, threshold: f64) -> String {
         let rho = self.get_density_matrix();
-        Self::format_density_matrix(&rho, precision, threshold)
-    }
-
-    /// Format density matrix to string without flushing pending gates.
-    /// Used by Display since Display requires &self.
-    fn density_matrix_to_string_no_flush(&self, precision: usize, threshold: f64) -> String {
-        let rho = self.get_density_matrix_no_flush();
         Self::format_density_matrix(&rho, precision, threshold)
     }
 
@@ -1053,7 +1037,8 @@ where
     /// println!("{}", state);
     /// ```
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", self.density_matrix_to_string_no_flush(4, 1e-10))
+        // Reading the state applies the queued gates, which needs `&mut self`.
+        f.write_str(&self.clone().density_matrix_to_string(4, 1e-10))
     }
 }
 
@@ -1560,6 +1545,15 @@ mod tests {
             &[0.0, 0.0, 0.3, 0.7],
             CONJUGATION_TOLERANCE,
         );
+    }
+
+    #[test]
+    fn display_includes_queued_gates() {
+        let mut density = DensityMatrix::new(1);
+        density.h(&[QubitId(0)]);
+        let displayed = density.to_string();
+        assert_eq!(displayed, density.density_matrix_to_string(4, 1e-10));
+        assert_ne!(displayed, DensityMatrix::new(1).to_string());
     }
 
     #[test]

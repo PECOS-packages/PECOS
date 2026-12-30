@@ -52,6 +52,10 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   first. Before, queued gates ran after the call, so the state could be wrong
   without an error.
 
+- **Fixed:** Printing a `DensityMatrix` with `{}` and `StateVec::sparsity` now
+  include the gates that are still queued. Before, they could describe an earlier
+  state. `sparsity` now takes `&mut self`, as `num_amplitudes` does.
+
 - **Fixed:** `prepare_plus_state` on `StateVecAoS` and `StateVecSoA` is normalized
   for registers above 30 qubits.
 

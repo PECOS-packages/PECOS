@@ -9,7 +9,7 @@ use pecos_core::RngManageable;
 use pecos_core::errors::PecosError;
 use pecos_core::gates::Gate;
 use pecos_random::{PecosRng, SeedableRng};
-use pecos_simulators::clifford_rotation::CliffordRotation;
+use pecos_simulators::clifford_rotation::{CliffordRotation, check_clifford_rotation};
 use pecos_simulators::{
     ArbitraryRotationGateable, CliffordGateable, CoinToss, DensityMatrix, QuantumSimulator,
     SparseStab, StabVec, Stabilizer, StateVec, StateVecAoS, StateVecSoA,
@@ -110,8 +110,6 @@ impl ChannelDispatch for DensityMatrix {
     }
 }
 
-/// Process a `ByteMessage` against any Clifford-capable simulator.
-///
 /// Capacity guard: an emitted qubit id past the simulator's size (e.g. a
 /// program allocating per loop iteration beyond the configured qubit
 /// count) must fail with the op and the capacity named, not deep inside
@@ -135,14 +133,86 @@ fn check_qubit_capacity(
     Ok(())
 }
 
-/// Shared gate dispatch for `SparseStabEngine`, `StabilizerEngine`, etc.
-/// Supports Clifford gates, preparations, measurements, and Clifford rotations
-/// (non-Clifford angles produce an error via `CliffordRotation::try_*`).
+fn admit_dispatch_gate(cmd: &Gate, capacity: usize) -> Result<(), PecosError> {
+    validate_dispatch_gate(cmd)?;
+    check_qubit_capacity(cmd.gate_type, &cmd.qubits, capacity)
+}
+
+fn unsupported_clifford_gate(kind: GateType) -> PecosError {
+    PecosError::Processing(format!(
+        "Gate {kind:?} is not supported by the stabilizer simulator."
+    ))
+}
+
+// Keep the supported kinds in sync with dispatch_clifford_batch.
+fn admit_clifford_gate(cmd: &Gate) -> Result<(), PecosError> {
+    match cmd.gate_type {
+        gate if gate.is_detection() => Ok(()),
+        GateType::X
+        | GateType::Y
+        | GateType::Z
+        | GateType::H
+        | GateType::SZ
+        | GateType::SZdg
+        | GateType::SX
+        | GateType::SXdg
+        | GateType::SY
+        | GateType::SYdg
+        | GateType::CX
+        | GateType::CY
+        | GateType::CZ
+        | GateType::SWAP
+        | GateType::SZZ
+        | GateType::SZZdg
+        | GateType::SXX
+        | GateType::SXXdg
+        | GateType::SYY
+        | GateType::SYYdg
+        | GateType::MX
+        | GateType::MZ
+        | GateType::MeasureZLeaked
+        | GateType::MeasureZLost
+        | GateType::MeasureZLeakedLost
+        | GateType::PX
+        | GateType::PZ
+        | GateType::Idle
+        | GateType::I
+        | GateType::MPZ => Ok(()),
+        GateType::RZ
+        | GateType::RX
+        | GateType::RY
+        | GateType::RZZ
+        | GateType::RXX
+        | GateType::RYY
+        | GateType::RXYXY2Q
+        | GateType::RXY1Q
+        | GateType::U
+        | GateType::RXXRYYRZZ
+        | GateType::U2q => {
+            check_clifford_rotation(cmd.gate_type, &cmd.angles).map_err(PecosError::Processing)
+        }
+        kind => Err(unsupported_clifford_gate(kind)),
+    }
+}
+
+/// Admit each command in dispatch order before changing the simulator or its RNG.
 fn process_clifford_message<S: CliffordGateable + CliffordRotation + QuantumSimulator>(
     sim: &mut S,
     message: &ByteMessage,
 ) -> Result<ByteMessage, PecosError> {
     let batch = message.quantum_ops()?;
+    for cmd in &batch {
+        admit_dispatch_gate(cmd, sim.num_qubits())?;
+        admit_clifford_gate(cmd)?;
+    }
+    dispatch_clifford_batch(sim, &batch)
+}
+
+/// Apply an admitted batch on `SparseStabEngine` or `StabilizerEngine`.
+fn dispatch_clifford_batch<S: CliffordGateable + CliffordRotation + QuantumSimulator>(
+    sim: &mut S,
+    batch: &[Gate],
+) -> Result<ByteMessage, PecosError> {
     let mut measurements: Vec<usize> = Vec::new();
     let mut pair_scratch: Vec<(QubitId, QubitId)> = Vec::new();
     let mut mz_qubits: Vec<QubitId> = Vec::new();
@@ -151,8 +221,6 @@ fn process_clifford_message<S: CliffordGateable + CliffordRotation + QuantumSimu
     let mut cmd_idx = 0;
     while cmd_idx < batch.len() {
         let cmd = &batch[cmd_idx];
-        validate_dispatch_gate(cmd)?;
-        check_qubit_capacity(cmd.gate_type, &cmd.qubits, sim.num_qubits())?;
         match cmd.gate_type {
             gate if gate.is_detection() => {
                 measurements.extend(std::iter::repeat_n(0, cmd.qubits.len()));
@@ -272,8 +340,6 @@ fn process_clifford_message<S: CliffordGateable + CliffordRotation + QuantumSimu
                     )
                 {
                     let next = &batch[cmd_idx + 1];
-                    validate_dispatch_gate(next)?;
-                    check_qubit_capacity(next.gate_type, &next.qubits, sim.num_qubits())?;
                     // Allocate flags only when there is a following MZ-family command.
                     if mz_seen.is_empty() {
                         mz_seen.resize(sim.num_qubits(), false);
@@ -375,12 +441,7 @@ fn process_clifford_message<S: CliffordGateable + CliffordRotation + QuantumSimu
                 }
             }
 
-            _ => {
-                return Err(PecosError::Processing(format!(
-                    "Gate {:?} is not supported by the stabilizer simulator.",
-                    cmd.gate_type
-                )));
-            }
+            kind => return Err(unsupported_clifford_gate(kind)),
         }
         cmd_idx += 1;
     }
@@ -403,6 +464,10 @@ fn process_general_message<
     message: &ByteMessage,
 ) -> Result<ByteMessage, PecosError> {
     let batch = message.quantum_ops()?;
+    for cmd in &batch {
+        admit_dispatch_gate(cmd, sim.num_qubits())?;
+    }
+
     let mut measurements: Vec<usize> = Vec::new();
     let mut pair_scratch: Vec<(QubitId, QubitId)> = Vec::new();
     let mut mz_qubits: Vec<QubitId> = Vec::new();
@@ -411,8 +476,6 @@ fn process_general_message<
     let mut cmd_idx = 0;
     while cmd_idx < batch.len() {
         let cmd = &batch[cmd_idx];
-        validate_dispatch_gate(cmd)?;
-        check_qubit_capacity(cmd.gate_type, &cmd.qubits, sim.num_qubits())?;
         match cmd.gate_type {
             GateType::DetectLeaked | GateType::DetectLost | GateType::DetectLeakedLost => {
                 measurements.extend(std::iter::repeat_n(0, cmd.qubits.len()));
@@ -619,8 +682,6 @@ fn process_general_message<
                     )
                 {
                     let next = &batch[cmd_idx + 1];
-                    validate_dispatch_gate(next)?;
-                    check_qubit_capacity(next.gate_type, &next.qubits, sim.num_qubits())?;
                     // Allocate flags only when there is a following MZ-family command.
                     if mz_seen.is_empty() {
                         mz_seen.resize(sim.num_qubits(), false);
@@ -663,6 +724,7 @@ fn process_general_message<
             GateType::PZ | GateType::QAlloc => {
                 sim.pz(&cmd.qubits);
             }
+            // Unreachable here because ByteMessage::quantum_ops rejects Channel.
             GateType::Channel => {
                 let channel = cmd
                     .channel_expr()
@@ -922,8 +984,10 @@ where
 
     #[allow(clippy::too_many_lines)]
     fn process(&mut self, message: Self::Input) -> Result<Self::Output, PecosError> {
-        // Parse commands from the message
         let batch = message.quantum_ops()?;
+        for cmd in &batch {
+            admit_dispatch_gate(cmd, self.simulator.num_qubits())?;
+        }
 
         let mut measurements: Vec<usize> = Vec::new();
 
@@ -935,8 +999,7 @@ where
         let mut cmd_idx = 0;
         while cmd_idx < batch.len() {
             let cmd = &batch[cmd_idx];
-            validate_dispatch_gate(cmd)?;
-            check_qubit_capacity(cmd.gate_type, &cmd.qubits, self.simulator.num_qubits())?;
+            // Gate::validate during decoding makes all qubit-count errors below unreachable.
             match cmd.gate_type {
                 GateType::DetectLeaked | GateType::DetectLost | GateType::DetectLeakedLost => {
                     measurements.extend(std::iter::repeat_n(0, cmd.qubits.len()));
@@ -1238,12 +1301,6 @@ where
                         )
                     {
                         let next = &batch[cmd_idx + 1];
-                        validate_dispatch_gate(next)?;
-                        check_qubit_capacity(
-                            next.gate_type,
-                            &next.qubits,
-                            self.simulator.num_qubits(),
-                        )?;
                         // Allocate flags only when there is a following MZ-family command.
                         if mz_seen.is_empty() {
                             mz_seen.resize(self.simulator.num_qubits(), false);
@@ -1278,6 +1335,7 @@ where
                     debug!("Processing Prep gate on qubits {:?}", cmd.qubits);
                     self.simulator.pz(&cmd.qubits);
                 }
+                // Unreachable here because ByteMessage::quantum_ops rejects Channel.
                 GateType::Channel => {
                     return Err(quantum_error(
                         "Channel gate requires a channel-aware simulator path",
@@ -1803,10 +1861,12 @@ impl Engine for CoinTossEngine {
 
     fn process(&mut self, message: Self::Input) -> Result<Self::Output, PecosError> {
         let batch = message.quantum_ops()?;
-        let mut measurements = Vec::new();
-
         for cmd in &batch {
             check_qubit_capacity(cmd.gate_type, &cmd.qubits, self.simulator.num_qubits())?;
+        }
+
+        let mut measurements = Vec::new();
+        for cmd in &batch {
             match cmd.gate_type {
                 gate if gate.is_detection() => {
                     measurements.extend(std::iter::repeat_n(0, cmd.qubits.len()));
@@ -2214,6 +2274,34 @@ mod tests {
                     }
                 }
                 assert!(SparseStabEngine::new(n).process(message).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn clifford_admission_matches_dispatch_for_every_gate_type() {
+        for kind in (0..=u8::MAX).filter_map(|b| GateType::try_from(b).ok()) {
+            let gate = if kind == GateType::Channel {
+                Gate::channel(pecos_core::channel::Depolarizing(0.25, 0))
+            } else {
+                Gate::new(
+                    kind,
+                    vec![Angle64::QUARTER_TURN; kind.angle_arity()],
+                    vec![0.0; kind.classical_arity() - kind.angle_arity()],
+                    (0..kind.quantum_arity()).map(QubitId).collect::<Vec<_>>(),
+                )
+            };
+            gate.validate().unwrap();
+            let admitted = admit_clifford_gate(&gate);
+            // Bypass admission so a missing kind cannot hide a working dispatch arm.
+            let dispatched = dispatch_clifford_batch(&mut SparseStab::new(3), &[gate]);
+            match dispatched {
+                Ok(_) => assert!(admitted.is_ok(), "{kind:?}: {admitted:?}"),
+                Err(error) => {
+                    let expected = unsupported_clifford_gate(kind).to_string();
+                    assert_eq!(error.to_string(), expected, "{kind:?}");
+                    assert_eq!(admitted.unwrap_err().to_string(), expected, "{kind:?}");
+                }
             }
         }
     }

@@ -63,6 +63,73 @@ pub fn supports_clifford_rotation(kind: GateType, angles: &[Angle64]) -> bool {
     }
 }
 
+/// Check angles without applying a gate or consuming randomness.
+///
+/// Unlike [`supports_clifford_rotation`], this includes composite rotations.
+///
+/// # Errors
+/// Returns the same error as [`CliffordRotation`] for non-Clifford angles.
+/// Unsupported gate kinds and incorrect angle counts also return an error.
+pub fn check_clifford_rotation(kind: GateType, angles: &[Angle64]) -> Result<(), String> {
+    let supported = match (kind, angles) {
+        (GateType::U, &[theta, phi, lambda]) => simplify_u_clifford([theta, phi, lambda]).is_some(),
+        (GateType::RXXRYYRZZ, &[alpha, beta, gamma]) => {
+            simplify_rxxryyrzz_clifford([alpha, beta, gamma]).is_some()
+        }
+        (GateType::U2q, _) => match angles.as_chunks::<3>() {
+            (&[b0, b1, interaction, a0, a1], []) => {
+                simplify_u2q_clifford([b0, b1], interaction, [a0, a1]).is_some()
+            }
+            _ => false,
+        },
+        _ => supports_clifford_rotation(kind, angles),
+    };
+    if supported {
+        Ok(())
+    } else {
+        Err(rotation_error(kind, angles))
+    }
+}
+
+fn u2q_error() -> String {
+    "U2q is not a Clifford rotation".to_owned()
+}
+
+fn rotation_error(kind: GateType, angles: &[Angle64]) -> String {
+    match (kind, angles) {
+        (
+            GateType::RX
+            | GateType::RY
+            | GateType::RZ
+            | GateType::RXX
+            | GateType::RYY
+            | GateType::RZZ,
+            [angle],
+        ) => {
+            format!("{kind}({angle}) is not a Clifford rotation")
+        }
+        (GateType::RXY1Q, [theta, phi]) => {
+            format!("RXY1Q(theta={theta}, phi={phi}) is not a Clifford rotation")
+        }
+        (GateType::RXYXY2Q, [theta, phi]) => {
+            format!("RXYXY2Q(theta={theta}, phi={phi}) is not a supported Clifford rotation")
+        }
+        (GateType::U, [theta, phi, lambda]) => {
+            format!("U(theta={theta}, phi={phi}, lambda={lambda}) is not a Clifford rotation")
+        }
+        (GateType::RXXRYYRZZ, [alpha, beta, gamma]) => {
+            format!(
+                "RXXRYYRZZ(alpha={alpha}, beta={beta}, gamma={gamma}) is not a Clifford rotation"
+            )
+        }
+        (GateType::U2q, _) => u2q_error(),
+        _ => format!(
+            "Unsupported Clifford rotation {kind} with {} angles",
+            angles.len()
+        ),
+    }
+}
+
 /// Rotation gates that only succeed at Clifford angles.
 ///
 /// This trait sits between [`CliffordGateable`] (no angles at all) and
@@ -178,11 +245,7 @@ pub trait CliffordRotation: CliffordGateable {
         if pecos_core::try_simplify_rotation_snapped(GateType::RXX, theta) == Some(GateType::I) {
             return Ok(self);
         }
-        if !supports_clifford_rotation(GateType::RXYXY2Q, &[theta, phi]) {
-            return Err(format!(
-                "RXYXY2Q(theta={theta}, phi={phi}) is not a supported Clifford rotation"
-            ));
-        }
+        check_clifford_rotation(GateType::RXYXY2Q, &[theta, phi])?;
         for &(q0, q1) in pairs {
             self.try_rz(-phi, &[q0, q1])?;
             self.try_rxx(theta, &[(q0, q1)])?;
@@ -304,9 +367,7 @@ impl<T: CliffordGateable> CliffordRotation for T {
                 dispatch_single_qubit_clifford(self, clifford, qubits)?;
                 Ok(self)
             }
-            None => Err(format!(
-                "RXY1Q(theta={theta}, phi={phi}) is not a Clifford rotation"
-            )),
+            None => Err(rotation_error(GateType::RXY1Q, &[theta, phi])),
         }
     }
 
@@ -317,8 +378,7 @@ impl<T: CliffordGateable> CliffordRotation for T {
         lambda: Angle64,
         qubits: &[QubitId],
     ) -> Result<&mut Self, String> {
-        let error =
-            || format!("U(theta={theta}, phi={phi}, lambda={lambda}) is not a Clifford rotation");
+        let error = || rotation_error(GateType::U, &[theta, phi, lambda]);
         let decomposition = simplify_u_clifford([theta, phi, lambda]).ok_or_else(error)?;
 
         dispatch_u_decomposition(self, decomposition, qubits).map_err(|_| error())?;
@@ -333,11 +393,7 @@ impl<T: CliffordGateable> CliffordRotation for T {
         pairs: &[(QubitId, QubitId)],
     ) -> Result<&mut Self, String> {
         validate_pairs(self, pairs, "RXXRYYRZZ")?;
-        let error = || {
-            format!(
-                "RXXRYYRZZ(alpha={alpha}, beta={beta}, gamma={gamma}) is not a Clifford rotation"
-            )
-        };
+        let error = || rotation_error(GateType::RXXRYYRZZ, &[alpha, beta, gamma]);
         let decomposition = simplify_rxxryyrzz_clifford([alpha, beta, gamma]).ok_or_else(error)?;
 
         dispatch_rxxryyrzz_decomposition(self, decomposition, pairs).map_err(|_| error())?;
@@ -352,28 +408,47 @@ impl<T: CliffordGateable> CliffordRotation for T {
         pairs: &[(QubitId, QubitId)],
     ) -> Result<&mut Self, String> {
         validate_pairs(self, pairs, "U2Q")?;
-        // U2q = (U3(before[0]) x U3(before[1])) * RXXRYYRZZ(interaction) * (U3(after[0]) x U3(after[1]))
-        // Applied right-to-left: after first, then interaction, then before.
-        let err = || "U2q is not a Clifford rotation".to_string();
-        let after = [
-            simplify_u_clifford(after[0]).ok_or_else(err)?,
-            simplify_u_clifford(after[1]).ok_or_else(err)?,
-        ];
-        let interaction = simplify_rxxryyrzz_clifford(interaction).ok_or_else(err)?;
-        let before = [
-            simplify_u_clifford(before[0]).ok_or_else(err)?,
-            simplify_u_clifford(before[1]).ok_or_else(err)?,
-        ];
+        let U2qDecomposition {
+            before,
+            interaction,
+            after,
+        } = simplify_u2q_clifford(before, interaction, after).ok_or_else(u2q_error)?;
 
         for &(q0, q1) in pairs {
-            dispatch_u_decomposition(self, after[0], &[q0]).map_err(|_| err())?;
-            dispatch_u_decomposition(self, after[1], &[q1]).map_err(|_| err())?;
-            dispatch_rxxryyrzz_decomposition(self, interaction, &[(q0, q1)]).map_err(|_| err())?;
-            dispatch_u_decomposition(self, before[0], &[q0]).map_err(|_| err())?;
-            dispatch_u_decomposition(self, before[1], &[q1]).map_err(|_| err())?;
+            dispatch_u_decomposition(self, after[0], &[q0]).map_err(|_| u2q_error())?;
+            dispatch_u_decomposition(self, after[1], &[q1]).map_err(|_| u2q_error())?;
+            dispatch_rxxryyrzz_decomposition(self, interaction, &[(q0, q1)])
+                .map_err(|_| u2q_error())?;
+            dispatch_u_decomposition(self, before[0], &[q0]).map_err(|_| u2q_error())?;
+            dispatch_u_decomposition(self, before[1], &[q1]).map_err(|_| u2q_error())?;
         }
         Ok(self)
     }
+}
+
+struct U2qDecomposition {
+    before: [[GateType; 3]; 2],
+    interaction: [TwoQubitCliffordDecomposition; 3],
+    after: [[GateType; 3]; 2],
+}
+
+fn simplify_u2q_clifford(
+    before: [[Angle64; 3]; 2],
+    interaction: [Angle64; 3],
+    after: [[Angle64; 3]; 2],
+) -> Option<U2qDecomposition> {
+    // Applied right-to-left: after first, then interaction, then before.
+    Some(U2qDecomposition {
+        after: [
+            simplify_u_clifford(after[0])?,
+            simplify_u_clifford(after[1])?,
+        ],
+        interaction: simplify_rxxryyrzz_clifford(interaction)?,
+        before: [
+            simplify_u_clifford(before[0])?,
+            simplify_u_clifford(before[1])?,
+        ],
+    })
 }
 
 fn simplify_u_clifford(angles: [Angle64; 3]) -> Option<[GateType; 3]> {
@@ -466,7 +541,7 @@ fn apply_rotation<'a, T: CliffordGateable>(
         dispatch_single_qubit_clifford(sim, clifford, qubits)?;
         return Ok(sim);
     }
-    Err(format!("{gate}({angle}) is not a Clifford rotation"))
+    Err(rotation_error(gate, &[angle]))
 }
 
 /// Two-qubit rotation dispatch: simplification + half-turn decomposition.
@@ -480,7 +555,7 @@ fn apply_two_qubit_rotation<'a, T: CliffordGateable>(
         dispatch_two_qubit_decomposition(sim, decomposition, pairs)?;
         return Ok(sim);
     }
-    Err(format!("{gate}({angle}) is not a Clifford rotation"))
+    Err(rotation_error(gate, &[angle]))
 }
 
 /// Dispatch a named single-qubit Clifford `GateType` to the corresponding method.
@@ -620,6 +695,11 @@ mod tests {
                     result.is_ok(),
                     "{kind:?} {angle}"
                 );
+                assert_eq!(
+                    check_clifford_rotation(kind, &[angle]),
+                    result.map(|_| ()),
+                    "{kind:?} {angle}"
+                );
                 assert!(!supports_clifford_rotation(kind, &[]));
                 assert!(!supports_clifford_rotation(kind, &[angle, angle]));
             }
@@ -636,11 +716,70 @@ mod tests {
                         result.is_ok(),
                         "{kind:?} {angle} {phi}"
                     );
+                    assert_eq!(
+                        check_clifford_rotation(kind, &[angle, phi]),
+                        result.map(|_| ()),
+                        "{kind:?} {angle} {phi}"
+                    );
                     assert!(!supports_clifford_rotation(kind, &[angle]));
+                }
+                for lambda in angles {
+                    let triple = [angle, phi, lambda];
+                    let mut sim = SparseStab::new(2);
+                    assert_eq!(
+                        check_clifford_rotation(GateType::U, &triple),
+                        sim.try_u(angle, phi, lambda, &qid(0)).map(|_| ()),
+                        "U {triple:?}"
+                    );
+                    let pairs = [(QubitId(0), QubitId(1))];
+                    assert_eq!(
+                        check_clifford_rotation(GateType::RXXRYYRZZ, &triple),
+                        sim.try_rxxryyrzz(angle, phi, lambda, &pairs).map(|_| ()),
+                        "RXXRYYRZZ {triple:?}"
+                    );
+                    // Vary each U2q component independently so a bad angle in
+                    // another component cannot mask a missed check.
+                    for component in 0..5 {
+                        let mut parts = [[Angle64::QUARTER_TURN; 3]; 5];
+                        parts[component] = triple;
+                        let [b0, b1, interaction, a0, a1] = parts;
+                        assert_eq!(
+                            check_clifford_rotation(GateType::U2q, parts.as_flattened()),
+                            sim.try_u2q([b0, b1], interaction, [a0, a1], &pairs)
+                                .map(|_| ()),
+                            "U2q {parts:?}"
+                        );
+                    }
                 }
             }
         }
         assert!(!supports_clifford_rotation(GateType::T, &[]));
+    }
+
+    #[test]
+    fn rotation_check_rejects_wrong_arity_and_non_rotations() {
+        for kind in (0..=u8::MAX).filter_map(|b| GateType::try_from(b).ok()) {
+            let arity = kind.angle_arity();
+            if arity == 0 {
+                assert!(check_clifford_rotation(kind, &[]).is_err(), "{kind:?}");
+            } else {
+                let angles = vec![Angle64::ZERO; arity + 1];
+                assert!(
+                    check_clifford_rotation(kind, &angles[..arity - 1]).is_err(),
+                    "{kind:?}"
+                );
+                assert!(check_clifford_rotation(kind, &angles).is_err(), "{kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn scheduled_rotations_exclude_composites() {
+        for kind in [GateType::U, GateType::RXXRYYRZZ, GateType::U2q] {
+            let angles = vec![Angle64::QUARTER_TURN; kind.angle_arity()];
+            assert!(check_clifford_rotation(kind, &angles).is_ok());
+            assert!(!supports_clifford_rotation(kind, &angles));
+        }
     }
 
     #[test]

@@ -6,6 +6,12 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- **Fixed:** The Rust engines (`SparseStabEngine`, `StabilizerEngine`, `StabVecEngine`,
+  `DensityMatrixEngine`, the state-vector engines and `CoinTossEngine`) now check every
+  command of a message before applying any. A message with an unsupported gate, a
+  non-Clifford angle or an out-of-range qubit returns the same error as before, but
+  leaves the simulator and its random state unchanged (#1937).
+
 - **Fixed:** Measuring an out-of-range qubit on `DenseStabColOnly` now panics
   with the qubit index and register size. Before, a register with no qubits
   returned a deterministic result. Other registers gave a raw slice index error.

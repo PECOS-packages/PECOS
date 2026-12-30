@@ -20,10 +20,12 @@
 //! for circuits with 100+ qubits.
 
 use crate::QuantumSimulator;
+use crate::clifford_gateable::validate_pairs;
+use crate::qubit_validation::check_qubit;
 use crate::sign_algebra::{SignAlgebra, SymbolicSign};
 use crate::symbolic_gens::SymbolicGensBitSet;
 use crate::symbolic_sparse_stab::{MeasurementHistory, SymbolicMeasurementResult};
-use pecos_core::BitSet;
+use pecos_core::{BitSet, QubitId};
 use std::mem;
 
 /// Symbolic stabilizer simulator that tracks measurement dependencies.
@@ -31,6 +33,9 @@ use std::mem;
 /// This is the default implementation using `BitSet` for O(1) toggle operations,
 /// making it significantly faster than [`SymbolicSparseStabVecSet`](crate::symbolic_sparse_stab::SymbolicSparseStabVecSet)
 /// for circuits with 100+ qubits.
+///
+/// Every gate, measurement and preparation panics before it changes the state if a
+/// qubit is outside the register or a pair repeats a qubit.
 ///
 /// # Example
 /// ```rust
@@ -177,11 +182,28 @@ impl SymbolicSparseStab {
         self
     }
 
+    /// Check every operand of a call before it changes the state.
+    fn check_qubits(&self, qubits: &[usize]) {
+        for &qubit in qubits {
+            check_qubit(qubit, self.num_qubits, "SymbolicSparseStab");
+        }
+    }
+
+    /// Check a batch of pairs, which must not repeat a qubit within a pair.
+    fn check_pairs(&self, pairs: &[(usize, usize)], gate: &str) {
+        for &(a, b) in pairs {
+            validate_pairs(&[(QubitId(a), QubitId(b))], gate, |a, b| {
+                self.check_qubits(&[a, b]);
+            });
+        }
+    }
+
     // ==================== Gate Operations ====================
 
     /// Pauli X gate. X -> X, Z -> -Z
     #[inline]
     pub fn x(&mut self, qubits: &[usize]) -> &mut Self {
+        self.check_qubits(qubits);
         for &q in qubits {
             self.stabs.signs_minus ^= &self.stabs.col_z[q];
         }
@@ -191,6 +213,7 @@ impl SymbolicSparseStab {
     /// Pauli Y gate. X -> -X, Z -> -Z
     #[inline]
     pub fn y(&mut self, qubits: &[usize]) -> &mut Self {
+        self.check_qubits(qubits);
         for &q in qubits {
             // XOR elements in symmetric difference of col_x[q] and col_z[q] into signs_minus
             let sym_diff = &self.stabs.col_x[q] ^ &self.stabs.col_z[q];
@@ -202,6 +225,7 @@ impl SymbolicSparseStab {
     /// Pauli Z gate. X -> -X, Z -> Z
     #[inline]
     pub fn z(&mut self, qubits: &[usize]) -> &mut Self {
+        self.check_qubits(qubits);
         for &q in qubits {
             self.stabs.signs_minus ^= &self.stabs.col_x[q];
         }
@@ -211,6 +235,7 @@ impl SymbolicSparseStab {
     /// Sqrt of Z gate (S gate). X -> Y, Z -> Z
     #[inline]
     pub fn sz(&mut self, qubits: &[usize]) -> &mut Self {
+        self.check_qubits(qubits);
         for &q in qubits {
             // X -> i: track phase changes
             // i * i = -1, so if already has i, add minus and remove i
@@ -252,6 +277,7 @@ impl SymbolicSparseStab {
     /// Hadamard gate. X -> Z, Z -> X, Y -> -Y
     #[inline]
     pub fn h(&mut self, qubits: &[usize]) -> &mut Self {
+        self.check_qubits(qubits);
         for &q in qubits {
             // Y -> -Y: add minus for generators that have both X and Z on this qubit
             // Compute intersection
@@ -319,6 +345,7 @@ impl SymbolicSparseStab {
     /// Adjoint sqrt of Z gate. X -> -Y, Z -> Z.
     #[inline]
     pub fn szdg(&mut self, qubits: &[usize]) -> &mut Self {
+        self.check_qubits(qubits);
         for &q in qubits {
             let affected = self.stabs.col_x[q].clone();
             mul_minus_i_for(
@@ -338,6 +365,7 @@ impl SymbolicSparseStab {
     /// Sqrt of X gate. X -> X, Z -> -Y.
     #[inline]
     pub fn sx(&mut self, qubits: &[usize]) -> &mut Self {
+        self.check_qubits(qubits);
         for &q in qubits {
             let affected = self.stabs.col_z[q].clone();
             mul_minus_i_for(
@@ -357,6 +385,7 @@ impl SymbolicSparseStab {
     /// Adjoint sqrt of X gate. X -> X, Z -> Y.
     #[inline]
     pub fn sxdg(&mut self, qubits: &[usize]) -> &mut Self {
+        self.check_qubits(qubits);
         for &q in qubits {
             let affected = self.stabs.col_z[q].clone();
             mul_i_for(
@@ -376,6 +405,7 @@ impl SymbolicSparseStab {
     /// Sqrt of Y gate. X -> -Z, Z -> X.
     #[inline]
     pub fn sy(&mut self, qubits: &[usize]) -> &mut Self {
+        self.check_qubits(qubits);
         for &q in qubits {
             self.stabs.signs_minus ^= &self.stabs.col_x[q];
             xor_intersection_into(
@@ -394,6 +424,7 @@ impl SymbolicSparseStab {
     /// Adjoint sqrt of Y gate. X -> Z, Z -> -X.
     #[inline]
     pub fn sydg(&mut self, qubits: &[usize]) -> &mut Self {
+        self.check_qubits(qubits);
         for &q in qubits {
             self.stabs.signs_minus ^= &self.stabs.col_z[q];
             xor_intersection_into(
@@ -412,6 +443,7 @@ impl SymbolicSparseStab {
     /// CNOT gate. IX -> IX, XI -> XX, IZ -> ZZ, ZI -> ZI
     #[inline]
     pub fn cx(&mut self, pairs: &[(usize, usize)]) -> &mut Self {
+        self.check_pairs(pairs, "CX");
         for &(q1, q2) in pairs {
             // Pre-create the single-element BitSets for toggling
             let q1_set = BitSet::single(q1);
@@ -462,6 +494,7 @@ impl SymbolicSparseStab {
     /// Controlled-Y gate. XI -> XY, IX -> ZX, ZI -> ZI, IZ -> ZZ.
     #[inline]
     pub fn cy(&mut self, pairs: &[(usize, usize)]) -> &mut Self {
+        self.check_pairs(pairs, "CY");
         for &(q1, q2) in pairs {
             // Direct Pauli action, including the target-Y phase for XI.
             let affected = self.stabs.col_x[q1].clone();
@@ -496,6 +529,7 @@ impl SymbolicSparseStab {
     /// Controlled-Z gate. XI -> XZ, IX -> ZX, ZI -> ZI, IZ -> IZ.
     #[inline]
     pub fn cz(&mut self, pairs: &[(usize, usize)]) -> &mut Self {
+        self.check_pairs(pairs, "CZ");
         for &(q1, q2) in pairs {
             xor_intersection_into(
                 &self.stabs.col_x[q1],
@@ -516,6 +550,7 @@ impl SymbolicSparseStab {
     /// Square root of XX gate. XI -> XI, IX -> IX, ZI -> -YX, IZ -> -XY.
     #[inline]
     pub fn sxx(&mut self, pairs: &[(usize, usize)]) -> &mut Self {
+        self.check_pairs(pairs, "SXX");
         for &(q1, q2) in pairs {
             let mut affected = self.stabs.col_z[q1].clone();
             affected ^= &self.stabs.col_z[q2];
@@ -538,6 +573,7 @@ impl SymbolicSparseStab {
     /// Adjoint square root of XX gate. XI -> XI, IX -> IX, ZI -> YX, IZ -> XY.
     #[inline]
     pub fn sxxdg(&mut self, pairs: &[(usize, usize)]) -> &mut Self {
+        self.check_pairs(pairs, "SXXDG");
         for &(q1, q2) in pairs {
             let mut affected = self.stabs.col_z[q1].clone();
             affected ^= &self.stabs.col_z[q2];
@@ -560,6 +596,7 @@ impl SymbolicSparseStab {
     /// Square root of ZZ gate. XI -> YZ, IX -> ZY, ZI -> ZI, IZ -> IZ.
     #[inline]
     pub fn szz(&mut self, pairs: &[(usize, usize)]) -> &mut Self {
+        self.check_pairs(pairs, "SZZ");
         for &(q1, q2) in pairs {
             let mut affected = self.stabs.col_x[q1].clone();
             affected ^= &self.stabs.col_x[q2];
@@ -582,6 +619,7 @@ impl SymbolicSparseStab {
     /// Adjoint square root of ZZ gate. XI -> -YZ, IX -> -ZY, ZI -> ZI, IZ -> IZ.
     #[inline]
     pub fn szzdg(&mut self, pairs: &[(usize, usize)]) -> &mut Self {
+        self.check_pairs(pairs, "SZZDG");
         for &(q1, q2) in pairs {
             let mut affected = self.stabs.col_x[q1].clone();
             affected ^= &self.stabs.col_x[q2];
@@ -606,6 +644,7 @@ impl SymbolicSparseStab {
     /// XI -> -ZY, IX -> -YZ, ZI -> XY, IZ -> YX.
     #[inline]
     pub fn syy(&mut self, pairs: &[(usize, usize)]) -> &mut Self {
+        self.check_pairs(pairs, "SYY");
         for &(q1, q2) in pairs {
             self.apply_syy_signs(q1, q2, false);
             self.apply_syy_bits(q1, q2);
@@ -618,6 +657,7 @@ impl SymbolicSparseStab {
     /// XI -> ZY, IX -> YZ, ZI -> -XY, IZ -> -YX.
     #[inline]
     pub fn syydg(&mut self, pairs: &[(usize, usize)]) -> &mut Self {
+        self.check_pairs(pairs, "SYYDG");
         for &(q1, q2) in pairs {
             self.apply_syy_signs(q1, q2, true);
             self.apply_syy_bits(q1, q2);
@@ -628,6 +668,7 @@ impl SymbolicSparseStab {
     /// SWAP gate. XI -> IX, IX -> XI, ZI -> IZ, IZ -> ZI.
     #[inline]
     pub fn swap(&mut self, pairs: &[(usize, usize)]) -> &mut Self {
+        self.check_pairs(pairs, "SWAP");
         for &(q1, q2) in pairs {
             for gens in [&mut self.stabs, &mut self.destabs] {
                 let mut affected_x = gens.col_x[q1].clone();
@@ -714,6 +755,7 @@ impl SymbolicSparseStab {
     /// Measure qubits in the Z basis.
     #[inline]
     pub fn mz(&mut self, qubits: &[usize]) -> Vec<SymbolicMeasurementResult> {
+        self.check_qubits(qubits);
         qubits
             .iter()
             .map(|&q| {
@@ -734,6 +776,7 @@ impl SymbolicSparseStab {
     /// Random outcomes remain hidden until a recorded measurement observes them.
     /// Neither the measurement counter nor the history changes.
     pub fn mz_unrecorded(&mut self, qubits: &[usize]) {
+        self.check_qubits(qubits);
         for &q in qubits {
             if !self.stabs.col_x[q].is_empty() {
                 self.measure_hidden(q);
@@ -748,6 +791,7 @@ impl SymbolicSparseStab {
     /// already in a Z eigenstate is rotated by H and projected onto +Z without
     /// allocating a hidden source.
     pub fn pz(&mut self, q: usize) -> &mut Self {
+        self.check_qubits(&[q]);
         if self.stabs.col_x[q].is_empty() {
             self.h(&[q]);
             self.project_z(q, SymbolicSign::empty());

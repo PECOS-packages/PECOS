@@ -20,9 +20,11 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   of its ancilla qubits, and `CppSparseStab` read out of bounds. Most of the
   other simulators gave a raw slice index error.
 
-- **Fixed:** `CppSparseStab` two-qubit gates, and `two_qubit_unitary` on
-  `StateVec`, `StateVecAoS` and `StateVecSoA`, now panic when a pair names one
-  qubit twice, as the other two-qubit gates do.
+- **Fixed:** The two-qubit gates of `CppSparseStab`, `SymbolicSparseStab` and
+  `SymbolicSparseStabVecSet`, and `two_qubit_unitary` on `StateVec`,
+  `StateVecAoS` and `StateVecSoA`, now explicitly reject a pair that names one
+  qubit twice, before they change the state. Before, `SymbolicSparseStab`
+  continued with a corrupted tableau.
 
 - **Fixed:** `StabMps::inject_paulis_in_frame` and `StabMps::extract_syndromes`
   check every qubit before they change the state. Before, an invalid qubit late
@@ -48,9 +50,9 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   lengths.
 
 - **Fixed:** `StateVecSoA::prepare_plus_state` now discards the single-qubit gates
-  that are still queued, and `StateVecSoA::single_qubit_unitary` applies them
-  first. Before, queued gates ran after the call, so the state could be wrong
-  without an error.
+  that are still queued, and `StateVecSoA::single_qubit_unitary` first applies
+  those on its qubit. Before, queued gates ran after the call, so the state could
+  be wrong without an error.
 
 - **Fixed:** Printing a `DensityMatrix` with `{}` and `StateVec::sparsity` now
   include the gates that are still queued. Before, they could describe an earlier

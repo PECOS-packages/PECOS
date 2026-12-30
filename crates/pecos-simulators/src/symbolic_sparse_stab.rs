@@ -27,10 +27,12 @@
 //! - `flip`: Boolean indicating whether to flip the result (from unitary gate phases)
 
 use crate::QuantumSimulator;
+use crate::clifford_gateable::validate_pairs;
+use crate::qubit_validation::check_qubit;
 use crate::sign_algebra::{SignAlgebra, SymbolicSign};
 use crate::symbolic_gens::SymbolicGensVecSet;
 use core::mem;
-use pecos_core::{BitSet, Set, VecSet};
+use pecos_core::{BitSet, QubitId, Set, VecSet};
 
 /// Result of a symbolic measurement.
 ///
@@ -257,6 +259,9 @@ impl std::ops::Index<usize> for MeasurementHistory {
 /// - Pauli frame tracking / deferred measurement patterns
 /// - Verifying measurement patterns in quantum error correction
 ///
+/// Every gate, measurement and preparation panics before it changes the state if a
+/// qubit is outside the register or a pair repeats a qubit.
+///
 /// # Example
 /// ```rust
 /// use pecos_simulators::symbolic_sparse_stab::SymbolicSparseStabVecSet;
@@ -435,12 +440,29 @@ impl SymbolicSparseStabVecSet {
         self
     }
 
+    /// Check every operand of a call before it changes the state.
+    fn check_qubits(&self, qubits: &[usize]) {
+        for &qubit in qubits {
+            check_qubit(qubit, self.num_qubits, "SymbolicSparseStabVecSet");
+        }
+    }
+
+    /// Check a batch of pairs, which must not repeat a qubit within a pair.
+    fn check_pairs(&self, pairs: &[(usize, usize)], gate: &str) {
+        for &(a, b) in pairs {
+            validate_pairs(&[(QubitId(a), QubitId(b))], gate, |a, b| {
+                self.check_qubits(&[a, b]);
+            });
+        }
+    }
+
     // ==================== Gate Operations ====================
     // Same as SparseStab, tracking phase changes via signs_minus/signs_i
 
     /// Pauli X gate. X -> X, Z -> -Z
     #[inline]
     pub fn x(&mut self, qubits: &[usize]) -> &mut Self {
+        self.check_qubits(qubits);
         for &q in qubits {
             self.stabs.signs_minus ^= &self.stabs.col_z[q];
         }
@@ -450,6 +472,7 @@ impl SymbolicSparseStabVecSet {
     /// Pauli Y gate. X -> -X, Z -> -Z
     #[inline]
     pub fn y(&mut self, qubits: &[usize]) -> &mut Self {
+        self.check_qubits(qubits);
         for &q in qubits {
             for i in self.stabs.col_x[q].symmetric_difference(&self.stabs.col_z[q]) {
                 self.stabs.signs_minus ^= i;
@@ -461,6 +484,7 @@ impl SymbolicSparseStabVecSet {
     /// Pauli Z gate. X -> -X, Z -> Z
     #[inline]
     pub fn z(&mut self, qubits: &[usize]) -> &mut Self {
+        self.check_qubits(qubits);
         for &q in qubits {
             self.stabs.signs_minus ^= &self.stabs.col_x[q];
         }
@@ -470,6 +494,7 @@ impl SymbolicSparseStabVecSet {
     /// Sqrt of Z gate (S gate). X -> Y, Z -> Z
     #[inline]
     pub fn sz(&mut self, qubits: &[usize]) -> &mut Self {
+        self.check_qubits(qubits);
         for &q in qubits {
             // X -> i: track phase changes
             // i * i = -1, so if already has i, add minus and remove i
@@ -493,6 +518,7 @@ impl SymbolicSparseStabVecSet {
     /// Hadamard gate. X -> Z, Z -> X, Y -> -Y
     #[inline]
     pub fn h(&mut self, qubits: &[usize]) -> &mut Self {
+        self.check_qubits(qubits);
         for &q in qubits {
             // Y -> -Y: add minus for generators that have both X and Z on this qubit
             for i in self.stabs.col_x[q].intersection(&self.stabs.col_z[q]) {
@@ -520,6 +546,7 @@ impl SymbolicSparseStabVecSet {
     /// CNOT gate. IX -> IX, XI -> XX, IZ -> ZZ, ZI -> ZI
     #[inline]
     pub fn cx(&mut self, pairs: &[(usize, usize)]) -> &mut Self {
+        self.check_pairs(pairs, "CX");
         for &(q1, q2) in pairs {
             for g in &mut [&mut self.stabs, &mut self.destabs] {
                 let (qu_min, qu_max) = if q1 < q2 { (q1, q2) } else { (q2, q1) };
@@ -580,6 +607,7 @@ impl SymbolicSparseStabVecSet {
     /// whose outcomes XOR together to determine each measurement's result.
     #[inline]
     pub fn mz(&mut self, qubits: &[usize]) -> Vec<SymbolicMeasurementResult> {
+        self.check_qubits(qubits);
         qubits
             .iter()
             .map(|&q| {
@@ -604,6 +632,7 @@ impl SymbolicSparseStabVecSet {
     /// Random outcomes remain hidden until a recorded measurement observes them.
     /// Neither the measurement counter nor the history changes.
     pub fn mz_unrecorded(&mut self, qubits: &[usize]) {
+        self.check_qubits(qubits);
         for &q in qubits {
             if !self.stabs.col_x[q].is_empty() {
                 self.measure_hidden(q);
@@ -618,6 +647,7 @@ impl SymbolicSparseStabVecSet {
     /// already in a Z eigenstate is rotated by H and projected onto +Z without
     /// allocating a hidden source.
     pub fn pz(&mut self, q: usize) -> &mut Self {
+        self.check_qubits(&[q]);
         if self.stabs.col_x[q].is_empty() {
             self.h(&[q]);
             self.project_z(q, SymbolicSign::empty());

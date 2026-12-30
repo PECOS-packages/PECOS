@@ -9,12 +9,13 @@ use pecos_simulators::clifford_test_utils::{
 };
 use pecos_simulators::rotation_test_utils::verify_rotation_register_bounds;
 use pecos_simulators::stab_tn::stab_mps::PauliKind;
+use pecos_simulators::symbolic_sparse_stab::SymbolicSparseStabVecSet;
 use pecos_simulators::{
     ArbitraryRotationGateable, CHForm, CliffordGateable, CoinToss, DenseStab, DenseStabColOnly,
     DenseStabRowOnly, DensityMatrix, ForcedMeasurement, GpuStab, GpuStabOpt, GpuStabParallel,
     GraphStateSim, Mast, SparseColOnly, SparseRowOnly, SparseStab, SparseStabHybrid, SparseStabY,
     SparseStateVecAoS, StabMps, StabVec, Stabilizer, StabilizerSimulator, StateVec, StateVecAoS,
-    StateVecSoA, StateVecSoA32,
+    StateVecSoA, StateVecSoA32, SymbolicSparseStab,
 };
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -285,6 +286,53 @@ fn unitary_and_fused_gates_reject_invalid_operands() {
 fn panic_message(apply: impl Fn()) -> String {
     let panic = catch_unwind(AssertUnwindSafe(apply)).expect_err("invalid input was accepted");
     *panic.downcast::<String>().expect("missing diagnostic")
+}
+
+/// The symbolic simulators take plain indices and do not implement [`CliffordGateable`].
+#[test]
+fn symbolic_simulators_reject_invalid_operands() {
+    macro_rules! verify {
+        ($simulator:ident: $($single:ident)*; $($pair:ident)*) => {
+            let name = stringify!($simulator);
+            // Qubit 0 is random and entangled, and qubit 2 carries a measurement.
+            let new = || {
+                let mut sim = $simulator::new(4);
+                sim.h(&[0, 2]).cx(&[(0, 1)]);
+                sim.mz(&[2]);
+                sim
+            };
+            let state = format!("{:?}", new());
+            let verify = |method: &str, expected: &str, apply: &dyn Fn(&mut $simulator)| {
+                let mut sim = new();
+                let panic = catch_unwind(AssertUnwindSafe(|| apply(&mut sim))).expect_err(method);
+                let message = panic.downcast_ref::<String>().expect("missing diagnostic");
+                assert!(message.contains(expected), "{name}::{method}: {message}");
+                assert_eq!(format!("{sim:?}"), state, "{name}::{method}");
+            };
+            let outside = format!("{name}: qubit 4 is out of range for a 4-qubit register");
+            $(
+                for qubits in [&[4][..], &[0, 4]] {
+                    verify(stringify!($single), &outside, &|sim| _ = sim.$single(qubits));
+                }
+            )*
+            verify("pz", &outside, &|sim| _ = sim.pz(4));
+            $(
+                for pairs in [&[(0, 4)][..], &[(4, 0)], &[(0, 1), (3, 4)]] {
+                    verify(stringify!($pair), &outside, &|sim| _ = sim.$pair(pairs));
+                }
+                for pairs in [&[(1, 1)][..], &[(0, 2), (1, 1)]] {
+                    let repeated = format!(
+                        "{} requires distinct qubits; repeated qubit 1",
+                        stringify!($pair).to_uppercase()
+                    );
+                    verify(stringify!($pair), &repeated, &|sim| _ = sim.$pair(pairs));
+                }
+            )*
+        };
+    }
+    verify!(SymbolicSparseStab: x y z h sz szdg sx sxdg sy sydg mz mz_unrecorded;
+        cx cy cz swap sxx sxxdg syy syydg szz szzdg);
+    verify!(SymbolicSparseStabVecSet: x y z h sz mz mz_unrecorded; cx);
 }
 
 /// The number of basis states must fit in `usize`.

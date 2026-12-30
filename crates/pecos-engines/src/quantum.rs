@@ -69,6 +69,11 @@ where
 
 /// Convert a flat qubit slice `[c0, t0, c1, t1, ...]` to a vec of pairs.
 fn flat_to_pairs(qubits: &[QubitId]) -> Vec<(QubitId, QubitId)> {
+    debug_assert_eq!(
+        qubits.len() % 2,
+        0,
+        "Gate::validate admits only whole pairs"
+    );
     let mut pairs = Vec::with_capacity(qubits.len() / 2);
     pairs.extend(
         qubits
@@ -82,6 +87,11 @@ fn flat_to_pairs(qubits: &[QubitId]) -> Vec<(QubitId, QubitId)> {
 
 /// Convert a flat qubit slice `[c0, c1, t0, ...]` to a vec of triples.
 fn flat_to_triples(qubits: &[QubitId]) -> Vec<(QubitId, QubitId, QubitId)> {
+    debug_assert_eq!(
+        qubits.len() % 3,
+        0,
+        "Gate::validate admits only whole triples"
+    );
     qubits
         .as_chunks::<3>()
         .0
@@ -110,8 +120,8 @@ impl ChannelDispatch for DensityMatrix {
     }
 }
 
-/// Engines check capacity during admission, before applying any command.
-/// Report the operation, offending qubit and configured capacity together.
+/// Reject any qubit id at or past `capacity`, naming the op, the qubit and the
+/// capacity. Called during admission, before any command is applied.
 fn check_qubit_capacity(
     gate_type: pecos_core::gate_type::GateType,
     qubits: &[QubitId],

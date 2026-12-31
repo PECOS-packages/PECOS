@@ -294,7 +294,9 @@ fn randomized_decoder_span_differential() {
         "fusion_blossom_serial",
         "fusion_blossom_parallel",
         "fusion_blossom_correlated",
-        // perturbed_fb_corr is excluded here: pre-existing engine issues #1888.
+        // perturbed_fb_corr is excluded here: it builds one edge per full DEM column
+        // (XORing `^` components) and skips columns with more than two detectors, so
+        // it decodes a different model than the derived graph (#1888).
     ];
     let matrix_specs = [
         ("astar_full", "pcm"),

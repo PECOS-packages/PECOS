@@ -20,6 +20,7 @@ use pecos_core::gate_type::GateType;
 use pecos_core::{Angle64, ChannelExpr, Gate, Pauli, PauliOperator, PauliString, QubitId};
 use pecos_quantum::TickCircuit;
 use pecos_random::{PecosRng, RngExt};
+use pecos_simulators::qubit_validation::{MAX_DENSITY_MATRIX_QUBITS, try_register_size};
 use pecos_simulators::{ArbitraryRotationGateable, CliffordGateable, DensityMatrix, SparseStab};
 use thiserror::Error;
 
@@ -74,6 +75,10 @@ pub enum InlineChannelError {
     #[error("Pauli channel sampling failed after probability validation")]
     SamplingMiss,
 
+    /// The density matrix cannot index the register of the circuit.
+    #[error("{0}")]
+    RegisterTooLarge(String),
+
     /// `DensityMatrix` rejected a channel expression.
     #[error("channel application failed: {0}")]
     ChannelApplication(String),
@@ -98,15 +103,18 @@ pub fn tick_circuit_num_qubits(circuit: &TickCircuit) -> usize {
 ///
 /// # Errors
 ///
-/// Returns [`InlineChannelError`] when a channel payload is malformed, when a
-/// gate has invalid arity or missing parameters, or when the density matrix
-/// backend does not support a gate/channel.
+/// Returns [`InlineChannelError`] when the register is too large for a density
+/// matrix, when a channel payload is malformed, when a gate has invalid arity or
+/// missing parameters, or when the density matrix backend does not support a
+/// gate/channel.
 pub fn run_inline_channels_density_matrix(
     circuit: &TickCircuit,
     shots: usize,
     seed: u64,
 ) -> Result<Vec<Vec<u8>>, InlineChannelError> {
     let num_qubits = tick_circuit_num_qubits(circuit);
+    try_register_size(num_qubits, MAX_DENSITY_MATRIX_QUBITS, "DensityMatrix")
+        .map_err(InlineChannelError::RegisterTooLarge)?;
     let mut rows = Vec::with_capacity(shots);
 
     for shot in 0..shots {
@@ -641,6 +649,21 @@ mod tests {
         let rows = run_inline_channels_density_matrix(&circuit, 3, 123).unwrap();
 
         assert_eq!(rows, vec![vec![1], vec![1], vec![1]]);
+    }
+
+    #[test]
+    fn density_matrix_inline_channels_reject_a_register_that_cannot_be_indexed() {
+        let mut circuit = TickCircuit::new();
+        circuit.tick().mz(&[MAX_DENSITY_MATRIX_QUBITS]);
+
+        let error = run_inline_channels_density_matrix(&circuit, 1, 123).unwrap_err();
+
+        assert!(matches!(error, InlineChannelError::RegisterTooLarge(_)));
+        let expected = format!(
+            "DensityMatrix: a {}-qubit register is too large",
+            MAX_DENSITY_MATRIX_QUBITS + 1
+        );
+        assert!(error.to_string().starts_with(&expected), "{error}");
     }
 
     #[test]

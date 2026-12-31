@@ -758,8 +758,7 @@ fn fusion_blossom_config(
 /// # Decoding
 ///
 /// ```python
-/// result = decoder.decode_syndrome(syndrome)
-/// decoder.clear()  # Reset for next shot (efficient reuse)
+/// result = decoder.decode_syndrome(syndrome)  # no reset needed between shots
 /// ```
 #[pyclass(name = "FusionBlossomDecoder", module = "pecos_rslib.decoders")]
 pub struct PyFusionBlossomDecoder {
@@ -807,7 +806,8 @@ impl PyFusionBlossomDecoder {
     ///
     /// * `num_nodes` - Number of detector nodes
     /// * `num_observables` - Number of logical observables (default: 1)
-    /// * `solver` - Solver type: "serial" or "legacy" (default: "serial")
+    /// * `solver` - Solver type: "serial" or "legacy" (default: "serial"). Both use
+    ///   Serial decoding. "legacy" ignores `max_tree_size`.
     /// * `max_tree_size` - Maximum alternating-tree size before collapse (default: unlimited)
     #[new]
     #[pyo3(signature = (num_nodes, num_observables=1, solver="serial", *, max_tree_size=None))]
@@ -850,8 +850,8 @@ impl PyFusionBlossomDecoder {
     ///   The lowest-weight member for the shot supplies the observable flips.
     ///   Ties go to the first mechanism in the DEM. Mechanisms touching more
     ///   than two detectors after combining `^` components are skipped.
-    /// * `solver_type` - "serial" (default) or "legacy". Both support parallel
-    ///   edges. Serial is usually faster.
+    /// * `solver_type` - "serial" (default) or "legacy". Both use Serial
+    ///   decoding and support parallel edges.
     ///
     /// # Example
     ///
@@ -1081,9 +1081,10 @@ impl PyFusionBlossomDecoder {
             .map_err(decoder_runtime_error_to_py)
     }
 
-    /// Clear decoder state for efficient reuse.
+    /// Drop the cached solver so the next decode rebuilds it.
     ///
-    /// Call this between decoding shots instead of creating a new decoder.
+    /// Decodes do not need this between shots: each decode starts from a
+    /// clean solver state.
     fn clear(&mut self) {
         self.inner.clear();
     }

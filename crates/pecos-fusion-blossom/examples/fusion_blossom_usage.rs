@@ -166,9 +166,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("With erasures - Matched edges: {:?}", result.matched_edges);
         println!("Observable: {:?}", result.observable);
 
-        // Clear and decode with dynamic weights
-        decoder.clear();
-
+        // Reuse the solver for dynamic weights. Calling clear() would drop it.
         let syndrome_data = SyndromeData {
             defects: vec![0, 3],
             erasures: None,
@@ -254,10 +252,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 "  Syndrome {}: Legacy weight={:.2}, Serial weight={:.2}",
                 i, result_legacy.weight, result_serial.weight
             );
-
-            // Clear for next iteration
-            decoder_legacy.clear();
-            decoder_serial.clear();
         }
     }
 

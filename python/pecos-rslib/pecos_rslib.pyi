@@ -3970,7 +3970,7 @@ class decoders:
                 correlated: Keep parallel graphlike mechanisms as separate edges. The lowest-weight
                     member for the shot supplies the observable flips. Ties go to the first in the DEM.
                     Mechanisms touching more than two detectors after combining ``^`` components are skipped.
-                solver_type: Both ``"serial"`` and ``"legacy"`` support parallel edges. Serial is usually faster.
+                solver_type: ``"serial"`` or ``"legacy"``. Both use Serial decoding and support parallel edges.
                     ``None`` preserves the serial default. Parallel requires an unavailable partition configuration.
             """
             ...

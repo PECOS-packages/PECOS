@@ -63,10 +63,6 @@ impl Graph {
 
     fn check(&self, decoder: &mut FusionBlossomDecoder, shot: SyndromeData, mode: Mode) {
         let result = decoder.decode_advanced(shot).unwrap();
-        // Legacy reconstructs paths with static weights even for overrides.
-        if decoder.solver_type() == SolverType::Legacy && mode != Mode::Static {
-            return;
-        }
         let mut odd = vec![false; self.n];
         for &v in self.defects {
             odd[v] = true;

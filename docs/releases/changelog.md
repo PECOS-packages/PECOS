@@ -67,6 +67,15 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   instead of panicking partway through. Set the Selene plugin's per-shot
   injection capacity with `MastPlugin(max_non_clifford=...)` (default 100).
 
+- **Fixed:** The Legacy Fusion Blossom solver now applies erasures and dynamic
+  weights when building corrections, so corrections have minimum cost under
+  the shot's weights (#1923). Previously only the matching used those weights.
+  `SolverType::Legacy` now runs the Serial solver, which uses the same matching,
+  and still ignores `max_tree_size`. `pecos.qec.surface` decoding no longer
+  rebuilds the Fusion Blossom solver for every shot, and
+  `FusionBlossomDecoder.clear()` is documented as dropping the cached solver;
+  decodes need no `clear()` between shots.
+
 - **Fixed:** Python `run_gate` on `Mast`, `StabMps`, and `StabMpsCompile` now
   validates all locations before applying any gate. Overlapping locations and
   mixed one- and two-qubit locations raise `ValueError`.

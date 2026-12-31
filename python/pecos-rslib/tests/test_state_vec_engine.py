@@ -13,11 +13,11 @@
 
 """Tests for the StateVecEngine Python bindings."""
 
-import pytest
-
 import json
 
-from pecos_rslib import ByteMessage, Qasm, StateVec, StateVecEngine, run_phir_sim, sim, state_vector
+import pytest
+
+from pecos_rslib import ByteMessage, Qasm, StabVec, StateVec, StateVecEngine, run_phir_sim, sim, state_vector
 
 
 def test_simulator_creation() -> None:
@@ -46,7 +46,11 @@ def _run_qasm(num_qubits: int) -> None:
     sim(program).quantum(state_vector().qubits(num_qubits)).run(1)
 
 
-@pytest.mark.parametrize("create", [StateVec, StateVecEngine, _run_phir, _run_qasm])
+def _export_stab_vec(num_qubits: int) -> None:
+    StabVec(num_qubits).state_vector()
+
+
+@pytest.mark.parametrize("create", [StateVec, StateVecEngine, _run_phir, _run_qasm, _export_stab_vec])
 def test_register_that_cannot_be_indexed_is_an_ordinary_error(create) -> None:
     """A register of 64 qubits has too many basis states for a 64-bit index."""
     create(4)

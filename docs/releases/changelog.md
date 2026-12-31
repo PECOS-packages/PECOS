@@ -37,11 +37,11 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   limit is 63 qubits, or 31 for `DensityMatrix`. Before, a release build wrapped
   the index, so gates could act on the wrong qubit, and `StateVecSoA` with
   parallel execution could access memory out of bounds. The constructors panic.
-  The engine builders, `MonteCarloEngine` functions that return a `Result` and
-  `sim_neo` return an error, and Python raises an ordinary exception. This also
-  rejects a `StateVec` or `SparseStateVecAoS` of 64 or more qubits in a program
-  that uses only the low qubits. Gates and measurements on those qubits worked
-  before.
+  Code that builds one through `state_vector()`, `density_matrix()`, `sim_neo` or
+  a `MonteCarloEngine` function that returns a `Result` gets an error, and Python
+  raises an ordinary exception. This also rejects a `StateVec` or
+  `SparseStateVecAoS` of 64 or more qubits in a program that uses only the low
+  qubits. Gates and measurements on those qubits worked before.
 
 - **Fixed:** The state vector and density matrix methods that take a basis-state
   index now reject an index outside the register before they change the state.

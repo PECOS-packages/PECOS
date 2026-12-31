@@ -14,8 +14,10 @@ use crate::prelude::*;
 use crate::simulator_utils::{
     GatePreparation, GateTarget, PreparedGate, PreparedParams, SymbolEntry, supports_exact,
 };
+use pecos_simulators::qubit_validation::{MAX_STATE_VECTOR_QUBITS, try_register_size};
 use pecos_simulators::{ArbitraryRotationGateable, StabVec};
 use pyo3::IntoPyObjectExt;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyDict, PyList, PySet, PyTuple};
 
@@ -151,7 +153,12 @@ impl PyStabVec {
         self.inner.num_terms()
     }
 
+    /// Return the full state vector as `(real, imag)` pairs.
+    ///
+    /// Raises `ValueError` for a register whose basis states cannot be indexed.
     fn state_vector(&mut self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        try_register_size(self.inner.num_qubits(), MAX_STATE_VECTOR_QUBITS, "StabVec")
+            .map_err(PyValueError::new_err)?;
         let sv = self.inner.state_vector();
         let list: Vec<(f64, f64)> = sv.iter().map(|c| (c.re, c.im)).collect();
         Ok(PyList::new(py, &list)?.unbind())

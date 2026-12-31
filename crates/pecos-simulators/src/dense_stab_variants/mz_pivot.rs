@@ -41,6 +41,48 @@ fn row_cost(n: usize, width: usize, row: usize, x: &[u64], z: &[u64]) -> usize {
     count
 }
 
+#[inline(always)]
+#[cfg_attr(verus_keep_ghost, verus_spec(result =>
+    requires
+        planes(n as int, width as int, x@, z@), row < n,
+        transposed(n as int, rx@, x@), transposed(n as int, rz@, z@),
+    ensures result == cost(x@, z@, n as int, row as int, n as int)
+))]
+fn packed_cost(
+    n: usize,
+    width: usize,
+    row: usize,
+    x: &[u64],
+    z: &[u64],
+    rx: &[u64],
+    rz: &[u64],
+) -> usize {
+    debug_assert!(row < n && x.len() == rx.len() && z.len() == rz.len());
+    #[cfg(verus_keep_ghost)]
+    proof! { layout(n, width, row, rx.len()); }
+    let base = row * width;
+    let mut count = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            planes(n as int, width as int, x@, z@), row < n,
+            transposed(n as int, rx@, x@), transposed(n as int, rz@, z@),
+            base == row*width, base + width <= rx.len(), j <= width,
+            count == cost(x@, z@, n as int, row as int, score::limit(n as int, 64*j))
+    ))]
+    for j in 0..width {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            score::lanes(x@, z@, rx@, rz@, n as int, row as int, j as int, 0);
+            cost_bounds(x@, z@, n as int, 0, row as int, score::limit(n as int, 64*j+64));
+            let a = rx[base+j];
+            let b = rz[base+j];
+            assert(a >> 0u32 == a && b >> 0u32 == b) by (bit_vector);
+        }
+        count += rx[base + j].count_ones() as usize + rz[base + j].count_ones() as usize;
+    }
+    count
+}
+
 #[inline]
 #[cfg_attr(verus_keep_ghost, verus_spec(result =>
     requires start <= column.len(),
@@ -72,9 +114,17 @@ fn empty_tail(column: &[u64], start: usize) -> bool {
         x@.len() == z@.len() == n*width,
         padded(column(x@, n as int, qubit as int), n as int),
         !clear(column(x@, n as int, qubit as int)),
+        rows matches Some((rx, rz)) ==> transposed(n as int, rx@, x@) && transposed(n as int, rz@, z@),
     ensures chosen(n as int, qubit as int, x@, z@, result as int)
 ))]
-pub(super) fn select(n: usize, width: usize, qubit: usize, x: &[u64], z: &[u64]) -> usize {
+pub(in super::super) fn select(
+    n: usize,
+    width: usize,
+    qubit: usize,
+    x: &[u64],
+    z: &[u64],
+    rows: Option<(&[u64], &[u64])>,
+) -> usize {
     #[cfg(verus_keep_ghost)]
     proof! { layout(n, width, qubit, x.len()); empty_mask(); }
     let base = qubit * width;
@@ -84,6 +134,7 @@ pub(super) fn select(n: usize, width: usize, qubit: usize, x: &[u64], z: &[u64])
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             candidates@ == column(x@, n as int, qubit as int),
+            rows matches Some((rx, rz)) ==> transposed(n as int, rx@, x@) && transposed(n as int, rz@, z@),
             ready(n as int, width as int, qubit as int, x@, z@), w <= width,
             ranked(n as int, qubit as int, x@, z@, w as int, 0, pivot as int, best as int)
     ))]
@@ -94,6 +145,7 @@ pub(super) fn select(n: usize, width: usize, qubit: usize, x: &[u64], z: &[u64])
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
                 candidates@ == column(x@, n as int, qubit as int),
+                rows matches Some((rx, rz)) ==> transposed(n as int, rx@, x@) && transposed(n as int, rz@, z@),
                 ready(n as int, width as int, qubit as int, x@, z@), w < width,
                 ranked(n as int, qubit as int, x@, z@, w+1, mask, pivot as int, best as int)
             decreases mask
@@ -110,7 +162,11 @@ pub(super) fn select(n: usize, width: usize, qubit: usize, x: &[u64], z: &[u64])
                 proof! { only_candidate(n as int, qubit as int, x@, z@, w as int, mask, pivot as int); }
                 return row;
             }
-            let score = row_cost(n, width, row, x, z);
+            let score = if let Some((rx, rz)) = rows {
+                packed_cost(n, width, row, x, z, rx, rz)
+            } else {
+                row_cost(n, width, row, x, z)
+            };
             if score < best {
                 pivot = row;
                 best = score;
@@ -135,6 +191,7 @@ pub(super) fn select(n: usize, width: usize, qubit: usize, x: &[u64], z: &[u64])
         pivot < n, stride == (n+63)/64,
         stab.len() == old(dual).len() == n*stride,
     ensures
+        final(dual)@.len() == old(dual)@.len(),
         copied(stab@, old(dual)@, final(dual)@, n as int, pivot as int, n as int),
         final(sites)@.no_duplicates(),
         valid_sites(stab@, final(sites)@, stride as int),
@@ -202,7 +259,7 @@ pub(super) fn copy_support(
         forall|i:int| 0 <= i < 64*column@.len() ==>
             #[trigger] selected(final(rows)@, i) == (i != pivot && selected(column@, i))
 ))]
-pub(super) fn other_rows(column: &[u64], pivot: usize, rows: &mut [u64]) -> bool {
+pub(in super::super) fn other_rows(column: &[u64], pivot: usize, rows: &mut [u64]) -> bool {
     rows.copy_from_slice(column);
     #[cfg(verus_keep_ghost)]
     proof! { assert(rows@ =~= column@); }

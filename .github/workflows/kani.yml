@@ -64,7 +64,7 @@ jobs:
           cargo install --locked --version 0.68.0 kani-verifier
           cargo kani setup
 
-      - name: Verify the column-only Z measurement scan
+      - name: Verify the shared dense Z measurement scan and dispatch
         run: kani crates/pecos-simulators/verification/dense_mz_scan.rs --output-format terse
 
       - name: Verify pecos-core proof harnesses

@@ -2401,6 +2401,17 @@ mod tests {
 
     #[cfg(feature = "fusion-blossom")]
     #[test]
+    fn perturbed_fb_corr_uses_cheapest_parallel_mechanism() {
+        let dem = "error(0.1) D0 D1 L0\nerror(0.01) D0 D1 L1";
+        let mut decoder = DecoderSpec::parse("perturbed_fb_corr:K=1")
+            .unwrap()
+            .build(&DecodeModel::SingleDem(dem.into()))
+            .unwrap();
+        assert_eq!(decoder.decode_obs(&[1, 1]).unwrap().to_u64(), Some(1));
+    }
+
+    #[cfg(feature = "fusion-blossom")]
+    #[test]
     fn zero_prior_spec_regression() {
         let dem = "error(0.2) D0 D2\nerror(0.5) D0 D3\nerror(0.1) D1 D2\nerror(0.5) D2 D4\nerror(0.3) D2\ndetector D4\n";
         for spec in ["fusion_blossom", "k_mwpm:k=1", "k_mwpm:k=2", "k_mwpm:k=10"] {

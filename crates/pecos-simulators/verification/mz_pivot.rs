@@ -7,6 +7,10 @@ use super::*;
 
 #[path = "../src/dense_stab_variants/mz_pivot.rs"]
 mod kernel;
+#[path = "mz_score.rs"]
+mod score;
+#[path = "mz_collapse.rs"]
+mod collapse;
 
 verus! {
 
@@ -49,7 +53,7 @@ proof fn layout(n: usize, w: usize, q: usize, len: usize)
     }
 }
 
-spec fn cost(x: Seq<u64>, z: Seq<u64>, n: int, row: int, k: int) -> int
+pub(super) open spec fn cost(x: Seq<u64>, z: Seq<u64>, n: int, row: int, k: int) -> int
     decreases k,
 {
     if k <= 0 {
@@ -64,7 +68,7 @@ spec fn cost(x: Seq<u64>, z: Seq<u64>, n: int, row: int, k: int) -> int
     }
 }
 
-spec fn chosen(n: int, q: int, x: Seq<u64>, z: Seq<u64>, p: int) -> bool {
+pub(super) open spec fn chosen(n: int, q: int, x: Seq<u64>, z: Seq<u64>, p: int) -> bool {
     &&& 0 <= p < n
     &&& entry(x, n, q, p)
     &&& forall|i: int|

@@ -14,9 +14,9 @@
 from typing import TYPE_CHECKING
 
 import networkx as nx
-from matplotlib import pyplot as plt
 
 if TYPE_CHECKING:
+    from matplotlib import pyplot as plt
 
     from pecos.slr.qeclib.color488 import Color488
 
@@ -26,7 +26,7 @@ def plot_layout(
     *,
     numbered_qubits: bool = False,
     numbered_poly: bool = False,
-) -> plt:
+) -> "plt":
     """Plot the layout of a Color488 code.
 
     Args:

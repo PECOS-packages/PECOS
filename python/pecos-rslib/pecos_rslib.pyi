@@ -3974,8 +3974,10 @@ class decoders:
 
             Args:
                 dem: Detector error model text; node and observable counts are always derived from it.
-                correlated: Preserves decomposed correlations for accuracy at additional construction/runtime cost.
-                solver_type: ``"serial"`` is generally faster; ``"legacy"`` supports more graph shapes.
+                correlated: Keep parallel graphlike mechanisms as separate edges. The lowest-weight
+                    member for the shot supplies the observable flips. Ties go to the first in the DEM.
+                    Mechanisms touching more than two detectors after combining ``^`` components are skipped.
+                solver_type: Both ``"serial"`` and ``"legacy"`` support parallel edges. Serial is usually faster.
                     ``None`` preserves the serial default. Parallel requires an unavailable partition configuration.
             """
             ...
@@ -3985,7 +3987,16 @@ class decoders:
             self,
             defects: list[int],
             erasures: list[int] | None = ...,
-        ) -> decoders.MwpmResult: ...
+        ) -> decoders.MwpmResult:
+            """Decode from sparse defect indices.
+
+            Args:
+                defects: Detector indices with detection events.
+                erasures: Public edge indices, in insertion order, to set to zero weight for this
+                    shot. Parallel edges keep their individual indices.
+            """
+            ...
+
         def __repr__(self) -> str: ...
 
     class BpOsdBuilder:

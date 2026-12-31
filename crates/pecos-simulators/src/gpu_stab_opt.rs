@@ -449,6 +449,8 @@ impl GpuStabOpt {
             let x1 = self.destab_col_x[col1 + w];
             let x2 = self.destab_col_x[col2 + w];
 
+            self.destab_signs_minus[w] ^= x1 & x2;
+
             self.destab_col_z[col2 + w] ^= x1;
             self.destab_col_z[col1 + w] ^= x2;
 
@@ -556,8 +558,8 @@ impl GpuStabOpt {
         let pivot_i = (self.stab_signs_i[pivot_word] >> pivot_shift) & 1 != 0;
 
         // Step 1: Handle pivot's i-phase (matches DenseStab algorithm).
+        // The pivot keeps its own i bit for the copy into its destabilizer.
         if pivot_i {
-            self.stab_signs_i[pivot_word] &= !pivot_bit;
             for w in 0..self.words_per_col {
                 let mut anticom = self.stab_col_x[col_base + w];
                 if w == pivot_word {
@@ -617,10 +619,17 @@ impl GpuStabOpt {
             }
         }
 
-        // Step 3: XOR pivot stabilizer into anticommuting destabilizers.
-        // Read from STAB arrays, write to DESTAB arrays. No sign update needed.
+        // Step 3: Multiply anticommuting destabilizers by the pivot stabilizer.
+        // Same phase rule as steps 1 and 2, with STAB arrays read-only.
         for w in 0..self.words_per_col {
             let mut anticomm = self.destab_col_x[col_base + w];
+            if pivot_i {
+                self.destab_signs_minus[w] ^= anticomm & self.destab_signs_i[w];
+                self.destab_signs_i[w] ^= anticomm;
+            }
+            if pivot_minus {
+                self.destab_signs_minus[w] ^= anticomm;
+            }
 
             while anticomm != 0 {
                 let bit = anticomm.trailing_zeros() as usize;
@@ -628,6 +637,16 @@ impl GpuStabOpt {
                 let dst_row = dst * self.words_per_row;
                 let dst_cword = dst / 32;
                 let dst_cbit = 1u32 << (dst % 32);
+
+                // Count z_pivot & x_dst overlaps using row data
+                let mut count = 0u32;
+                for ww in 0..self.words_per_row {
+                    count += (self.stab_row_z[pivot_row + ww] & self.destab_row_x[dst_row + ww])
+                        .count_ones();
+                }
+                if count & 1 != 0 {
+                    self.destab_signs_minus[dst_cword] ^= dst_cbit;
+                }
 
                 // XOR row data
                 for ww in 0..self.words_per_row {

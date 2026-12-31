@@ -1,12 +1,14 @@
 // Copyright 2026 The PECOS Developers
 // Licensed under the Apache License, Version 2.0.
 //! Deterministic Z measurement using the row view of the tableau.
-use super::set_bits::{bit, clear_lowest};
-use super::{count_step, finish, phase, scalar, scalar_counts};
+use crate::set_bits::{bit, clear_lowest};
+use crate::{count_step, finish, phase, scalar, scalar_counts};
 use vstd::prelude::*;
 
 #[path = "../src/dense_stab/fixed.rs"]
 mod fixed;
+#[path = "mz_layouts.rs"]
+pub(super) mod layouts;
 
 verus! {
 
@@ -50,9 +52,9 @@ spec fn updated(x: Seq<u64>, base: int, basis: Seq<u64>, n: int) -> Seq<u64> {
     )
 }
 
-struct State {
-    basis: Seq<u64>,
-    phase: int,
+pub(super) struct State {
+    pub(super) basis: Seq<u64>,
+    pub(super) phase: int,
 }
 
 spec fn act(x: Seq<u64>, z: Seq<u64>, base: int, s: State) -> State {
@@ -84,7 +86,7 @@ proof fn progress(x: Seq<u64>, z: Seq<u64>, w: int, mask: u64, s: State) {
 }
 
 // Use the same per-lane scalar phases as the column-only model.
-spec fn product(
+pub(super) closed spec fn product(
     m: Seq<u64>,
     signs: Seq<u64>,
     imag: Seq<u64>,

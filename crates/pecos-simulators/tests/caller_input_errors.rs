@@ -34,7 +34,14 @@ fn assert_bounds_panic(name: &str, apply: impl FnOnce() + UnwindSafe) {
 #[test]
 fn dense_stab_guards_gate_and_measurement_accesses() {
     let invalid = QubitId(3);
-    for gate in [DenseStab::h, DenseStab::sz, DenseStab::szdg] {
+    for gate in [
+        DenseStab::h,
+        DenseStab::sz,
+        DenseStab::szdg,
+        DenseStab::x,
+        DenseStab::y,
+        DenseStab::z,
+    ] {
         assert_bounds_panic("DenseStab", || {
             gate(&mut DenseStab::with_seed(3, 42), &[invalid]);
         });
@@ -63,6 +70,24 @@ fn dense_stab_guards_both_operands_in_single_and_batched_pairs() {
             });
         }
     }
+}
+
+#[test]
+fn dense_stab_col_only_guards_measurement_accesses() {
+    let invalid = QubitId(3);
+    assert_bounds_panic("DenseStabColOnly", || {
+        DenseStabColOnly::with_seed(3, 42).mz(&[invalid]);
+    });
+    assert_bounds_panic("DenseStabColOnly", || {
+        DenseStabColOnly::with_seed(3, 42).mz_forced(invalid.index(), true);
+    });
+}
+
+// An empty register has empty columns, so no slice access rejects the qubit.
+#[test]
+#[should_panic(expected = "DenseStabColOnly: qubit 0 is out of range for a 0-qubit register")]
+fn dense_stab_col_only_rejects_measurement_of_an_empty_register() {
+    let _ = DenseStabColOnly::with_seed(0, 42).mz(&[QubitId(0)]);
 }
 
 #[test]

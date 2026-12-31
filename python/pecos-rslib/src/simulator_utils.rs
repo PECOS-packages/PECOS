@@ -17,6 +17,7 @@
 //! This module provides `GateBindingsDict` and `TableauWrapper` classes
 //! that were previously implemented in Python.
 
+use pecos_core::gate_type::GateType;
 use pyo3::exceptions::PyKeyError;
 use pyo3::ffi::c_str;
 use pyo3::prelude::*;
@@ -99,50 +100,42 @@ pub(crate) fn extract_pair(
     Ok((QubitId(a), QubitId(b)))
 }
 
-fn named_locations_iter<'py>(
-    symbol: &str,
-    locations: &Bound<'py, PyAny>,
-) -> PyResult<Bound<'py, pyo3::types::PyIterator>> {
-    locations.try_iter().map_err(|_| {
-        pyo3::exceptions::PyValueError::new_err(format!(
-            "{symbol}: expected an iterable of locations, got {locations:?}"
-        ))
-    })
-}
-
+/// Return the qubit and whether the caller wrote it as a 1-tuple.
 fn extract_validated_single(
     symbol: &str,
     location: &Bound<'_, PyAny>,
     capacity: Option<usize>,
-) -> PyResult<usize> {
+) -> PyResult<(usize, bool)> {
     let invalid = || {
         pyo3::exceptions::PyValueError::new_err(format!(
             "{symbol}: expected a non-negative qubit index or 1-tuple, got {location:?}"
         ))
     };
-    let qubit = if let Ok(tuple) = location.cast::<PyTuple>() {
+    let (qubit, tuple) = if let Ok(tuple) = location.cast::<PyTuple>() {
         if tuple.len() != 1 {
             return Err(invalid());
         }
-        tuple
+        let qubit = tuple
             .get_item(0)?
             .extract::<usize>()
-            .map_err(|_| invalid())?
+            .map_err(|_| invalid())?;
+        (qubit, true)
     } else {
-        location.extract::<usize>().map_err(|_| invalid())?
+        (location.extract::<usize>().map_err(|_| invalid())?, false)
     };
     validate_qubit(symbol, qubit, capacity)?;
-    Ok(qubit)
+    Ok((qubit, tuple))
 }
 
 fn collect_validated_pairs(
     symbol: &str,
-    locations: &Bound<'_, PyAny>,
+    locations: &[Bound<'_, PyAny>],
     capacity: Option<usize>,
 ) -> PyResult<Vec<(QubitId, QubitId)>> {
-    let pairs = named_locations_iter(symbol, locations)?
+    let pairs = locations
+        .iter()
         .map(|location| {
-            let (a, b) = extract_pair(symbol, &location?)?;
+            let (a, b) = extract_pair(symbol, location)?;
             validate_pair(symbol, a.0, b.0, capacity)?;
             Ok((a, b))
         })
@@ -232,6 +225,7 @@ pub(crate) enum Symbol {
 pub(crate) enum ParameterMode {
     None,
     Angle,
+    Radians,
     Angles2,
     Angles3,
     /// Required on forcing simulators; accepted without effect by PauliProp.
@@ -245,6 +239,7 @@ impl ParameterMode {
         match self {
             Self::None => "none",
             Self::Angle => "angle",
+            Self::Radians => "radians",
             Self::Angles2 => "angles:2",
             Self::Angles3 => "angles:3",
             Self::ForcedOutcome => "forced_outcome",
@@ -331,7 +326,7 @@ pub(crate) fn surface_test_params<'py>(py: Python<'py>, entry: &SymbolEntry) -> 
     let params = pyo3::types::PyDict::new(py);
     match entry.parameter_mode {
         ParameterMode::None => {}
-        ParameterMode::Angle => {
+        ParameterMode::Angle | ParameterMode::Radians => {
             params
                 .set_item("angle", std::f64::consts::FRAC_PI_2)
                 .unwrap();
@@ -363,10 +358,10 @@ pub(crate) fn surface_test_measurement(output: &Bound<'_, PyDict>) -> u8 {
 #[cfg(test)]
 macro_rules! direct_surface_test {
     ($name:ident, $simulator:expr, ignored_forcing = ($seeded:expr, $snapshot:expr)) => {
-        $crate::simulator_utils::direct_surface_test!($name, $simulator, supports_forcing = false);
+        $crate::simulator_utils::direct_surface_test!($name, $simulator);
         $crate::simulator_utils::ignored_forced_surface_test!($seeded, $snapshot);
     };
-    ($name:ident, $simulator:expr, supports_forcing = $supports_forcing:literal) => {
+    ($name:ident, $simulator:expr) => {
         #[test]
         fn $name() {
             pyo3::Python::initialize();
@@ -444,7 +439,7 @@ macro_rules! direct_surface_test {
                             0,
                             (!params.is_empty()).then_some(&params),
                         );
-                        if $supports_forcing
+                        if PREPARATION.reads_forced_outcome
                             && entry.parameter_mode == ParameterMode::ForcedOutcome
                             && forced.is_none()
                         {
@@ -454,7 +449,9 @@ macro_rules! direct_surface_test {
                             assert!(error.to_string().contains(entry.spelling));
                         } else {
                             let outcome = result.unwrap();
-                            if $supports_forcing && let Some(forced) = forced {
+                            if PREPARATION.reads_forced_outcome
+                                && let Some(forced) = forced
+                            {
                                 assert_eq!(
                                     outcome,
                                     if entry.is_measurement() {
@@ -922,9 +919,9 @@ pub(crate) const SYMBOL_ENTRIES: &[SymbolEntry] = symbol_entries! {
     RxxRyyRzz, Angles3, ["RXXRYYRZZ", "RZZRYYRXX", "R2XXYYZZ", "RXXYYZZ"];
     Ii, None, ["II"];
     // Boundary spellings lowered before simulator dispatch.
-    Crx, Angle, ["CRX"];
-    Cry, Angle, ["CRY"];
-    Crz, Angle, ["CRZ"];
+    Crx, Radians, ["CRX"];
+    Cry, Radians, ["CRY"];
+    Crz, Radians, ["CRZ"];
 };
 
 pub(crate) fn resolve_symbol(spelling: &str) -> Option<&'static SymbolEntry> {
@@ -991,10 +988,11 @@ def make_gate_lambda(sim, gate_name, is_measurement):
         loc_set = {loc_tuple}
         result_dict = sim.run_gate(gate_name, loc_set, **params)
 
+        # One location yields at most one entry. Take its value rather than looking
+        # the key up: keys are tuples of native ints, while the caller's location
+        # object may hash differently from its index.
         if result_dict:
-            if len(loc_tuple) == 1 and loc_tuple[0] in result_dict:
-                return result_dict[loc_tuple[0]]
-            return result_dict.get(loc_tuple)
+            return next(iter(result_dict.values()))
         # run_gate returns {} both for a measured 0 and for execution disabled via
         # simulate_gate=False; only the former is an outcome.
         if is_measurement and params.get("simulate_gate", True):
@@ -1164,38 +1162,347 @@ use pecos_simulators::{CliffordGateable, MeasurementResult};
 use pyo3::types::{PySet, PyTuple};
 
 /// Extracted operands retained through both dispatch paths.
+///
+/// After validation, dispatch and result keys use only these native values,
+/// never the caller's set or location objects.
 pub(crate) struct ValidatedLocations {
-    pub qubits: Vec<usize>,
-    pub pairs: Option<Vec<(QubitId, QubitId)>>,
+    qubits: Vec<usize>,
+    /// Parallel to `qubits`: whether the caller wrote that location as a 1-tuple.
+    tuple_qubits: Vec<bool>,
+    pairs: Option<Vec<(QubitId, QubitId)>>,
+}
+
+/// One validated operand of a per-location dispatch.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum GateTarget {
+    Single(usize),
+    Pair((QubitId, QubitId)),
+}
+
+impl ValidatedLocations {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.qubits.is_empty() && self.pairs.as_ref().is_none_or(Vec::is_empty)
+    }
+
+    /// Apply `apply` to every target in order, then build the result dict.
+    ///
+    /// Inserting a result never runs caller code, so after the first
+    /// mutation only `apply` itself can fail.
+    pub(crate) fn apply_all(
+        &self,
+        py: Python<'_>,
+        mut apply: impl FnMut(GateTarget) -> PyResult<Option<u8>>,
+    ) -> PyResult<Py<PyDict>> {
+        let values = if let Some(pairs) = &self.pairs {
+            pairs
+                .iter()
+                .map(|&pair| apply(GateTarget::Pair(pair)))
+                .collect::<PyResult<Vec<_>>>()?
+        } else {
+            self.qubits
+                .iter()
+                .map(|&qubit| apply(GateTarget::Single(qubit)))
+                .collect::<PyResult<Vec<_>>>()?
+        };
+        self.results(py, &values)
+    }
+
+    /// Key each value by a native copy of its location in the caller's shape:
+    /// an int, a 1-tuple, or a pair of ints. These keys hash and compare equal
+    /// to the caller's locations without calling their `__hash__` or `__eq__`.
+    fn results(&self, py: Python<'_>, values: &[Option<u8>]) -> PyResult<Py<PyDict>> {
+        let output = PyDict::new(py);
+        if let Some(pairs) = &self.pairs {
+            debug_assert_eq!(pairs.len(), values.len(), "one result per validated pair");
+            for (&(a, b), value) in pairs.iter().zip(values) {
+                if let Some(value) = value {
+                    output.set_item((a.0, b.0), value)?;
+                }
+            }
+        } else {
+            debug_assert_eq!(
+                self.qubits.len(),
+                self.tuple_qubits.len(),
+                "one key shape per validated qubit"
+            );
+            debug_assert_eq!(
+                self.qubits.len(),
+                values.len(),
+                "one result per validated qubit"
+            );
+            for ((&qubit, &tuple), value) in self.qubits.iter().zip(&self.tuple_qubits).zip(values)
+            {
+                match (value, tuple) {
+                    (Some(value), true) => output.set_item((qubit,), value)?,
+                    (Some(value), false) => output.set_item(qubit, value)?,
+                    (None, _) => {}
+                }
+            }
+        }
+        Ok(output.unbind())
+    }
+}
+
+/// Native values for one gate, shared by all its targets. An absent outer
+/// option means dispatch must never request that parameter.
+#[derive(Default)]
+pub(crate) struct PreparedParams {
+    angle: Option<Angle64>,
+    angles: Option<Vec<Angle64>>,
+    radians: Option<f64>,
+    forced_outcome: Option<ForcedOutcome>,
+}
+
+/// A prepared Z outcome. None requests randomness, including the -1 sentinel.
+struct ForcedOutcome(Option<bool>);
+
+fn missing_parameter(gate: &str, parameter: &str) -> PyErr {
+    pyo3::exceptions::PyRuntimeError::new_err(format!(
+        "Internal invariant: prepare and dispatch disagree on {gate} parameter {parameter}"
+    ))
+}
+
+impl PreparedParams {
+    pub(crate) fn angle(&self, gate: &str) -> PyResult<Angle64> {
+        self.angle.ok_or_else(|| missing_parameter(gate, "angle"))
+    }
+
+    pub(crate) fn angles(&self, gate: &str, count: usize) -> PyResult<&[Angle64]> {
+        self.angles
+            .as_deref()
+            .filter(|angles| angles.len() == count)
+            .ok_or_else(|| missing_parameter(gate, "angles"))
+    }
+
+    pub(crate) fn radians(&self, gate: &str) -> PyResult<f64> {
+        self.radians
+            .ok_or_else(|| missing_parameter(gate, "radians"))
+    }
+
+    pub(crate) fn forced_outcome(&self, gate: &str) -> PyResult<Option<bool>> {
+        self.forced_outcome
+            .as_ref()
+            .map(|outcome| outcome.0)
+            .ok_or_else(|| missing_parameter(gate, "forced_outcome"))
+    }
+}
+
+impl Symbol {
+    fn rotation_kind(self) -> GateType {
+        match self {
+            Self::Rx => GateType::RX,
+            Self::Ry => GateType::RY,
+            Self::Rz => GateType::RZ,
+            Self::Rxy1q => GateType::RXY1Q,
+            Self::U => GateType::U,
+            Self::Rxx => GateType::RXX,
+            Self::Ryy => GateType::RYY,
+            Self::Rzz => GateType::RZZ,
+            Self::Rxyxy2q => GateType::RXYXY2Q,
+            Self::RxxRyyRzz => GateType::RXXRYYRZZ,
+            _ => unreachable!("every angle parameter mode must identify a rotation"),
+        }
+    }
+}
+
+#[test]
+fn rotation_parameter_modes_match_angle_arity() {
+    for entry in SYMBOL_ENTRIES {
+        let expected = match entry.parameter_mode {
+            ParameterMode::Angle => 1,
+            ParameterMode::Angles2 => 2,
+            ParameterMode::Angles3 => 3,
+            _ => continue,
+        };
+        assert_eq!(
+            entry.symbol.rotation_kind().angle_arity(),
+            expected,
+            "{}",
+            entry.spelling
+        );
+    }
+}
+
+/// Everything dispatch needs, independent of subsequent changes to Python inputs.
+pub(crate) struct PreparedGate {
+    pub(crate) symbol: &'static str,
+    pub(crate) locations: ValidatedLocations,
+    pub(crate) params: PreparedParams,
+    pub(crate) skip: bool,
+    /// The params dict was absent or empty. Only the bindings with a Clifford batch fast path
+    /// read this; the others always dispatch per location.
+    pub(crate) batch: bool,
+}
+
+/// The dispatch capabilities of one binding, shared by direct and high-level calls.
+pub(crate) struct GatePreparation {
+    pub(crate) supports: fn(&SymbolEntry) -> bool,
+    pub(crate) reads_forced_outcome: bool,
+    pub(crate) clifford_only: bool,
+}
+
+impl GatePreparation {
+    fn prepare_params(
+        &self,
+        entry: &SymbolEntry,
+        params: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PreparedParams> {
+        let mut prepared = PreparedParams::default();
+        match entry.parameter_mode {
+            ParameterMode::None => {}
+            ParameterMode::Angle | ParameterMode::Angles2 | ParameterMode::Angles3 => {
+                let kind = entry.symbol.rotation_kind();
+                let angles = if entry.parameter_mode == ParameterMode::Angle {
+                    std::slice::from_ref(prepared.angle.insert(extract_angle(params, kind)?))
+                } else {
+                    prepared
+                        .angles
+                        .insert(extract_angles(params, kind)?)
+                        .as_slice()
+                };
+                if self.clifford_only {
+                    pecos_simulators::clifford_rotation::check_clifford_rotation(kind, angles)
+                        .map_err(pyo3::exceptions::PyValueError::new_err)?;
+                }
+            }
+            ParameterMode::Radians => prepared.radians = Some(extract_radians(params)?),
+            ParameterMode::ForcedOutcome | ParameterMode::OptionalForcedOutcome => {
+                if self.reads_forced_outcome {
+                    let required = entry.parameter_mode == ParameterMode::ForcedOutcome;
+                    let outcome = extract_forced_outcome(params, entry.spelling, required)?;
+                    prepared.forced_outcome = Some(ForcedOutcome(outcome));
+                }
+            }
+        }
+        Ok(prepared)
+    }
+
+    /// Leave unsupported symbols and wrong arities to the direct dispatch arm,
+    /// which has its own error text.
+    pub(crate) fn direct_params(
+        &self,
+        symbol: &str,
+        arity: u8,
+        params: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<PreparedParams> {
+        match resolve_symbol(symbol)
+            .filter(|entry| (self.supports)(entry) && entry.qubit_count() == arity)
+        {
+            Some(entry) => self.prepare_params(entry, params),
+            None => Ok(PreparedParams::default()),
+        }
+    }
+
+    pub(crate) fn prepare_gate(
+        &self,
+        symbol: &str,
+        locations: &Bound<'_, PyAny>,
+        params: Option<&Bound<'_, PyDict>>,
+        capacity: Option<usize>,
+    ) -> PyResult<PreparedGate> {
+        let locations_set: Bound<PySet> = locations.clone().cast_into()?;
+        let (entry, locations) =
+            validate_gate_locations(symbol, &locations_set, self.supports, capacity)?;
+        let simulate_gate_false = params
+            .and_then(|p| p.get_item("simulate_gate").ok().flatten())
+            .is_some_and(|sg| matches!(sg.extract::<bool>(), Ok(false)));
+        let skip = simulate_gate_false || locations.is_empty();
+        let batch = params.is_none_or(pyo3::types::PyDictMethods::is_empty);
+        let params = if skip {
+            PreparedParams::default()
+        } else {
+            self.prepare_params(entry, params)?
+        };
+        Ok(PreparedGate {
+            symbol: entry.spelling,
+            locations,
+            params,
+            skip,
+            batch,
+        })
+    }
+
+    /// Finish each item before advancing the iterator to preserve first-error order.
+    pub(crate) fn prepare_circuit(
+        &self,
+        circuit: &Bound<'_, PyAny>,
+        removed_locations: Option<&Bound<'_, PySet>>,
+        capacity: Option<usize>,
+    ) -> PyResult<Vec<PreparedGate>> {
+        let mut gates = Vec::new();
+        for item in circuit.call_method0("items")?.try_iter()? {
+            let tuple = item?.cast_into::<PyTuple>()?;
+            let symbol: String = tuple.get_item(0)?.extract()?;
+            let locations = tuple.get_item(1)?.cast_into::<PySet>()?;
+            let params = tuple.get_item(2)?.cast_into::<PyDict>()?;
+            let final_locations = if let Some(removed) = removed_locations {
+                locations.call_method1("__sub__", (removed,))?
+            } else {
+                locations.into_any()
+            };
+            gates.push(self.prepare_gate(&symbol, &final_locations, Some(&params), capacity)?);
+        }
+        Ok(gates)
+    }
+}
+
+/// Gate results are exact dicts keyed by native integers or tuples of integers.
+pub(crate) fn apply_circuit(
+    py: Python<'_>,
+    gates: &[PreparedGate],
+    mut apply: impl FnMut(&PreparedGate) -> PyResult<Py<PyDict>>,
+) -> PyResult<Py<PyDict>> {
+    let results = PyDict::new(py);
+    for gate in gates {
+        results.update(apply(gate)?.bind(py).as_mapping())?;
+    }
+    Ok(results.unbind())
 }
 
 /// Validate the symbol and its entire location set before any dispatch.
 /// Both batch and per-location paths, including circuit/fault replay, enter here.
-pub(crate) fn validate_gate_locations(
+fn validate_gate_locations(
     symbol: &str,
     locations: &Bound<'_, PySet>,
     supports: fn(&SymbolEntry) -> bool,
     capacity: Option<usize>,
-) -> PyResult<ValidatedLocations> {
+) -> PyResult<(&'static SymbolEntry, ValidatedLocations)> {
+    // Snapshot the members before converting any of them: a conversion can run
+    // caller code (`__index__`) that mutates the set. For an exact `set`, taking
+    // the snapshot runs no caller code; a subclass's `__iter__` may run, and any
+    // error it raises propagates (PyO3's own set iterator would panic instead).
+    let locations = locations
+        .try_iter()?
+        .collect::<PyResult<Vec<Bound<'_, PyAny>>>>()?;
     if let Some(entry) = resolve_symbol(symbol).filter(|entry| supports(entry)) {
         if entry.qubit_count() == 2 {
-            return Ok(ValidatedLocations {
-                qubits: Vec::new(),
-                pairs: Some(collect_validated_pairs(symbol, locations, capacity)?),
-            });
+            return Ok((
+                entry,
+                ValidatedLocations {
+                    qubits: Vec::new(),
+                    tuple_qubits: Vec::new(),
+                    pairs: Some(collect_validated_pairs(symbol, &locations, capacity)?),
+                },
+            ));
         }
-        let qubits = locations
+        let (qubits, tuple_qubits): (Vec<_>, Vec<_>) = locations
             .iter()
-            .map(|location| extract_validated_single(symbol, &location, capacity))
-            .collect::<PyResult<Vec<_>>>()?;
+            .map(|location| extract_validated_single(symbol, location, capacity))
+            .collect::<PyResult<Vec<_>>>()?
+            .into_iter()
+            .unzip();
         validate_distinct_qubits(symbol, qubits.iter().copied())?;
-        return Ok(ValidatedLocations {
-            qubits,
-            pairs: None,
-        });
+        return Ok((
+            entry,
+            ValidatedLocations {
+                qubits,
+                tuple_qubits,
+                pairs: None,
+            },
+        ));
     }
 
-    let arity = locations.iter().next().map_or(1, |location| {
+    let arity = locations.first().map_or(1, |location| {
         location
             .cast::<PyTuple>()
             .map_or(1, pyo3::types::PyTupleMethods::len)
@@ -1208,7 +1515,7 @@ pub(crate) fn validate_gate_locations(
 
 /// Parse the shared Z measurement/preparation contract: -1 is random, 0/1 force a branch.
 /// Required spellings still need the parameter, even when its value is the random sentinel.
-pub(crate) fn extract_forced_outcome(
+fn extract_forced_outcome(
     params: Option<&Bound<'_, PyDict>>,
     gate_name: &str,
     required: bool,
@@ -1240,81 +1547,92 @@ pub(crate) fn extract_forced_outcome(
 }
 
 /// Extract one angle from the `"angle"` parameter.
-pub fn extract_angle(params: Option<&Bound<'_, PyDict>>, gate_name: &str) -> PyResult<Angle64> {
+fn extract_angle(params: Option<&Bound<'_, PyDict>>, kind: GateType) -> PyResult<Angle64> {
     let params = params.ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err(format!("{gate_name} requires params with 'angle'"))
+        pyo3::exceptions::PyValueError::new_err(format!("{kind} requires params with 'angle'"))
     })?;
     let value = params.get_item("angle")?.ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err(format!(
-            "{gate_name} requires an 'angle' parameter"
-        ))
+        pyo3::exceptions::PyValueError::new_err(format!("{kind} requires an 'angle' parameter"))
     })?;
     let angle = value.extract::<AngleParam>().or_else(|error| {
         let supplied = value.repr()?.to_string();
         Err::<AngleParam, _>(pyo3::exceptions::PyValueError::new_err(format!(
-            "Expected a valid angle parameter for {gate_name}, got {supplied}: {error}; supply a finite angle"
+            "Expected a valid angle parameter for {kind}, got {supplied}: {error}; supply a finite angle"
         )))
     })?;
     Ok(angle.0)
 }
 
-/// Extract exactly `count` angles from the `"angles"` parameter.
-pub fn extract_angles(
-    params: Option<&Bound<'_, PyDict>>,
-    gate_name: &str,
-    count: usize,
-) -> PyResult<Vec<Angle64>> {
+/// Extract the required number of angles from the `"angles"` parameter.
+fn extract_angles(params: Option<&Bound<'_, PyDict>>, kind: GateType) -> PyResult<Vec<Angle64>> {
+    let count = kind.angle_arity();
     let params = params.ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err(format!(
-            "{gate_name} requires params with 'angles'"
-        ))
+        pyo3::exceptions::PyValueError::new_err(format!("{kind} requires params with 'angles'"))
     })?;
     let value = params.get_item("angles")?.ok_or_else(|| {
-        pyo3::exceptions::PyValueError::new_err(format!(
-            "{gate_name} requires an 'angles' parameter"
-        ))
+        pyo3::exceptions::PyValueError::new_err(format!("{kind} requires an 'angles' parameter"))
     })?;
     let angles = value.extract::<Vec<AngleParam>>().or_else(|error| {
         let supplied = value.repr()?.to_string();
         Err::<Vec<AngleParam>, _>(pyo3::exceptions::PyValueError::new_err(format!(
-            "Expected valid angle parameters for {gate_name}, got {supplied}: {error}; supply a list of finite angles"
+            "Expected valid angle parameters for {kind}, got {supplied}: {error}; supply a list of finite angles"
         )))
     })?;
     if angles.len() != count {
         return Err(pyo3::exceptions::PyValueError::new_err(format!(
-            "Gate {gate_name} expected {count} angle parameters, got {}",
+            "Gate {kind} expected {count} angle parameters, got {}",
             angles.len()
         )));
     }
     Ok(angles.into_iter().map(|angle| angle.0).collect())
 }
 
-/// Build a measurement output dict from qubit indices and results.
+/// Extract controlled-rotation radians from the `"angle"` parameter.
+fn extract_radians(params: Option<&Bound<'_, PyDict>>) -> PyResult<f64> {
+    let missing = || {
+        pyo3::exceptions::PyValueError::new_err(
+            "Angle parameter missing for controlled rotation gate",
+        )
+    };
+    let value = params
+        .ok_or_else(missing)?
+        .get_item("angle")?
+        .ok_or_else(missing)?;
+    let radians = value.extract::<f64>().map_err(|_| {
+        pyo3::exceptions::PyValueError::new_err(
+            "Expected a float radians parameter for controlled rotation gate",
+        )
+    })?;
+    Angle64::try_from_radians(radians)
+        .map_err(|error| pyo3::exceptions::PyValueError::new_err(error.to_string()))?;
+    Ok(radians)
+}
+
+/// Build a measurement output dict, omitting zero outcomes.
 fn build_meas_output(
     py: Python<'_>,
-    qubits: &[usize],
-    results: Vec<MeasurementResult>,
+    locations: &ValidatedLocations,
+    results: &[MeasurementResult],
 ) -> PyResult<Py<PyDict>> {
-    let output = PyDict::new(py);
-    for (&q, r) in qubits.iter().zip(results) {
-        if r.outcome {
-            output.set_item(q, 1u8)?;
-        }
-    }
-    Ok(output.into())
+    let values: Vec<_> = results
+        .iter()
+        .map(|result| result.outcome.then_some(1u8))
+        .collect();
+    locations.results(py, &values)
 }
 
 /// Try to dispatch a gate in batch mode for any `CliffordGateable` simulator.
 ///
 /// Returns `Some(output_dict)` if the gate was handled, `None` to fall back to
 /// per-location dispatch (for parameterized gates, unknown symbols, etc.).
-pub fn try_clifford_batch_dispatch<S: CliffordGateable>(
+pub(crate) fn try_clifford_batch_dispatch<S: CliffordGateable>(
     sim: &mut S,
     symbol: &str,
-    qubits: &[usize],
-    pairs: Option<&[(QubitId, QubitId)]>,
+    locations: &ValidatedLocations,
     py: Python<'_>,
 ) -> PyResult<Option<Py<PyDict>>> {
+    let qubits = locations.qubits.as_slice();
+    let pairs = locations.pairs.as_deref();
     match symbol {
         // Identity
         "I" => return Ok(Some(PyDict::new(py).into())),
@@ -1431,17 +1749,17 @@ pub fn try_clifford_batch_dispatch<S: CliffordGateable>(
         "MZ" | "Measure" | "measure Z" | "Measure +Z" => {
             let qubit_ids: Vec<QubitId> = qubits.iter().map(|&q| QubitId(q)).collect();
             let results = sim.mz(&qubit_ids);
-            return Ok(Some(build_meas_output(py, qubits, results)?));
+            return Ok(Some(build_meas_output(py, locations, &results)?));
         }
         "MX" | "Measure +X" => {
             let qubit_ids: Vec<QubitId> = qubits.iter().map(|&q| QubitId(q)).collect();
             let results = sim.mx(&qubit_ids);
-            return Ok(Some(build_meas_output(py, qubits, results)?));
+            return Ok(Some(build_meas_output(py, locations, &results)?));
         }
         "MY" | "Measure +Y" => {
             let qubit_ids: Vec<QubitId> = qubits.iter().map(|&q| QubitId(q)).collect();
             let results = sim.my(&qubit_ids);
-            return Ok(Some(build_meas_output(py, qubits, results)?));
+            return Ok(Some(build_meas_output(py, locations, &results)?));
         }
 
         // Two-qubit Clifford gates (no return value)

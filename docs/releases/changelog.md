@@ -81,6 +81,62 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   `PyMatchingError::Dem(DecoderError::InvalidSyndrome(..))` / Python `ValueError`
   before FFI, instead of a decode-phase FFI error / Python `RuntimeError` (#1868).
 
+- **Fixed:** `run_circuit` on the `pecos_rslib` simulators `StateVec`, `Stabilizer`,
+  `SparseStab` and `StabVec`, and `add_faults` on the last three, now read and check
+  every circuit item (symbol, locations, parameters, Clifford angles) before applying
+  any. A bad item raises the same error as before, but the simulator and its random
+  state are left unchanged (#1937). The Python wrappers in `pecos.simulators` still
+  apply circuits item by item (#1968).
+
+- **Fixed:** The Rust engines (`SparseStabEngine`, `StabilizerEngine`, `StabVecEngine`,
+  `DensityMatrixEngine`, the state-vector engines and `CoinTossEngine`) now check every
+  command of a message before applying any. A message with an unsupported gate, a
+  non-Clifford angle or an out-of-range qubit returns the same error as before, but
+  leaves the engine's simulator and its random state unchanged (#1937). A noise model
+  in front of the engine may still have drawn its own randomness for that message.
+  `CoinTossEngine` now also rejects a `Custom` gate that carries angles, as the other
+  engines already did.
+
+- **Fixed:** Measuring an out-of-range qubit on `DenseStabColOnly` now panics
+  with the qubit index and register size. Before, a register with no qubits
+  returned a deterministic result. Other registers gave a raw slice index error.
+
+- **Fixed:** `pecos.slr.qeclib.color488` can be imported without matplotlib,
+  which is in the optional `visualization` extra. Only plotting needs it.
+
+- **Fixed:** CZ now updates destabilizer signs in `DenseStab`, `GpuStab`,
+  `GpuStabOpt` and `GpuStabParallel`. Before, a destabilizer with X on both
+  qubits kept its old sign, so `destab_tableau()` and
+  `DenseStab::to_destabilizer_sequence()` could report the negated operator
+  after a CZ. Stabilizers and measurement outcomes do not change.
+
+- **Fixed:** A random Z measurement now keeps destabilizer phases in `GpuStab`,
+  `GpuStabOpt` and `GpuStabParallel` from `pecos-simulators` (#1954). Before,
+  `destab_tableau()` could report a row with the wrong sign or without its
+  factor of i. Stabilizers and measurement outcomes do not change.
+
+- **Fixed:** `pecos selene install` now installs each plugin library through a
+  temporary file and a rename, so an existing symlink or hard link is replaced
+  without truncating the built library. An empty build output leaves the
+  installed library intact and reports the `cargo clean` and rebuild commands for
+  the profile (#1936).
+
+- **Fixed:** Python `run_gate` on `StateVec`, `Stabilizer`, `SparseStab`,
+  `StabVec`, `PauliProp`, `StabMps`, `StabMpsCompile`, and `Mast` reads each
+  gate parameter once before applying the gate, and builds its result after
+  every location has been applied. A parameter whose conversion fails or changes
+  on a later call, a location whose `__hash__` raises, or code that mutates the
+  location set during the call no longer fails partway through a batch. Result
+  keys are plain `int`s or tuples of `int`s in the shape the caller used, so a
+  1-tuple measurement location now returns a 1-tuple key on every path.
+  `PauliProp.set_faults` leaves the current faults unchanged when the new
+  mapping fails conversion. `set_faults` and `add_paulis` raise when iterating
+  a qubit collection fails instead of applying the qubits read so far, and
+  reject keys other than `"X"`, `"Y"`, and `"Z"` with `ValueError` instead of
+  ignoring them. Code that mutates the location set or the fault mapping while
+  it is being converted no longer raises a Rust `PanicException`, and an error
+  raised while iterating a `set` subclass of locations propagates unchanged.
+
 - **Fixed:** The Mast Python bindings and the Selene MAST plugin now report an
   error before applying any gate in a call that would exceed `max_non_clifford`,
   instead of panicking partway through. Set the Selene plugin's per-shot
@@ -89,6 +145,21 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 - **Fixed:** Python `run_gate` on `Mast`, `StabMps`, and `StabMpsCompile` now
   validates all locations before applying any gate. Overlapping locations and
   mixed one- and two-qubit locations raise `ValueError`.
+
+- **Fixed:** Fusion Blossom now reports the cheapest parallel edge for each
+  shot and uses its observable flips (#1930). Before, it reported the last
+  edge added between the same two nodes whatever its weight, and an erasure or
+  dynamic weight on a parallel edge could change the results of later shots.
+  Ties go to the first edge added. Debug builds no longer panic on parallel
+  edges. Predictions change for graphs with parallel edges, which come from
+  repeated `add_edge` / `add_boundary_edge` calls (including through the
+  builder), duplicate columns in `from_check_matrix`, caller-built
+  `DemMatchingGraph`s with duplicate edges passed to `from_matching_graph` /
+  `from_matching_graph_with_solver_type`, and the constructors
+  that keep one edge per DEM mechanism: `from_dem_correlated`,
+  `from_dem_correlated_with_solver_type`, `from_check_matrix_correlated`, the
+  decoder specs built on them (such as `perturbed_fb_corr`), and Python
+  `FusionBlossomDecoder.from_dem(..., correlated=True)`.
 
 - **Fixed:** Fusion Blossom now handles zero static weights, erasures and zero
   dynamic weights without panicking and preserves zero costs exactly (#1908).

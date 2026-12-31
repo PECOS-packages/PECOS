@@ -15,9 +15,6 @@
 
 More precisely, it utilizes the row and column-wise sparseness of stabilizer tableau.
 
-.. module:: __init__
-   :synopsis: The init file for the package PECOS.
-
 .. moduleauthor:: Ciarán Ryan-Anderson <cryanan@sandia.gov; ciaranra@unm.edu>
 
 ------------------------------------------------------------------------------------------------------------------------

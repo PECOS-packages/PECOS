@@ -4,15 +4,22 @@
 //! Paired-tableau contract for deterministic Z measurement.
 //!
 //! `selection` characterizes membership in the stabilizer span and the
-//! unique packed mask. `check_fixed` derives a real phase and checks both
-//! production sign helpers. The caller supplies a complete paired tableau,
-//! Hermitian stabilizers and the correctly sliced and padded columns.
+//! unique packed mask. `check_dispatch` connects that result to the shared
+//! scan on the supplied X planes. `check_fixed` derives a real phase and
+//! checks both sign helpers for the selected mask. The caller supplies a
+//! complete paired tableau with zero padding and Hermitian stabilizers.
+use self::mz_rows::layouts::check_layouts;
+use super::dense_views::transposed;
 use super::set_bits::{bit, clear_lowest};
 use super::{block, check_product, product, scalar, Action};
 use vstd::prelude::*;
 
 #[path = "mz_pivot.rs"]
 mod mz_pivot;
+#[path = "mz_rows.rs"]
+mod mz_rows;
+#[path = "../src/dense_stab_variants/mz_scan.rs"]
+mod mz_scan;
 
 verus! {
 
@@ -52,7 +59,7 @@ spec fn entry(plane: Seq<u64>, n: int, q: int, i: int) -> bool {
 
 proof fn column_bit(plane: Seq<u64>, n: int, q: int, i: int)
     requires
-        0 <= i < n,
+        0 <= i < 64 * width(n),
         0 <= q < n,
         plane.len() == n * width(n),
     ensures
@@ -195,7 +202,35 @@ proof fn coefficients(t: Tableau, m: Seq<u64>, k: int, j: int, dual: bool)
     }
 }
 
-spec fn clear(m: Seq<u64>) -> bool {
+proof fn four_zero(a: u64, b: u64, c: u64, d: u64)
+    ensures
+        (a | b | c | d == 0) == (a == 0 && b == 0 && c == 0 && d == 0),
+{
+    assert((a | b | c | d == 0) == (a == 0 && b == 0 && c == 0 && d == 0)) by (bit_vector);
+}
+
+proof fn skip_four(s: Seq<u64>)
+    requires
+        s.len() >= 4,
+        s[0] == s[1] == s[2] == s[3] == 0,
+    ensures
+        clear(s) == clear(s.subrange(4, s.len() as int)),
+{
+    let tail = s.subrange(4, s.len() as int);
+    if clear(s) {
+        assert forall|k: int| 0 <= k < tail.len() implies #[trigger] tail[k] == 0 by {
+            assert(tail[k] == s[k + 4]);
+        }
+    } else if clear(tail) {
+        assert forall|k: int| 0 <= k < s.len() implies #[trigger] s[k] == 0 by {
+            if k >= 4 {
+                assert(s[k] == tail[k - 4]);
+            }
+        }
+    }
+}
+
+pub(crate) open spec fn clear(m: Seq<u64>) -> bool {
     forall|w: int| 0 <= w < m.len() ==> #[trigger] m[w] == 0
 }
 
@@ -326,6 +361,53 @@ proof fn selection(t: Tableau, q: int, m: Seq<u64>)
         assert(signatures_match(t, a, b));
         assert(a == b);
     }
+}
+
+// Link the production scan and slices to the selection theorem. In the
+// random case no padded generator mask can represent Z on this site.
+fn check_dispatch<'a>(
+    Ghost(t): Ghost<Tableau>,
+    q: usize,
+    stride: usize,
+    sx: &[u64],
+    dx: &'a [u64],
+) -> (result: Option<&'a [u64]>)
+    requires
+        valid(t, q as int),
+        stride == width(t.n),
+        sx@ == t.sx,
+        dx@ == t.dx,
+    ensures
+        result.is_some() == clear(column(t.sx, t.n, q as int)),
+        match result {
+            Some(mask) => mask@ == column(t.dx, t.n, q as int) && support(t, mask@, t.n) == target(
+                t.n,
+                q as int,
+            ),
+            None => forall|m: Seq<u64>|
+                padded(m, t.n) ==> #[trigger] support(t, m, t.n) != target(t.n, q as int),
+        },
+{
+    proof {
+        assert(q * stride + stride <= t.n * stride) by (nonlinear_arith)
+            requires
+                q < t.n,
+                stride > 0,
+        ;
+    }
+    let result = mz_scan::fixed_mask(sx, dx, stride, q);
+    proof {
+        match result {
+            Some(mask) => selection(t, q as int, mask@),
+            None => {
+                assert forall|m: Seq<u64>| padded(m, t.n) implies #[trigger] support(t, m, t.n)
+                    != target(t.n, q as int) by {
+                    selection(t, q as int, m);
+                }
+            },
+        }
+    }
+    result
 }
 
 // In X-before-Z order, i^p X^x Z^z is Hermitian iff p mod 2 = x.z mod 2.
@@ -460,6 +542,12 @@ proof fn word_parity(t: Tableau, m: Seq<u64>, imag: Seq<u64>, w: int, lane: int,
     }
 }
 
+proof fn even_shift(phase: int, crossings: int)
+    ensures
+        (phase + 2 * crossings) % 4 % 2 == phase % 2,
+{
+}
+
 // Z acting on the incoming basis contributes only whole minus signs.
 proof fn crossings(x: Seq<u64>, z: Seq<u64>, width: int, w: int, mask: u64, a: Action)
     ensures
@@ -469,7 +557,10 @@ proof fn crossings(x: Seq<u64>, z: Seq<u64>, width: int, w: int, mask: u64, a: A
     if mask != 0 {
         let lane = mask.trailing_zeros();
         clear_lowest(mask, lane);
-        crossings(x, z, width, w, mask ^ (1u64 << lane), super::act(x, z, width, w, lane, a));
+        even_shift(a.phase, super::dot(a.basis, z, width, w, lane, a.basis.len() as int));
+        let next = super::act(x, z, width, w, lane, a);
+        assert(next.phase % 2 == a.phase % 2);
+        crossings(x, z, width, w, mask ^ (1u64 << lane), next);
     }
 }
 
@@ -598,6 +689,27 @@ proof fn shortcut(t: Tableau, m: Seq<u64>, s: Seq<u64>, i: Seq<u64>, k: int)
     }
 }
 
+// Shared by the column-only and dual-layout verification callers.
+spec fn fixed_input(
+    t: Tableau,
+    q: int,
+    n: int,
+    m: Seq<u64>,
+    signs: Seq<u64>,
+    imag: Seq<u64>,
+    x: Seq<u64>,
+    z: Seq<u64>,
+) -> bool {
+    &&& valid(t, q)
+    &&& t.n == n
+    &&& t.sx == x
+    &&& t.sz == z
+    &&& clear(column(t.sx, t.n, q))
+    &&& m == column(t.dx, t.n, q)
+    &&& hermitian(t, imag)
+    &&& signs.len() == m.len()
+}
+
 // Compose the membership theorem with the verified production helpers.
 // The caller supplies the physical slices. No real-phase premise is needed.
 fn check_fixed(
@@ -611,14 +723,7 @@ fn check_fixed(
     z: &[u64],
 ) -> (result: bool)
     requires
-        valid(t, q as int),
-        t.n == n,
-        t.sx == x@,
-        t.sz == z@,
-        clear(column(t.sx, t.n, q as int)),
-        m@ == column(t.dx, t.n, q as int),
-        hermitian(t, imag@),
-        signs@.len() == m@.len(),
+        fixed_input(t, q as int, n as int, m@, signs@, imag@, x@, z@),
     ensures
         support(t, m@, t.n) == target(t.n, q as int),
         super::single(m@, signs@).is_some() ==> super::single(m@, signs@) == Some(result),

@@ -6,6 +6,13 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- **Fixed:** `run_circuit` on the `pecos_rslib` simulators `StateVec`, `Stabilizer`,
+  `SparseStab` and `StabVec`, and `add_faults` on the last three, now read and check
+  every circuit item (symbol, locations, parameters, Clifford angles) before applying
+  any. A bad item raises the same error as before, but the simulator and its random
+  state are left unchanged (#1937). The Python wrappers in `pecos.simulators` still
+  apply circuits item by item (#1968).
+
 - **Fixed:** The Rust engines (`SparseStabEngine`, `StabilizerEngine`, `StabVecEngine`,
   `DensityMatrixEngine`, the state-vector engines and `CoinTossEngine`) now check every
   command of a message before applying any. A message with an unsupported gate, a

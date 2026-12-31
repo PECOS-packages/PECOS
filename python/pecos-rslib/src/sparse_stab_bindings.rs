@@ -1,7 +1,7 @@
 // Copyright 2026 The PECOS Developers
 use crate::prelude::*;
 use crate::simulator_utils::{
-    GateParams, GateTarget, SymbolEntry, supports_exact, validate_gate_locations,
+    GatePreparation, GateTarget, PreparedGate, PreparedParams, SymbolEntry, supports_exact,
 };
 use pecos_simulators::SparseStabSet;
 use pecos_simulators::clifford_rotation::CliffordRotation;
@@ -26,11 +26,9 @@ pub struct PySparseStab {
 }
 
 #[cfg(test)]
-crate::simulator_utils::direct_surface_test!(
-    direct_surface_matches_predicate,
-    { PySparseStab::new(2, None) },
-    supports_forcing = true
-);
+crate::simulator_utils::direct_surface_test!(direct_surface_matches_predicate, {
+    PySparseStab::new(2, None)
+});
 
 #[cfg(test)]
 crate::simulator_utils::forced_z_surface_test!(
@@ -74,6 +72,12 @@ crate::simulator_utils::random_z_surface_test!(
 
 #[cfg(test)]
 crate::simulator_utils::invalid_forced_z_surface_test!(PySparseStab::new(2, Some(0)));
+
+const PREPARATION: GatePreparation = GatePreparation {
+    supports,
+    reads_forced_outcome: true,
+    clifford_only: true,
+};
 
 fn supports(entry: &SymbolEntry) -> bool {
     supports_exact! { entry;
@@ -188,7 +192,8 @@ impl PySparseStab {
         params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Option<u8>> {
         crate::simulator_utils::validate_qubit(symbol, location, self.inner.qubit_capacity())?;
-        self.dispatch_1q_gate(symbol, location, &GateParams::new(params))
+        let params = PREPARATION.direct_params(symbol, 1, params)?;
+        self.dispatch_1q_gate(symbol, location, &params)
     }
 
     #[pyo3(signature = (symbol, location, params))]
@@ -205,7 +210,8 @@ impl PySparseStab {
             pair.1.0,
             self.inner.qubit_capacity(),
         )?;
-        self.dispatch_2q_gate(symbol, pair, &GateParams::new(params))
+        let params = PREPARATION.direct_params(symbol, 2, params)?;
+        self.dispatch_2q_gate(symbol, pair, &params)
     }
 
     /// Internal gate dispatcher (tuple-based) - for internal use
@@ -326,53 +332,10 @@ impl PySparseStab {
         params: Option<&Bound<'_, PyDict>>,
         py: Python<'_>,
     ) -> PyResult<Py<PyDict>> {
-        let output = PyDict::new(py);
-        let locations_set: Bound<PySet> = locations.clone().cast_into()?;
-        let locations = validate_gate_locations(
-            symbol,
-            &locations_set,
-            supports,
-            self.inner.qubit_capacity(),
-        )?;
-
-        // Check if simulate_gate is False
-        if let Some(p) = params
-            && let Ok(Some(sg)) = p.get_item("simulate_gate")
-            && let Ok(false) = sg.extract::<bool>()
-        {
-            return Ok(output.into());
-        }
-
-        if locations.is_empty() {
-            return Ok(output.into());
-        }
-
-        // Check if params have special keys that require per-location dispatch
-        // Gates with special params need per-location dispatch (forced outcomes,
-        // rotation angles, conditional execution, etc.)
-        let has_special_params = params.is_some_and(|p| !p.is_empty());
-
-        // Fast path: batch dispatch for common gates without special params
-        if !has_special_params
-            && let Some(result) = crate::simulator_utils::try_clifford_batch_dispatch(
-                &mut self.inner,
-                symbol,
-                &locations,
-                py,
-            )?
-        {
-            return Ok(result);
-        }
-
-        // Fallback: per-location dispatch for parameterized/special gates
-        let params = GateParams::new(params);
-        locations.apply_all(py, |target| match target {
-            GateTarget::Single(qubit) => self.dispatch_1q_gate(symbol, qubit, &params),
-            GateTarget::Pair(pair) => self.dispatch_2q_gate(symbol, pair, &params),
-        })
+        let gate =
+            PREPARATION.prepare_gate(symbol, locations, params, self.inner.qubit_capacity())?;
+        self.apply_gate(&gate, py)
     }
-
-    // try_batch_dispatch is now shared via crate::simulator_utils::try_clifford_batch_dispatch
 
     /// Execute a quantum circuit
     #[pyo3(signature = (circuit, removed_locations=None))]
@@ -382,35 +345,9 @@ impl PySparseStab {
         removed_locations: Option<&Bound<'_, PySet>>,
         py: Python<'_>,
     ) -> PyResult<Py<PyDict>> {
-        let results = PyDict::new(py);
-
-        // Iterate over circuit items
-        for item in circuit.call_method0("items")?.try_iter()? {
-            let item = item?;
-            let tuple: Bound<PyTuple> = item.clone().cast_into()?;
-
-            let symbol: String = tuple.get_item(0)?.extract()?;
-            let locations_item = tuple.get_item(1)?;
-            let locations: Bound<PySet> = locations_item.clone().cast_into()?;
-            let params_item = tuple.get_item(2)?;
-            let params: Bound<PyDict> = params_item.clone().cast_into()?;
-
-            // Subtract removed_locations if provided
-            let final_locations = if let Some(removed) = removed_locations {
-                locations.call_method1("__sub__", (removed,))?
-            } else {
-                locations.clone().into_any()
-            };
-
-            // Run the gate
-            let gate_results =
-                self.run_gate_highlevel(&symbol, &final_locations, Some(&params), py)?;
-
-            // Update results
-            results.call_method1("update", (gate_results,))?;
-        }
-
-        Ok(results.into())
+        let gates =
+            PREPARATION.prepare_circuit(circuit, removed_locations, self.inner.qubit_capacity())?;
+        crate::simulator_utils::apply_circuit(py, &gates, |gate| self.apply_gate(gate, py))
     }
 
     /// Add faults by running a circuit
@@ -660,13 +597,34 @@ pub fn adjust_tableau_string(line: &str, is_stab: bool, print_y: bool) -> String
 }
 
 impl PySparseStab {
+    fn apply_gate(&mut self, gate: &PreparedGate, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        if gate.skip {
+            return Ok(PyDict::new(py).unbind());
+        }
+        let symbol = gate.symbol;
+        if gate.batch
+            && let Some(result) = crate::simulator_utils::try_clifford_batch_dispatch(
+                &mut self.inner,
+                symbol,
+                &gate.locations,
+                py,
+            )?
+        {
+            return Ok(result);
+        }
+        gate.locations.apply_all(py, |target| match target {
+            GateTarget::Single(qubit) => self.dispatch_1q_gate(symbol, qubit, &gate.params),
+            GateTarget::Pair(pair) => self.dispatch_2q_gate(symbol, pair, &gate.params),
+        })
+    }
+
     // The location has already been validated for the entire batch.
     #[allow(clippy::too_many_lines)]
     fn dispatch_1q_gate(
         &mut self,
         symbol: &str,
         location: usize,
-        params: &GateParams<'_, '_>,
+        params: &PreparedParams,
     ) -> PyResult<Option<u8>> {
         let q = &[QubitId(location)];
         match symbol {
@@ -822,7 +780,7 @@ impl PySparseStab {
             // Initialization aliases
             "PZ" | "PZForced" | "Init" | "Init +Z" | "init |0>" | "leak" | "leak |0>"
             | "unleak |0>" => {
-                if let Some(forced_value) = params.forced_outcome(symbol, symbol == "PZForced")? {
+                if let Some(forced_value) = params.forced_outcome(symbol)? {
                     // Select the measurement branch, then prepare |0>.
                     let result = self.inner.mz_forced(location, forced_value);
                     if result.outcome {
@@ -855,7 +813,7 @@ impl PySparseStab {
             }
             // Measurement aliases
             "MZ" | "MZForced" | "Measure" | "measure Z" | "Measure +Z" => {
-                if let Some(forced_value) = params.forced_outcome(symbol, symbol == "MZForced")? {
+                if let Some(forced_value) = params.forced_outcome(symbol)? {
                     let result = self.inner.mz_forced(location, forced_value);
                     return Ok(Some(u8::from(result.outcome)));
                 }
@@ -896,7 +854,7 @@ impl PySparseStab {
         &mut self,
         symbol: &str,
         operands: (QubitId, QubitId),
-        params: &GateParams<'_, '_>,
+        params: &PreparedParams,
     ) -> PyResult<Option<u8>> {
         let pair = &[operands];
         match symbol {

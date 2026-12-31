@@ -1,7 +1,7 @@
 // Copyright 2026 The PECOS Developers
 use crate::prelude::*;
 use crate::simulator_utils::{
-    GateParams, GateTarget, SymbolEntry, supports_exact, validate_gate_locations,
+    GatePreparation, GateTarget, PreparedGate, PreparedParams, SymbolEntry, supports_exact,
 };
 //
 // Licensed under the Apache License, Version 2.0 (the "License"); you may not use this file except
@@ -51,6 +51,12 @@ crate::simulator_utils::direct_surface_test!(
         |sim: &mut PyPauliProp| sim.inner.to_pauli_string()
     )
 );
+
+const PREPARATION: GatePreparation = GatePreparation {
+    supports,
+    reads_forced_outcome: false,
+    clifford_only: true,
+};
 
 fn supports(entry: &SymbolEntry) -> bool {
     supports_exact! { entry;
@@ -198,7 +204,8 @@ impl PyPauliProp {
         params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Option<u8>> {
         crate::simulator_utils::validate_qubit(symbol, location, self.inner.qubit_capacity())?;
-        self.dispatch_1q_gate(symbol, location, &GateParams::new(params))
+        let params = PREPARATION.direct_params(symbol, 1, params)?;
+        self.dispatch_1q_gate(symbol, location, &params)
     }
 
     #[pyo3(signature = (symbol, location, params=None))]
@@ -215,7 +222,8 @@ impl PyPauliProp {
             pair.1.0,
             self.inner.qubit_capacity(),
         )?;
-        self.dispatch_2q_gate(symbol, pair, &GateParams::new(params))
+        let params = PREPARATION.direct_params(symbol, 2, params)?;
+        self.dispatch_2q_gate(symbol, pair, &params)
     }
 
     #[pyo3(signature = (symbol, location, params=None))]
@@ -254,50 +262,15 @@ impl PyPauliProp {
         params: Option<&Bound<'_, PyDict>>,
         py: Python<'_>,
     ) -> PyResult<Py<PyDict>> {
-        let output = PyDict::new(py);
-
         if matches!(symbol, "force output" | "check" | "measure") {
             return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
                 "Unsupported gate",
             ));
         }
 
-        let locations_set: Bound<PySet> = locations.clone().cast_into()?;
-        let locations = validate_gate_locations(
-            symbol,
-            &locations_set,
-            supports,
-            self.inner.qubit_capacity(),
-        )?;
-
-        if let Some(p) = params
-            && let Ok(Some(simulate_gate)) = p.get_item("simulate_gate")
-            && let Ok(false) = simulate_gate.extract::<bool>()
-        {
-            return Ok(output.into());
-        }
-
-        if locations.is_empty() {
-            return Ok(output.into());
-        }
-
-        let has_special_params = params.is_some_and(|p| !p.is_empty());
-        if !has_special_params
-            && let Some(result) = crate::simulator_utils::try_clifford_batch_dispatch(
-                &mut self.inner,
-                symbol,
-                &locations,
-                py,
-            )?
-        {
-            return Ok(result);
-        }
-
-        let params = GateParams::new(params);
-        locations.apply_all(py, |target| match target {
-            GateTarget::Single(qubit) => self.dispatch_1q_gate(symbol, qubit, &params),
-            GateTarget::Pair(pair) => self.dispatch_2q_gate(symbol, pair, &params),
-        })
+        let gate =
+            PREPARATION.prepare_gate(symbol, locations, params, self.inner.qubit_capacity())?;
+        self.apply_gate(&gate, py)
     }
 
     /// Check if a qubit has an X operator
@@ -654,13 +627,34 @@ fn convert_paulis(paulis: &Bound<'_, PyDict>) -> PyResult<BTreeMap<String, VecSe
 }
 
 impl PyPauliProp {
+    fn apply_gate(&mut self, gate: &PreparedGate, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        if gate.skip {
+            return Ok(PyDict::new(py).unbind());
+        }
+        let symbol = gate.symbol;
+        if gate.batch
+            && let Some(result) = crate::simulator_utils::try_clifford_batch_dispatch(
+                &mut self.inner,
+                symbol,
+                &gate.locations,
+                py,
+            )?
+        {
+            return Ok(result);
+        }
+        gate.locations.apply_all(py, |target| match target {
+            GateTarget::Single(qubit) => self.dispatch_1q_gate(symbol, qubit, &gate.params),
+            GateTarget::Pair(pair) => self.dispatch_2q_gate(symbol, pair, &gate.params),
+        })
+    }
+
     // The location has already been validated for the entire batch.
     #[expect(clippy::too_many_lines)]
     fn dispatch_1q_gate(
         &mut self,
         symbol: &str,
         location: usize,
-        params: &GateParams<'_, '_>,
+        params: &PreparedParams,
     ) -> PyResult<Option<u8>> {
         let q = &[QubitId(location)];
         match symbol {
@@ -833,7 +827,7 @@ impl PyPauliProp {
         &mut self,
         symbol: &str,
         operands: (QubitId, QubitId),
-        params: &GateParams<'_, '_>,
+        params: &PreparedParams,
     ) -> PyResult<Option<u8>> {
         let pair = &[operands];
         match symbol {

@@ -15,7 +15,9 @@
 
 import pytest
 
-from pecos_rslib import ByteMessage, StateVecEngine
+import json
+
+from pecos_rslib import ByteMessage, Qasm, StateVec, StateVecEngine, run_phir_sim, sim, state_vector
 
 
 def test_simulator_creation() -> None:
@@ -28,6 +30,28 @@ def test_undersized_engine_rejects_qubit() -> None:
     builder.z([2])
     with pytest.raises(RuntimeError, match="qubit 2.*1 qubits"):
         engine.process(builder.build())
+
+
+def _run_phir(num_qubits: int) -> None:
+    program = {
+        "format": "PHIR/JSON",
+        "version": "0.1.0",
+        "ops": [{"data": "qvar_define", "variable": "q", "size": num_qubits}],
+    }
+    run_phir_sim(json.dumps(program), quantum="state-vector")
+
+
+def _run_qasm(num_qubits: int) -> None:
+    program = Qasm.from_string('OPENQASM 2.0; include "qelib1.inc"; qreg q[1]; creg c[1]; measure q -> c;')
+    sim(program).quantum(state_vector().qubits(num_qubits)).run(1)
+
+
+@pytest.mark.parametrize("create", [StateVec, StateVecEngine, _run_phir, _run_qasm])
+def test_register_that_cannot_be_indexed_is_an_ordinary_error(create) -> None:
+    """A register of 64 qubits has too many basis states for a 64-bit index."""
+    create(4)
+    with pytest.raises((ValueError, RuntimeError), match="a 100-qubit register is too large.*at most [0-9]+ qubits"):
+        create(100)
 
 
 def test_bell_state_correlations() -> None:

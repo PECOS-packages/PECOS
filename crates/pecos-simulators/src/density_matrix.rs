@@ -940,7 +940,7 @@ where
 fn check_register_size(num_physical_qubits: usize) {
     crate::qubit_validation::check_register_size(
         num_physical_qubits,
-        crate::qubit_validation::MAX_STATE_VECTOR_QUBITS / 2,
+        crate::qubit_validation::MAX_DENSITY_MATRIX_QUBITS,
         "DensityMatrix",
     );
 }

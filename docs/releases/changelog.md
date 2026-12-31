@@ -30,13 +30,16 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 - **Fixed:** `StabMps::inject_paulis_in_frame` and `StabMps::extract_syndromes`
   check every qubit before they change the state. Before, an invalid qubit late
   in the list left the earlier entries applied. `extract_syndromes` also rejects
-  an ancilla that is a data qubit of any generator.
+  an ancilla that is a data qubit of any generator, with a `ValueError` in Python.
 
 - **Fixed:** State vector and density matrix simulators now reject a register
   whose number of basis states does not fit in `usize`. On 64-bit platforms the
   limit is 63 qubits, or 31 for `DensityMatrix`. Before, a release build wrapped
   the index, so gates could act on the wrong qubit, and `StateVecSoA` with
-  parallel execution could access memory out of bounds.
+  parallel execution could access memory out of bounds. This also rejects a
+  `StateVec` or `SparseStateVecAoS` of 64 or more qubits whose high qubits stay
+  idle, which ran correctly before. The constructors panic. The engine builders
+  and `sim_neo` return an error, and Python raises an ordinary exception.
 
 - **Fixed:** The state vector and density matrix methods that take a basis-state
   index now reject an index outside the register before they change the state.

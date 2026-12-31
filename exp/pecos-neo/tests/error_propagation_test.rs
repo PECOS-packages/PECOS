@@ -7,7 +7,7 @@ use pecos_engines::{
 use pecos_neo::prelude::*;
 use pecos_neo::tool::{
     importance_sampling, monte_carlo, path_enumeration, sim_neo, sim_neo_builder, sparse_stab,
-    subset_simulation,
+    state_vector, subset_simulation,
 };
 use pecos_results::Shot;
 
@@ -234,4 +234,25 @@ fn subset_simulation_rejects_zero_samples_at_build() {
         .quantum(sparse_stab())
         .sampling(subset_simulation(0).score(|_| 0.0).failure(|_| false))
         .build();
+}
+
+/// The `StateVec` constructor panics on this register, with or without workers.
+#[test]
+fn a_state_vector_that_cannot_be_indexed_is_an_error() {
+    let max = usize::BITS as usize - 1;
+    for workers in [1, 2] {
+        let run = |num_qubits| {
+            sim_neo(CommandBuilder::new().pz(&[0]).mz(&[0]).build())
+                .quantum(state_vector())
+                .qubits(num_qubits)
+                .sampling(monte_carlo(4).workers(workers))
+                .run()
+        };
+        assert_eq!(run(max).unwrap().len(), 4);
+        let error = run(max + 1).map(drop).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("a {}-qubit register is too large", max + 1)),
+            "{error}"
+        );
+    }
 }

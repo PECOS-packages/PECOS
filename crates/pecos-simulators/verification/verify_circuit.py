@@ -108,10 +108,13 @@ def _check_adapters() -> None:
         source = _source(name)
         indent = " " * (len(signature) - len(signature.lstrip()))
         body = _unique(source, rf"^{re.escape(signature)} \{{\n(.*?)^{indent}\}}")
-        # A second definition would be a conditional alternative.
+        # A second definition would be a conditional alternative. So would an
+        # import, but only where cfg removes the checked definition.
         code = re.sub(r"//[^\n]*|/\*.*?\*/", " ", source, flags=re.S)
-        _unique(code, rf"\bfn\s+(?:r#)?({re.search(r'fn (\w+)', signature)[1]})\b")
-        if _compact(body) != _compact(expected):
+        function = re.search(r"fn (\w+)", signature)[1]
+        before, *after = re.split(rf"\bfn\s+(?:r#)?{function}\b", code)
+        attributes = re.split(r"[;}]", before)[-1]
+        if len(after) != 1 or "cfg" in attributes or _compact(body) != _compact(expected):
             msg = f"Review {signature}"
             raise ValueError(msg)
     _check_wrappers()

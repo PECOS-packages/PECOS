@@ -38,15 +38,37 @@ pub fn check_qubits(qubits: &[QubitId], num_qubits: usize, simulator: &str) {
 }
 
 /// Largest register whose number of basis states fits in `usize`.
-pub(crate) const MAX_STATE_VECTOR_QUBITS: usize = usize::BITS as usize - 1;
+pub const MAX_STATE_VECTOR_QUBITS: usize = usize::BITS as usize - 1;
+
+/// Largest register of a density matrix, which stores two basis-state indices in one `usize`.
+pub const MAX_DENSITY_MATRIX_QUBITS: usize = MAX_STATE_VECTOR_QUBITS / 2;
 
 /// Check that a simulator can index every basis state of a register.
+///
+/// The state vector and density matrix constructors panic on a register that
+/// fails this check. Code that can return an error calls it first.
+///
+/// # Errors
+/// Returns a message that names the simulator, the register size and the limit.
+pub fn try_register_size(
+    num_qubits: usize,
+    max_qubits: usize,
+    simulator: &str,
+) -> Result<(), String> {
+    if num_qubits > max_qubits {
+        return Err(format!(
+            "{simulator}: a {num_qubits}-qubit register is too large; \
+             its basis-state indices allow at most {max_qubits} qubits"
+        ));
+    }
+    Ok(())
+}
+
+/// Panic if a register fails [`try_register_size`].
 pub(crate) fn check_register_size(num_qubits: usize, max_qubits: usize, simulator: &str) {
-    assert!(
-        num_qubits <= max_qubits,
-        "{simulator}: a {num_qubits}-qubit register is too large; \
-         its basis-state indices allow at most {max_qubits} qubits"
-    );
+    if let Err(message) = try_register_size(num_qubits, max_qubits, simulator) {
+        panic!("{message}");
+    }
 }
 
 /// Number of basis states of a register, for storage with one amplitude per state.

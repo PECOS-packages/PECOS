@@ -1139,11 +1139,7 @@ where
     /// # Panics
     /// Panics if `q` is outside the register.
     pub fn mz_with_work(&mut self, q: usize) -> (MeasurementResult, MeasurementWork) {
-        assert!(
-            q < self.num_qubits,
-            "mz_with_work: qubit {q} is outside the {}-qubit register",
-            self.num_qubits
-        );
+        crate::qubit_validation::check_qubit(q, self.num_qubits, "SparseStab");
         let mut work = MeasurementWork::default();
         let result = self.measure_z::<true>(q, &mut work);
         (result, work)

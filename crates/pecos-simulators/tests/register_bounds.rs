@@ -335,6 +335,15 @@ fn symbolic_simulators_reject_invalid_operands() {
     verify!(SymbolicSparseStabVecSet: x y z h sz mz mz_unrecorded; cx);
 }
 
+#[test]
+fn counted_measurement_rejects_an_out_of_range_qubit() {
+    let message = panic_message(|| {
+        let _ = SparseStab::with_seed(3, 42).mz_with_work(3);
+    });
+    let expected = "SparseStab: qubit 3 is out of range for a 3-qubit register";
+    assert!(message.starts_with(expected), "{message}");
+}
+
 /// The number of basis states must fit in `usize`.
 #[test]
 fn state_vectors_reject_registers_wider_than_their_index() {

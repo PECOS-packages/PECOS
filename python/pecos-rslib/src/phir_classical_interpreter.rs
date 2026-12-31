@@ -21,6 +21,7 @@ use pecos_phir_json::v0_1::classical_interpreter::{
     MeasKey, PhirClassicalInterpreter as RustInterpreter, QOpArgs, ResultValue, YieldedOp,
 };
 use pecos_phir_json::v0_1::environment::DataType;
+use pecos_simulators::qubit_validation::{MAX_STATE_VECTOR_QUBITS, try_register_size};
 use pecos_wasm::ForeignObject;
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
@@ -1117,7 +1118,11 @@ pub fn run_phir_sim(
     // Build quantum engine
     let quantum_engine: Box<dyn pecos_engines::QuantumEngine> = match quantum {
         "stabilizer" => Box::new(SparseStabEngine::new(num_qubits)),
-        "state-vector" => Box::new(StateVecEngine::new(num_qubits)),
+        "state-vector" => {
+            try_register_size(num_qubits, MAX_STATE_VECTOR_QUBITS, "state-vector backend")
+                .map_err(pyo3::exceptions::PyValueError::new_err)?;
+            Box::new(StateVecEngine::new(num_qubits))
+        }
         other => {
             return Err(pyo3::exceptions::PyValueError::new_err(format!(
                 "Unknown quantum backend: '{other}'. Use 'stabilizer' or 'state-vector'."

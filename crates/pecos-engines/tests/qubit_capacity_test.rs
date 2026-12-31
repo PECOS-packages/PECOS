@@ -153,6 +153,29 @@ fn coin_toss_rejects_gate_and_measurement_beyond_capacity() {
     }
 }
 
+/// The simulator constructors panic on these registers, so `build` must check first.
+#[test]
+fn builders_return_an_error_for_a_register_that_cannot_be_indexed() {
+    use pecos_engines::quantum_engine_builder::{
+        QuantumEngineBuilder, density_matrix, state_vector,
+    };
+    let max = usize::BITS as usize - 1;
+    let mut sparse = state_vector().qubits(max + 1);
+    let mut dense = state_vector().parallel(true).qubits(max + 1);
+    let mut density = density_matrix().qubits(max / 2 + 1);
+    for (builder, max) in [
+        (&mut sparse as &mut dyn QuantumEngineBuilder, max),
+        (&mut dense, max),
+        (&mut density, max / 2),
+    ] {
+        let error = builder.build().map(drop).unwrap_err().to_string();
+        let size = format!("a {}-qubit register is too large", max + 1);
+        let limit = format!("at most {max} qubits");
+        assert!(error.contains(&size) && error.contains(&limit), "{error}");
+    }
+    assert!(state_vector().qubits(max).build().is_ok());
+}
+
 #[test]
 fn append_capacity_preflight_rejects_protocol_overflow() {
     let mut builder = ByteMessageBuilder::new();

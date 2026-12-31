@@ -20,6 +20,9 @@ use crate::quantum::{
     CoinTossEngine, DenseStateVecEngine, QuantumEngine, SparseStabEngine, StateVecEngine,
 };
 use pecos_core::errors::PecosError;
+use pecos_simulators::qubit_validation::{
+    MAX_DENSITY_MATRIX_QUBITS, MAX_STATE_VECTOR_QUBITS, try_register_size,
+};
 
 /// Trait for types that can build or configure a quantum engine
 ///
@@ -138,6 +141,8 @@ impl QuantumEngineBuilder for StateVectorEngineBuilder {
         let num_qubits = self.num_qubits.ok_or_else(|| {
             PecosError::Input("Number of qubits not specified for quantum engine".to_string())
         })?;
+        try_register_size(num_qubits, MAX_STATE_VECTOR_QUBITS, "state vector engine")
+            .map_err(PecosError::Input)?;
         if self.parallel || self.num_threads.is_some() {
             // Parallel execution requires the dense StateVecSoA backend
             Ok(Box::new(DenseStateVecEngine::with_parallel(
@@ -434,6 +439,12 @@ impl QuantumEngineBuilder for DensityMatrixEngineBuilder {
                 "Number of qubits not specified for density matrix engine".to_string(),
             )
         })?;
+        try_register_size(
+            num_qubits,
+            MAX_DENSITY_MATRIX_QUBITS,
+            "density matrix engine",
+        )
+        .map_err(PecosError::Input)?;
         Ok(Box::new(crate::quantum::DensityMatrixEngine::new(
             num_qubits,
         )))

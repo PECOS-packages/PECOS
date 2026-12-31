@@ -252,7 +252,7 @@ impl CssUfDecoder {
     /// Returns [`DecoderError::InvalidDimensions`] if `x_syndrome` or
     /// `z_syndrome` does not have exactly one entry per detector of its DEM.
     /// Returns `InvalidSyndrome` naming the sector and its local detector index if
-    /// either sector fires an unflippable detector.
+    /// either sector fires an unflippable detector or violates its parity rules.
     pub fn decode_css(
         &mut self,
         x_syndrome: &[u8],
@@ -281,7 +281,7 @@ impl CssUfDecoder {
     /// Returns [`DecoderError::InvalidDimensions`] if `x_syndrome` or
     /// `z_syndrome` does not have exactly one entry per detector of its DEM.
     /// Returns `InvalidSyndrome` naming the sector and its local detector index if
-    /// either sector fires an unflippable detector.
+    /// either sector fires an unflippable detector or violates its parity rules.
     pub fn count_intersection_erasures(
         &mut self,
         x_syndrome: &[u8],
@@ -326,6 +326,12 @@ impl CssUfDecoder {
             ) {
                 return Err(DecoderError::InvalidSyndrome(format!(
                     "{sector} sector: {message}"
+                )));
+            }
+            if let Some(violation) = decoder.parity_rules.check(|d| syndrome[d] != 0) {
+                return Err(DecoderError::InvalidSyndrome(format!(
+                    "{sector} sector: {}",
+                    violation.message()
                 )));
             }
         }
@@ -379,7 +385,7 @@ impl pecos_decoder_core::ObservableDecoder for CssUfDecoder {
     /// The syndrome is split at `x_num_detectors` into X and Z parts.
     /// Returns the XOR of both observable masks.
     /// # Errors
-    /// Rejects incorrect width or an unflippable firing, naming its index in the
+    /// Rejects incorrect width, an untouched-detector firing or a parity violation, naming indices in the
     /// concatenated syndrome.
     fn decode_obs(
         &mut self,
@@ -394,6 +400,14 @@ impl pecos_decoder_core::ObservableDecoder for CssUfDecoder {
             &self.concatenated_unflippable,
             syndrome,
         )?;
+        for (decoder, offset) in [(&self.x_decoder, 0), (&self.z_decoder, split)] {
+            if let Some(mut violation) = decoder.parity_rules.check(|d| syndrome[d + offset] != 0) {
+                for d in &mut violation.set_detectors {
+                    *d += offset;
+                }
+                return Err(DecoderError::InvalidSyndrome(violation.message()));
+            }
+        }
         let (x_obs, z_obs) = self.decode_validated_css(x_syn, z_syn);
         Ok(pecos_decoder_core::obs_mask::ObsMask::from_u64(
             x_obs ^ z_obs,

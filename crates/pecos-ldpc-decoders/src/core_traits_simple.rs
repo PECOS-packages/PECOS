@@ -68,6 +68,10 @@ impl Decoder for BpOsdDecoder {
         self.decode(input)
     }
 
+    fn parity_rules(&self) -> Option<&pecos_decoder_core::feasibility::ParityRules> {
+        Some(&self.parity_rules)
+    }
+
     fn check_count(&self) -> usize {
         self.check_count()
     }
@@ -86,6 +90,10 @@ impl Decoder for BpLsdDecoder {
         self.decode(input)
     }
 
+    fn parity_rules(&self) -> Option<&pecos_decoder_core::feasibility::ParityRules> {
+        Some(&self.parity_rules)
+    }
+
     fn check_count(&self) -> usize {
         self.check_count()
     }
@@ -102,6 +110,10 @@ impl Decoder for UnionFindDecoder {
 
     fn decode(&mut self, input: &ArrayView1<u8>) -> Result<Self::Result, Self::Error> {
         self.decode(input, &[], 0)
+    }
+
+    fn parity_rules(&self) -> Option<&pecos_decoder_core::feasibility::ParityRules> {
+        Some(&self.parity_rules)
     }
 
     fn check_count(&self) -> usize {
@@ -138,6 +150,10 @@ impl Decoder for BeliefFindDecoder {
 
     fn decode(&mut self, input: &ArrayView1<u8>) -> Result<Self::Result, Self::Error> {
         self.decode(input)
+    }
+
+    fn parity_rules(&self) -> Option<&pecos_decoder_core::feasibility::ParityRules> {
+        self.bp_decoder.parity_rules()
     }
 
     fn check_count(&self) -> usize {

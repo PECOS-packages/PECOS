@@ -111,7 +111,7 @@ mod tests {
     }
 
     #[test]
-    fn test_clear_and_reuse() {
+    fn test_reuse_without_clear() {
         let config = FusionBlossomConfig {
             num_nodes: Some(4),
             num_observables: 1,
@@ -129,9 +129,7 @@ mod tests {
         let syndrome1 = array![1, 0, 0, 1];
         let result1 = decoder.decode(&syndrome1.view()).unwrap();
 
-        // Clear and decode again
-        decoder.clear();
-
+        // The next shot needs no clear(), which would drop the cached solver.
         let syndrome2 = array![0, 1, 1, 0];
         let result2 = decoder.decode(&syndrome2.view()).unwrap();
 

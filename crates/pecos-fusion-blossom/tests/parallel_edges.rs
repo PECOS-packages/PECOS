@@ -182,7 +182,6 @@ fn ties_use_first_public_edge() {
 #[test]
 fn shot_choice_and_static_reported_weight() {
     for solver in SOLVERS {
-        // Even Legacy has an unambiguous path on a single-group graph.
         let mut d = graph(2, &[(0, 1, 20), (1, 0, 30)], solver);
         check_one(
             &mut d,
@@ -215,7 +214,7 @@ fn shot_choice_and_static_reported_weight() {
 
 #[test]
 fn overrides_do_not_change_later_paths() {
-    for solver in [SolverType::Serial, SolverType::Parallel] {
+    for solver in SOLVERS {
         for erasing in [false, true] {
             let mut d = graph(3, &[(0, 1, 20), (0, 1, 2), (0, 2, 6), (2, 1, 6)], solver);
             let plain = SyndromeData::from_defects(vec![0, 1]);
@@ -229,7 +228,9 @@ fn overrides_do_not_change_later_paths() {
                     20,
                 );
             } else {
-                check_one(&mut d, dynamic(&[(0, 40)]), 1, &[0, 1, 0, 0], 2);
+                // Raising the cheap member lifts the pair above the detour.
+                let detour = d.decode_advanced(dynamic(&[(1, 40)])).unwrap();
+                assert_eq!(detour.matched_edges, [2, 3]);
             }
             check_one(&mut d, plain, 1, &[0, 1, 0, 0], 2);
         }
@@ -495,12 +496,11 @@ impl Coverage {
 #[test]
 fn randomized_cached_shots_match_public_subset_oracle() {
     let mut seed = 1930;
-    let solvers = [SolverType::Serial, SolverType::Parallel];
-    let mut coverage = [Coverage::default(), Coverage::default()];
-    for graph_index in 0..64 {
-        // Alternate solvers; Parallel uses a single partition so overrides apply.
-        let solver = solvers[graph_index % 2];
-        let covered = &mut coverage[graph_index % 2];
+    let mut coverage: [Coverage; SOLVERS.len()] = Default::default();
+    for graph_index in 0..32 * SOLVERS.len() {
+        // Rotate solvers; Parallel uses a single partition so overrides apply.
+        let solver = SOLVERS[graph_index % SOLVERS.len()];
+        let covered = &mut coverage[graph_index % SOLVERS.len()];
         let n = 2 + random(&mut seed, 4);
         let edges = random_edges(n, &mut seed);
         let build = || graph(n, &edges, solver);
@@ -528,7 +528,7 @@ fn randomized_cached_shots_match_public_subset_oracle() {
             check_interfaces(&mut cached, &shot, &result.matched_edges, mask);
         }
     }
-    for (solver, c) in solvers.iter().zip(&coverage) {
+    for (solver, c) in SOLVERS.iter().zip(&coverage) {
         assert!(c.plain > 0 && c.erasure > 0 && c.dynamic > 0, "{solver:?}");
         assert!(
             c.duplicate > 0 && c.partial > 0 && c.non_minimum > 0,

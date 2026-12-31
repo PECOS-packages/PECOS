@@ -906,37 +906,21 @@ fn build_belief_find(_dem: &str) -> Result<Box<dyn ObservableDecoder>, DecoderEr
 
 #[cfg(feature = "ldpc")]
 fn build_union_find(dem: &str) -> Result<Box<dyn ObservableDecoder>, DecoderError> {
-    let mut matrix = pecos_decoder_core::DemCheckMatrix::from_dem_str(dem)?;
-    let kept: Vec<_> = matrix
-        .error_priors
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &p)| (p > 0.0).then_some(i))
-        .collect();
-    matrix.check_matrix = matrix
-        .check_matrix
-        .select(pecos_decoder_core::ndarray::Axis(1), &kept);
-    matrix.observable_matrix = matrix
-        .observable_matrix
-        .select(pecos_decoder_core::ndarray::Axis(1), &kept);
-    matrix.error_priors = kept.iter().map(|&i| matrix.error_priors[i]).collect();
-    matrix.num_mechanisms = kept.len();
+    let (matrix, support) = pecos_decoder_core::DemCheckMatrix::from_dem_str(dem)?.reduce_support();
+    matrix.ensure_nonempty_support()?;
     let sparse = crate::SparseMatrix::from_dense(&matrix.check_matrix.view());
     let decoder = crate::UnionFindDecoder::new(&sparse, crate::UfMethod::Inversion)
         .map_err(DecoderError::from)?;
     let llrs = matrix
         .error_priors
         .iter()
-        .map(|&probability| {
-            if probability > 0.0 && probability < 1.0 {
-                ((1.0 - probability) / probability).ln()
-            } else {
-                0.0
-            }
-        })
+        .map(|&probability| ((1.0 - probability) / probability).ln())
         .collect();
     Ok(Box::new(
-        crate::WeightedUnionFindDecoder::new(decoder, matrix, llrs).map_err(internal)?,
+        crate::WeightedUnionFindDecoder::new(decoder, matrix, llrs)
+            .map_err(internal)?
+            .with_support(support)
+            .map_err(internal)?,
     ))
 }
 
@@ -3422,26 +3406,27 @@ mod projection_tests {
         }
     }
 
-    // contract: graphlike phase-1 slices can leave raw hyperedges for phase 2 to project.
+    // contract: phase 2 projects hyperedges outside phase 1 and names its typed policy.
     #[cfg(feature = "uf")]
     #[test]
     fn beam_phase_two_projects_and_names_typed_policy() {
-        let coords = "detector(0,0,0) D0\ndetector(0,0,3) D1\ndetector(0,0,6) D2\n";
+        // Check projection directly and through both beam construction paths.
         let mut spec = DecoderSpec::parse("beamsearch:k=1,step=1,buf=1").unwrap();
         let DecoderSpec::BeamSearch(config) = &mut spec else {
             unreachable!()
         };
         *config.phase2 = DecoderSpec::parse("astar").unwrap();
-        let mut decoder = spec
-            .build(&DecodeModel::SingleDem(format!("{RAW}{coords}")))
-            .unwrap();
+        let phase2 = |text| {
+            let model = DecodeModel::StructuredDem(StructuredDem::from_dem_str(text).unwrap());
+            build_in_context(
+                &config.phase2,
+                &model,
+                &ProjectionContext::default().phase2(),
+            )
+        };
+        let mut decoder = phase2(RAW).unwrap();
         assert!(decoder.decode_obs(&[0, 0, 0]).unwrap().is_zero());
-        let text = format!("{IRREDUCIBLE}{coords}");
-        let error = spec
-            .build(&DecodeModel::SingleDem(text.clone()))
-            .err()
-            .unwrap()
-            .to_string();
+        let error = phase2(IRREDUCIBLE).err().unwrap().to_string();
         for part in [
             "astar",
             "beamsearch phase-2 decoder",
@@ -3453,12 +3438,40 @@ mod projection_tests {
         ] {
             assert!(error.contains(part), "{error}");
         }
+        // Only phase 2 sees the all-negative hyperedge. D3 gives phase 1
+        // a graphlike window to build.
+        let coords = "detector(0,0,-1) D0\ndetector(0,0,-1) D1\ndetector(0,0,-1) D2\nerror(0.1) D3";
+        LEAF_MODELS.with(|models| models.borrow_mut().clear());
+        let mut beam = spec
+            .build(&DecodeModel::SingleDem(format!("{RAW}{coords}")))
+            .unwrap();
+        assert_eq!(beam.decode_to_observables(&[1, 1, 1, 0]).unwrap(), 1);
+        LEAF_MODELS.with(|models| {
+            let models = models.borrow();
+            let Some(DecodeModel::StructuredDem(projected)) = models.last() else {
+                panic!("expected phase-2 projection");
+            };
+            assert_eq!(projected.errors[0].components.len(), 2);
+        });
+        let text = format!("{IRREDUCIBLE}{coords}");
+        for model in [
+            DecodeModel::SingleDem(text.clone()),
+            DecodeModel::StructuredDem(StructuredDem::from_dem_str(&text).unwrap()),
+        ] {
+            let error = spec.build(&model).err().unwrap().to_string();
+            assert!(error.contains("1 irreducible errors"), "{error}");
+            assert!(error.contains("beamsearch phase-2 decoder"), "{error}");
+        }
+        let mut beam = spec
+            .build(&DecodeModel::SingleDem(DECOMPOSED.into()))
+            .unwrap();
+        assert!(beam.decode_obs(&[0, 0, 0]).unwrap().is_zero());
         let DecoderSpec::BeamSearch(config) = &mut spec else {
             unreachable!()
         };
         *config.phase2 = with_drop("astar");
         let error = spec
-            .build(&DecodeModel::SingleDem(text))
+            .build(&DecodeModel::SingleDem(IRREDUCIBLE.into()))
             .err()
             .unwrap()
             .to_string();
@@ -3471,6 +3484,7 @@ mod projection_tests {
 #[cfg(all(test, feature = "uf", feature = "tesseract", feature = "ldpc"))]
 mod unflippable_tests {
     use super::*;
+    use crate::batch::DecoderFactory;
     fn with_timeout(test: impl FnOnce() + Send + 'static) {
         let (send, receive) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -3480,6 +3494,258 @@ mod unflippable_tests {
         receive
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("decoder failed or timed out");
+    }
+
+    #[cfg(all(feature = "pymatching", feature = "fusion-blossom"))]
+    #[test]
+    fn parity_issue_composites() {
+        for name in [
+            "perturbed",
+            "beamsearch",
+            "pecos_uf_correlated",
+            "belief_matching",
+            "belief_matching_correlated",
+            "belief_matching_mgbp",
+            "k_mwpm",
+            "fusion_blossom",
+            "fusion_blossom_serial",
+            "fusion_blossom_parallel",
+            "fusion_blossom_correlated",
+            "perturbed_fb_corr",
+            "belief_matching_hybrid:error(0.1) D0 D1 L0\nerror(0.1) D2",
+        ] {
+            with_timeout(move || {
+                let dem = "error(0.1) D0 D1 L0\nerror(0.1) D2";
+                let spec = DecoderSpec::parse(name).unwrap();
+                let prepared = spec.decode_model(dem).unwrap();
+                let mut decoder = spec.build(&prepared.model).unwrap();
+                let result = decoder.decode_obs(&[1, 0, 0]);
+                assert!(
+                    matches!(result, Err(DecoderError::InvalidSyndrome(_))),
+                    "{name}: {result:?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn deep_component_column_decodes_on_every_spec() {
+        for name in [
+            "astar",
+            "astar_full",
+            "pecos_uf",
+            "pecos_uf:balanced",
+            "pecos_uf:accurate",
+            "pecos_uf:bp",
+            "pecos_uf:bp_serial",
+            "pecos_uf_correlated",
+            "tesseract",
+            "tesseract_trellis",
+            "union_find",
+            "bp_lsd",
+            "bp_osd",
+            "belief_find",
+            #[cfg(feature = "relay-bp")]
+            "relay_bp",
+            #[cfg(feature = "relay-bp")]
+            "min_sum_bp",
+            #[cfg(feature = "mwpf")]
+            "mwpf",
+            #[cfg(feature = "pymatching")]
+            "pymatching",
+            #[cfg(feature = "pymatching")]
+            "pymatching_uncorrelated",
+        ] {
+            with_timeout(move || {
+                let dem = "error(0.1) D0 D14 L0\nerror(0.1) D1 D9\nerror(0.1) D2 D16\nerror(0.1) D3 D8\nerror(0.1) D4 D16\nerror(0.1) D5 D9\nerror(0.1) D6 D13\nerror(0.1) D7 D10\nerror(0.1) D7 D16\nerror(0.1) D8 D14\nerror(0.1) D9 D12\nerror(0.1) D10 D15\nerror(0.1) D11 D15\nerror(0.1) D12 D14\nerror(0.1) D13 D15\nerror(0.1) D14 D16";
+                let mut decoder = DecoderSpec::parse(name)
+                    .unwrap()
+                    .build(&DecodeModel::SingleDem(dem.into()))
+                    .unwrap();
+                let mut syndrome = [0; 17];
+                syndrome[0] = 1;
+                syndrome[14] = 1;
+                let result = decoder.decode_obs(&syndrome);
+                assert!(result.is_ok(), "{name}: {result:?}");
+            });
+        }
+    }
+
+    const SUPPORT_REDUCING_SPECS: &[&str] = &[
+        "union_find",
+        "bp_osd",
+        "bp_lsd",
+        "belief_find",
+        #[cfg(feature = "relay-bp")]
+        "relay_bp",
+        #[cfg(feature = "relay-bp")]
+        "min_sum_bp",
+    ];
+
+    #[test]
+    fn parity_issue_and_biased_support() {
+        for name in [
+            "astar",
+            "astar_full",
+            "pecos_uf",
+            "pecos_uf:balanced",
+            "pecos_uf:accurate",
+            "pecos_uf:bp",
+            "pecos_uf:bp_serial",
+            "tesseract",
+            "tesseract_trellis",
+            "union_find",
+            "bp_lsd",
+            "bp_osd",
+            "belief_find",
+            #[cfg(feature = "relay-bp")]
+            "relay_bp",
+            #[cfg(feature = "relay-bp")]
+            "min_sum_bp",
+            #[cfg(feature = "mwpf")]
+            "mwpf",
+            #[cfg(feature = "pymatching")]
+            "pymatching",
+            #[cfg(feature = "pymatching")]
+            "pymatching_uncorrelated",
+        ] {
+            with_timeout(move || {
+                let dem = "error(0.1) D0 D1 L0\nerror(0.1) D2\ndetector D3";
+                let mut decoder = DecoderSpec::parse(name)
+                    .unwrap()
+                    .build(&DecodeModel::SingleDem(dem.into()))
+                    .unwrap();
+                let error = decoder.decode_obs(&[1, 0, 0, 0]).unwrap_err();
+                assert!(
+                    matches!(error, DecoderError::InvalidSyndrome(_)),
+                    "{name}: {error}"
+                );
+                assert!(error.to_string().contains("detector 0 is set in the syndrome the decoder received, inside a set of 2 detectors"), "{name}: {error}");
+                assert_eq!(
+                    decoder.decode_obs(&[1, 1, 0, 0]).unwrap().to_u64(),
+                    Some(1),
+                    "{name}"
+                );
+            });
+        }
+        for &name in SUPPORT_REDUCING_SPECS {
+            with_timeout(move || {
+                let plain = pecos_decoder_core::errors::parity_rule_message(&[0], 2);
+                for certain in ["", "error(1) L0\n", "error(1) D0\nerror(1) D0 L0\n"] {
+                    let mut decoder = DecoderSpec::parse(name)
+                        .unwrap()
+                        .build(&DecodeModel::SingleDem(format!(
+                            "{certain}error(0.1) D0 D1"
+                        )))
+                        .unwrap();
+                    let error = decoder.decode_obs(&[1, 0]).unwrap_err();
+                    assert!(!error.to_string().contains("shot XOR"), "{name}: {error}");
+                    assert!(
+                        matches!(error, DecoderError::InvalidSyndrome(ref message) if message == &plain),
+                        "{name}: {error}"
+                    );
+                }
+                let mut decoder = DecoderSpec::parse(name)
+                    .unwrap()
+                    .build(&DecodeModel::SingleDem(
+                        "error(1) D0 D2\nerror(0.1) D0 D1".into(),
+                    ))
+                    .unwrap();
+                decoder.decode_obs(&[1, 0, 1]).unwrap();
+                let error = decoder.decode_obs(&[0, 0, 1]).unwrap_err();
+                assert!(
+                    matches!(error, DecoderError::InvalidSyndrome(_)),
+                    "{name}: {error}"
+                );
+                assert!(
+                    error.to_string().contains("must have even parity"),
+                    "{name}: {error}"
+                );
+                assert!(error.to_string().contains(&plain), "{name}: {error}");
+                let dead = decoder.decode_obs(&[1, 0, 0]).unwrap_err();
+                assert!(matches!(dead, DecoderError::InvalidSyndrome(_)));
+                assert!(dead.to_string().contains("detector 2 fired"), "{dead}");
+                for rejection in [error, dead] {
+                    let message = rejection.to_string();
+                    for part in [
+                        "shot XOR",
+                        "certain (p=1) mechanisms",
+                        "may be inconsistent",
+                        "Check the DEM's p=1 lines.",
+                    ] {
+                        assert!(message.contains(part), "{name}: {message}");
+                    }
+                }
+            });
+        }
+    }
+
+    fn assert_bias_rejection(dem: &str, shot: &[u8], details: &[&str], explained: bool) {
+        for &name in SUPPORT_REDUCING_SPECS {
+            let (dem, shot) = (dem.to_owned(), shot.to_vec());
+            let details: Vec<String> = details.iter().map(|&d| d.to_owned()).collect();
+            with_timeout(move || {
+                let mut decoder = DecoderSpec::parse(name)
+                    .unwrap()
+                    .build(&DecodeModel::SingleDem(dem))
+                    .unwrap();
+                let error = decoder.decode_obs(&shot).unwrap_err();
+                assert!(
+                    matches!(error, DecoderError::InvalidSyndrome(_)),
+                    "{name}: {error}"
+                );
+                let message = error.to_string();
+                for detail in &details {
+                    assert!(message.contains(detail.as_str()), "{name}: {message}");
+                }
+                assert_eq!(message.contains("shot XOR"), explained, "{name}: {message}");
+            });
+        }
+    }
+
+    fn assert_unrelated_bias(dem: &str, shot: &[u8], detail: &str) {
+        assert_bias_rejection(dem, shot, &[detail], false);
+    }
+
+    #[test]
+    fn unrelated_bias_parity() {
+        // Both rules fail after biasing, but only the second changed parity.
+        assert_unrelated_bias(
+            "error(0.1) D0 D1\nerror(0.1) D2 D3\nerror(1) D2",
+            &[1, 0, 0, 0],
+            "detector 0 is set",
+        );
+    }
+
+    #[test]
+    fn unrelated_bias_even_flips() {
+        // Two flips inside the reported rule leave it odd.
+        assert_unrelated_bias(
+            "error(0.1) D0 D1\nerror(1) D0 D1 L0",
+            &[1, 0],
+            "detector 1 is set",
+        );
+    }
+
+    #[test]
+    fn unrelated_bias_dead_detector() {
+        // D3 has a fixed flip, but only D2 fires after biasing.
+        assert_unrelated_bias(
+            "error(0.1) D0 D1\nerror(1) D3",
+            &[0, 0, 1, 1],
+            "detector 2 fired",
+        );
+    }
+
+    #[test]
+    fn later_dead_detector_bias_explains() {
+        // D2 fires first with no fixed flip; D3 fires only because of its fixed flip.
+        assert_bias_rejection(
+            "error(0.1) D0 D1\nerror(1) D3",
+            &[0, 0, 1, 0],
+            &["detector 2 fired", "(2 dead detectors fired)"],
+            true,
+        );
     }
 
     #[test]
@@ -3579,6 +3845,54 @@ mod unflippable_tests {
     }
 
     #[cfg(feature = "pymatching")]
+    #[test]
+    fn beam_refuses_truncated_core_column() {
+        let model = DecodeModel::SingleDem(
+            "error(0.1) D5 L0
+             error(0.1) D0 D4 L0
+             error(0.1) D1 D3 L1
+             detector(0,0,0) D0
+             detector(1,0,0) D1
+             detector(2,0,1) D2
+             detector(3,0,1) D3
+             detector(4,0,2) D4
+             detector(5,0,2) D5"
+                .into(),
+        );
+        for name in [
+            "beamsearch:step=1,buffer=1",
+            "beamsearch:step=1",
+            "beamsearch:step=1,buffer=0",
+        ] {
+            let result = DecoderSpec::parse(name).unwrap().build(&model);
+            let Err(DecoderError::InvalidConfiguration(message)) = result else {
+                panic!("{name} must refuse a truncated core column");
+            };
+            assert!(message.contains("buffer 1"), "{message}");
+            assert!(message.contains("longest component span 2"), "{message}");
+            assert!(message.contains("D0 at time 0, D4 at time 2"), "{message}");
+            assert!(
+                message.contains("without a time coordinate has time 0"),
+                "{message}"
+            );
+            assert!(message.contains("core_extend 0"), "{message}");
+            assert!(message.contains("raise buffer to at least 2"), "{message}");
+        }
+        let mut decoder = DecoderSpec::parse("beamsearch:step=1,buffer=2")
+            .unwrap()
+            .build(&model)
+            .unwrap();
+        assert_eq!(
+            decoder.decode_to_observables(&[1, 0, 0, 0, 1, 0]).unwrap(),
+            1
+        );
+        assert!(matches!(
+            decoder.decode_obs(&[1, 0, 0, 0, 0, 0]),
+            Err(DecoderError::InvalidSyndrome(_))
+        ));
+    }
+
+    #[cfg(feature = "pymatching")]
     fn assert_beam_matches_pymatching(dem: &str, syndrome: &[u8]) {
         let model = DecodeModel::SingleDem(dem.into());
         let predict = |name| {
@@ -3610,6 +3924,18 @@ mod unflippable_tests {
                    detector(4,0,0) D4
                    detector(5,0,0) D5";
         assert_beam_matches_pymatching(dem, &[0, 0, 1, 0, 1, 0]);
+    }
+
+    #[cfg(feature = "pymatching")]
+    #[test]
+    fn beam_defers_window_parity_to_pymatching() {
+        // Each pair must have even parity in the window. PyMatching keeps
+        // the D1-D2 edge of the cancelling triangle in the full model.
+        let dem = "error(0.1) D0 D1
+                   error(0.1) D2 D3
+                   error(0.1) D4 D5
+                   error(0.1) D1 D2 L0 ^ D2 D4 ^ D1 D4";
+        assert_beam_matches_pymatching(dem, &[0, 1, 1, 0, 0, 0]);
     }
 
     #[cfg(feature = "pymatching")]
@@ -3653,21 +3979,20 @@ mod unflippable_tests {
     }
 
     #[test]
-    fn union_find_certain_columns_do_not_add_hangs() {
+    fn union_find_rejects_biased_out_of_span_shots() {
         with_timeout(|| {
             let mut decoder = build_union_find("error(1) D0\nerror(0.1) D0 D1 L0").unwrap();
-            for (syndrome, expected) in [([0, 0], 0), ([1, 0], 0), ([0, 1], 1), ([1, 1], 1)] {
-                assert_eq!(
-                    decoder.decode_obs(&syndrome).unwrap().to_u64(),
-                    Some(expected)
-                );
+            for syndrome in [[0, 0], [1, 1]] {
+                assert!(matches!(
+                    decoder.decode_obs(&syndrome),
+                    Err(DecoderError::InvalidSyndrome(_))
+                ));
             }
-            assert!(
-                build_union_find("detector D0")
-                    .unwrap()
-                    .decode_obs(&[0])
-                    .is_ok()
-            );
+            assert_eq!(decoder.decode_obs(&[1, 0]).unwrap().to_u64(), Some(0));
+            assert_eq!(decoder.decode_obs(&[0, 1]).unwrap().to_u64(), Some(1));
+            assert!(build_union_find("detector D0").is_err());
+            let mut decoder = build_union_find("error(1) D0 L0\nerror(0.1) D0 L1").unwrap();
+            assert_eq!(decoder.decode_obs(&[0]).unwrap().to_u64(), Some(3));
         });
     }
 }

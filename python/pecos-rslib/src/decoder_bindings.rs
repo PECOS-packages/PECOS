@@ -758,8 +758,7 @@ fn fusion_blossom_config(
 /// # Decoding
 ///
 /// ```python
-/// result = decoder.decode_syndrome(syndrome)
-/// decoder.clear()  # Reset for next shot (efficient reuse)
+/// result = decoder.decode_syndrome(syndrome)  # no reset needed between shots
 /// ```
 #[pyclass(name = "FusionBlossomDecoder", module = "pecos_rslib.decoders")]
 pub struct PyFusionBlossomDecoder {
@@ -807,7 +806,8 @@ impl PyFusionBlossomDecoder {
     ///
     /// * `num_nodes` - Number of detector nodes
     /// * `num_observables` - Number of logical observables (default: 1)
-    /// * `solver` - Solver type: "serial" or "legacy" (default: "serial")
+    /// * `solver` - Solver type: "serial" or "legacy" (default: "serial"). Both use
+    ///   Serial decoding. "legacy" ignores `max_tree_size`.
     /// * `max_tree_size` - Maximum alternating-tree size before collapse (default: unlimited)
     #[new]
     #[pyo3(signature = (num_nodes, num_observables=1, solver="serial", *, max_tree_size=None))]
@@ -850,8 +850,8 @@ impl PyFusionBlossomDecoder {
     ///   The lowest-weight member for the shot supplies the observable flips.
     ///   Ties go to the first mechanism in the DEM. Mechanisms touching more
     ///   than two detectors after combining `^` components are skipped.
-    /// * `solver_type` - "serial" (default) or "legacy". Both support parallel
-    ///   edges. Serial is usually faster.
+    /// * `solver_type` - "serial" (default) or "legacy". Both use Serial
+    ///   decoding and support parallel edges.
     ///
     /// # Example
     ///
@@ -1081,9 +1081,10 @@ impl PyFusionBlossomDecoder {
             .map_err(decoder_runtime_error_to_py)
     }
 
-    /// Clear decoder state for efficient reuse.
+    /// Drop the cached solver so the next decode rebuilds it.
     ///
-    /// Call this between decoding shots instead of creating a new decoder.
+    /// Decodes do not need this between shots: each decode starts from a
+    /// clean solver state.
     fn clear(&mut self) {
         self.inner.clear();
     }
@@ -3506,7 +3507,8 @@ impl DemDecoderConfig {
 /// `num_mechanisms` and repr. Empty reduced support raises `ValueError`.
 /// `decode_syndrome` validates length and binary values, applies both biases,
 /// and raises `ValueError` naming the lowest fired dead detector and count.
-/// Declared-but-unused detectors are included. Union-find does not reduce.
+/// Declared-but-unused detectors are included. Union-find reduces support
+/// without merging duplicates.
 /// The result provides `observable_flips`, like `PyMatching` and Tesseract.
 ///
 /// # Example
@@ -3562,16 +3564,14 @@ impl PyDemAwareDecoder {
         if let Some(rate) = config.error_rate() {
             dcm.error_priors.fill(rate);
         }
-        let support = if merges_duplicates {
-            let (reduced, support) = dcm.merge_duplicate_symptoms().reduce_support();
-            reduced
-                .ensure_nonempty_support()
-                .map_err(decoder_runtime_error_to_py)?;
-            dcm = reduced;
-            support
-        } else {
-            pecos_decoder_core::DemSupport::default()
-        };
+        if merges_duplicates {
+            dcm = dcm.merge_duplicate_symptoms();
+        }
+        let (reduced, support) = dcm.reduce_support();
+        reduced
+            .ensure_nonempty_support()
+            .map_err(decoder_runtime_error_to_py)?;
+        dcm = reduced;
 
         // The check matrix shape and observable map are structural properties of
         // the DEM and are deliberately never accepted as caller overrides.
@@ -3843,31 +3843,55 @@ impl PyDemAwareDecoder {
     /// Raises `ValueError` for wrong length, non-binary input, or fired dead
     /// detectors after biasing, including declared-but-unused detectors.
     fn decode_syndrome(&mut self, mut syndrome: Vec<u8>) -> PyResult<PyDemAwareResult> {
+        use pecos_decoder_core::Decoder;
+
         self.support
             .bias_syndrome(&mut syndrome, self.dem_check_matrix.num_detectors)
             .map_err(decoder_runtime_error_to_py)?;
         let arr = Array1::from_vec(syndrome);
+        let ldpc_error = |mut error, rules| {
+            if let pecos_decoders::LdpcError::InvalidSyndrome(message) = &mut error {
+                self.support
+                    .append_bias_explanation(message, arr.view(), rules);
+            }
+            decoder_runtime_error_to_py(error)
+        };
+        let relay_error = |mut error, rules| {
+            if let pecos_decoders::RelayBpError::InvalidSyndrome(message) = &mut error {
+                self.support
+                    .append_bias_explanation(message, arr.view(), rules);
+            }
+            relay_error_to_py(error)
+        };
         let (decoding, converged, iterations) = match &mut self.inner {
             InnerDecoder::BpOsd(d) => {
-                let r = d.decode(&arr.view()).map_err(decoder_runtime_error_to_py)?;
+                let r = d
+                    .decode(&arr.view())
+                    .map_err(|error| ldpc_error(error, d.parity_rules()))?;
                 (r.decoding.to_vec(), r.converged, r.iterations)
             }
             InnerDecoder::BpLsd(d) => {
-                let r = d.decode(&arr.view()).map_err(decoder_runtime_error_to_py)?;
+                let r = d
+                    .decode(&arr.view())
+                    .map_err(|error| ldpc_error(error, d.parity_rules()))?;
                 (r.decoding.to_vec(), r.converged, r.iterations)
             }
             InnerDecoder::UnionFind(d) => {
                 let r = d
                     .decode(&arr.view(), &[], 0)
-                    .map_err(decoder_runtime_error_to_py)?;
+                    .map_err(|error| ldpc_error(error, d.parity_rules()))?;
                 (r.decoding.to_vec(), r.converged, r.iterations)
             }
             InnerDecoder::RelayBp(d) => {
-                let r = d.decode(&arr.view()).map_err(relay_error_to_py)?;
+                let r = d
+                    .decode(&arr.view())
+                    .map_err(|error| relay_error(error, d.parity_rules()))?;
                 (r.decoding.to_vec(), r.converged, r.iterations)
             }
             InnerDecoder::MinSumBp(d) => {
-                let r = d.decode(&arr.view()).map_err(relay_error_to_py)?;
+                let r = d
+                    .decode(&arr.view())
+                    .map_err(|error| relay_error(error, d.parity_rules()))?;
                 (r.decoding.to_vec(), r.converged, r.iterations)
             }
         };

@@ -191,7 +191,9 @@ fn relay_order_batch_splitting_and_reuse_are_independent() {
 
 #[test]
 fn zero_pre_iter_failed_decode_does_not_reuse_previous_correction() {
-    let matrix = ndarray::arr2(&[[1, 0], [0, 0]]);
+    // First syndrome is column 1; second is columns 0 XOR 1. Both are
+    // in span, but the latter needs more than the one allowed BP iteration.
+    let matrix = ndarray::arr2(&[[1, 1], [1, 0]]);
     let build = || {
         RelayBpBuilder::new(&matrix.view())
             .error_priors(&[0.1; 2])

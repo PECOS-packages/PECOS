@@ -58,7 +58,8 @@ fn create_test_syndrome_small() -> Array1<u8> {
 }
 
 fn create_test_syndrome_large() -> Array1<u8> {
-    arr1(&[1, 0, 1, 0, 1, 0, 1, 0, 1, 0])
+    // H·e for errors on columns 0 and 1 of create_large_test_pcm.
+    arr1(&[1, 0, 1, 1, 0, 1, 1, 0, 1, 1])
 }
 
 // ============================================================================

@@ -3143,10 +3143,6 @@ class SurfaceDecoder:
             else:
                 result = decoder.decode_syndrome(events_flat.tolist())
 
-                # For FusionBlossom, need to clear state for next decode
-                if self.decoder_type == DecoderType.FUSION_BLOSSOM:
-                    decoder.clear()
-
                 correction = array(list(result.observable_flips), dtype=dtypes.uint8)
                 weight = result.weight
         else:
@@ -3203,10 +3199,6 @@ class SurfaceDecoder:
                 weight = result.cost
             else:
                 result = decoder.decode_syndrome(events_flat.tolist())
-
-                # For FusionBlossom, need to clear state for next decode
-                if self.decoder_type == DecoderType.FUSION_BLOSSOM:
-                    decoder.clear()
 
                 correction = array(list(result.observable_flips), dtype=dtypes.uint8)
                 weight = result.weight

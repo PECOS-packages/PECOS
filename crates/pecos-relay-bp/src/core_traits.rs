@@ -58,6 +58,10 @@ impl Decoder for RelayBpDecoder {
         self.decode(input)
     }
 
+    fn parity_rules(&self) -> Option<&pecos_decoder_core::feasibility::ParityRules> {
+        Some(&self.parity_rules)
+    }
+
     fn check_count(&self) -> usize {
         self.check_count()
     }
@@ -73,6 +77,10 @@ impl Decoder for MinSumBpDecoder {
 
     fn decode(&mut self, input: &ArrayView1<u8>) -> Result<Self::Result, Self::Error> {
         self.decode(input)
+    }
+
+    fn parity_rules(&self) -> Option<&pecos_decoder_core::feasibility::ParityRules> {
+        Some(&self.parity_rules)
     }
 
     fn check_count(&self) -> usize {

@@ -284,3 +284,27 @@ pub fn unflippable_detector_message(
     }
     None
 }
+
+/// Describe a parity violation using the received syndrome's detector indices.
+#[must_use]
+pub fn parity_rule_message(set_detectors: &[usize], rule_size: usize) -> String {
+    let mut detectors = set_detectors.to_vec();
+    detectors.sort_unstable();
+    let mut shown = detectors
+        .iter()
+        .take(10)
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if detectors.len() > 10 {
+        shown.push_str(", ...");
+    }
+    let (noun, verb) = if detectors.len() == 1 {
+        ("detector", "is")
+    } else {
+        ("detectors", "are")
+    };
+    format!(
+        "no combination of error mechanisms in the decoder's model produces this syndrome: {noun} {shown} {verb} set in the syndrome the decoder received, inside a set of {rule_size} detectors that must have even parity; the shot came from a different model, or a projection (such as irreducible=drop or a logical-subgraph projection) removed the mechanisms that would explain it"
+    )
+}

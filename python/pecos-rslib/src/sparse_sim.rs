@@ -12,7 +12,7 @@
 
 use crate::prelude::*;
 use crate::simulator_utils::{
-    SymbolEntry, extract_forced_outcome, supports_exact, validate_gate_locations,
+    GatePreparation, GateTarget, PreparedGate, PreparedParams, SymbolEntry, supports_exact,
 };
 use pyo3::IntoPyObjectExt;
 use pyo3::prelude::*;
@@ -24,11 +24,9 @@ pub struct SparseSim {
 }
 
 #[cfg(test)]
-crate::simulator_utils::direct_surface_test!(
-    direct_surface_matches_predicate,
-    { SparseSim::new(2) },
-    supports_forcing = true
-);
+crate::simulator_utils::direct_surface_test!(direct_surface_matches_predicate, {
+    SparseSim::new(2)
+});
 
 #[cfg(test)]
 crate::simulator_utils::forced_z_surface_test!(
@@ -74,6 +72,31 @@ crate::simulator_utils::random_z_surface_test!(
 crate::simulator_utils::invalid_forced_z_surface_test!(SparseSim {
     inner: SparseStab::with_seed(2, 0)
 });
+
+#[test]
+fn invalid_final_gate_leaves_circuit_unapplied() {
+    Python::initialize();
+    Python::attach(|py| {
+        let circuit = pyo3::types::PyModule::from_code(
+            py,
+            pyo3::ffi::c_str!(
+                "def items():\n    yield 'H', {0}, {}\n    yield 'MZForced', {1}, {}"
+            ),
+            pyo3::ffi::c_str!("circuit.py"),
+            pyo3::ffi::c_str!("sparse_sim_test_circuit"),
+        )
+        .unwrap();
+        let mut sim = SparseSim::new(2);
+        let before = (sim.stab_tableau(), sim.destab_tableau());
+        let error = sim.run_circuit(&circuit, None, py).unwrap_err();
+        assert!(error.is_instance_of::<pyo3::exceptions::PyValueError>(py));
+        assert_eq!(
+            error.value(py).to_string(),
+            "MZForced requires a 'forced_outcome' parameter"
+        );
+        assert_eq!((sim.stab_tableau(), sim.destab_tableau()), before);
+    });
+}
 
 // This legacy class is not exported by the Python module, so exercise its
 // Python boundary directly instead of adding a public API solely for testing.
@@ -200,6 +223,12 @@ fn malformed_pair_batches_are_atomic() {
     });
 }
 
+const PREPARATION: GatePreparation = GatePreparation {
+    supports,
+    reads_forced_outcome: true,
+    clifford_only: false,
+};
+
 fn supports(entry: &SymbolEntry) -> bool {
     supports_exact! { entry;
         X => ["X"];
@@ -273,7 +302,6 @@ impl SparseSim {
         self.inner.num_qubits()
     }
 
-    #[allow(clippy::too_many_lines)]
     #[pyo3(signature = (symbol, location, params=None))]
     fn run_1q_gate(
         &mut self,
@@ -282,6 +310,202 @@ impl SparseSim {
         params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Option<u8>> {
         crate::simulator_utils::validate_qubit(symbol, location, self.inner.qubit_capacity())?;
+        let params = PREPARATION.direct_params(symbol, 1, params)?;
+        self.dispatch_1q_gate(symbol, location, &params)
+    }
+
+    #[pyo3(signature = (symbol, location, _params))]
+    fn run_2q_gate(
+        &mut self,
+        symbol: &str,
+        location: &Bound<'_, PyAny>,
+        _params: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Option<u8>> {
+        let pair = crate::simulator_utils::extract_pair(symbol, location)?;
+        crate::simulator_utils::validate_pair(
+            symbol,
+            pair.0.0,
+            pair.1.0,
+            self.inner.qubit_capacity(),
+        )?;
+        self.dispatch_2q_gate(symbol, pair)
+    }
+
+    /// Internal gate dispatcher (tuple-based) - for internal use
+    #[pyo3(signature = (symbol, location, params=None))]
+    fn run_gate_internal(
+        &mut self,
+        symbol: &str,
+        location: &Bound<'_, PyTuple>,
+        params: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Option<u8>> {
+        match location.len() {
+            1 => {
+                let qubit: usize = location.get_item(0)?.extract()?;
+                self.run_1q_gate(symbol, qubit, params)
+            }
+            2 => self.run_2q_gate(symbol, location, params),
+            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
+                "Gate location must be specified for either 1 or 2 qubits",
+            )),
+        }
+    }
+
+    /// High-level `run_gate` that accepts a set of locations (Python wrapper compatible).
+    /// Unsupported symbols raise for empty locations; supported symbols return an empty result.
+    #[pyo3(signature = (symbol, locations, **params))]
+    fn run_gate(
+        &mut self,
+        symbol: &str,
+        locations: &Bound<'_, PyAny>,
+        params: Option<&Bound<'_, PyDict>>,
+        py: Python<'_>,
+    ) -> PyResult<Py<PyDict>> {
+        self.run_gate_highlevel(symbol, locations, params, py)
+    }
+
+    fn stab_tableau(&self) -> String {
+        self.inner.stab_tableau()
+    }
+
+    fn destab_tableau(&self) -> String {
+        self.inner.destab_tableau()
+    }
+
+    #[pyo3(signature = (verbose=None, _print_y=None, print_destabs=None))]
+    fn print_stabs(
+        &self,
+        verbose: Option<bool>,
+        _print_y: Option<bool>,
+        print_destabs: Option<bool>,
+    ) -> Vec<String> {
+        let verbose = verbose.unwrap_or(true);
+        // let print_y = print_y.unwrap_or(true);
+        let print_destabs = print_destabs.unwrap_or(false);
+
+        let stabs = self.inner.stab_tableau();
+        let stab_lines: Vec<String> = stabs.lines().map(String::from).collect();
+
+        if print_destabs {
+            let destabs = self.inner.destab_tableau();
+            let destab_lines: Vec<String> = destabs.lines().map(String::from).collect();
+
+            if verbose {
+                log::debug!("Stabilizers:");
+                for line in &stab_lines {
+                    log::debug!("{line}");
+                }
+                log::debug!("Destabilizers:");
+                for line in &destab_lines {
+                    log::debug!("{line}");
+                }
+            }
+
+            [stab_lines, destab_lines].concat()
+        } else {
+            if verbose {
+                log::debug!("Stabilizers:");
+                for line in &stab_lines {
+                    log::debug!("{line}");
+                }
+            }
+
+            stab_lines
+        }
+    }
+
+    /// High-level `run_gate` method that accepts a set of locations
+    #[pyo3(signature = (symbol, locations, **params))]
+    fn run_gate_highlevel(
+        &mut self,
+        symbol: &str,
+        locations: &Bound<'_, PyAny>,
+        params: Option<&Bound<'_, PyDict>>,
+        py: Python<'_>,
+    ) -> PyResult<Py<PyDict>> {
+        let gate =
+            PREPARATION.prepare_gate(symbol, locations, params, self.inner.qubit_capacity())?;
+        self.apply_gate(&gate, py)
+    }
+
+    /// Execute a quantum circuit
+    #[pyo3(signature = (circuit, removed_locations=None))]
+    fn run_circuit(
+        &mut self,
+        circuit: &Bound<'_, PyAny>,
+        removed_locations: Option<&Bound<'_, PySet>>,
+        py: Python<'_>,
+    ) -> PyResult<Py<PyDict>> {
+        let gates =
+            PREPARATION.prepare_circuit(circuit, removed_locations, self.inner.qubit_capacity())?;
+        crate::simulator_utils::apply_circuit(py, &gates, |gate| self.apply_gate(gate, py))
+    }
+
+    /// Add faults by running a circuit
+    #[pyo3(signature = (circuit, removed_locations=None))]
+    fn add_faults(
+        &mut self,
+        circuit: &Bound<'_, PyAny>,
+        removed_locations: Option<&Bound<'_, PySet>>,
+        py: Python<'_>,
+    ) -> PyResult<()> {
+        self.run_circuit(circuit, removed_locations, py)?;
+        Ok(())
+    }
+
+    /// Returns the raw gens data (`col_x`, `col_z`, `row_x`, `row_z`) for stabs or destabs.
+    #[pyo3(name = "_gens_data")]
+    fn gens_data(&self, is_stab: bool) -> crate::simulator_utils::GensData {
+        self.inner.gens_data(is_stab)
+    }
+
+    #[getter]
+    fn bindings(slf: PyRef<'_, Self>) -> PyResult<crate::simulator_utils::GateBindingsDict> {
+        // Create a Rust GateBindingsDict directly
+        let py = slf.py();
+        let sim_obj: Py<PyAny> = slf.into_bound_py_any(py)?.unbind();
+        Ok(crate::simulator_utils::GateBindingsDict::new(
+            sim_obj, supports,
+        ))
+    }
+
+    #[getter]
+    fn stabs(slf: PyRef<'_, Self>) -> PyResult<crate::simulator_utils::TableauWrapper> {
+        // Create a Rust TableauWrapper directly with is_stab=true
+        let py = slf.py();
+        let sim_obj: Py<PyAny> = slf.into_bound_py_any(py)?.unbind();
+        Ok(crate::simulator_utils::TableauWrapper::new(sim_obj, true))
+    }
+
+    #[getter]
+    fn destabs(slf: PyRef<'_, Self>) -> PyResult<crate::simulator_utils::TableauWrapper> {
+        // Create a Rust TableauWrapper directly with is_stab=false
+        let py = slf.py();
+        let sim_obj: Py<PyAny> = slf.into_bound_py_any(py)?.unbind();
+        Ok(crate::simulator_utils::TableauWrapper::new(sim_obj, false))
+    }
+}
+
+impl SparseSim {
+    fn apply_gate(&mut self, gate: &PreparedGate, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        if gate.skip {
+            return Ok(PyDict::new(py).unbind());
+        }
+        let symbol = gate.symbol;
+        gate.locations.apply_all(py, |target| match target {
+            GateTarget::Single(qubit) => self.dispatch_1q_gate(symbol, qubit, &gate.params),
+            GateTarget::Pair(pair) => self.dispatch_2q_gate(symbol, pair),
+        })
+    }
+
+    // The location has already been validated for the entire batch.
+    #[allow(clippy::too_many_lines)]
+    fn dispatch_1q_gate(
+        &mut self,
+        symbol: &str,
+        location: usize,
+        params: &PreparedParams,
+    ) -> PyResult<Option<u8>> {
         let q = &[QubitId(location)];
         match symbol {
             "X" => {
@@ -377,9 +601,7 @@ impl SparseSim {
                 Ok(None)
             }
             "PZ" | "PZForced" => {
-                if let Some(forced_value) =
-                    extract_forced_outcome(params, symbol, symbol == "PZForced")?
-                {
+                if let Some(forced_value) = params.forced_outcome(symbol)? {
                     self.inner.pz_forced(location, forced_value);
                     return Ok(None);
                 }
@@ -409,9 +631,7 @@ impl SparseSim {
             "MZ" | "MX" | "MY" | "MZForced" => {
                 let result = match symbol {
                     "MZ" | "MZForced" => {
-                        if let Some(forced_value) =
-                            extract_forced_outcome(params, symbol, symbol == "MZForced")?
-                        {
+                        if let Some(forced_value) = params.forced_outcome(symbol)? {
                             self.inner.mz_forced(location, forced_value)
                         } else {
                             self.inner
@@ -443,243 +663,11 @@ impl SparseSim {
         }
     }
 
-    #[pyo3(signature = (symbol, location, _params))]
-    fn run_2q_gate(
-        &mut self,
-        symbol: &str,
-        location: &Bound<'_, PyAny>,
-        _params: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<Option<u8>> {
-        let pair = crate::simulator_utils::extract_pair(symbol, location)?;
-        crate::simulator_utils::validate_pair(
-            symbol,
-            pair.0.0,
-            pair.1.0,
-            self.inner.qubit_capacity(),
-        )?;
-        self.dispatch_2q_gate(symbol, pair, None)
-    }
-
-    /// Internal gate dispatcher (tuple-based) - for internal use
-    #[pyo3(signature = (symbol, location, params=None))]
-    fn run_gate_internal(
-        &mut self,
-        symbol: &str,
-        location: &Bound<'_, PyTuple>,
-        params: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<Option<u8>> {
-        match location.len() {
-            1 => {
-                let qubit: usize = location.get_item(0)?.extract()?;
-                self.run_1q_gate(symbol, qubit, params)
-            }
-            2 => self.run_2q_gate(symbol, location, params),
-            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(
-                "Gate location must be specified for either 1 or 2 qubits",
-            )),
-        }
-    }
-
-    /// High-level `run_gate` that accepts a set of locations (Python wrapper compatible).
-    /// Unsupported symbols raise for empty locations; supported symbols return an empty result.
-    #[pyo3(signature = (symbol, locations, **params))]
-    fn run_gate(
-        &mut self,
-        symbol: &str,
-        locations: &Bound<'_, PyAny>,
-        params: Option<&Bound<'_, PyDict>>,
-        py: Python<'_>,
-    ) -> PyResult<Py<PyDict>> {
-        self.run_gate_highlevel(symbol, locations, params, py)
-    }
-
-    fn stab_tableau(&self) -> String {
-        self.inner.stab_tableau()
-    }
-
-    fn destab_tableau(&self) -> String {
-        self.inner.destab_tableau()
-    }
-
-    #[pyo3(signature = (verbose=None, _print_y=None, print_destabs=None))]
-    fn print_stabs(
-        &self,
-        verbose: Option<bool>,
-        _print_y: Option<bool>,
-        print_destabs: Option<bool>,
-    ) -> Vec<String> {
-        let verbose = verbose.unwrap_or(true);
-        // let print_y = print_y.unwrap_or(true);
-        let print_destabs = print_destabs.unwrap_or(false);
-
-        let stabs = self.inner.stab_tableau();
-        let stab_lines: Vec<String> = stabs.lines().map(String::from).collect();
-
-        if print_destabs {
-            let destabs = self.inner.destab_tableau();
-            let destab_lines: Vec<String> = destabs.lines().map(String::from).collect();
-
-            if verbose {
-                log::debug!("Stabilizers:");
-                for line in &stab_lines {
-                    log::debug!("{line}");
-                }
-                log::debug!("Destabilizers:");
-                for line in &destab_lines {
-                    log::debug!("{line}");
-                }
-            }
-
-            [stab_lines, destab_lines].concat()
-        } else {
-            if verbose {
-                log::debug!("Stabilizers:");
-                for line in &stab_lines {
-                    log::debug!("{line}");
-                }
-            }
-
-            stab_lines
-        }
-    }
-
-    /// High-level `run_gate` method that accepts a set of locations
-    #[pyo3(signature = (symbol, locations, **params))]
-    fn run_gate_highlevel(
-        &mut self,
-        symbol: &str,
-        locations: &Bound<'_, PyAny>,
-        params: Option<&Bound<'_, PyDict>>,
-        py: Python<'_>,
-    ) -> PyResult<Py<PyDict>> {
-        let output = PyDict::new(py);
-        let locations_set: Bound<PySet> = locations.clone().cast_into()?;
-        let crate::simulator_utils::ValidatedLocations { qubits, pairs } = validate_gate_locations(
-            symbol,
-            &locations_set,
-            supports,
-            self.inner.qubit_capacity(),
-        )?;
-
-        // Check if simulate_gate is False
-        if let Some(p) = params
-            && let Ok(Some(sg)) = p.get_item("simulate_gate")
-            && let Ok(false) = sg.extract::<bool>()
-        {
-            return Ok(output.into());
-        }
-
-        if let Some(pairs) = pairs {
-            for pair in pairs {
-                if let Some(value) = self.dispatch_2q_gate(symbol, pair, params)? {
-                    output.set_item((pair.0.0, pair.1.0), value)?;
-                }
-            }
-            return Ok(output.into());
-        }
-
-        for (&qubit, location) in qubits.iter().zip(locations_set.iter()) {
-            let result = self.run_1q_gate(symbol, qubit, params)?;
-
-            if let Some(value) = result {
-                output.set_item(location, value)?;
-            }
-        }
-
-        Ok(output.into())
-    }
-
-    /// Execute a quantum circuit
-    #[pyo3(signature = (circuit, removed_locations=None))]
-    fn run_circuit(
-        &mut self,
-        circuit: &Bound<'_, PyAny>,
-        removed_locations: Option<&Bound<'_, PySet>>,
-        py: Python<'_>,
-    ) -> PyResult<Py<PyDict>> {
-        let results = PyDict::new(py);
-
-        // Iterate over circuit items
-        for item in circuit.call_method0("items")?.try_iter()? {
-            let item = item?;
-            let tuple: Bound<PyTuple> = item.clone().cast_into()?;
-
-            let symbol: String = tuple.get_item(0)?.extract()?;
-            let locations_item = tuple.get_item(1)?;
-            let locations: Bound<PySet> = locations_item.clone().cast_into()?;
-            let params_item = tuple.get_item(2)?;
-            let params: Bound<PyDict> = params_item.clone().cast_into()?;
-
-            // Subtract removed_locations if provided
-            let final_locations = if let Some(removed) = removed_locations {
-                locations.call_method1("__sub__", (removed,))?
-            } else {
-                locations.clone().into_any()
-            };
-
-            // Run the gate
-            let gate_results =
-                self.run_gate_highlevel(&symbol, &final_locations, Some(&params), py)?;
-
-            // Update results
-            results.call_method1("update", (gate_results,))?;
-        }
-
-        Ok(results.into())
-    }
-
-    /// Add faults by running a circuit
-    #[pyo3(signature = (circuit, removed_locations=None))]
-    fn add_faults(
-        &mut self,
-        circuit: &Bound<'_, PyAny>,
-        removed_locations: Option<&Bound<'_, PySet>>,
-        py: Python<'_>,
-    ) -> PyResult<()> {
-        self.run_circuit(circuit, removed_locations, py)?;
-        Ok(())
-    }
-
-    /// Returns the raw gens data (`col_x`, `col_z`, `row_x`, `row_z`) for stabs or destabs.
-    #[pyo3(name = "_gens_data")]
-    fn gens_data(&self, is_stab: bool) -> crate::simulator_utils::GensData {
-        self.inner.gens_data(is_stab)
-    }
-
-    #[getter]
-    fn bindings(slf: PyRef<'_, Self>) -> PyResult<crate::simulator_utils::GateBindingsDict> {
-        // Create a Rust GateBindingsDict directly
-        let py = slf.py();
-        let sim_obj: Py<PyAny> = slf.into_bound_py_any(py)?.unbind();
-        Ok(crate::simulator_utils::GateBindingsDict::new(
-            sim_obj, supports,
-        ))
-    }
-
-    #[getter]
-    fn stabs(slf: PyRef<'_, Self>) -> PyResult<crate::simulator_utils::TableauWrapper> {
-        // Create a Rust TableauWrapper directly with is_stab=true
-        let py = slf.py();
-        let sim_obj: Py<PyAny> = slf.into_bound_py_any(py)?.unbind();
-        Ok(crate::simulator_utils::TableauWrapper::new(sim_obj, true))
-    }
-
-    #[getter]
-    fn destabs(slf: PyRef<'_, Self>) -> PyResult<crate::simulator_utils::TableauWrapper> {
-        // Create a Rust TableauWrapper directly with is_stab=false
-        let py = slf.py();
-        let sim_obj: Py<PyAny> = slf.into_bound_py_any(py)?.unbind();
-        Ok(crate::simulator_utils::TableauWrapper::new(sim_obj, false))
-    }
-}
-
-impl SparseSim {
     // Operands have already been extracted and validated for the entire batch.
     fn dispatch_2q_gate(
         &mut self,
         symbol: &str,
         operands: (QubitId, QubitId),
-        _params: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Option<u8>> {
         let pair = &[operands];
         match symbol {

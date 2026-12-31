@@ -36,7 +36,7 @@ SIMULATORS: tuple[tuple[str, SimulatorFactory], ...] = (
 
 
 def _params(parameter_mode: str) -> dict[str, object]:
-    if parameter_mode == "angle":
+    if parameter_mode in {"angle", "radians"}:
         return {"angle": math.pi / 2}
     if parameter_mode == "angles:2":
         return {"angles": (math.pi / 2, 0.0)}

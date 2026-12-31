@@ -66,6 +66,22 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   release builds too, and its single-qubit observables reject a qubit outside the
   register.
 
+- **Fixed:** `run_circuit` on the `pecos_rslib` simulators `StateVec`, `Stabilizer`,
+  `SparseStab` and `StabVec`, and `add_faults` on the last three, now read and check
+  every circuit item (symbol, locations, parameters, Clifford angles) before applying
+  any. A bad item raises the same error as before, but the simulator and its random
+  state are left unchanged (#1937). The Python wrappers in `pecos.simulators` still
+  apply circuits item by item (#1968).
+
+- **Fixed:** The Rust engines (`SparseStabEngine`, `StabilizerEngine`, `StabVecEngine`,
+  `DensityMatrixEngine`, the state-vector engines and `CoinTossEngine`) now check every
+  command of a message before applying any. A message with an unsupported gate, a
+  non-Clifford angle or an out-of-range qubit returns the same error as before, but
+  leaves the engine's simulator and its random state unchanged (#1937). A noise model
+  in front of the engine may still have drawn its own randomness for that message.
+  `CoinTossEngine` now also rejects a `Custom` gate that carries angles, as the other
+  engines already did.
+
 - **Fixed:** `pecos.slr.qeclib.color488` can be imported without matplotlib,
   which is in the optional `visualization` extra. Only plotting needs it.
 
@@ -79,6 +95,28 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   `GpuStabOpt` and `GpuStabParallel` from `pecos-simulators` (#1954). Before,
   `destab_tableau()` could report a row with the wrong sign or without its
   factor of i. Stabilizers and measurement outcomes do not change.
+
+- **Fixed:** `pecos selene install` now installs each plugin library through a
+  temporary file and a rename, so an existing symlink or hard link is replaced
+  without truncating the built library. An empty build output leaves the
+  installed library intact and reports the `cargo clean` and rebuild commands for
+  the profile (#1936).
+
+- **Fixed:** Python `run_gate` on `StateVec`, `Stabilizer`, `SparseStab`,
+  `StabVec`, `PauliProp`, `StabMps`, `StabMpsCompile`, and `Mast` reads each
+  gate parameter once before applying the gate, and builds its result after
+  every location has been applied. A parameter whose conversion fails or changes
+  on a later call, a location whose `__hash__` raises, or code that mutates the
+  location set during the call no longer fails partway through a batch. Result
+  keys are plain `int`s or tuples of `int`s in the shape the caller used, so a
+  1-tuple measurement location now returns a 1-tuple key on every path.
+  `PauliProp.set_faults` leaves the current faults unchanged when the new
+  mapping fails conversion. `set_faults` and `add_paulis` raise when iterating
+  a qubit collection fails instead of applying the qubits read so far, and
+  reject keys other than `"X"`, `"Y"`, and `"Z"` with `ValueError` instead of
+  ignoring them. Code that mutates the location set or the fault mapping while
+  it is being converted no longer raises a Rust `PanicException`, and an error
+  raised while iterating a `set` subclass of locations propagates unchanged.
 
 - **Fixed:** The Mast Python bindings and the Selene MAST plugin now report an
   error before applying any gate in a call that would exceed `max_non_clifford`,

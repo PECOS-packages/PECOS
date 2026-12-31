@@ -48,3 +48,38 @@ fn projected_model_rejects_unflippable_detectors() {
         ));
     }
 }
+
+#[test]
+fn parity_received_nonzero_bytes() {
+    let dem = "error(0.1) D0 D1 L0\nerror(0.1) D2";
+    let decoders: Vec<Box<dyn ObservableDecoder>> = vec![
+        Box::new(TesseractDecoder::new(dem, TesseractConfig::default()).unwrap()),
+        Box::new(TesseractTrellisDecoder::new(dem, TesseractTrellisConfig::default()).unwrap()),
+    ];
+    for mut decoder in decoders {
+        for byte in [1, 2, 255] {
+            let error = decoder.decode_obs(&[byte, 0, 0]).unwrap_err();
+            assert!(matches!(error, DecoderError::InvalidSyndrome(_)));
+            assert!(error.to_string().contains("must have even parity"));
+        }
+    }
+}
+
+#[test]
+fn native_parity_failure_keeps_low_confidence_contract() {
+    let dem = "error(0.1) D0 D1 L0\nerror(0.1) D2";
+    let mut decoder = TesseractDecoder::new(dem, TesseractConfig::default()).unwrap();
+    assert!(
+        decoder
+            .decode_detections(&pecos_decoder_core::ndarray::arr1(&[0]).view())
+            .unwrap()
+            .low_confidence
+    );
+    let mut trellis = TesseractTrellisDecoder::new(dem, TesseractTrellisConfig::default()).unwrap();
+    assert!(
+        trellis
+            .decode_detections(&pecos_decoder_core::ndarray::arr1(&[0]).view())
+            .unwrap()
+            .low_confidence
+    );
+}

@@ -109,6 +109,7 @@ pub struct AStarDecoder {
     /// Per-detector: list of mechanism indices incident to this detector.
     det_to_mechs: Vec<Vec<usize>>,
     unflippable: Vec<usize>,
+    parity_rules: pecos_decoder_core::feasibility::ParityRules,
     num_detectors: usize,
     num_mechanisms: usize,
     config: AStarConfig,
@@ -177,7 +178,14 @@ impl AStarDecoder {
 
         let num_mechanisms = mechanisms.len();
 
+        let parity_rules = pecos_decoder_core::feasibility::ParityRules::new(
+            num_detectors,
+            mechanisms
+                .iter()
+                .map(|m| m.detectors.iter().map(|&d| d as usize)),
+        );
         Ok(Self {
+            parity_rules,
             mechanisms,
             unflippable: unflippable_detectors(&det_to_mechs),
             det_to_mechs,
@@ -255,7 +263,14 @@ impl AStarDecoder {
             });
         }
 
+        let parity_rules = pecos_decoder_core::feasibility::ParityRules::new(
+            num_detectors,
+            mechanisms
+                .iter()
+                .map(|m| m.detectors.iter().map(|&d| d as usize)),
+        );
         Ok(Self {
+            parity_rules,
             mechanisms,
             unflippable: unflippable_detectors(&det_to_mechs),
             det_to_mechs,
@@ -320,12 +335,19 @@ impl AStarDecoder {
 
 impl ObservableDecoder for AStarDecoder {
     /// # Errors
-    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires
+    /// or the received syndrome violates a parity rule of the decoder's model.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, DecoderError> {
         pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
+        if let Some(violation) = self
+            .parity_rules
+            .check(|d| syndrome.get(d).is_some_and(|&v| v != 0))
+        {
+            return Err(DecoderError::InvalidSyndrome(violation.message()));
+        }
         let n = self.num_detectors;
         let m = self.num_mechanisms;
 
@@ -516,5 +538,24 @@ mod tests {
         syn[0] = 1;
         // Should not panic — single defect resolves to boundary.
         let _obs = dec.decode_to_observables(&syn).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod parity_list_tests {
+    use super::*;
+    #[test]
+    fn kept_list_equals_primitive() {
+        for dem in [
+            "error(0.1) D0 D1\ndetector D3",
+            "error(0.1) D1\ndetector D4",
+        ] {
+            for decoder in [
+                AStarDecoder::from_dem_full(dem, AStarConfig::default()).unwrap(),
+                AStarDecoder::from_dem(dem, AStarConfig::default()).unwrap(),
+            ] {
+                assert_eq!(decoder.unflippable, decoder.parity_rules.untouched());
+            }
+        }
     }
 }

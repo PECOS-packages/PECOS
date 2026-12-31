@@ -6,6 +6,7 @@
 pub mod grammar;
 
 use crate::errors::{DecoderError, check_syndrome_length};
+use crate::feasibility::ParityRules;
 use grammar::{Kind, Target, index_u32, parse_line, target_indices, xor_indices};
 
 pub(crate) fn dimension_count(max_index: Option<u32>, kind: &str) -> Result<usize, DecoderError> {
@@ -371,7 +372,11 @@ impl DemSupport {
         &self.dead_detectors
     }
 
-    fn validate_dimensions(&self, num_detectors: usize) -> Result<(), DecoderError> {
+    /// Validate bias length and dead-detector indices against the matrix width.
+    ///
+    /// # Errors
+    /// Returns `InvalidConfiguration` for inconsistent dimensions.
+    pub fn validate_dimensions(&self, num_detectors: usize) -> Result<(), DecoderError> {
         if !self.syndrome_bias.is_empty() && self.syndrome_bias.len() != num_detectors {
             return Err(DecoderError::InvalidConfiguration(format!(
                 "support bias length {} does not match matrix detector count {num_detectors}; attach the support returned by `reduce_support` for this matrix",
@@ -388,6 +393,55 @@ impl DemSupport {
             )));
         }
         Ok(())
+    }
+
+    const BIAS_EXPLANATION: &str = ". The checked syndrome is the shot XOR the detector flips of the model's \
+         certain (p=1) mechanisms. The shot may be inconsistent with mechanisms the \
+         model marks certain. Check the DEM's p=1 lines.";
+
+    /// Explain a reduced decoder's parity rejection when the bias caused it.
+    /// Call only after `bias_syndrome` has validated and transformed the shot.
+    ///
+    /// # Panics
+    /// Panics if `rules` index a detector beyond `syndrome`, which cannot happen
+    /// when `rules` belong to the decoder that rejected this `syndrome`.
+    #[must_use]
+    pub fn explain_rejection(
+        &self,
+        mut error: DecoderError,
+        syndrome: ndarray::ArrayView1<'_, u8>,
+        rules: Option<&ParityRules>,
+    ) -> DecoderError {
+        if let DecoderError::InvalidSyndrome(message) = &mut error {
+            self.append_bias_explanation(message, syndrome, rules);
+        }
+        error
+    }
+
+    /// Append an explanation to `message` only if the bias changed the parity
+    /// of the first violated rule. Call only after `bias_syndrome` has transformed
+    /// the shot, using the checked syndrome and the rejecting decoder's rules.
+    ///
+    /// # Panics
+    /// Panics if `rules` index a detector beyond `syndrome`, which cannot happen
+    /// when `rules` belong to the decoder that rejected this `syndrome`.
+    pub fn append_bias_explanation(
+        &self,
+        message: &mut String,
+        syndrome: ndarray::ArrayView1<'_, u8>,
+        rules: Option<&ParityRules>,
+    ) {
+        // Inner decoders check untouched rows before checking parity. With a
+        // matching support, `bias_syndrome` has already rejected any fired
+        // untouched row, so this guard is defensive.
+        if !self.syndrome_bias.is_empty()
+            && let Some(rules) = rules
+            && !rules.untouched().iter().any(|&d| syndrome[d] != 0)
+            && let Some((_, members)) = rules.first_violated_rule(|d| syndrome[d] != 0)
+            && members.fold(0, |parity, d| parity ^ self.syndrome_bias[d]) != 0
+        {
+            message.push_str(Self::BIAS_EXPLANATION);
+        }
     }
 
     /// Validate caller input, apply the fixed syndrome bias, and reject dead rows.
@@ -418,11 +472,20 @@ impl DemSupport {
             .copied()
             .filter(|&index| syndrome[index] != 0);
         if let Some(index) = fired.next() {
-            let count = 1 + fired.count();
+            let mut count = 1_usize;
+            let mut bias_involved = self.syndrome_bias.get(index) == Some(&1);
+            for d in fired {
+                count += 1;
+                bias_involved |= self.syndrome_bias.get(d) == Some(&1);
+            }
             let noun = if count == 1 { "detector" } else { "detectors" };
-            return Err(DecoderError::InvalidSyndrome(format!(
+            let mut message = format!(
                 "detector {index} fired but no uncertain error mechanism can flip it ({count} dead {noun} fired)"
-            )));
+            );
+            if bias_involved {
+                message.push_str(Self::BIAS_EXPLANATION);
+            }
+            return Err(DecoderError::InvalidSyndrome(message));
         }
         Ok(())
     }
@@ -532,7 +595,7 @@ impl DemCheckMatrix {
         (self, support)
     }
 
-    /// Require at least one mechanism before constructing a reduced BP kernel.
+    /// Require at least one mechanism before constructing a reduced decoder kernel.
     ///
     /// # Errors
     /// Returns `InvalidConfiguration` when support reduction removed every column
@@ -540,7 +603,10 @@ impl DemCheckMatrix {
     pub fn ensure_nonempty_support(&self) -> Result<(), DecoderError> {
         if self.num_mechanisms == 0 {
             return Err(DecoderError::InvalidConfiguration(
-                "no uncertain error mechanism remains after support reduction, for example because of error_rate=0".into()
+                "no uncertain error mechanism remains after support reduction. The model has no \
+                 mechanisms or all effective probabilities are 0 or 1. Provide at least one \
+                 mechanism with 0 < p < 1 after any error_rate override."
+                    .into(),
             ));
         }
         Ok(())
@@ -1078,7 +1144,13 @@ where
         let result = self
             .decoder
             .decode(&self.syndrome_arr.view())
-            .map_err(Into::into)?;
+            .map_err(|error| {
+                self.support.explain_rejection(
+                    error.into(),
+                    self.syndrome_arr.view(),
+                    self.decoder.parity_rules(),
+                )
+            })?;
 
         let correction = result.correction();
         let mut observables = self.dem.observables_obsmask_from_correction(correction);

@@ -206,7 +206,7 @@ pub struct TesseractDecoder {
     inner: UniquePtr<ffi::TesseractDecoderWrapper>,
     config: TesseractConfig,
     num_detectors: usize,
-    unflippable: Vec<usize>,
+    parity_rules: pecos_decoder_core::feasibility::ParityRules,
     num_errors: usize,
     num_observables: usize,
 }
@@ -270,8 +270,13 @@ impl TesseractDecoder {
         }
 
         Ok(Self {
-            unflippable: ffi::get_unflippable_detectors(&inner)
-                .map_err(|e| TesseractError::InitializationFailed(e.what().to_string()))?,
+            parity_rules: pecos_decoder_core::feasibility::ParityRules::new(
+                num_detectors,
+                ffi::get_detector_columns(&inner)
+                    .map_err(|e| TesseractError::InitializationFailed(e.what().to_string()))?
+                    .into_iter()
+                    .map(|c| c.detectors),
+            ),
             inner,
             config,
             num_detectors,
@@ -505,13 +510,24 @@ pub(crate) fn fired_detectors<'a>(syndrome: impl IntoIterator<Item = &'a u8>) ->
 
 impl pecos_decoder_core::ObservableDecoder for TesseractDecoder {
     /// # Errors
-    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires.
+    /// Returns `DecoderError::InvalidSyndrome` if an unflippable detector fires
+    /// or the received syndrome violates a parity rule of the decoder's model.
+    /// Returns `DecoderError::InvalidDimensions` for a wrong syndrome length,
+    /// or the converted Tesseract error if native decoding fails.
     fn decode_obs(
         &mut self,
         syndrome: &[u8],
     ) -> Result<pecos_decoder_core::obs_mask::ObsMask, pecos_decoder_core::DecoderError> {
         check_syndrome_length(self.num_detectors, syndrome.len())?;
-        pecos_decoder_core::errors::check_unflippable_detectors(&self.unflippable, syndrome)?;
+        pecos_decoder_core::errors::check_unflippable_detectors(
+            self.parity_rules.untouched(),
+            syndrome,
+        )?;
+        if let Some(violation) = self.parity_rules.check(|d| syndrome[d] != 0) {
+            return Err(pecos_decoder_core::DecoderError::InvalidSyndrome(
+                violation.message(),
+            ));
+        }
         let result = self
             .decode_detections(&fired_detectors(syndrome.iter()).view())
             .map_err(pecos_decoder_core::DecoderError::from)?;

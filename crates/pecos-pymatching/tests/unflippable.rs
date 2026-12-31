@@ -151,3 +151,41 @@ fn batches_name_shot_and_detector() {
             .unwrap();
     }
 }
+
+#[test]
+fn parity_rules_batch_and_dirty_boundary() {
+    for packed in [false, true] {
+        let mut decoder =
+            PyMatchingDecoder::from_dem("error(0.1) D0 D1 L0\nerror(0.1) D2").unwrap();
+        let data = if packed {
+            vec![0, 1]
+        } else {
+            vec![0, 0, 0, 2, 0, 0]
+        };
+        let error = decoder
+            .decode_batch_with_config(
+                &data,
+                2,
+                3,
+                BatchConfig {
+                    bit_packed_input: packed,
+                    bit_packed_output: false,
+                    return_weights: false,
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("shot 1:"));
+        assert!(error.to_string().contains("must have even parity"));
+        let error = decoder.decode_obs(&[2, 0, 0]).unwrap_err();
+        assert!(matches!(error, DecoderError::InvalidSyndrome(_)));
+        decoder
+            .add_boundary_edge(1, &[], Some(1.0), None, None)
+            .unwrap();
+        decoder.decode_obs(&[1, 0, 0]).unwrap();
+    }
+    let mut decoder = PyMatchingDecoder::from_dem("detector D2").unwrap();
+    decoder.add_edge(0, 1, &[0], Some(1.0), None, None).unwrap();
+    decoder.set_boundary(&[1, 2]).unwrap();
+    decoder.decode(&[1]).unwrap();
+    decoder.decode(&[1, 0, 0]).unwrap();
+}

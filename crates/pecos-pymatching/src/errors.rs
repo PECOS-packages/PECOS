@@ -33,9 +33,9 @@ pub enum PyMatchingError {
     /// matcher. Any C++ exception there counts, including `std::bad_alloc` and
     /// `std::length_error`, since the graph's size comes from caller values.
     /// `add_noise` also reports an edge without a noise probability here, before
-    /// allocating its outputs. A decode-phase failure, such as an odd-parity
-    /// syndrome with no perfect matching, stays [`PyMatchingError::Ffi`]. Holds
-    /// the error text.
+    /// allocating its outputs. Decode-phase exceptions remain [`PyMatchingError::Ffi`];
+    /// out-of-span syndromes are rejected as `Dem(DecoderError::InvalidSyndrome(..))`
+    /// before entering the decode phase. Holds the error text.
     #[error("{0}")]
     InvalidGraph(String),
 

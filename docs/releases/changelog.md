@@ -6,6 +6,81 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- **Fixed:** A*, PECOS UF (including correlated and BP modes), the Tesseract and
+  Tesseract Trellis spec / `ObservableDecoder` routes, LDPC Union Find, BP+LSD,
+  BP+OSD, BeliefFind, native Relay BP and Min-Sum BP, mwpf, and PyMatching now
+  reject syndromes outside their own model's span before decoding (#1868).
+  They return `InvalidSyndrome` (`ValueError` in Python), naming the fired
+  detectors in a violated even-parity rule. Per-shot checks are inexpensive.
+  BeliefFind builds separate rules for BP-OSD and union find. PyMatching
+  prepares rules when loading a DEM or check matrix and rebuilds them on the
+  first decode after a graph change. Setup takes milliseconds for a typical
+  1,008-detector circuit DEM and grows roughly cubically for hyperedge-only
+  matrices. Timings vary by machine. In release builds, setup for random
+  weight-4 columns at three columns per check took under a second for 4,000
+  checks, a few seconds for 8,000 and tens of seconds for 16,000.
+  BP+LSD, BP+OSD, BeliefFind, Relay BP and Min-Sum BP also reject a fired
+  check that no column touches, with the unflippable-detector wording of the
+  #1266 entry below. BP+LSD, BP+OSD and BeliefFind syndrome inputs also check
+  length (`InvalidDimensions`) and reject non-binary bytes. BP+OSD received
+  vectors retain their existing interpretation.
+  `LogicalSubgraphDecoder`, its parallel variant, and `LogicalCircuitDecoder`
+  with any budget report parity violations with global detector indices.
+  `beamsearch`, which always has a phase 2, skips a phase-1 window if its
+  syndrome violates a parity rule of that window's matching graph. Phase 2
+  decides feasibility on the residual syndrome and its decoder family
+  determines the error wording. A Rust `BeamSearchWindowedDecoder` built
+  without phase 2 reports such violations with global detector indices before
+  decoding. Beam search requires finite detector times and needs phase 2
+  for negative times. A positive-probability component cannot mix negative
+  and non-negative times. For multiple windows and a positive span, the
+  buffer must cover `core_extend` plus the longest non-negative-time component
+  span rounded up, ignoring zero priors. An insufficient buffer causes
+  `InvalidConfiguration` at construction (`ValueError` in Python). The Rust
+  `BeamSearchConfig::default()` uses a literal zero buffer and fails this
+  check on multi-window DEMs with components spanning rounds, including the
+  repository's d3 surface-code DEM. The `beamsearch` spec's automatic buffer
+  covers the d3 span. The `beamsearch` spec's phase 1 still requires
+  graphlike components, so decompose raw hyperedges with `^`.
+  Committing truncated columns could reject sampled shots and accept
+  out-of-span ones.
+  `UfDecoder::from_matching_graph` now returns `InvalidGraph` for an endpoint
+  above the boundary node, which previously caused an indexing panic. A
+  self-loop no longer counts as touching its detector, so firing a detector
+  touched only by self-loops is rejected. CSS UF checks each sector and names
+  sector or concatenated indices as appropriate. Other inner errors retain
+  their indices.
+  `WindowedLogicalSubgraphDecoder` retains its window-solvability check: edgeless
+  and boundaryless-pair observing regions can fail construction with a local row
+  index, before a shot can be decoded. It has no global composite parity check.
+  The `union_find` spec, Python `DemAwareDecoder` with `union_find`, and
+  `pecos_rslib.decoders.UnionFindDecoder.from_dem` fold certain mechanisms into
+  deterministic syndrome and observable biases before checking and decoding.
+  As for the other five support-reducing families, construction fails if no
+  uncertain mechanism remains, and a biased shot firing a detector untouched by
+  uncertain mechanisms raises the `DemSupport` input error (`InvalidSyndrome`,
+  Python `ValueError`). All six families explain the fixed flips and suggest
+  checking the DEM's p=1 lines only when those flips cause a dead detector
+  to fire or change the parity of the reported rule.
+  In `LogicalSubgraphDecoder`, its parallel variant, and
+  `LogicalCircuitDecoder` (including bounded budgets), edgeless projections
+  predict zero without constructing an inner decoder. This fixes construction
+  failures when an observable's region has no edges and the inner spec is
+  `bp_osd`, `bp_lsd`, `belief_find`, `relay_bp`, or `min_sum_bp`.
+  The randomized fault-distance upper bound treats a rejected sample as having
+  no witness.
+
+- **Changed:** `LogicalSubgraphDecoder::window_plan` now returns a
+  `CheckedWindowPlan`, which `WindowedLogicalSubgraphStrategy::new` now takes.
+  Call `.plan()` to access the underlying `LogicalSubgraphWindowPlan`.
+  `PlanEntry` gains `edgeless`.
+  Rust and Python `from_membership` reject repeated detector IDs within a membership.
+  `LogicalCircuitDecoder.actual_num_windows` reports 0 for edgeless entries (#1868).
+
+- **Changed:** PyMatching's no-perfect-matching syndromes are now rejected as
+  `PyMatchingError::Dem(DecoderError::InvalidSyndrome(..))` / Python `ValueError`
+  before FFI, instead of a decode-phase FFI error / Python `RuntimeError` (#1868).
+
 - **Fixed:** `run_circuit` on the `pecos_rslib` simulators `StateVec`, `Stabilizer`,
   `SparseStab` and `StabVec`, and `add_faults` on the last three, now read and check
   every circuit item (symbol, locations, parameters, Clifford angles) before applying
@@ -177,8 +252,8 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   context for unflippable errors. Python shot context retains internal-message
   formatting.
   This includes `irreducible=drop` shots whose fired detector's mechanisms were
-  all dropped. The `union_find` spec drops impossible mechanisms; certain
-  mechanisms retain their previous zero weight pending the parity check in #1868. Union Find
+  all dropped. The `union_find` spec drops impossible mechanisms and folds certain
+  mechanisms into a deterministic bias (#1868). Union Find
   rejects invalid caller-built PCM lengths and row/column indices with `InvalidInput`
   before FFI. BP-OSD, BP-LSD, soft-information BP, Flip, BeliefFind and quantum MBP also
   validate caller-built matrices. All of them, Union Find included, reject a matrix whose
@@ -447,8 +522,7 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   maximum when the matcher is first built for decoding (a batch with no shots
   never builds it).
   `PyMatchingDecoder(2**62)` raises `ValueError` instead of ending the process.
-  Failures while decoding a syndrome, or sampling noise, stay `RuntimeError`,
-  including an odd-parity syndrome with no perfect matching. A rejected
+  Failures while decoding a syndrome, or sampling noise, stay `RuntimeError`. A rejected
   internally generated window or logical sub-DEM is reported as an internal
   error when its decoder is built. These public Rust signatures now return
   `Result`:

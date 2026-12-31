@@ -40,7 +40,8 @@ mod pcm_matrix_tests {
         assert_eq!(pcm.cols, 7);
 
         let error_rate = 0.1;
-        let syndrome = arr1(&[1, 0, 0, 0, 1, 0, 0, 0]);
+        // Column 0 of H: a physical single-bit error.
+        let syndrome = arr1(&[1, 0, 1, 0, 1, 0, 0, 0]);
 
         let mut decoder = BpOsdDecoder::new(
             &pcm,
@@ -73,13 +74,13 @@ mod pcm_matrix_tests {
         let pcm = create_surface_code_3();
         let error_rate = 0.05;
 
-        // Generate multiple random-like syndromes
+        // H·e for single-bit and two-bit errors, shared by all configurations.
         let test_syndromes = vec![
-            arr1(&[1, 0, 0, 0, 0, 0, 0, 0]),
-            arr1(&[0, 1, 0, 1, 0, 0, 0, 0]),
-            arr1(&[1, 1, 0, 0, 1, 0, 0, 0]),
-            arr1(&[0, 0, 1, 1, 0, 1, 0, 0]),
-            arr1(&[1, 0, 1, 0, 1, 0, 1, 0]),
+            arr1(&[1, 0, 1, 0, 1, 0, 0, 0]), // column 0
+            arr1(&[0, 1, 0, 1, 0, 1, 0, 0]), // column 3
+            arr1(&[1, 0, 1, 0, 0, 1, 1, 0]), // columns 0 + 4
+            arr1(&[0, 1, 1, 0, 1, 0, 0, 1]), // columns 2 + 5
+            arr1(&[1, 0, 1, 0, 1, 0, 1, 1]), // columns 0 + 6
         ];
 
         for (method_name, bp_method, bp_schedule) in [
@@ -304,7 +305,8 @@ mod stress_tests {
     fn test_decoding_speed() {
         let pcm = create_surface_code_3();
         let error_rate = 0.1;
-        let syndrome = arr1(&[1, 0, 1, 0, 1, 0, 1, 0]);
+        // H·e for errors on columns 0 and 6.
+        let syndrome = arr1(&[1, 0, 1, 0, 1, 0, 1, 1]);
 
         let mut decoder = BpOsdDecoder::new(
             &pcm,

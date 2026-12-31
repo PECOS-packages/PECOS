@@ -76,6 +76,8 @@ impl CommittedLogicalSubgraphDecoder {
     /// differs from the full-DEM detector count,
     /// [`DecoderError::InvalidConfiguration`] above 64 observables, and
     /// propagates inner decoder failures.
+    /// Masking committed detectors can violate an inner parity rule even for
+    /// a full-model in-span shot; such a masked input returns `InvalidSyndrome`.
     pub fn decode_active(&mut self, syndrome: &[u8]) -> Result<u64, DecoderError> {
         self.decode_active_obs(syndrome)?.to_u64().ok_or_else(|| {
             DecoderError::InvalidConfiguration(
@@ -109,6 +111,8 @@ impl CommittedLogicalSubgraphDecoder {
     /// Returns [`DecoderError::InvalidDimensions`] if the syndrome length
     /// differs from the full-DEM detector count, before any detector is
     /// committed, and propagates inner decoder failures.
+    /// The currently masked syndrome must satisfy the inner model's parity
+    /// rules; otherwise returns `InvalidSyndrome` without committing the range.
     pub fn commit_range(
         &mut self,
         syndrome: &[u8],

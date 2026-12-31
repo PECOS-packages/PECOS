@@ -1068,8 +1068,9 @@ impl FusionBlossomDecoder {
         };
         let mut decoder = Self::new(config)?;
 
-        // Keep one public edge per mechanism. The wrapper merges parallel edges
-        // before the library sees them.
+        // Each mechanism with a positive prior on one or two detectors gets its
+        // own public edge. The wrapper merges parallel edges before the library
+        // sees them.
         for m in 0..dcm.num_mechanisms {
             let p = dcm.error_priors[m];
             if p <= 0.0 {

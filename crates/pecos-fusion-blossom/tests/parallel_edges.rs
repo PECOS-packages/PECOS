@@ -228,7 +228,9 @@ fn overrides_do_not_change_later_paths() {
                     20,
                 );
             } else {
-                check_one(&mut d, dynamic(&[(0, 40)]), 1, &[0, 1, 0, 0], 2);
+                // Raising the cheap member lifts the pair above the detour.
+                let detour = d.decode_advanced(dynamic(&[(1, 40)])).unwrap();
+                assert_eq!(detour.matched_edges, [2, 3]);
             }
             check_one(&mut d, plain, 1, &[0, 1, 0, 0], 2);
         }

@@ -214,7 +214,7 @@ fn shot_choice_and_static_reported_weight() {
 
 #[test]
 fn overrides_do_not_change_later_paths() {
-    for solver in [SolverType::Serial, SolverType::Parallel] {
+    for solver in SOLVERS {
         for erasing in [false, true] {
             let mut d = graph(3, &[(0, 1, 20), (0, 1, 2), (0, 2, 6), (2, 1, 6)], solver);
             let plain = SyndromeData::from_defects(vec![0, 1]);
@@ -494,15 +494,11 @@ impl Coverage {
 #[test]
 fn randomized_cached_shots_match_public_subset_oracle() {
     let mut seed = 1930;
-    let mut coverage = [
-        Coverage::default(),
-        Coverage::default(),
-        Coverage::default(),
-    ];
-    for graph_index in 0..96 {
+    let mut coverage: [Coverage; SOLVERS.len()] = Default::default();
+    for graph_index in 0..32 * SOLVERS.len() {
         // Rotate solvers; Parallel uses a single partition so overrides apply.
-        let solver = SOLVERS[graph_index % 3];
-        let covered = &mut coverage[graph_index % 3];
+        let solver = SOLVERS[graph_index % SOLVERS.len()];
+        let covered = &mut coverage[graph_index % SOLVERS.len()];
         let n = 2 + random(&mut seed, 4);
         let edges = random_edges(n, &mut seed);
         let build = || graph(n, &edges, solver);

@@ -1045,9 +1045,9 @@ impl FusionBlossomDecoder {
     /// separate public edges for parallel mechanisms. The lowest-weight member
     /// supplies the observables, with ties going to the first added. Optional
     /// `weight_factors` multiply mechanism weights, with a floor of 0.01, before
-    /// this comparison.
-    /// It sets [`SolverType::Legacy`], which decodes like Serial; this only means
-    /// `solver_type()` reports Legacy and constrained matching is rejected.
+    /// this comparison. It sets [`SolverType::Legacy`], which decodes like
+    /// Serial; this only means `solver_type()` reports Legacy and constrained
+    /// matching is rejected.
     ///
     /// # Errors
     ///
@@ -1060,8 +1060,6 @@ impl FusionBlossomDecoder {
         // DEMs as an error rather than overflow-panicking in build_obs_masks.
         dcm.ensure_observables_fit_u64()
             .map_err(FusionBlossomError::from)?;
-        // Keep one public edge per mechanism. The wrapper merges parallel edges
-        // before the library sees them.
         let config = FusionBlossomConfig {
             num_nodes: Some(dcm.num_detectors),
             num_observables: dcm.num_observables,
@@ -1070,6 +1068,8 @@ impl FusionBlossomDecoder {
         };
         let mut decoder = Self::new(config)?;
 
+        // Keep one public edge per mechanism. The wrapper merges parallel edges
+        // before the library sees them.
         for m in 0..dcm.num_mechanisms {
             let p = dcm.error_priors[m];
             if p <= 0.0 {

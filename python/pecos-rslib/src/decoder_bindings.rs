@@ -851,8 +851,7 @@ impl PyFusionBlossomDecoder {
     ///   Ties go to the first mechanism in the DEM. Mechanisms touching more
     ///   than two detectors after combining `^` components are skipped.
     /// * `solver_type` - "serial" (default) or "legacy". Both use Serial
-    ///   decoding and support parallel edges. Neither changes the DEM-derived
-    ///   memory footprint
+    ///   decoding and support parallel edges.
     ///
     /// # Example
     ///

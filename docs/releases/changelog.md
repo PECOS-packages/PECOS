@@ -15,12 +15,10 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   weights when building corrections, so corrections have minimum cost under
   the shot's weights (#1923). Previously only the matching used those weights.
   `SolverType::Legacy` now runs the Serial solver, which uses the same matching,
-  and still ignores `max_tree_size`. On graphs with parallel edges, Legacy
-  now also reports the cheapest edge for shots with erasures or dynamic
-  weights, as Serial does (#1930). `pecos.qec.surface` decoding no longer rebuilds the
-  Fusion Blossom solver for every shot, and `FusionBlossomDecoder.clear()` is
-  documented as dropping the cached solver; decodes need no `clear()` between
-  shots.
+  and still ignores `max_tree_size`. `pecos.qec.surface` decoding no longer
+  rebuilds the Fusion Blossom solver for every shot, and
+  `FusionBlossomDecoder.clear()` is documented as dropping the cached solver;
+  decodes need no `clear()` between shots.
 
 - **Fixed:** Python `run_gate` on `Mast`, `StabMps`, and `StabMpsCompile` now
   validates all locations before applying any gate. Overlapping locations and

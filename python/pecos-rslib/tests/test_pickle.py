@@ -68,6 +68,16 @@ class TestStateVecPickle:
         result = restored.run_1q_gate("MZ", 0)
         assert result in (0, 1)
 
+    @pytest.mark.parametrize(
+        ("num_qubits", "num_bytes"),
+        [(64, 16), (60, 0), (63, 0), (128, 16), (2, 16), (2, 65), (0, 0)],
+    )
+    def test_rejects_bytes_of_the_wrong_length(self, num_qubits: int, num_bytes: int) -> None:
+        """The data must hold 16 bytes for each of the 2**num_qubits amplitudes."""
+        with pytest.raises(ValueError, match=r"too large|Invalid state bytes length"):
+            StateVec._from_pickle(num_qubits, bytes(num_bytes))
+
+
 
 class TestStateVecProbabilities:
     """Test the probabilities property on StateVec."""

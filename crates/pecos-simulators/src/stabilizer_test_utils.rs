@@ -33,6 +33,7 @@
 // This is expected behavior, so we allow missing panics documentation.
 #![allow(clippy::missing_panics_doc)]
 
+use crate::qubit_validation::basis_size;
 use crate::{
     CliffordGateable, DensityMatrix, MeasurementResult, QuantumSimulator,
     StabilizerTableauSimulator,
@@ -861,7 +862,7 @@ pub fn verify_probabilities_match_density_matrix<
 ) {
     const TOLERANCE: f64 = 1e-10;
 
-    for basis_state in 0..(1 << num_qubits) {
+    for basis_state in 0..basis_size(num_qubits, "verify_probabilities_match_density_matrix") {
         let stab_prob = calculate_basis_probability(sim, basis_state, num_qubits);
         let dm_prob = dm.probability(basis_state);
 
@@ -1148,7 +1149,7 @@ pub fn compare_simulators_on_random_circuit<
     apply_circuit(sim2, &circuit);
 
     // Compare probabilities for all basis states
-    for basis_state in 0..(1 << num_qubits) {
+    for basis_state in 0..basis_size(num_qubits, "compare_simulators_on_random_circuit") {
         let prob1 = calculate_basis_probability(sim1, basis_state, num_qubits);
         let prob2 = calculate_basis_probability(sim2, basis_state, num_qubits);
 
@@ -1437,14 +1438,15 @@ pub fn verify_measurement_order_independence<
     let sim_clone = sim.clone();
 
     // Measure in forward order: 0, 1, 2, ...
-    let mut forward_probs = vec![0.0; 1 << num_qubits];
+    let num_states = basis_size(num_qubits, "verify_measurement_order_independence");
+    let mut forward_probs = vec![0.0; num_states];
     for (basis_state, prob) in forward_probs.iter_mut().enumerate() {
         *prob = calculate_basis_probability(sim, basis_state, num_qubits);
     }
 
     // Measure in reverse order: n-1, n-2, ..., 0
     // We need to calculate probabilities differently for reverse order
-    let mut reverse_probs = vec![0.0; 1 << num_qubits];
+    let mut reverse_probs = vec![0.0; num_states];
     for (basis_state, prob) in reverse_probs.iter_mut().enumerate() {
         let mut sim_copy = sim_clone.clone();
         let mut probability = 1.0;
@@ -1465,7 +1467,7 @@ pub fn verify_measurement_order_independence<
     }
 
     // Compare probabilities
-    for basis_state in 0..(1 << num_qubits) {
+    for basis_state in 0..num_states {
         assert!(
             (forward_probs[basis_state] - reverse_probs[basis_state]).abs() < TOLERANCE,
             "Measurement order affected probability for state {basis_state}: forward={}, reverse={}",
@@ -1735,6 +1737,14 @@ mod tests {
     // Note: ForcedMeasurement for SparseStab variants is implemented in sparse_stab.rs
 
     // --- Cross-Variant Random Circuit Comparison Tests ---
+
+    #[test]
+    #[should_panic(expected = "a 64-qubit register is too large")]
+    fn comparison_rejects_a_register_with_too_many_basis_states() {
+        let mut sim1 = SparseStab::new(64);
+        let mut sim2 = SparseStabVecSet::new(64);
+        compare_simulators_on_random_circuit(&mut sim1, &mut sim2, 64, 0, 1);
+    }
 
     #[test]
     fn test_compare_bitset_vs_vecset() {

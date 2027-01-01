@@ -178,8 +178,8 @@ pub enum ZDecomposition {
 ///
 /// # Panics
 ///
-/// Panics if the number of qubits exceeds what can be represented as a
-/// matrix dimension (realistically n > 20).
+/// Panics if the `2^n` basis states cannot be indexed, or if the matrices
+/// cannot be allocated (realistically n > 20).
 pub fn verify_decomposition_brute_force<S: IndexSet>(
     stabs: &GensGeneric<S>,
     destabs: &GensGeneric<S>,
@@ -189,7 +189,7 @@ pub fn verify_decomposition_brute_force<S: IndexSet>(
     use nalgebra::DMatrix;
 
     let n = stabs.get_num_qubits();
-    let dim = 1usize << n;
+    let dim = crate::qubit_validation::basis_size(n, "verify_decomposition_brute_force");
     let i_mat = DMatrix::<Complex64>::identity(2, 2);
     let x_mat = DMatrix::from_row_slice(
         2,
@@ -998,6 +998,14 @@ mod tests {
             s.sz(&[QubitId(1)]);
             s.cx(&[(QubitId(0), QubitId(1))]);
         });
+    }
+
+    #[test]
+    #[should_panic(expected = "a 64-qubit register is too large")]
+    fn brute_force_check_rejects_a_register_with_too_many_basis_states() {
+        let sim = SparseStabY::new(64);
+        let decomp = decompose_z(sim.stabs(), sim.destabs(), 0);
+        let _ = verify_decomposition_brute_force(sim.stabs(), sim.destabs(), 0, &decomp);
     }
 
     #[test]

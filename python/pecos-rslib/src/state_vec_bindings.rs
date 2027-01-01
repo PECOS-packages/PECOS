@@ -387,17 +387,21 @@ impl PyStateVec {
     #[staticmethod]
     #[pyo3(name = "_from_pickle")]
     fn from_pickle(num_qubits: usize, state_bytes: &Bound<'_, PyBytes>) -> PyResult<Self> {
+        try_register_size(num_qubits, MAX_STATE_VECTOR_QUBITS, "StateVec")
+            .map_err(PyValueError::new_err)?;
         let bytes = state_bytes.as_bytes();
-        let expected_len = (1usize << num_qubits) * 16;
-        if bytes.len() != expected_len {
-            return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                "Invalid state bytes length: expected {expected_len}, got {}",
+        let num_amplitudes = 1usize << num_qubits;
+        let (chunks, rest) = bytes.as_chunks::<16>();
+        if chunks.len() != num_amplitudes || !rest.is_empty() {
+            return Err(PyValueError::new_err(format!(
+                "Invalid state bytes length: {num_qubits} qubits need 16 bytes for each of \
+                 {num_amplitudes} amplitudes, got {} bytes",
                 bytes.len()
             )));
         }
 
-        let mut state = Vec::with_capacity(1 << num_qubits);
-        for chunk in bytes.as_chunks::<16>().0 {
+        let mut state = Vec::with_capacity(num_amplitudes);
+        for chunk in chunks {
             let re = f64::from_le_bytes(
                 chunk[..8]
                     .try_into()

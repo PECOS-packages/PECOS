@@ -423,25 +423,29 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
     /// Compute the amplitude `<x|psi>` where x is a computational basis state.
     ///
     /// The basis state is given as an integer whose binary representation
-    /// encodes the qubit values (bit j = qubit j, little-endian).
+    /// encodes the qubit values (bit j = qubit j, little-endian). Qubits past
+    /// the machine word are 0; [`Self::amplitude_bits`] can set them.
     #[must_use]
     pub fn amplitude(&self, x: usize) -> num_complex::Complex64 {
-        self.amplitude_where(|j| (x >> j) & 1 == 1)
+        self.amplitude_where(usize::BITS as usize, |j| (x >> j) & 1 == 1)
     }
 
     /// Amplitude of a computational basis bitset, without a machine-word limit.
     #[must_use]
     pub fn amplitude_bits(&self, x: &S) -> num_complex::Complex64 {
-        self.amplitude_where(|j| x.contains(j))
+        self.amplitude_where(self.num_qubits, |j| x.contains(j))
     }
 
-    fn amplitude_where(&self, bit: impl Fn(usize) -> bool) -> num_complex::Complex64 {
+    /// Amplitude of the basis state whose first `width` qubits are given by `bit`.
+    /// The other qubits are 0.
+    fn amplitude_where(&self, width: usize, bit: impl Fn(usize) -> bool) -> num_complex::Complex64 {
         let n = self.num_qubits;
+        let width = width.min(n);
 
         // Convert x to bit vector y[j] = (x >> j) & 1
         // Compute mu = sum(y[j] * gamma[j])
         let mut mu = 0i32;
-        for (j, &gamma) in self.gamma.iter().enumerate().take(n) {
+        for (j, &gamma) in self.gamma.iter().enumerate().take(width) {
             if bit(j) {
                 mu += i32::from(gamma);
             }
@@ -450,7 +454,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
         // Build vector u by XORing F rows where y[j]=1.
         // Also accumulate phase from M: mu += 2 * (sum(M[p,:] & u) % 2) after each XOR.
         let mut u = S::with_capacity(n);
-        for p in 0..n {
+        for p in 0..width {
             if bit(p) {
                 // u ^= F[p, :]
                 u.xor_assign(self.f.row(p));

@@ -157,14 +157,7 @@ impl StabMpsCompile {
     /// power of two cannot be represented by `usize` on the target platform.
     #[must_use]
     pub fn bond_dim_bound(&self) -> usize {
-        let n = self.nullity();
-        if n == 0 {
-            1
-        } else {
-            1usize
-                .checked_shl(u32::try_from(n).unwrap_or(u32::MAX))
-                .unwrap_or(usize::MAX)
-        }
+        self.gf2_matrix.theoretical_min_bond_dim()
     }
 
     /// Access the accumulated GF(2) matrix for inspection.

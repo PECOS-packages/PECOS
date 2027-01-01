@@ -308,6 +308,22 @@ pub(crate) fn restrict_to_region_a(
         .collect()
 }
 
+/// A number of qubits, or of independent Pauli generators, as a float.
+#[allow(clippy::cast_precision_loss)] // exact below 2^53 qubits
+fn qubits_to_f64(count: usize) -> f64 {
+    count as f64
+}
+
+/// `S_2` in nats of a region with `n_a` qubits, from the base-2 logarithm of the
+/// sum of squared Pauli coefficients supported on that region.
+///
+/// The purity is that sum divided by `2^n_a`. Staying with logarithms keeps the
+/// result right when `2^n_a` does not fit in an integer or a float. The sum
+/// includes the identity, so it is at least one and its logarithm is finite.
+fn s2_nats(n_a: usize, log2_weight_sum: f64) -> f64 {
+    (qubits_to_f64(n_a) - log2_weight_sum) * std::f64::consts::LN_2
+}
+
 /// Compute `S_2` entropy via Pauli Coefficient Enumeration (PCE).
 ///
 /// Formula: `Tr(ρ_A²)` = (`1/2^{N_A`}) · Σ_{P̃ : supp(C P̃ C†) ⊆ A} ∏_j `c_j(P̃_j)²`
@@ -323,10 +339,6 @@ pub(crate) fn restrict_to_region_a(
 ///
 /// Returns an error string if the mask length doesn't match the MPS, or if
 /// the number of Pauli combinations exceeds the safety limit.
-///
-/// # Panics
-///
-/// Panics if the region-A size exceeds u16 range (would require > 65535 qubits).
 pub fn compute_s2_pce(
     mps: &Mps,
     tableau: &SparseStabY,
@@ -366,7 +378,7 @@ pub fn compute_s2_pce(
 
     // Enumerate all combinations as mixed-radix index across sites.
     let n_a: usize = region_a_mask.iter().filter(|&&b| b).count();
-    let mut tr_sq: f64 = 0.0;
+    let mut weight_sum: f64 = 0.0;
     let mut idx = vec![0usize; n];
     loop {
         // Combine: product of per-site Bloch coefficients × XOR of mapped Paulis
@@ -409,7 +421,7 @@ pub fn compute_s2_pce(
             }
         }
         if on_a {
-            tr_sq += coef * coef;
+            weight_sum += coef * coef;
         }
 
         // Advance mixed-radix counter.
@@ -429,14 +441,7 @@ pub fn compute_s2_pce(
             break;
         }
     }
-    // n_a is bounded by the number of qubits (enforced by early checks) so n_a <= 22.
-    tr_sq *= 0.5_f64.powi(i32::from(u16::try_from(n_a).expect("n_a fits in u16")));
-
-    if tr_sq < 1e-30 {
-        Ok(f64::INFINITY)
-    } else {
-        Ok(-tr_sq.ln())
-    }
+    Ok(s2_nats(n_a, weight_sum.log2()))
 }
 
 /// `S_2` via full `F_2` enumeration of the 2N-bit Pauli null-space with
@@ -451,7 +456,7 @@ pub fn compute_s2_pce(
 ///
 /// Constraints: 2(N-N_A) linear parity checks over `F_2^{2N`} encoding that
 /// (C P̃ C†) has no support on region B. Gauss-eliminate to find null
-/// space of dim `d`; enumerate 2^d terms. Errors out above 2^22.
+/// space of dim `d`; enumerate 2^d terms. Errors out above 2^30.
 ///
 /// Covers the single-axis case as a special case (inactive axes add
 /// unit-weight constraints that reduce effective null dim).
@@ -460,10 +465,6 @@ pub fn compute_s2_pce(
 ///
 /// Returns an error string if the mask length doesn't match the MPS, or if
 /// the null-space dimension exceeds the enumeration limit.
-///
-/// # Panics
-///
-/// Panics if the region-A size exceeds u16 range (would require > 65535 qubits).
 pub fn compute_s2_pcmps_tn(
     mps: &Mps,
     tableau: &SparseStabY,
@@ -632,7 +633,7 @@ pub fn compute_s2_pcmps_tn(
         w
     };
 
-    let tr_sq: f64 = if let Some(basis_masks) = basis_u128.as_ref() {
+    let weight_sum: f64 = if let Some(basis_masks) = basis_u128.as_ref() {
         use rayon::prelude::*;
         if total_combos >= (1 << 14) {
             (0..total_combos)
@@ -683,13 +684,7 @@ pub fn compute_s2_pcmps_tn(
         }
         sum
     };
-    let tr_sq = tr_sq / f64::from(1u32 << u32::try_from(n_a).unwrap());
-
-    if tr_sq < 1e-30 {
-        Ok(f64::INFINITY)
-    } else {
-        Ok(-tr_sq.ln())
-    }
+    Ok(s2_nats(n_a, weight_sum.log2()))
 }
 
 /// Faster `S_2` via GF(2) null-space enumeration (PCMPS-style).
@@ -712,10 +707,6 @@ pub fn compute_s2_pcmps_tn(
 /// Returns an error string if the mask length doesn't match the MPS, if any
 /// site has multi-axis Bloch vectors, or if the null-space exceeds the
 /// enumeration limit.
-///
-/// # Panics
-///
-/// Panics if the region-A or null-space size exceeds i16 range.
 pub fn compute_s2_pcmps(
     mps: &Mps,
     tableau: &SparseStabY,
@@ -800,15 +791,12 @@ pub fn compute_s2_pcmps(
 
     // Short-circuit: all-Clifford states have |var_coef · ps.coef| = 1 at every
     // variable. Then every null-space combination contributes coef² = 1,
-    // so tr_sq = 2^null_dim / 2^N_A.
+    // so the weights sum to 2^null_dim.
     let all_clifford = vars
         .iter()
         .all(|(r, ps)| (r.abs() * ps.coef.abs() - 1.0).abs() < 1e-9);
     if all_clifford {
-        let diff = i16::try_from(null_dim).expect("null_dim fits in i16")
-            - i16::try_from(n_a).expect("n_a fits in i16");
-        let s2 = -f64::from(diff) * (2.0f64).ln();
-        return Ok(s2);
+        return Ok(s2_nats(n_a, qubits_to_f64(null_dim)));
     }
 
     if null_dim > 22 {
@@ -836,7 +824,7 @@ pub fn compute_s2_pcmps(
     // Enumerate 2^null_dim combinations of basis vectors; for each, compute
     // product coefficient and accumulate coef².
     let total_combos = 1usize << null_dim;
-    let mut tr_sq: f64 = 0.0;
+    let mut weight_sum: f64 = 0.0;
     for combo in 0..total_combos {
         // XOR combination of basis vectors selected by bits of combo.
         let mut selection = vec![false; n_vars];
@@ -880,16 +868,9 @@ pub fn compute_s2_pcmps(
                 .all(|(q, (x, z))| region_a_mask[q] || (!x && !z)),
             "null-space vector violated support constraint (GF(2) bug)"
         );
-        tr_sq += coef * coef;
+        weight_sum += coef * coef;
     }
-    // n_a is bounded by the number of qubits (enforced by early checks) so n_a <= 22.
-    tr_sq *= 0.5_f64.powi(i32::from(u16::try_from(n_a).expect("n_a fits in u16")));
-
-    if tr_sq < 1e-30 {
-        Ok(f64::INFINITY)
-    } else {
-        Ok(-tr_sq.ln())
-    }
+    Ok(s2_nats(n_a, weight_sum.log2()))
 }
 
 #[cfg(test)]

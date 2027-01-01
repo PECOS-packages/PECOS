@@ -6,6 +6,24 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- **Fixed:** `CHForm::amplitude` is correct for registers above 64 qubits. Before, a
+  release build read bit 0 of the basis index again for qubit 64, and so on, so the
+  amplitude could be zero or nonzero by mistake.
+
+- **Fixed:** `StabMps::s2_pcmps`, and the `renyi` functions behind it, are correct for
+  cuts with 32 or more qubits on one side. Before, a state with a multi-axis site gave
+  an entropy of zero or another wrong value in a release build, and an entropy above
+  about 69 (`ln(1e30)`) was reported as infinite.
+
+- **Fixed:** `theoretical_min_bond_dim` returns `usize::MAX` when the power of two does
+  not fit, as its Python documentation says. Before, a release build returned a small
+  number such as 1.
+
+- **Fixed:** Python `StateVec._from_pickle` raises `ValueError` for a qubit count whose
+  state cannot be indexed. Before, a release build could accept bytes of the wrong
+  length. Registers of 64 or more qubits are also rejected by the basis-state
+  comparisons in `stabilizer_test_utils`, which checked only one state at 64 qubits.
+
 - **Fixed:** `SparseColOnly` and `SparseRowOnly` give correct results for
   registers above 65,536 qubits. Before, qubit indices wrapped at 16 bits, so a
   gate or measurement could act on the wrong qubit without an error.

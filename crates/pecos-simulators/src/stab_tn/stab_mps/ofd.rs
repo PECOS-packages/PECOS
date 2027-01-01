@@ -148,12 +148,15 @@ impl Gf2FlipMatrix {
     /// GF(2), each can be disentangled to a single site (bond dim stays 1).
     /// When there are dependencies, each dependency doubles the bond dim.
     ///
-    /// Returns `2^(num_gates - rank)`.
+    /// Returns `2^(num_gates - rank)`, or [`usize::MAX`] if that power does not
+    /// fit in `usize`.
     #[must_use]
     pub fn theoretical_min_bond_dim(&self) -> usize {
-        let t = self.num_gates();
-        let r = self.gf2_rank();
-        if t <= r { 1 } else { 1 << (t - r) }
+        let dependencies = self.num_gates() - self.gf2_rank();
+        u32::try_from(dependencies)
+            .ok()
+            .and_then(|exponent| 1usize.checked_shl(exponent))
+            .unwrap_or(usize::MAX)
     }
 
     /// Reset the matrix (e.g., after simulator reset).
@@ -310,6 +313,17 @@ mod tests {
         m.add_row(&[0, 2]); // [1,0,1,0] = row1 XOR row2
         assert_eq!(m.gf2_rank(), 2);
         assert_eq!(m.theoretical_min_bond_dim(), 2); // 2^(3-2) = 2
+    }
+
+    #[test]
+    fn min_bond_dim_saturates_when_the_power_does_not_fit() {
+        let mut m = Gf2FlipMatrix::new(4);
+        m.add_row(&[0, 1]);
+        for dependent_rows in 1..200_u32 {
+            m.add_row(&[0, 1]);
+            let expected = 1usize.checked_shl(dependent_rows).unwrap_or(usize::MAX);
+            assert_eq!(m.theoretical_min_bond_dim(), expected, "{dependent_rows}");
+        }
     }
 
     #[test]

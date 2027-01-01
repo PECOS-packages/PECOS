@@ -425,8 +425,14 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
     /// The basis state is given as an integer whose binary representation
     /// encodes the qubit values (bit j = qubit j, little-endian). Qubits past
     /// the machine word are 0; [`Self::amplitude_bits`] can set them.
+    ///
+    /// # Panics
+    /// Panics if `x` is not a basis state of the register.
     #[must_use]
     pub fn amplitude(&self, x: usize) -> num_complex::Complex64 {
+        if self.num_qubits < usize::BITS as usize {
+            crate::qubit_validation::check_basis_state(x, self.num_qubits, "CHForm");
+        }
         self.amplitude_where(usize::BITS as usize, |j| (x >> j) & 1 == 1)
     }
 

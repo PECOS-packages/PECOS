@@ -1533,7 +1533,8 @@ impl StabMps {
     /// Returns `2^(t - rank)` where t is the number of non-Clifford gates
     /// applied and rank is the GF(2) rank of the flip pattern matrix, or
     /// [`usize::MAX`] if that power does not fit in `usize`.
-    /// This is the best bond dimension achievable by Clifford disentangling.
+    /// The MPS can stay smaller, for example when every dependent flip pattern
+    /// acts on a single site.
     #[must_use]
     pub fn theoretical_min_bond_dim(&self) -> usize {
         self.gf2_matrix.theoretical_min_bond_dim()
@@ -6008,11 +6009,15 @@ mod tests {
         assert!((pcmps - sv).abs() < 1e-6);
     }
 
-    /// Single-axis PCMPS must reject the state, so that `s2_pcmps` uses PCMPS-TN.
-    fn assert_multi_axis_site(stn: &StabMps) {
-        let mask: Vec<bool> = (0..stn.num_qubits()).map(|q| q == 0).collect();
+    /// `S_2` from PCMPS-TN itself. `s2_pcmps` uses it only for a state that
+    /// single-axis PCMPS rejects, and hides its errors behind PCE.
+    fn multi_axis_s2(stn: &StabMps, cut: usize) -> f64 {
+        let mask: Vec<bool> = (0..stn.num_qubits()).map(|q| q < cut).collect();
         let error = renyi::compute_s2_pcmps(stn.mps(), stn.tableau(), &mask).unwrap_err();
         assert!(error.contains("1 non-zero Bloch axis per site"), "{error}");
+        let s2 = renyi::compute_s2_pcmps_tn(stn.mps(), stn.tableau(), &mask).unwrap();
+        assert_eq!(stn.s2_pcmps(cut).unwrap(), s2);
+        s2
     }
 
     /// PCMPS-TN handles multi-axis Bloch sites that single-axis PCMPS bails on.
@@ -6027,8 +6032,7 @@ mod tests {
         stn.cx(&[(q(0), q(2))]);
         stn.rz(t, &[q(2)]); // T after CX: multi-site cascade, MPS rotation on q0.
         stn.flush();
-        assert_multi_axis_site(&stn);
-        let pcmps = stn.s2_pcmps(2).unwrap();
+        let pcmps = multi_axis_s2(&stn, 2);
         let sv = stn.renyi_s2(2);
         eprintln!("multi-axis: pcmps={pcmps:.6} sv={sv:.6}");
         assert!(
@@ -6049,8 +6053,7 @@ mod tests {
             stn.rz(t, &[q(i)]);
         }
         stn.flush();
-        assert_multi_axis_site(&stn);
-        let pcmps = stn.s2_pcmps(3).unwrap();
+        let pcmps = multi_axis_s2(&stn, 3);
         let sv = stn.renyi_s2(3);
         eprintln!("6q deep: pcmps={pcmps:.6} sv={sv:.6}");
         assert!((pcmps - sv).abs() < 1e-6);
@@ -6071,9 +6074,8 @@ mod tests {
         stn.cx(&[(q(0), q(1))]); // spread entanglement
         stn.flush();
         assert_eq!(stn.mps().max_bond_dim(), 1, "expected bond-1 MPS for PCMPS");
-        assert_multi_axis_site(&stn);
         for cut in 1..=5 {
-            let pcmps = stn.s2_pcmps(cut).unwrap();
+            let pcmps = multi_axis_s2(&stn, cut);
             let sv = stn.renyi_s2(cut);
             assert!(
                 (pcmps - sv).abs() < 1e-6,
@@ -6092,8 +6094,7 @@ mod tests {
         stn.cx(&[(q(0), q(9))]);
         stn.rz(t, &[q(9)]); // forces multi-axis via CX-then-T cascade
         stn.flush();
-        assert_multi_axis_site(&stn);
-        let s = stn.s2_pcmps(9).unwrap();
+        let s = multi_axis_s2(&stn, 9);
         eprintln!(
             "n=18 multi-axis: S_2 = {s:.6}, ln(2) = {:.6}",
             (2.0f64).ln()
@@ -6106,7 +6107,7 @@ mod tests {
     #[test]
     fn s2_pcmps_of_many_bell_pairs_matches_the_exact_entropy() {
         let t = Angle64::QUARTER_TURN / 2u64;
-        for pairs in [1_u32, 31, 32, 33, 64, 99, 100, 128, 200] {
+        for pairs in [1_u32, 31, 32, 33, 64, 100, 128, 1100] {
             let k = pairs as usize;
             for with_t in [false, true] {
                 let mut stn = StabMps::with_seed(2 * k, 5);
@@ -6114,12 +6115,13 @@ mod tests {
                     stn.h(&[QubitId(q)]);
                     stn.cx(&[(QubitId(q), QubitId(q + k))]);
                 }
-                if with_t {
+                let s2 = if with_t {
                     stn.rz(t, &[QubitId(k)]);
                     stn.flush();
-                    assert_multi_axis_site(&stn);
-                }
-                let s2 = stn.s2_pcmps(k).unwrap();
+                    multi_axis_s2(&stn, k)
+                } else {
+                    stn.s2_pcmps(k).unwrap()
+                };
                 let expected = f64::from(pairs) * std::f64::consts::LN_2;
                 assert!(
                     (s2 - expected).abs() < 1e-9 * expected,

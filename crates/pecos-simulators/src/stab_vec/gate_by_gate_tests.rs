@@ -420,6 +420,12 @@ fn g_word_amplitude_reads_zeros_past_the_word() {
 }
 
 #[test]
+#[should_panic(expected = "CHForm: basis state 2 is out of range for a 1-qubit register")]
+fn g_word_amplitude_rejects_an_index_outside_the_register() {
+    let _ = CHFormGeneric::<BitSet>::with_seed(1, 3).amplitude(2);
+}
+
+#[test]
 fn g_bitset_amplitude_matches_word_and_wide_support() {
     let mut rng = PecosRng::seed_from_u64(9);
     for n in [1, 3, 8, 31, 63] {

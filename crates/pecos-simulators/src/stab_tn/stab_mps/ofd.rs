@@ -142,11 +142,12 @@ impl Gf2FlipMatrix {
         current_row // = rank
     }
 
-    /// Theoretical minimum bond dimension achievable by Clifford disentangling.
+    /// Bond dimension that the GF(2) analysis predicts after Clifford disentangling.
     ///
     /// When all non-Clifford gates' flip patterns are linearly independent over
     /// GF(2), each can be disentangled to a single site (bond dim stays 1).
-    /// When there are dependencies, each dependency doubles the bond dim.
+    /// Each dependent pattern counts as a factor of two. The MPS can stay smaller,
+    /// for example when every dependent pattern acts on a single site.
     ///
     /// Returns `2^(num_gates - rank)`, or [`usize::MAX`] if that power does not
     /// fit in `usize`.

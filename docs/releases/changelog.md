@@ -10,10 +10,9 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   release build read bit 0 of the basis index again for qubit 64, and so on, so the
   amplitude could be zero or nonzero by mistake.
 
-- **Fixed:** `StabMps::s2_pcmps`, and the `renyi` functions behind it, are correct for
-  cuts with 32 or more qubits on one side. Before, a state with a multi-axis site gave
-  an entropy of zero or another wrong value in a release build, and an entropy above
-  about 69 (`ln(1e30)`) was reported as infinite.
+- **Fixed:** `StabMps::s2_pcmps` is correct when the first region has 32 or more qubits
+  and the state has a multi-axis site, for example after a T gate on a Bell pair.
+  Before, a release build could return zero or another wrong entropy.
 
 - **Fixed:** `theoretical_min_bond_dim` returns `usize::MAX` when the power of two does
   not fit, as its Python documentation says. Before, a release build returned a small

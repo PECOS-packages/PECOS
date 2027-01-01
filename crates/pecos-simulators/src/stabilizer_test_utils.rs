@@ -826,6 +826,7 @@ pub fn verify_all_commutation_relations_extended<
 ///
 /// This clones the simulator, forces measurements to get the target state,
 /// and returns the probability (0.5^n for n non-deterministic measurements).
+/// Qubits past the machine word are 0 in `basis_state`.
 pub fn calculate_basis_probability<
     S: CliffordGateable + QuantumSimulator + ForcedMeasurement + Clone,
 >(
@@ -837,7 +838,7 @@ pub fn calculate_basis_probability<
     let mut probability = 1.0;
 
     for q in 0..num_qubits {
-        let bit_is_one = (basis_state >> q) & 1 == 1;
+        let bit_is_one = q < usize::BITS as usize && (basis_state >> q) & 1 == 1;
         let result = sim_copy.mz_forced(q, bit_is_one);
 
         if !result.is_deterministic {
@@ -1737,6 +1738,14 @@ mod tests {
     // Note: ForcedMeasurement for SparseStab variants is implemented in sparse_stab.rs
 
     // --- Cross-Variant Random Circuit Comparison Tests ---
+
+    #[test]
+    fn basis_probability_reads_zeros_past_the_word() {
+        let mut sim = SparseStab::new(65);
+        sim.x(&[QubitId(0)]);
+        assert_eq!(calculate_basis_probability(&sim, 1, 65), 1.0);
+        assert_eq!(calculate_basis_probability(&sim, 0, 65), 0.0);
+    }
 
     #[test]
     #[should_panic(expected = "a 64-qubit register is too large")]

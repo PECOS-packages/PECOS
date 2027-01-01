@@ -78,7 +78,6 @@ class TestStateVecPickle:
             StateVec._from_pickle(num_qubits, bytes(num_bytes))
 
 
-
 class TestStateVecProbabilities:
     """Test the probabilities property on StateVec."""
 

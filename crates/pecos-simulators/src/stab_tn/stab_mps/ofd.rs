@@ -142,12 +142,15 @@ impl Gf2FlipMatrix {
         current_row // = rank
     }
 
-    /// Bond dimension that the GF(2) analysis predicts after Clifford disentangling.
+    /// Bond dimension that the GF(2) analysis predicts for the recorded gates.
     ///
-    /// When all non-Clifford gates' flip patterns are linearly independent over
-    /// GF(2), each can be disentangled to a single site (bond dim stays 1).
-    /// Each dependent pattern counts as a factor of two. The MPS can stay smaller,
-    /// for example when every dependent pattern acts on a single site.
+    /// When all recorded flip patterns are linearly independent over GF(2), each
+    /// gate can be disentangled to a single site (bond dim stays 1). Each
+    /// dependent pattern counts as a factor of two.
+    ///
+    /// This is an estimate, not a bound on the MPS. The MPS can stay smaller, for
+    /// example when every dependent pattern acts on a single site. It can also be
+    /// larger, because gates that were not disentangled are not recorded.
     ///
     /// Returns `2^(num_gates - rank)`, or [`usize::MAX`] if that power does not
     /// fit in `usize`.

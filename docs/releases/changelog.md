@@ -8,7 +8,8 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 - **Fixed:** `CHForm::amplitude` is correct for registers above 64 qubits. Before, a
   release build read bit 0 of the basis index again for qubit 64, and so on, so the
-  amplitude could be zero or nonzero by mistake.
+  amplitude could be zero or nonzero by mistake. For smaller registers, an index outside
+  the register now panics. Before, the extra bits were ignored.
 
 - **Fixed:** `StabMps::s2_pcmps` is correct when the first region has 32 or more qubits
   and the state has a multi-axis site, for example after a T gate on a Bell pair.

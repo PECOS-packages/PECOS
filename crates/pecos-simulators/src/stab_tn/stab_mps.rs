@@ -1528,13 +1528,12 @@ impl StabMps {
         &self.saturation_telemetry
     }
 
-    /// Theoretical minimum bond dimension from GF(2) OFD analysis.
+    /// Bond dimension predicted by the GF(2) OFD analysis.
     ///
-    /// Returns `2^(t - rank)` where t is the number of non-Clifford gates
-    /// applied and rank is the GF(2) rank of the flip pattern matrix, or
-    /// [`usize::MAX`] if that power does not fit in `usize`.
-    /// The MPS can stay smaller, for example when every dependent flip pattern
-    /// acts on a single site.
+    /// Returns `2^nullity` with the nullity from [`Self::ofd_nullity`], or
+    /// [`usize::MAX`] if that power does not fit in `usize`. This is an estimate:
+    /// the bond dimension of the MPS can be smaller or larger. See
+    /// [`Gf2FlipMatrix::theoretical_min_bond_dim`](ofd::Gf2FlipMatrix::theoretical_min_bond_dim).
     #[must_use]
     pub fn theoretical_min_bond_dim(&self) -> usize {
         self.gf2_matrix.theoretical_min_bond_dim()
@@ -1543,10 +1542,8 @@ impl StabMps {
     /// OFD null space dimension (Liu-Clark 2412.17209 Section III.C).
     ///
     /// Returns `t - rank` where t is the number of absorbed non-Clifford gates
-    /// and rank is the GF(2) rank of their flip patterns. This is the number
-    /// of gates that could NOT be disentangled (required bond-dim growth).
-    ///
-    /// The bond dimension lower bound from OFD is `2^nullity`.
+    /// and rank is the GF(2) rank of their flip patterns. Gates that were not
+    /// absorbed into the tableau are not counted.
     ///
     /// For research circuits where nullity < log₂(N), the simulation is
     /// efficient (polynomial in N).

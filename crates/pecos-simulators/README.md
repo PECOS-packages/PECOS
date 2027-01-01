@@ -703,8 +703,10 @@ The [GHZ test](tests/dense_measurement.rs) forces both branches and checks
 the resulting X parity across packed word boundaries. Run it with
 `cargo test --locked -p pecos-simulators --test dense_measurement`.
 Run `just miri-setup` and `just miri` to exercise these public calls and
-the input guards under Miri. This covers the executed paths on the
-selected target. Keep native tests for SIMD code.
+the input guards under Miri. The [circuit tests](tests/dense_circuit.rs)
+pass a single tableau from deferred feedback through joint Pauli checks
+to eager Bell decoding across a packed word boundary. Miri covers the
+executed paths on the selected target. Keep native tests for SIMD code.
 
 ### Random Z measurement
 

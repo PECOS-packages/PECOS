@@ -1528,11 +1528,12 @@ impl StabMps {
         &self.saturation_telemetry
     }
 
-    /// Theoretical minimum bond dimension from GF(2) OFD analysis.
+    /// Bond dimension predicted by the GF(2) OFD analysis.
     ///
-    /// Returns `2^(t - rank)` where t is the number of non-Clifford gates
-    /// applied and rank is the GF(2) rank of the flip pattern matrix.
-    /// This is the best bond dimension achievable by Clifford disentangling.
+    /// Returns `2^nullity` with the nullity from [`Self::ofd_nullity`], or
+    /// [`usize::MAX`] if that power does not fit in `usize`. This is an estimate:
+    /// the bond dimension of the MPS can be smaller or larger. See
+    /// [`Gf2FlipMatrix::theoretical_min_bond_dim`](ofd::Gf2FlipMatrix::theoretical_min_bond_dim).
     #[must_use]
     pub fn theoretical_min_bond_dim(&self) -> usize {
         self.gf2_matrix.theoretical_min_bond_dim()
@@ -1541,10 +1542,8 @@ impl StabMps {
     /// OFD null space dimension (Liu-Clark 2412.17209 Section III.C).
     ///
     /// Returns `t - rank` where t is the number of absorbed non-Clifford gates
-    /// and rank is the GF(2) rank of their flip patterns. This is the number
-    /// of gates that could NOT be disentangled (required bond-dim growth).
-    ///
-    /// The bond dimension lower bound from OFD is `2^nullity`.
+    /// and rank is the GF(2) rank of their flip patterns. Gates that were not
+    /// absorbed into the tableau are not counted.
     ///
     /// For research circuits where nullity < log₂(N), the simulation is
     /// efficient (polynomial in N).
@@ -2286,7 +2285,7 @@ impl StabMps {
             return Ok(s);
         }
         // General path: 2N-bit F_2 null-space TN enumeration. Handles
-        // multi-axis Bloch but null_dim capped at 22.
+        // multi-axis Bloch but null_dim capped at 30.
         if let Ok(s) = renyi::compute_s2_pcmps_tn(&self.mps, &self.tableau, &mask) {
             return Ok(s);
         }
@@ -6007,6 +6006,17 @@ mod tests {
         assert!((pcmps - sv).abs() < 1e-6);
     }
 
+    /// `S_2` from PCMPS-TN itself. `s2_pcmps` uses it only for a state that
+    /// single-axis PCMPS rejects, and hides its errors behind PCE.
+    fn multi_axis_s2(stn: &StabMps, cut: usize) -> f64 {
+        let mask: Vec<bool> = (0..stn.num_qubits()).map(|q| q < cut).collect();
+        let error = renyi::compute_s2_pcmps(stn.mps(), stn.tableau(), &mask).unwrap_err();
+        assert!(error.contains("1 non-zero Bloch axis per site"), "{error}");
+        let s2 = renyi::compute_s2_pcmps_tn(stn.mps(), stn.tableau(), &mask).unwrap();
+        assert_eq!(stn.s2_pcmps(cut).unwrap(), s2);
+        s2
+    }
+
     /// PCMPS-TN handles multi-axis Bloch sites that single-axis PCMPS bails on.
     /// H+T+CX creates off-axis Bloch on one site via the MPS rotation path.
     #[test]
@@ -6018,7 +6028,8 @@ mod tests {
         stn.h(&[q(0)]);
         stn.cx(&[(q(0), q(2))]);
         stn.rz(t, &[q(2)]); // T after CX: multi-site cascade, MPS rotation on q0.
-        let pcmps = stn.s2_pcmps(2).unwrap();
+        stn.flush();
+        let pcmps = multi_axis_s2(&stn, 2);
         let sv = stn.renyi_s2(2);
         eprintln!("multi-axis: pcmps={pcmps:.6} sv={sv:.6}");
         assert!(
@@ -6038,7 +6049,8 @@ mod tests {
             stn.cx(&[(q(i), q(i + 1))]);
             stn.rz(t, &[q(i)]);
         }
-        let pcmps = stn.s2_pcmps(3).unwrap();
+        stn.flush();
+        let pcmps = multi_axis_s2(&stn, 3);
         let sv = stn.renyi_s2(3);
         eprintln!("6q deep: pcmps={pcmps:.6} sv={sv:.6}");
         assert!((pcmps - sv).abs() < 1e-6);
@@ -6057,9 +6069,10 @@ mod tests {
         stn.cx(&[(q(0), q(3))]);
         stn.rz(t, &[q(3)]); // multi-axis on q0 via disent
         stn.cx(&[(q(0), q(1))]); // spread entanglement
+        stn.flush();
         assert_eq!(stn.mps().max_bond_dim(), 1, "expected bond-1 MPS for PCMPS");
         for cut in 1..=5 {
-            let pcmps = stn.s2_pcmps(cut).unwrap();
+            let pcmps = multi_axis_s2(&stn, cut);
             let sv = stn.renyi_s2(cut);
             assert!(
                 (pcmps - sv).abs() < 1e-6,
@@ -6077,12 +6090,42 @@ mod tests {
         stn.h(&[q(0)]);
         stn.cx(&[(q(0), q(9))]);
         stn.rz(t, &[q(9)]); // forces multi-axis via CX-then-T cascade
-        let s = stn.s2_pcmps(9).unwrap();
+        stn.flush();
+        let s = multi_axis_s2(&stn, 9);
         eprintln!(
             "n=18 multi-axis: S_2 = {s:.6}, ln(2) = {:.6}",
             (2.0f64).ln()
         );
         assert!((s - (2.0f64).ln()).abs() < 1e-6, "got {s}");
+    }
+
+    /// Cutting `k` Bell pairs gives `S_2 = k ln(2)`, also where `2^k` fits no integer
+    /// or float. A T gate on one pair selects the enumeration for multi-axis sites.
+    #[test]
+    fn s2_pcmps_of_many_bell_pairs_matches_the_exact_entropy() {
+        let t = Angle64::QUARTER_TURN / 2u64;
+        for pairs in [1_u32, 31, 32, 33, 64, 100, 128, 1100] {
+            let k = pairs as usize;
+            for with_t in [false, true] {
+                let mut stn = StabMps::with_seed(2 * k, 5);
+                for q in 0..k {
+                    stn.h(&[QubitId(q)]);
+                    stn.cx(&[(QubitId(q), QubitId(q + k))]);
+                }
+                let s2 = if with_t {
+                    stn.rz(t, &[QubitId(k)]);
+                    stn.flush();
+                    multi_axis_s2(&stn, k)
+                } else {
+                    stn.s2_pcmps(k).unwrap()
+                };
+                let expected = f64::from(pairs) * std::f64::consts::LN_2;
+                assert!(
+                    (s2 - expected).abs() < 1e-9 * expected,
+                    "{pairs} pairs, T gate {with_t}: {s2}, expected {expected}"
+                );
+            }
+        }
     }
 
     /// PCMPS at n=100 — far beyond PCE's 2^22 cap. Pure-Clifford Bell.

@@ -979,15 +979,16 @@ impl PyStabMps {
 
     /// Return OFD nullity, the number of tracked flip patterns beyond GF(2) rank.
     ///
-    /// Pending work is auto-flushed. The associated ideal bond bound is
-    /// `2**ofd_nullity()`.
+    /// Pending work is auto-flushed. Gates that were not absorbed into the
+    /// tableau are not counted.
     fn ofd_nullity(&mut self) -> usize {
         self.inner.flush();
         self.inner.ofd_nullity()
     }
 
-    /// Return the OFD theoretical bond dimension, `2**nullity`.
+    /// Return the bond dimension predicted by OFD, `2**ofd_nullity()`.
     ///
+    /// This is an estimate. `max_bond_dim()` can be smaller or larger.
     /// Pending work is auto-flushed. The Rust calculation saturates at the
     /// platform's maximum unsigned integer if the power overflows.
     fn theoretical_min_bond_dim(&mut self) -> usize {

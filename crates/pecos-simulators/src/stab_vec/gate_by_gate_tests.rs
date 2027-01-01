@@ -384,6 +384,48 @@ fn g_joint_distributions() {
 
 // G: new behavior.
 #[test]
+fn g_word_amplitude_reads_zeros_past_the_word() {
+    for n in [64, 65, 100, 130] {
+        let mut ch = CHFormGeneric::<BitSet>::with_seed(n, 3);
+        ch.x(&[QubitId(0)]);
+        assert_eq!(ch.amplitude(1).norm_sqr(), 1.0, "{n} qubits, |1>");
+        assert_eq!(ch.amplitude(0).norm_sqr(), 0.0, "{n} qubits, |0>");
+
+        // The only basis state of this register needs its last qubit.
+        ch.x(&[QubitId(n - 1)]);
+        if n > 64 {
+            assert_eq!(ch.amplitude(1).norm_sqr(), 0.0, "{n} qubits, X on both");
+        }
+    }
+
+    let mut rng = PecosRng::seed_from_u64(21);
+    for n in [65, 100] {
+        let mut ch = CHFormGeneric::<BitSet>::with_seed(n, 5);
+        // Qubits from 64 up stay unentangled, so |0> on them is in the support.
+        ch.h(&[QubitId(64)]);
+        for _ in 0..200 {
+            let q = rng.random_range(0..64);
+            ch.h(&[QubitId(q)]).sz(&[QubitId(q)]);
+            ch.cx(&[(QubitId(q), QubitId((q + 1) % 64))]);
+            let value = ch
+                .sample_basis(&mut rng)
+                .iter()
+                .filter(|&q| q < 64)
+                .fold(0, |value, q| value | (1 << q));
+            let amplitude = ch.amplitude(value);
+            assert!(amplitude.norm_sqr() > 0.0);
+            assert_eq!(amplitude, ch.amplitude_bits(&bits(value, 64)));
+        }
+    }
+}
+
+#[test]
+#[should_panic(expected = "CHForm: basis state 2 is out of range for a 1-qubit register")]
+fn g_word_amplitude_rejects_an_index_outside_the_register() {
+    let _ = CHFormGeneric::<BitSet>::with_seed(1, 3).amplitude(2);
+}
+
+#[test]
 fn g_bitset_amplitude_matches_word_and_wide_support() {
     let mut rng = PecosRng::seed_from_u64(9);
     for n in [1, 3, 8, 31, 63] {

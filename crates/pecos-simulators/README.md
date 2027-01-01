@@ -150,7 +150,8 @@ the verified kernels. No history is stored by the simulator.
   [ordered list of primitive gates and operands](verification/dense_plan.rs).
 - On success, the result vector contains exactly the public reads in
   command and operand order, including their determinism flags.
-  MX brackets the Z reads with H. MPZ reports the original outcomes
+  [MX](#x-and-y-measurement-in-the-original-basis) brackets the Z reads
+  with H. MPZ reports the original outcomes
   and applies X to precisely the sites that returned one. PZ and QAlloc
   perform the same correction internally. PX follows it with H. Those
   preparation reads contribute no public results.
@@ -160,30 +161,79 @@ specializes the Rust bodies of `try_apply_gate`, `CircuitExecutor::run`,
 the dispatch matches and the inherited `CliffordGateable` methods.
 Running Verus directly on `dense_mz.rs` omits the specialization.
 The adapter translates selected iterator operations to verified indexed
-loops and removes diagnostics, redundant checks and scalar global phases.
-The proof trusts that translation, actual tick iteration, the shape facts
-from `Gate::validate`, allocation and the simulator's field wiring.
-The checked callers for H, CX, CZ, MZ and the phase update shared by X, Y,
-Z, S and S† model the backend wrappers. The adapter fails if the CZ, MZ or
-phase wrapper, including the order of its fields, stops matching the model.
-Native tests check the H, CX and MZ wrappers. They also check `mz_forced`,
-which circuits do not call and the adapter does not compare.
-An arbitrary bit supplies each random branch. For rotations, the driver
-models recognition with symbolic components and checks admission before
-mutation, including on empty batches. It verifies the Rust named dispatch
-matches. The composite rotation loops are modeled separately. Numerical
-angle recognition, the full rotation-to-primitive mapping and sampling
-probabilities remain outside the theorem.
+loops, drops diagnostics and redundant checks, and translates the known
+`Angle64` phase constants to integer multiples of π/4. The proof trusts
+that translation, actual tick iteration, the shape facts from
+`Gate::validate`, allocation and the simulator's field wiring.
+The adapter checks the reset, H, CX, CZ, MZ and phase-update wrappers
+against the model, including field order, the short H batches and both
+CX paths. It also checks how `mz_forced` uses the same deterministic read.
+These source checks flag changes for review. Native tests independently
+exercise the public methods.
+An arbitrary tape of RNG words supplies the random branches. The
+[Born rule proof](#born-rule-for-densestab) connects their high bits to
+the probabilities under a fresh uniform word assumption. For rotations,
+the driver models recognition with symbolic components and checks admission
+before mutation, including on empty batches. It verifies the Rust named
+dispatch matches. The composite rotation loops are modeled separately.
+Numerical angle recognition and the full rotation-to-primitive mapping
+remain outside the theorem.
 
-The [two-qubit test](tests/dense_collapse.rs) checks direct gates and
-random Z measurements on all 11,520 signed tableaux in `DenseStab`, its
-single-layout variants and the three `GpuStab` layouts. For all 38 named Cliffords in `DenseStab` it also
-compares `U P` with `P′ U` using canonical matrices for every signed
-nonidentity two-qubit Pauli `P` and its simulated image `P′`. This tests
-whether the decompositions implement the intended unitaries up to global
-phase.
-The [circuit tests](tests/dense_circuit.rs) exercise the concrete Rust
-path, including rotations, spilled batches, errors and qubit reuse.
+### Exact Clifford matrices
+
+For all 38 named Cliffords, the [unitary proof](verification/dense_unitary.rs)
+multiplies the scheduled primitive matrices in execution order and compares
+the result with an [independent target](verification/clifford_matrices.rs).
+It also checks the trait defaults for X, Y, Z, SZdg and CZ that
+`DenseStab` overrides. Entries use Gaussian integers divided by a power of
+√2. Both products with the adjoint must give the identity.
+
+The proof counts every requested global phase in eighth turns. For
+example, SY executes Z then H and requests one eighth turn. Verus checks
+`exp(iπ/4) H Z = SY` exactly. The count scales with the number of operands
+in a batch. This is a per-method contract. The running tableau discards
+global phase, which cancels in Pauli conjugation.
+
+### Tensor products on arbitrary registers
+
+The [register proof](verification/dense_tensor.rs) covers any number of
+disjoint, in-range operands, including an empty batch. Let T be the tensor
+product of one target U per site or ordered pair, with identity on the
+remaining wires. The first wire of a pair is the high bit of its local
+matrix. The proof allows any placement and order of these operands.
+
+Two calculations establish the result.
+
+- The [chronological model](verification/dense_chronological.rs) starts
+  with any basis ket and applies the primitive gates in execution order.
+  If A is the resulting operator, b is the operand count and e is the
+  requested phase per operand in eighth turns, Verus proves
+  `exp(iπ e b/4) A = T` at [every matrix entry](verification/dense_tensor_entries.rs).
+  Entrywise equality covers all input states, including entangled states.
+- The signed tableau proof starts from any Pauli P with any of the four
+  stored phases. It proves `T P = P′ T` for the row P′ produced by the
+  scheduled updates. For fixed Clifford commands in the executor, P and
+  P′ are the actual rows before and after the recorded interval. This
+  holds for every stabilizer and destabilizer. Spectator sites keep their
+  labels, even when the row also acts on the targets.
+
+Both arguments use induction on the batch length. The
+[split](verification/dense_split.rs) checks for interactions across the
+chosen operand and the rest of the register. The [layer proof](verification/dense_blocks.rs)
+establishes this split for every named decomposition. The scalar in the
+matrix statement is the trait request. The executor records the signed
+effects of each command and discards global phase.
+
+The [matrix tests](tests/dense_rotation_matches_simulator_exactly.rs)
+check the exact catalog against public PECOS matrices and exercise the
+trait defaults on three and five qubits. The [tableau tests](tests/dense_collapse.rs)
+check direct gates and random Z measurements on all 11,520 signed
+two-qubit tableaux in eight layouts. For `DenseStab`, they compare
+the images of every signed nonidentity two-qubit Pauli with canonical
+matrices for all 38 named Cliffords. They also check these gates
+against explicit tensor products on six wires of an entangled 129-qubit
+register. The [circuit tests](tests/dense_circuit.rs) cover rotations,
+spilled batches, errors and qubit reuse.
 
 ## Batched Hadamards in `DenseStab`
 
@@ -291,7 +341,144 @@ generation. The 256/320 and 960/1,024 cases straddle the 4/5 and 15/16
 word boundaries. Use a filter such as `'DenseStab CX batch/2048$'` to
 isolate a single size and call pattern.
 
-## Z measurement in `DenseStab` and `DenseStabColOnly`
+## Pauli measurement in `DenseStab` and `DenseStabColOnly`
+
+### Born rule for `DenseStab`
+
+For every Z read in a checked history, the
+[measurement theorem](verification/dense_born.rs) covers any nonempty
+register and arbitrary entanglement with unmeasured qubits. For input ket
+`f`, let `P_b` keep just the basis strings with bit `b` at the measured site.
+Both outcome probabilities satisfy `p_b = ‖P_b f‖² / ‖f‖²`. The reported
+outcome has positive probability. The [normalized output](verification/dense_posterior.rs)
+satisfies `ρ′ = P_b ρ P_b / p_b` at every matrix entry, including coherences
+between different strings retained by the projection.
+
+- The [existence proof](verification/dense_ket_exists.rs) constructs a
+  nonzero complex ket fixed by every signed stabilizer of any sound tableau.
+  The [uniqueness proof](verification/dense_ray.rs) shows that all such
+  kets represent the same physical state. Both use the
+  [Pauli action](verification/dense_pauli_action.rs) of the register theorem.
+- On a fixed read, the [signed product](verification/dense_signed_product.rs)
+  connects the packed phase to the full operator `(-1)^b Z_q`. This forces
+  every amplitude for the other bit to vanish. The tableau stays unchanged.
+- On a random read, the pivot permutes the basis strings of one branch
+  onto those of the other with equal squared amplitudes. The
+  [norm proof](verification/dense_norm.rs) sums over all strings, giving
+  each branch probability 1/2. The new pivot fixes the projected ket.
+  The remaining updated rows commute with the projector and fix that ket too.
+
+The [sampling proof](verification/dense_sample.rs) checks that each
+random read consumes one word and each fixed read consumes none. Pairing
+each `u32` with its high-bit complement gives one of each random outcome.
+For a sequence of MZ results with `r` random reads, the product of the
+conditional probabilities is `2^(-r)`, exactly the squared norm ratio for
+the successive projections. This includes empty batches and repeated
+reads of a site across calls. Targets within a single public batch must
+be distinct.
+The public result slices cover the whole MZ or MeasureFree command, the
+Z reads between the H gates in MX, and the reads before correction in MPZ.
+
+Sampling assumes fresh, conditionally uniform RNG words. The checked
+caller uses a tape with enough words for the batch. The verifier's
+empty-tape fallback and forced choices have only a conditional state
+interpretation. The [adapter](verification/verify_circuit.py) checks the
+production sign test, measurement branches and result wiring against the
+modeled wrappers. Source translation, RNG quality and code generation
+remain trusted. The proofs add no runtime state vector or RNG overhead.
+
+Run `cargo test --locked -p pecos-simulators --test dense_born` for the
+[independent state-vector checks](tests/dense_born.rs). They compare the
+signed output with normalized projections on five active qubits, including
+an embedding into 129 qubits, and test the exact sign-bit boundary with
+scripted RNG words.
+
+### X and Y measurement in the original basis
+
+The [public measurement proof](verification/dense_xy_public.rs) checks
+`DenseStab::mx` and `DenseStab::my` as implemented by `CliffordGateable`.
+It also covers an MX command's complete interval and result slice in the
+executor. The executor has no MY command. The register can have any
+positive width. The trait requires distinct, in-range targets within a
+batch. Empty batches and repeated calls are covered.
+
+For observable `A = X_q` or `Y_q`, outcome `b` selects
+`P_b = (I + (-1)^b A) / 2`. The +1 outcome is `false`, so Y measurement
+of `(|0⟩ + i|1⟩)/√2` returns `false` deterministically. The
+[original-basis theorem](verification/dense_xy.rs) uses the input ket
+and these projectors to compute both probabilities after every prefix.
+For the product `P` of the returned projectors, the joint probability
+is `p = ‖P f‖² / ‖f‖²`. After the last gate of the method, the
+[output density matrix](verification/dense_xy_density.rs) equals
+`P ρ P† / p` at every entry.
+
+The proof follows [the recorded frames](verification/dense_basis_history.rs).
+X uses H before and after the reads. Y uses SX before and SX† after.
+The [local identities](verification/dense_basis_action.rs) account for
+the sign in `H Y H = -Y` and show that the forward change sends each
+projector to the corresponding Z projector. The proof uses H times a
+global phase to keep the complex coefficients rational. The return
+rotation cancels that phase. Verus verifies the
+[signed row updates](verification/dense_basis_rows.rs),
+[norm preservation](verification/dense_basis_norm.rs) and
+[composition on disjoint sites](verification/dense_basis_layers.rs).
+Only the intermediate Z reads consume random words, under the same
+sampling assumption as above.
+
+The [native tests](tests/dense_born.rs) form projectors directly from
+the X and Y eigenkets. They check the signed output after every batch
+prefix on a 129-qubit register and exercise both signs of Y. On a Bell
+pair, the X results agree and the Y results are opposite.
+
+### Joint outcomes and final states of interleaved circuits
+
+The [end-to-end theorem](verification/dense_end_to_end.rs) covers any
+finite sequence of the supported fixed Clifford commands, preparations
+and measurements above. It checks the extracted `CircuitExecutor::run`
+on any valid nonempty `DenseStab` register. The input can be entangled
+and need not be fresh. A second theorem includes explicit reset from
+dirty storage. Both require validated, in-range commands.
+
+The [reference interpreter](verification/dense_evolution.rs) takes an
+input ket, the [compiled commands](verification/dense_program.rs) and
+the high bits of the random words. It computes each measurement from
+the two projected norms. Verus checks the exact results, determinism
+flags, unused bits and final signed state against the executor. The
+[gate proof](verification/dense_state_gates.rs) works on all amplitudes
+together. Its phase convention for H has no effect on density matrices.
+
+For a complete history `h`, let `g_h` be the result of applying the
+ordered unitaries, unnormalized projections and corrections to `f`.
+The [history proof](verification/dense_trajectory.rs) gives
+`p_h = ‖g_h‖² / ‖f‖²`, the product of the conditional probabilities.
+The final density is `ρ_h = g_h g_h† / ‖g_h‖²` for every realized history.
+An impossible prefix contributes zero, with no posterior required.
+
+A caller can observe a whole result string or any event `E` defined on
+the returned results. The [joint law](verification/dense_ensemble.rs)
+sums over all compatible histories, including hidden preparation reads.
+
+- `Pr(E) = Σ_{h in E} p_h`. The total probability is one.
+- For `Pr(E) > 0`, the conditional final state is
+  `Σ_{h in E} p_h ρ_h / Pr(E)`, entry by entry.
+
+For example, after PZ on one half of a Bell pair, the other half is a
+mixture of zero and one. Its subsequent Z read has a deterministic flag
+on both branches, yet each public value has probability one half.
+Multiplying only the reported probabilities would miss this randomness.
+
+The [sampling proof](verification/dense_distribution.rs) averages over
+independent fair high bits. One word per possible read, including hidden
+reads, suffices. The [Verus harness](verification/dense_experiment.rs)
+constructs a family of executor histories for all such tapes by induction.
+It adds no enumeration to the simulator. The proof assumes successful
+allocation and the adapter boundaries above. It does not establish RNG
+quality, adaptive control flow or numerical rotation recognition.
+
+The [native checks](tests/dense_born.rs) enumerate all 16 random paths
+of an interleaved circuit on a 129-qubit register. They check the eight
+visible result strings, signed stabilizers of each final ket and the
+cancellation of opposite YX correlations after hiding a preparation read.
 
 ### Deterministic Z measurement
 
@@ -533,8 +720,8 @@ column. Verus checks the branch test shared by both layouts for every
 column length, and Kani checks it independently within the bounds
 described above. The initialization and gate preservation proofs apply
 to `DenseStab`. The column-only layout still assumes a valid input.
-Public field wiring, the random draw and its probabilities remain
-outside the collapse proofs. The
+The [Born rule proof](#born-rule-for-densestab) connects the conditional
+update to probabilities for the dual layout. The
 [two-qubit test](tests/dense_collapse.rs) exercises both public forced
 measurement paths on all 11,520 signed tableaux. It composes Pauli
 operators on computational basis states to check the exact signed rows

@@ -60,8 +60,14 @@ proof fn transpose(r: Seq<u64>, c: Seq<u64>, n: int, end: int)
         #[trigger] bit(r[i * w + j], k) == (64 * j + k < n &&
             bit(c[(64 * j + k) * w + i / 64], (i % 64) as u32)) by {
         let q = 64 * j + k;
+        offset(i, j, n, w, i);
+        assert(q / 64 == j && q % 64 == k);
+        assert(bit(r[i * w + j], k) == entry(r, n, i, q));
         assert(entry(r, n, i, q) == (i == q && i < end));
-        if q < n { assert(entry(c, n, q, i) == (i == q && q < end)); }
+        if q < n {
+            offset(q, i / 64, n, w, q);
+            assert(entry(c, n, q, i) == (i == q && q < end));
+        }
     }
 }
 

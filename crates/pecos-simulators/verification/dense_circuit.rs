@@ -24,6 +24,36 @@ spec fn pairs_ok(p: Seq<Pair>, n: int) -> bool {
     }
 }
 
+// The adapter checks the sign test and its call site against the
+// production sources. Uniformity of the word is a separate assumption.
+spec fn high(word: u32) -> bool { (word & 0x8000_0000u32) != 0 }
+
+fn draw(word: u32) -> (b: bool)
+    ensures b == high(word),
+{
+    assert(((word as i32) < 0) == ((word & 0x8000_0000u32) != 0)) by (bit_vector);
+    (#[verifier::truncate] (word as i32)) < 0
+}
+
+spec fn follows(before: Seq<u32>, after: Seq<u32>, m: MeasurementResult) -> bool {
+    if m.is_deterministic {
+        after == before
+    } else if before.len() == 0 {
+        !m.outcome && after == before
+    } else {
+        m.outcome == high(before.last()) && after == before.drop_last()
+    }
+}
+
+spec fn sampled(before: Seq<u32>, after: Seq<u32>, ms: Seq<MeasurementResult>) -> bool
+    decreases ms.len(),
+{
+    if ms.len() == 0 { before == after } else {
+        exists|prefix: Seq<u32>| #[trigger] follows(prefix, after, ms.last())
+            && sampled(before, prefix, ms.drop_last())
+    }
+}
+
 #[derive(Clone, Copy)]
 struct MeasurementResult {
     outcome: bool,
@@ -41,6 +71,8 @@ enum Effect {
 }
 
 struct Frame {
+    // Remaining RNG words, for composing draws across method boundaries.
+    tape: Seq<u32>,
     a: State,
     r: Rows,
     d: Rows,
@@ -73,19 +105,30 @@ spec fn transition(a: State, f: Frame) -> bool {
     }
 }
 
+spec fn linked(prev: Frame, next: Frame) -> bool {
+    match next.effect {
+        Effect::Read(_, m) => follows(prev.tape, next.tape, m),
+        _ => prev.tape == next.tape,
+    }
+}
+
 spec fn chain(h: Seq<Frame>) -> bool {
     &&& h.len() > 0
     &&& h[0].effect is Start
     &&& valid_dual(h[0].a, h[0].r, h[0].d)
     &&& forall|i: int| 1 <= i < h.len() ==> #[trigger] transition(h[i-1].a, h[i])
+    &&& forall|i: int| 1 <= i < h.len() ==> #[trigger] linked(h[i-1], h[i])
 }
 
 proof fn append(h: Seq<Frame>, f: Frame)
-    requires chain(h), transition(h.last().a, f),
+    requires chain(h), transition(h.last().a, f), linked(h.last(), f),
     ensures chain(h.push(f)), h.is_prefix_of(h.push(f)), actions(h.push(f)) == actions(h).push(f.effect),
 {
     plan::push(h, f);
     let t = h.push(f);
+    assert forall|i: int| 1 <= i < t.len() implies #[trigger] linked(t[i-1], t[i]) by {
+        if i < h.len() { assert(linked(h[i-1], h[i])); }
+    }
     assert forall|i: int| 1 <= i < t.len() implies #[trigger] transition(t[i-1].a, t[i]) by {
         if i < h.len() { assert(transition(h[i-1].a, h[i])); }
     }
@@ -95,7 +138,10 @@ proof fn append(h: Seq<Frame>, f: Frame)
 // columns. Field selection in the generic backend remains trusted.
 struct Machine {
     history: Ghost<Seq<Frame>>,
-    choices: Vec<bool>,
+    // Count the scalar requested by the trait even though DenseStab
+    // has no observable global phase. One unit is pi/4 per target.
+    eighths: Ghost<int>,
+    choices: Vec<u32>,
     num_qubits: usize,
     words_per_col: usize,
     stab_row_x: Vec<u64>,
@@ -126,12 +172,13 @@ impl Machine {
     spec fn duals(&self) -> Rows { rows(self.destab_row_x@, self.destab_row_z@) }
 
     spec fn frame(&self, effect: Effect) -> Frame {
-        Frame { a: self.model(), r: self.stabs(), d: self.duals(), effect }
+        Frame { tape: self.choices@, a: self.model(), r: self.stabs(), d: self.duals(), effect }
     }
 
     spec fn ready(&self) -> bool {
         &&& chain(self.history@)
         &&& self.history@.last().a == self.model()
+        &&& self.history@.last().tape == self.choices@
         &&& self.history@.last().r == self.stabs()
         &&& self.history@.last().d == self.duals()
         &&& self.words_per_col == width(self.num_qubits as int)
@@ -160,6 +207,7 @@ impl Machine {
             final(self).ready(), final(self).num_qubits == old(self).num_qubits,
             initial::initial(final(self).model(), final(self).stabs(), final(self).duals()),
             final(self).history@.len() == 1,
+            final(self).choices@ == old(self).choices@,
     {
         initial::reset(self.num_qubits, self.words_per_col,
             &mut self.stab_row_x, &mut self.stab_row_z, &mut self.stab_col_x,
@@ -168,7 +216,19 @@ impl Machine {
             &mut self.destab_col_z, &mut self.destab_signs_minus, &mut self.destab_signs_i);
         proof {
             self.history@ = seq![self.frame(Effect::Start)];
+            self.eighths@ = 0;
         }
+    }
+
+    fn track_phase(&mut self, units: i8, qubits: &[QubitId]) -> (out: &mut Self)
+        requires old(self).ready(), sites_ok(qubits@, old(self).num_qubits as int),
+        ensures
+            preserves(*old(self), *out), *final(self) == *final(out),
+            out.history@ == old(self).history@,
+            out.eighths@ == old(self).eighths@ + units * qubits.len(),
+    {
+        proof { self.eighths@ = self.eighths@ + units * qubits.len(); }
+        self
     }
 
     fn h(&mut self, qubits: &[QubitId]) -> (out: &mut Self)
@@ -176,6 +236,8 @@ impl Machine {
         ensures
             preserves(*old(self), *out),
             out.history@.len() == old(self).history@.len() + 1,
+            out.choices@ == old(self).choices@,
+            out.eighths@ == old(self).eighths@ + unitary::turns::h() * qubits.len(),
             actions(out.history@) == plan::h(actions(old(self).history@), qubits@),
             result(Gate::H(qubits@), old(self).model(), out.model(), out.stabs(), out.duals()),
             *final(self) == *final(out),
@@ -203,6 +265,7 @@ impl Machine {
         requires old(self).ready(), pairs_ok(pairs@, old(self).num_qubits as int),
         ensures
             preserves(*old(self), *out), *final(self) == *final(out),
+            out.eighths@ == old(self).eighths@ + unitary::turns::cx() * pairs.len(),
             actions(out.history@) == plan::cx(actions(old(self).history@), pairs@),
             batch::paired_run(old(self).model(), out.model(), out.stabs(), out.duals(),
                 pairs@, pairs@.len() as int),
@@ -230,6 +293,8 @@ impl Machine {
             old(self).ready(), operands(op, q as int, t as int, old(self).num_qubits as int),
         ensures
             preserves(*old(self), *final(self)),
+            final(self).eighths@ == old(self).eighths@,
+            final(self).choices@ == old(self).choices@,
             actions(final(self).history@) == actions(old(self).history@).push(
                 Effect::Unitary(gate(op, q as int, t as int))),
             result(gate(op, q as int, t as int), old(self).model(),
@@ -253,11 +318,15 @@ impl Machine {
         requires old(self).ready(), sites_ok(qubits@, old(self).num_qubits as int), !(op is Cz),
         ensures
             preserves(*old(self), *out), *final(self) == *final(out),
+            out.eighths@ == old(self).eighths@,
+            out.choices@ == old(self).choices@,
             actions(out.history@) == plan::single(actions(old(self).history@), qubits@, op),
     {
         assert(actions(self.history@) =~= plan::single(actions(old(self).history@), qubits@.take(0), op));
         for j in 0..qubits.len()
             invariant
+                self.eighths@ == old(self).eighths@,
+                self.choices@ == old(self).choices@,
                 actions(self.history@) == plan::single(actions(old(self).history@), qubits@.take(j as int), op),
                 j <= qubits.len(), !(op is Cz), preserves(*old(self), *self),
                 sites_ok(qubits@, self.num_qubits as int),
@@ -274,11 +343,13 @@ impl Machine {
         requires old(self).ready(), pairs_ok(pairs@, old(self).num_qubits as int),
         ensures
             preserves(*old(self), *out), *final(self) == *final(out),
+            out.eighths@ == old(self).eighths@ + unitary::turns::cz() * pairs.len(),
             actions(out.history@) == plan::cz(actions(old(self).history@), pairs@),
     {
         assert(actions(self.history@) =~= plan::cz(actions(old(self).history@), pairs@.take(0)));
         for j in 0..pairs.len()
             invariant
+                self.eighths@ == old(self).eighths@,
                 actions(self.history@) == plan::cz(actions(old(self).history@), pairs@.take(j as int)),
                 j <= pairs.len(), preserves(*old(self), *self), pairs_ok(pairs@, self.num_qubits as int),
         {
@@ -290,8 +361,8 @@ impl Machine {
         self
     }
 
-    // Any finite sequence of random outcomes is represented by supplying
-    // its bits in reverse order. A fixed read never consumes a bit.
+    // Supply an arbitrary finite tape of RNG words in reverse order.
+    // The empty-tape fallback only models a forced false choice.
     fn measure(&mut self, q: usize) -> (m: MeasurementResult)
         requires old(self).ready(), q < old(self).num_qubits,
         ensures
@@ -299,9 +370,7 @@ impl Machine {
             actions(final(self).history@) == actions(old(self).history@).push(Effect::Read(q as int, m)),
             final(self).history@ == old(self).history@.push(final(self).frame(Effect::Read(q as int, m))),
             read(old(self).model(), final(self).model(), q as int, m),
-            final(self).choices@ == if m.is_deterministic || old(self).choices@.len() == 0 {
-                old(self).choices@
-            } else { old(self).choices@.drop_last() },
+            follows(old(self).choices@, final(self).choices@, m),
     {
         let n = self.num_qubits;
         let w = self.words_per_col;
@@ -323,7 +392,7 @@ impl Machine {
             }
             MeasurementResult { outcome, is_deterministic: true }
         } else {
-            let outcome = match self.choices.pop() { Some(b) => b, None => false };
+            let outcome = match self.choices.pop() { Some(word) => draw(word), None => false };
             let repeat = check_measurement(n, w, q, outcome,
                 &mut self.stab_col_x, &mut self.stab_col_z, &mut self.stab_signs_minus, &mut self.stab_signs_i,
                 &mut self.destab_col_x, &mut self.destab_col_z, &mut self.destab_signs_minus, &mut self.destab_signs_i,
@@ -351,6 +420,7 @@ impl Machine {
             actions(final(self).history@) == plan::mz(actions(old(self).history@), qubits@, results@),
             reports(final(self).history@, old(self).history@.len() as int, qubits@, results@),
             reads(final(self).history@, old(self).history@.len() as int, qubits@, results@),
+            sampled(old(self).choices@, final(self).choices@, results@),
     {
         let mut results = Vec::new();
         let ghost offset = self.history@.len() as int;
@@ -361,10 +431,15 @@ impl Machine {
                 i <= qubits.len(), results.len() == i,
                 preserves(*old(self), *self), sites_ok(qubits@, self.num_qubits as int),
                 reads(self.history@, offset, qubits@, results@),
+                sampled(old(self).choices@, self.choices@, results@),
                 actions(self.history@) == plan::mz(t, qubits@.take(i as int), results@),
         {
             let ghost before = self.history@;
+            let ghost prior = results@;
+            let ghost tape = self.choices@;
             results.push(self.measure(qubits[i].0));
+            assert(results@.drop_last() =~= prior);
+            assert(follows(tape, self.choices@, results@.last()));
             assert(actions(self.history@) =~= plan::mz(t, qubits@.take(i+1), results@));
             proof {
                 assert forall|j: int| 0 <= j <= i implies
@@ -503,3 +578,13 @@ include!(env!("PECOS_DENSE_COMMANDS"));
 #[cfg(pecos_verus_dispatch)]
 #[path = "dense_commands.rs"]
 mod commands;
+
+#[macro_use]
+#[path = "clifford_matrices.rs"]
+mod targets;
+
+#[path = "dense_unitary.rs"]
+mod unitary;
+
+#[path = "dense_projection.rs"]
+mod projection;

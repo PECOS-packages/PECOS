@@ -39,7 +39,28 @@ def _unique(text: str, pattern: str) -> str:
     return matches[0].group(1)
 
 
+def _check_measurement() -> None:
+    # Machine::measure takes the next u32 from a tape. Pin the production
+    # sign test, the branch which consumes it, and the order of results.
+    rng = (HERE.parents[1] / "pecos-random/src/rng_ext.rs").read_text(encoding="utf-8")
+    draw = _unique(rng, r"^    fn coin_flip\(&mut self\) -> bool \{(.*?)^    \}")
+    if re.sub(r"//[^\n]*", "", draw).strip() != "(self.next_u32() as i32) < 0":
+        msg = "Review coin_flip and the Verus draw specialization"
+        raise ValueError(msg)
+
+    # _check_wrappers checks the ordinary read and both branch bodies.
+    # A forced read must use the same mask and ignore its argument on a fixed site.
+    forced = _unique(_source("dense_stab.rs"), r"^    pub fn mz_forced\([^\n]+\{(.*?)^    \}")
+    if _compact(forced) != _compact(
+        "self.check_qubit(qubit); self.deterministic_meas(qubit)"
+        ".unwrap_or_else(|| self.nondeterministic_meas(qubit, forced_outcome))",
+    ):
+        msg = "Review DenseStab::mz_forced"
+        raise ValueError(msg)
+
+
 def _check_adapters() -> None:
+    _check_measurement()
     # These iterator and capacity idioms have indexed equivalents in Rust.
     # Reject changes here even when the new signature would still match.
     executor = _source("circuit_executor.rs")
@@ -124,6 +145,71 @@ def _compact(text: str) -> str:
     return "".join(re.sub(r"//[^\n]*", "", text).split())
 
 
+def _check_register_wrappers(source: str, circuit: str) -> None:
+    # Machine operates on both generator tables at once. DenseStab passes
+    # each table separately for H and CX. Check the same field order on
+    # both sides, including CX's separate paths for one and many pairs.
+    tables = ("stab", "destab")
+    planes = {
+        table: ", ".join(f"&mut self.{table}_{field}" for field in ("row_x", "row_z", "col_x", "col_z"))
+        for table in tables
+    }
+
+    def layout(sign_ref: str) -> str:
+        return ", ".join(f"{planes[t]}, {sign_ref}self.{t}_signs_minus, {sign_ref}self.{t}_signs_i" for t in tables)
+
+    mutable = layout("&mut ")
+    cx_layout = layout("&")
+    for call, args in [
+        ("initial::reset", f"self.num_qubits, self.words_per_col, {mutable}"),
+        ("check_both_h", f"self.num_qubits, qubits, {mutable}"),
+        ("batch::check_batch", f"self.num_qubits, self.words_per_col, pairs, {cx_layout}"),
+    ]:
+        if _compact(_unique(circuit, rf"{call}\((.*?)\);")) != _compact(args):
+            msg = f"Review Machine's {call} wiring"
+            raise ValueError(msg)
+
+    h_calls = "".join(f"h::batch({planes[t]}, &mut self.{t}_signs_minus, self.num_qubits, qubits,);" for t in tables)
+    widths = "let words_per_row = self.words_per_row; let words_per_col = self.words_per_col;"
+    cx_calls = [f"Self::apply_cx_to_gens({planes[t]}, words_per_row, words_per_col, control, target,);" for t in tables]
+    passes = "".join(
+        "for &(control_q, target_q) in pairs {"
+        "let control = control_q.index(); let target = target_q.index();" + call + "}"
+        for call in cx_calls
+    )
+    # Include parameter order for helpers with interchangeable argument types.
+    for signature, expected in [
+        ("reset(&mut self) -> &mut Self", "self.init_state(); self"),
+        ("init_state(&mut self)", f"initialize::initialize(self.num_qubits, self.words_per_row, {mutable},);"),
+        (
+            "h(&mut self, qubits: &[QubitId]) -> &mut Self",
+            "match qubits { [q] => self.apply_h_batch(std::slice::from_ref(q)),"
+            "[a, b] => self.apply_h_batch(&[*a, *b]), _ => self.apply_h_batch(qubits), } self",
+        ),
+        (
+            "apply_h_batch(&mut self, qubits: &[QubitId])",
+            "for &q in qubits { self.check_qubit(q.index()); } unsafe {" + h_calls + "}",
+        ),
+        (
+            "cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self",
+            'crate::clifford_gateable::validate_pairs(pairs, "CX", |a, b| self.check_qubit(a.max(b)));'
+            f"if pairs.len() > 1 {{ {widths} {passes} }} else {{"
+            "for &(control_q, target_q) in pairs { self.apply_cx(control_q.index(), target_q.index()); } } self",
+        ),
+        ("apply_cx(&mut self, control: usize, target: usize)", widths + "".join(cx_calls)),
+        (
+            "apply_cx_to_gens(row_x: &mut [u64], row_z: &mut [u64], col_x: &mut [u64], col_z: &mut [u64],"
+            "words_per_row: usize, words_per_col: usize, control: usize, target: usize,)",
+            "unsafe { cx::apply(row_x, row_z, col_x, col_z, words_per_row, words_per_col, control, target,); }",
+        ),
+    ]:
+        name = signature.split("(", 1)[0]
+        actual = _unique(source, rf"^    fn ({name}\(.*?^    \}})")
+        if _compact(actual) != _compact(f"{signature} {{ {expected} }}"):
+            msg = f"Review DenseStab::{name} and the Verus register specialization"
+            raise ValueError(msg)
+
+
 def _check_wrappers() -> None:
     # dense_circuit.rs models these DenseStab bodies by hand. A change here
     # must be compared with Machine before the pin is updated.
@@ -166,6 +252,7 @@ def _check_wrappers() -> None:
     # The model must pass the same fields in the same order. It has one
     # common width for rows and columns.
     circuit = (HERE / "dense_circuit.rs").read_text(encoding="utf-8")
+    _check_register_wrappers(source, circuit)
     model = _compact(_unique(circuit, r"phase_kernel::both\((.*?)\);"))
     body = _compact(_unique(source, r"^    fn apply_phase\([^\n]+\{(.*?)^    \}"))
     fields = model.replace("self.words_per_col", "self.words_per_row", 1)
@@ -218,13 +305,21 @@ def _methods() -> Iterator[str]:
         msg = "Review global phase hook"
         raise ValueError(msg)
     yield "use phase_kernel as phase;\nverus! {\nimpl Machine {"
-    for name in _method_names(trait):
-        if name in primitives | {"validate_qubits", "apply_global_phase"}:
-            continue
+    # Also specialize the five defaults shadowed by direct kernels.
+    # Their internal calls use defaults recursively down to H, SZ and CX.
+    defaults = overrides - {"h", "sz", "cx", "mz", "validate_qubits"}
+    skipped = primitives | {"validate_qubits", "apply_global_phase"}
+    methods = [(name, False) for name in _method_names(trait) if name not in skipped]
+    methods.extend((name, True) for name in sorted(defaults))
+    for method, use_default in methods:
         signature, body = _unique(
-            dense if name in overrides else trait,
-            rf"^    fn {name}\(&mut self, ([^\n]+? \{{\n.*?)^    \}}",
+            dense if method in overrides and not use_default else trait,
+            rf"^    fn {method}\(&mut self, ([^\n]+? \{{\n.*?)^    \}}",
         ).split(" {\n", 1)
+        name = f"default_{method}" if use_default else method
+        if use_default:
+            for other in sorted(defaults):
+                body = body.replace(f".{other}(", f".default_{other}(")
         args, result = signature.split(") -> ")
         if args == "qubits: &[QubitId]":
             requires = "sites_ok(qubits@, old(self).num_qubits as int)"
@@ -240,12 +335,19 @@ def _methods() -> Iterator[str]:
             raise ValueError(signature)
         if result == "&mut Self" and name not in {"px", "pnx", "py", "pny", "pz", "pnz"}:
             operand = args.split(":")[0]
+            ensures += f", out.eighths@ == old(self).eighths@ + unitary::turns::{name}() * {operand}.len()"
             ensures += f", actions(out.history@) == plan::{name}(actions(old(self).history@), {operand}@)"
         if name == "pz":
             ensures += ", plan::prepared(actions(old(self).history@), qubits@, actions(out.history@), false)"
-        if name in {"mpz", "mx"}:
+        if name in {"sz", "szdg", "sx", "sxdg"}:
+            ensures += ", out.choices@ == old(self).choices@"
+        if name in {"mx", "my"}:
+            ensures += ", sampled(old(self).choices@, final(self).choices@, out@)"
+        if name in {"mpz", "mx", "my"}:
             ensures += f", actions(final(self).history@) == plan::{name}(actions(old(self).history@), qubits@, out@)"
-            offset = "old(self).history@.len() as int" + (" + 1" if name == "mx" else "")
+            # A batched H emits one frame. SX emits H, one S per site, then H.
+            shift = {"mpz": "", "mx": " + 1", "my": " + qubits@.len() + 2"}[name]
+            offset = "old(self).history@.len() as int" + shift
             ensures += f", reports(final(self).history@, {offset}, qubits@, out@)"
             body = body.replace(
                 "let results = self.mz(qubits);",
@@ -281,14 +383,15 @@ def _adapt_default(body: str) -> str:
 """,
         "",
     )
-    for scalar in (
-        "Angle64::HALF_TURN",
-        "Angle64::QUARTER_TURN",
-        "-Angle64::QUARTER_TURN",
-        "Angle64::QUARTER_TURN / 2u64",
-        "-(Angle64::QUARTER_TURN / 2u64)",
-    ):
-        body = body.replace(f"\n            .apply_global_phase({scalar}, qubits)", "")
+    # Preserve phase requests in ghost state for exact matrix equality.
+    for scalar, eighths in [
+        ("Angle64::HALF_TURN", 4),
+        ("Angle64::QUARTER_TURN", 2),
+        ("-Angle64::QUARTER_TURN", -2),
+        ("Angle64::QUARTER_TURN / 2u64", 1),
+        ("-(Angle64::QUARTER_TURN / 2u64)", -1),
+    ]:
+        body = body.replace(f".apply_global_phase({scalar}, qubits)", f".track_phase({eighths}, qubits)")
     for pattern, helper in [
         ("pairs.iter().map(|&(q1, _)| q1).collect()", "side(pairs, false, self.num_qubits)"),
         ("pairs.iter().map(|&(_, q2)| q2).collect()", "side(pairs, true, self.num_qubits)"),
@@ -435,7 +538,7 @@ def _checked_callers() -> Iterator[str]:
         }""",
         "        execute_batches(sim, c, &mut measurements)?;",
     )
-    yield ("""fn run(sim: &mut Machine, c: &[Command]) -> (res: Result<Vec<MeasurementResult>, ()>)
+    yield ("""pub(super) fn run(sim: &mut Machine, c: &[Command]) -> (res: Result<Vec<MeasurementResult>, ()>)
     requires old(sim).ready(), validated(c@),
     ensures
         preserves(*old(sim), *final(sim)),

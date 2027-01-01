@@ -2,6 +2,7 @@
 // Licensed under the Apache License, Version 2.0.
 
 //! Check public Clifford gates and collapse on every signed two-qubit tableau.
+//! Also test disjoint batches across packed word boundaries.
 //! The oracle composes operators by acting on the four computational basis
 //! states, independently of packed masks, crossing counts and pivot scoring.
 //! Random wider tableaux check collapse across word boundaries.
@@ -10,7 +11,8 @@ use pecos_core::{Clifford, Gate};
 use pecos_random::{PecosRng, RngExt};
 use pecos_simulators::{
     CliffordGateable, DenseStab, DenseStabColOnly, DenseStabRowOnly, GpuStab, GpuStabOpt,
-    GpuStabParallel, QubitId, SparseColOnly, SparseRowOnly, StabilizerSimulator, try_apply_gate,
+    GpuStabParallel, QubitId, SparseColOnly, SparseRowOnly, StabilizerSimulator,
+    StabilizerTableauSimulator, try_apply_gate,
 };
 use std::collections::{HashSet, VecDeque};
 
@@ -169,11 +171,15 @@ fn check_gates<S: StabilizerSimulator>(sim: &S, before: Basis) {
 fn apply_clifford(sim: &mut DenseStab, gate: Clifford) {
     let one = [QubitId(0)];
     let pair = [(QubitId(1), QubitId(0))];
+    apply_batch(sim, gate, &one, &pair);
+}
+
+fn apply_batch(sim: &mut DenseStab, gate: Clifford, one: &[QubitId], pair: &[(QubitId, QubitId)]) {
     if let Some(tag) = gate.to_gate_type() {
         let qubits = if gate.is_1q() {
             one.to_vec()
         } else {
-            vec![pair[0].0, pair[0].1]
+            pair.iter().flat_map(|&(a, b)| [a, b]).collect()
         };
         let mut results = Vec::new();
         try_apply_gate(sim, &Gate::simple(tag, qubits), &mut results).unwrap();
@@ -181,21 +187,21 @@ fn apply_clifford(sim: &mut DenseStab, gate: Clifford) {
     } else {
         // The remaining Cliffords are only available via the trait.
         match gate {
-            Clifford::H2 => sim.h2(&one),
-            Clifford::H3 => sim.h3(&one),
-            Clifford::H4 => sim.h4(&one),
-            Clifford::H5 => sim.h5(&one),
-            Clifford::H6 => sim.h6(&one),
-            Clifford::F2 => sim.f2(&one),
-            Clifford::F2dg => sim.f2dg(&one),
-            Clifford::F3 => sim.f3(&one),
-            Clifford::F3dg => sim.f3dg(&one),
-            Clifford::F4 => sim.f4(&one),
-            Clifford::F4dg => sim.f4dg(&one),
-            Clifford::ISWAP => sim.iswap(&pair),
-            Clifford::ISWAPdg => sim.iswapdg(&pair),
-            Clifford::G => sim.g(&pair),
-            Clifford::Gdg => sim.gdg(&pair),
+            Clifford::H2 => sim.h2(one),
+            Clifford::H3 => sim.h3(one),
+            Clifford::H4 => sim.h4(one),
+            Clifford::H5 => sim.h5(one),
+            Clifford::H6 => sim.h6(one),
+            Clifford::F2 => sim.f2(one),
+            Clifford::F2dg => sim.f2dg(one),
+            Clifford::F3 => sim.f3(one),
+            Clifford::F3dg => sim.f3dg(one),
+            Clifford::F4 => sim.f4(one),
+            Clifford::F4dg => sim.f4dg(one),
+            Clifford::ISWAP => sim.iswap(pair),
+            Clifford::ISWAPdg => sim.iswapdg(pair),
+            Clifford::G => sim.g(pair),
+            Clifford::Gdg => sim.gdg(pair),
             _ => panic!("missing Clifford {gate:?}"),
         };
     }
@@ -398,4 +404,109 @@ fn cz_conjugates_signed_destabilizers() {
     let cz = Operator([(0, 0), (1, 0), (2, 0), (3, 2)]);
     sim.cz(&pair);
     assert_eq!(basis(&sim), before.map(|p| cz.times(p).times(cz)));
+}
+
+// Compare both families against a 64x64 Kronecker product. Factor out
+// only the unchanged spectator operators, keeping the entire row phase.
+fn batch_matrix(gate: Clifford) -> Vec<Complex64> {
+    let mut product = vec![Complex64::ONE];
+    let mut size = 1;
+    let local = if gate.is_1q() {
+        gate.canonical_1q_matrix().unwrap().to_vec()
+    } else {
+        gate.canonical_2q_matrix().unwrap().to_vec()
+    };
+    let dim = 1 << gate.num_qubits();
+    while size < 64 {
+        let mut next = Vec::with_capacity(size * dim * size * dim);
+        for row in product.chunks_exact(size) {
+            for factor in local.chunks_exact(2 * dim) {
+                for &entry in row {
+                    for z in factor.as_chunks::<2>().0 {
+                        next.push(entry * Complex64::new(z[0], z[1]));
+                    }
+                }
+            }
+        }
+        product = next;
+        size *= dim;
+    }
+    product
+}
+
+fn restrict_row(row: &str, wires: &[usize; 6]) -> [(usize, Complex64); 64] {
+    let (sign, ops) = row.split_at(row.len() - 129);
+    let coefficient = match sign {
+        "+" => Complex64::ONE,
+        "-" => -Complex64::ONE,
+        "+i" => Complex64::i(),
+        "-i" => -Complex64::i(),
+        _ => panic!("invalid sign {sign:?}"),
+    };
+    std::array::from_fn(|basis| {
+        let mut image = basis;
+        let mut phase = coefficient;
+        for (bit, &wire) in wires.iter().rev().enumerate() {
+            let op = ops.as_bytes()[wire];
+            if matches!(op, b'Z' | b'Y') && basis & (1 << bit) != 0 {
+                phase = -phase;
+            }
+            if matches!(op, b'X' | b'Y') {
+                image ^= 1 << bit;
+            }
+        }
+        (image, phase)
+    })
+}
+
+#[test]
+fn disjoint_cliffords_conjugate_entangled_rows_across_words() {
+    let wires = [128, 1, 0, 127, 64, 63];
+    let targets = wires.map(QubitId);
+    let pairs = targets
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&[a, b]| (a, b))
+        .collect::<Vec<_>>();
+    let mut sim = DenseStab::with_seed(129, 42);
+    // A GHZ generator spans all six operands and two spectators. Include
+    // both real and imaginary stored phases and nontrivial dual rows.
+    sim.h(&[targets[0]]);
+    for q in [1, 0, 127, 64, 63, 3, 126] {
+        sim.cx(&[(targets[0], QubitId(q))]);
+    }
+    sim.sz(&[targets[1], targets[3], targets[5]]);
+    sim.h(&[targets[2], targets[4]]);
+    sim.x(&[QubitId(126)]);
+    let before = sim.stab_tableau() + &sim.destab_tableau();
+    assert_eq!(before.lines().count(), 258);
+
+    for &gate in Clifford::all() {
+        let mut next = sim.clone();
+        apply_batch(&mut next, gate, &targets, &pairs);
+        let after = next.stab_tableau() + &next.destab_tableau();
+        assert_eq!(after.lines().count(), 258);
+        let u = batch_matrix(gate);
+        for (i, (p, image)) in before.lines().zip(after.lines()).enumerate() {
+            let sites = &p.as_bytes()[p.len() - 129..];
+            let out = &image.as_bytes()[image.len() - 129..];
+            for j in 0..129 {
+                if !wires.contains(&j) {
+                    assert_eq!(sites[j], out[j], "{gate:?} row {i}, spectator {j}");
+                }
+            }
+            if wires.iter().all(|&q| sites[q] == b'I') {
+                assert_eq!(p, image, "{gate:?} row {i}");
+                continue;
+            }
+            let right = restrict_row(image, &wires);
+            for (col, (input, f)) in restrict_row(p, &wires).into_iter().enumerate() {
+                for (k, &(row, g)) in right.iter().enumerate() {
+                    let diff = u[64 * row + input] * f - g * u[64 * k + col];
+                    assert!(diff.norm() < 1e-12, "{gate:?} row {i} entry ({row}, {col})");
+                }
+            }
+        }
+    }
 }

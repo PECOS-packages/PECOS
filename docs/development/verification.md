@@ -79,10 +79,9 @@ measurement and verifies repeatability for either outcome.
 A wrong Clifford can preserve every commutator. The
 [circuit proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_commands.rs)
 therefore checks the primitive sequence for each fixed unitary as well as
-the invariant. The sequence specifies the expected decomposition, including
-operand order. The independent matrix test checks its physical meaning
-on all signed nonidentity two-qubit Paulis. When changing a decomposition,
-review both the expected sequence and the matrix evidence.
+the invariant. For example, exchanging the control and target of CX leaves
+a valid tableau. The ordered primitive sequence and its action on signed
+Paulis distinguish the two directions.
 
 The proof handles any number of commands from reset or a valid nonempty
 register. A capacity failure prevents all mutation. Validated, in-range
@@ -103,6 +102,55 @@ buffer operations. Rotation components are symbolic after recognition.
 The driver models composite rotation preflight and execution and checks
 the Rust dispatch matches for the named components. Native tests and Miri
 exercise the actual executor and buffers.
+
+### Clifford decompositions
+
+The [matrix proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_unitary.rs)
+uses exact Gaussian integer numerators and powers of √2 in the denominator.
+It checks all 24 single-qubit and 14 two-qubit Cliffords, plus the five
+trait defaults shadowed by direct kernels. For each method, Verus checks
+that its [target](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/clifford_matrices.rs)
+is unitary and equals the primitive product times the requested phase
+`exp(iπ e/4)`. The adapter interprets known `Angle64` constants in eighth
+turns. Verus tracks the resulting count per batch in ghost state.
+`DenseStab` does not store an overall phase.
+
+### Arbitrary-width Clifford batches
+
+The [register theorem](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_tensor.rs)
+applies to disjoint, in-range sites or ordered pairs. It permits any
+register width, any placement and an empty batch. It compares two
+independent descriptions of the operator.
+
+1. The [chronological evaluator](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_chronological.rs)
+   applies sparse primitive matrices in trace order to an arbitrary
+   computational basis ket. A Hadamard reads two input amplitudes and
+   adds one power of √2 to the denominator.
+2. The target entry multiplies one canonical matrix entry per operand.
+   The first wire in each pair is the high bit. Any mismatch between the
+   input and output bits of a spectator makes the entry zero.
+
+The [entry proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_tensor_entries.rs)
+shows these agree after applying the total requested phase once. It
+sums eighth turns and accounts for powers of √2 when multiplying odd
+eighth turns. Every row and column index is arbitrary, so linearity
+extends the result to entangled inputs. No state-vector size bound or
+floating-point tolerance enters the proof.
+
+Independently, Verus proves `T P = P′ T` for this tensor T and any signed
+Pauli P. The [split proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_split.rs)
+separates one operand at a time while tracking the sign produced when
+two imaginary phases multiply. For every fixed unitary command exposed
+by the executor, the theorem applies to both row families at the ends of
+its recorded interval. The command uses the catalog phase, checked
+separately against each trait method's phase requests. The executor
+history carries no scalar phase. The theorem concerns each batch and
+makes no claim about an overall phase across a circuit with measurements.
+
+When optimizing a decomposition, update its expected sequence and check
+the phase count. Keep the intended matrix independent of the new sequence.
+Run the native matrix tests to check the catalog against `pecos_core` and
+the actual trait defaults against tensor products with a spectator.
 
 ### Dense Z measurement
 
@@ -130,9 +178,32 @@ rule and proves that an immediate deterministic readout returns the chosen
 sign. For `DenseStab`, the
 [dual-layout proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/mz_dual.rs)
 also checks the branch test and preserves the transpose across the
-updates to both sets of rows and columns. The proof trusts the simulator's field
-wiring. It covers either branch without assigning a sampling probability.
-The column-only layout still assumes a valid input tableau.
+updates to both sets of rows and columns. The column-only layout still
+assumes a valid input tableau.
+
+The [Born rule theorem](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_born.rs)
+interprets each sound tableau as a unique pure state on any positive
+number of qubits. Verus proves existence and uniqueness up to a nonzero
+complex scalar. It sums squared amplitudes over the full computational
+basis. A deterministic signed Z product excludes one branch. A pivot
+that flips the measured bit pairs the branches with equal mass. For each
+recorded Z read, the [output density matrix](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_posterior.rs)
+equals `P_b ρ P_b / p_b` for the reported outcome `b`. Here `P_b` selects
+basis strings with that bit and `p_b` is their total probability.
+The equality fixes relative phases on the remaining qubits as well as
+the measured bit.
+
+The [sampling theorem](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_sample.rs)
+pairs each possible RNG word with its high-bit complement. Given fresh
+uniform words, each random read has probability 1/2 per outcome. Fixed
+reads consume no randomness. For MZ sequences the joint probability is
+the squared norm of the successive projections of the normalized input.
+The circuit proof connects MPZ results to the reads before correction.
+Forced branches carry no sampling claim.
+The adapter checks the sign test and measurement wrappers against the
+production source. The translation, field wiring and RNG quality remain
+trusted. Independent tests exercise all branches of a five-qubit circuit
+embedded in a 129-qubit register and both sides of the RNG threshold.
 
 The dual row XOR uses four adjacent words per block. Verus checks the
 Rust operations on all lanes and the remainder. The compiler determines
@@ -154,6 +225,56 @@ in X with outcome `m` leaves the other two in
 Forcing both branches and reading in X exposes a relative sign error that
 immediate Z readout would miss. This test covers selected public sequences.
 
+### Dense X and Y measurement
+
+The [original-basis proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_xy.rs)
+uses `P_b = (I + (-1)^b A) / 2` for `A = X_q` or `Y_q`. It follows H
+or SX into the measurement basis, then H or SX† back out. For example,
+the Y projector for `false` has off-diagonal entries `-i/2` and `i/2`.
+Reversing these signs would exchange the two outcomes.
+
+The [public contract](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_xy_public.rs)
+covers both `CliffordGateable` methods on `DenseStab` and the executor's
+MX command. Y measurement is available through `my`. Targets within a batch
+must be distinct and in range. For every prefix, the conditional weights
+of both next outcomes agree with the Born rule in the original basis.
+The joint weight for a product of projectors `P` is `p = ‖P f‖² / ‖f‖²`.
+The [normalized output proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_xy_density.rs)
+checks `P ρ P† / p` entry by entry after the return rotation. This includes
+coherences with unmeasured qubits. The same fresh-word assumption applies.
+
+### Dense joint probabilities and final states
+
+The [end-to-end proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_end_to_end.rs)
+checks the extracted executor on any valid nonempty register, with an
+additional entry point for explicit reset. It covers arbitrary sequences
+of validated, in-range fixed Clifford commands with interleaved MX, MZ,
+MPZ, MeasureFree, PX, PZ and QAlloc. The command order is fixed in
+advance. Adaptive programs and numerical rotation recognition are
+outside this result.
+
+The [interpreter](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_evolution.rs)
+evolves a complex ket through the specified primitive schedules. It
+uses projected norms to predict the readout bits and determinism flags.
+The proof checks result order, unused high bits and every final density
+matrix entry. For a complete history, the squared norm of the output
+divided by that of the input equals the product of all conditional
+probabilities. This includes intermediate reads used for preparation.
+
+The [joint law](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_ensemble.rs)
+identifies the probability of any event on the public results with
+the sum of compatible history weights. They sum to one over the whole
+space. For positive-probability events the final state is the weighted
+average of the corresponding density matrices, normalized by the event
+probability. For example, discarding the preparation read of one Bell
+qubit leaves its partner maximally mixed.
+
+The [proof harness](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_experiment.rs)
+constructs the family of checked executions by induction on tape length.
+The sampling interpretation assumes enough independent fair high bits.
+A budget of one word per internal or public read suffices. Deterministic
+reads leave the tape unchanged. The simulator does no extra work.
+
 ## Run focused checks
 
 Run from the repository root. Ordinary Cargo builds do not require a verifier.
@@ -161,7 +282,9 @@ Run from the repository root. Ordinary Cargo builds do not require a verifier.
 | Check | Command |
 | --- | --- |
 | Public GF(2) kernel and independent enumeration | `cargo test --locked -p pecos-quantum --test f2_kernel` |
-| Gates and collapse in eight layouts: all signed two-qubit tableaux, random 70-qubit tableaux (collapse only) | `cargo test --locked -p pecos-simulators --test dense_collapse` |
+| Gates and collapse in eight layouts: all signed two-qubit tableaux, random 70-qubit tableaux (collapse only), and 129-qubit Clifford batches | `cargo test --locked -p pecos-simulators --test dense_collapse` |
+| Clifford targets, trait defaults and tensor products | `cargo test --locked -p pecos-simulators --test dense_rotation_matches_simulator_exactly` |
+| X, Y and Z Born weights, joint circuit outcomes and conditional states | `cargo test --locked -p pecos-simulators --test dense_born` |
 | Dense public circuit execution and error paths | `cargo test --locked -p pecos-simulators --test dense_circuit` |
 | Signed products across vector blocks and tails | `cargo test --locked -p pecos-simulators --lib random_mz_vector_blocks_and_tails` |
 | Both dense layouts, including word boundaries | `cargo test --locked -p pecos-simulators --test dense_measurement` |

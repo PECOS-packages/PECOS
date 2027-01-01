@@ -676,3 +676,105 @@ fn clifford_default_decompositions_match_the_clifford_matrices_exactly() {
         projective.join("\n  ")
     );
 }
+
+// Check the proof's catalog against the public PECOS matrices. Neither
+// those matrices nor the state-vector simulator depend on the catalog.
+#[macro_use]
+#[path = "../verification/clifford_matrices.rs"]
+mod clifford_matrices;
+
+#[test]
+fn exact_targets_match_all_canonical_cliffords() {
+    use pecos_core::Clifford;
+
+    fn check<const N: usize>(gate: Clifford, actual: &[f64], k: i32, entries: [(i32, i32); N]) {
+        assert_eq!(actual.len(), 2 * N);
+        let denominator = std::f64::consts::SQRT_2.powi(k);
+        for (index, (x, (r, i))) in actual.as_chunks::<2>().0.iter().zip(entries).enumerate() {
+            let expected = Complex64::new(r.into(), i.into()) / denominator;
+            let got = Complex64::new(x[0], x[1]);
+            assert!(
+                (got - expected).norm() < 1e-14,
+                "{gate:?} entry {index} has {got}, expected {expected}"
+            );
+        }
+    }
+    macro_rules! check_targets {
+        (single { $($s:ident $one:ident ($phase:expr, $d:literal) $a:tt)* }
+         pair { $($p:ident $two:ident ($scalar:expr, $e:literal) $b:tt)* }) => {{
+            assert_eq!(&[$(Clifford::$s,)* $(Clifford::$p,)*], Clifford::all());
+            $(
+                let method = stringify!($one);
+                let tag = stringify!($s);
+                assert_eq!(method, if tag == "I" { "identity".to_owned() } else { tag.to_ascii_lowercase() });
+                check(Clifford::$s, &Clifford::$s.canonical_1q_matrix().unwrap(), $d, $a);
+            )*
+            $(
+                assert_eq!(stringify!($two), stringify!($p).to_ascii_lowercase());
+                check(Clifford::$p, &Clifford::$p.canonical_2q_matrix().unwrap(), $e, $b);
+            )*
+        }};
+    }
+    clifford_matrices!(check_targets);
+}
+
+// Exercise two disjoint applications at once with a spectator in between.
+// Read the local matrices from pecos_core and form the tensor product
+// directly in the state vector's little-endian indexing convention.
+#[test]
+fn clifford_batches_match_tensor_products_with_spectator() {
+    use pecos_core::Clifford;
+
+    fn check(
+        gate: Clifford,
+        local: &[f64],
+        wires: [&[usize]; 2],
+        apply: &dyn Fn(&mut DefaultsOnly),
+    ) {
+        let width = wires[0].len();
+        let dim = 1 << width;
+        let state = defaults_only_unitary(2 * width + 1, apply);
+        let index = |basis: usize, sites: &[usize]| {
+            sites
+                .iter()
+                .fold(0usize, |acc, &q| (acc << 1) | ((basis >> q) & 1))
+        };
+        let entry = |row, col, sites: &[usize]| {
+            let k = 2 * (dim * index(row, sites) + index(col, sites));
+            Complex64::new(local[k], local[k + 1])
+        };
+        for (col, amplitudes) in state.iter().enumerate() {
+            for (row, &got) in amplitudes.iter().enumerate() {
+                // The spectator is wire 1 for singles and wire 2 for pairs.
+                let expected = if (row ^ col) & (1 << width) == 0 {
+                    entry(row, col, wires[0]) * entry(row, col, wires[1])
+                } else {
+                    Complex64::ZERO
+                };
+                assert!(
+                    (expected - got).norm() < 1e-12,
+                    "{gate:?} at ({row}, {col}) has {got}, expected {expected}"
+                );
+            }
+        }
+    }
+
+    macro_rules! check_batches {
+        (single { $($s:ident $one:ident $info:tt $a:tt)* }
+         pair { $($p:ident $two:ident $meta:tt $b:tt)* }) => {{
+            $(
+                let gate = Clifford::$s;
+                check(gate, &gate.canonical_1q_matrix().unwrap(), [&[2], &[0]], &|sim| {
+                    sim.$one(&[QubitId(2), QubitId(0)]);
+                });
+            )*
+            $(
+                let gate = Clifford::$p;
+                check(gate, &gate.canonical_2q_matrix().unwrap(), [&[4, 1], &[0, 3]], &|sim| {
+                    sim.$two(&[(QubitId(4), QubitId(1)), (QubitId(0), QubitId(3))]);
+                });
+            )*
+        }};
+    }
+    clifford_matrices!(check_batches);
+}

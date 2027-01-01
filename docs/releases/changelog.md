@@ -6,6 +6,71 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- **Fixed:** `SparseColOnly` and `SparseRowOnly` give correct results for
+  registers above 65,536 qubits. Before, qubit indices wrapped at 16 bits, so a
+  gate or measurement could act on the wrong qubit without an error.
+
+- **Fixed:** The gates, measurements and preparations of the fixed-register qubit
+  simulators in `pecos-simulators`, and of `CppSparseStab`, now panic for a qubit
+  outside the register. The message names the qubit index and the register size.
+  A pair that repeats a qubit is still reported as a repeated qubit, and methods
+  that return a `Result`, such as `sample_z`, still return an error.
+  Before, `DenseStabRowOnly`, `SparseRowOnly`, `GpuStabParallel`,
+  `StateVecAoS`, `SparseStateVecAoS`, `CoinToss` and others could ignore the
+  gate and return a normal-looking measurement result, `Mast` could act on one
+  of its ancilla qubits, and `CppSparseStab` read out of bounds. Most of the
+  other simulators gave a raw slice index error.
+
+- **Fixed:** The two-qubit gates of `CppSparseStab`, `SymbolicSparseStab` and
+  `SymbolicSparseStabVecSet`, and `two_qubit_unitary` on `StateVec`,
+  `StateVecAoS` and `StateVecSoA`, now explicitly reject a pair that names one
+  qubit twice, before they change the state. Before, a repeated qubit in
+  `SymbolicSparseStab::cx` corrupted the tableau without an error.
+
+- **Fixed:** `StabMps::inject_paulis_in_frame` and `StabMps::extract_syndromes`
+  check every qubit before they change the state. Before, an invalid qubit late
+  in the list left the earlier entries applied. `extract_syndromes` also rejects
+  an ancilla that is a data qubit of any generator, with a `ValueError` in Python.
+
+- **Fixed:** State vector and density matrix simulators now reject a register
+  whose number of basis states does not fit in `usize`. On 64-bit platforms the
+  limit is 63 qubits, or 31 for `DensityMatrix`. Before, a release build wrapped
+  the index, so gates could act on the wrong qubit, and `StateVecSoA` with
+  parallel execution could access memory out of bounds. The constructors panic.
+  Code that builds one through `state_vector()`, `density_matrix()`, `sim_neo` or
+  a `MonteCarloEngine` function that returns a `Result` gets an error, and Python
+  raises an ordinary exception. This also rejects a `StateVec` or
+  `SparseStateVecAoS` of 64 or more qubits in a program that uses only the low
+  qubits. Gates and measurements on those qubits worked before.
+
+- **Fixed:** The state vector and density matrix methods that take a basis-state
+  index now reject an index outside the register before they change the state.
+  Before, `StateVec` and `SparseStateVecAoS` returned zero for it, and a rejected
+  `StateVecSoA::prepare_computational_basis` left an all-zero state.
+
+- **Fixed:** `StateVec::prepare_computational_basis` no longer panics when
+  truncation has removed every term of the state.
+
+- **Fixed:** `StateVec::prepare_plus_state` and `StateVec::two_qubit_unitary` no
+  longer panic when earlier gates left the two internal buffers with different
+  lengths.
+
+- **Fixed:** `StateVecSoA::prepare_plus_state` now discards the single-qubit gates
+  that are still queued, and `StateVecSoA::single_qubit_unitary` first applies
+  those on its qubit. Before, queued gates ran after the call, so the state could
+  be wrong without an error.
+
+- **Fixed:** Printing a `DensityMatrix` with `{}` and `StateVec::sparsity` now
+  include the gates that are still queued. Before, they could describe an earlier
+  state. `sparsity` now takes `&mut self`, as `num_amplitudes` does.
+
+- **Fixed:** `prepare_plus_state` on `StateVecAoS` and `StateVecSoA` is normalized
+  for registers above 30 qubits.
+
+- **Fixed:** `CHForm` inner products now panic for registers of different sizes in
+  release builds too, and its single-qubit observables reject a qubit outside the
+  register.
+
 - **Fixed:** A*, PECOS UF (including correlated and BP modes), the Tesseract and
   Tesseract Trellis spec / `ObservableDecoder` routes, LDPC Union Find, BP+LSD,
   BP+OSD, BeliefFind, native Relay BP and Min-Sum BP, mwpf, and PyMatching now
@@ -96,10 +161,6 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
   in front of the engine may still have drawn its own randomness for that message.
   `CoinTossEngine` now also rejects a `Custom` gate that carries angles, as the other
   engines already did.
-
-- **Fixed:** Measuring an out-of-range qubit on `DenseStabColOnly` now panics
-  with the qubit index and register size. Before, a register with no qubits
-  returned a deterministic result. Other registers gave a raw slice index error.
 
 - **Fixed:** `pecos.slr.qeclib.color488` can be imported without matplotlib,
   which is in the optional `visualization` extra. Only plotting needs it.

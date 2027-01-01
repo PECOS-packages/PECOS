@@ -134,7 +134,7 @@ where
     #[inline]
     #[must_use]
     pub fn with_rng(num_qubits: usize, rng: R) -> Self {
-        let size = 1 << num_qubits; // 2^n
+        let size = crate::qubit_validation::basis_size(num_qubits, "StateVecAoS");
         let mut state = vec![Complex64::new(0.0, 0.0); size];
         state[0] = Complex64::new(1.0, 0.0); // Prep |0...0>
         StateVecAoS {
@@ -200,7 +200,7 @@ where
     /// Code will panic if `basis_state` >= `2^num_qubits` (i.e., if the basis state index is too large for the number of qubits)
     #[inline]
     pub fn prepare_computational_basis(&mut self, basis_state: usize) -> &mut Self {
-        assert!(basis_state < 1 << self.num_qubits);
+        crate::qubit_validation::check_basis_state(basis_state, self.num_qubits, "StateVecAoS");
         self.state.fill(Complex64::new(0.0, 0.0));
         self.state[basis_state] = Complex64::new(1.0, 0.0);
         self
@@ -218,8 +218,9 @@ where
     /// state.prepare_plus_state();
     /// ```
     #[inline]
+    #[allow(clippy::cast_precision_loss)] // a power of two is exact
     pub fn prepare_plus_state(&mut self) -> &mut Self {
-        let factor = Complex64::new(1.0 / f64::from(1 << self.num_qubits).sqrt(), 0.0);
+        let factor = Complex64::new(1.0 / (self.state.len() as f64).sqrt(), 0.0);
         self.state.fill(factor);
         self
     }
@@ -291,7 +292,7 @@ where
     #[inline]
     #[must_use]
     pub fn probability(&self, basis_state: usize) -> f64 {
-        assert!(basis_state < 1 << self.num_qubits);
+        crate::qubit_validation::check_basis_state(basis_state, self.num_qubits, "StateVecAoS");
         self.state[basis_state].norm_sqr()
     }
 
@@ -312,10 +313,8 @@ where
     /// );
     /// ```
     ///
-    /// # Safety
-    /// This function assumes that:
-    /// - `qubit` is a valid qubit index (i.e., `< number of qubits`).
-    /// - These conditions must be ensured by the caller or a higher-level component.
+    /// # Panics
+    /// Panics if `qubit` is outside the register.
     #[inline]
     pub fn single_qubit_rotation(
         &mut self,
@@ -325,6 +324,7 @@ where
         u10: Complex64,
         u11: Complex64,
     ) -> &mut Self {
+        self.validate_qubits(&[QubitId(qubit)]);
         let step = 1 << qubit;
         for i in (0..self.state.len()).step_by(2 * step) {
             for offset in 0..step {
@@ -346,6 +346,7 @@ where
         gate: GateType,
         qubits: &[QubitId],
     ) -> &mut Self {
+        self.validate_qubits(qubits);
         let matrix = gate
             .canonical_1q_matrix()
             .expect("named single-qubit gate must have a canonical matrix");
@@ -360,6 +361,7 @@ where
     }
 
     fn apply_canonical_clifford(&mut self, gate: Clifford, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let matrix = gate
             .canonical_1q_matrix()
             .expect("single-qubit Clifford must have a canonical matrix");
@@ -431,11 +433,8 @@ where
     /// assert!((prob - 1.0).abs() < 1e-10);
     /// ```
     ///
-    /// # Safety
-    /// This function assumes that:
-    /// - `qubit1` and `qubit2` are valid qubit indices (i.e., `< number of qubits`).
-    /// - `qubit1 != qubit2`.
-    /// - These conditions must be ensured by the caller or a higher-level component.
+    /// # Panics
+    /// Panics if the two qubits are equal or if one is outside the register.
     #[inline]
     pub fn two_qubit_unitary(
         &mut self,
@@ -443,6 +442,11 @@ where
         qubit2: usize,
         matrix: [[Complex64; 4]; 4],
     ) -> &mut Self {
+        crate::clifford_gateable::validate_operand_pairs(
+            self,
+            &[(QubitId(qubit1), QubitId(qubit2))],
+            "two_qubit_unitary",
+        );
         let n = self.num_qubits;
         let size = 1 << n;
 
@@ -508,7 +512,12 @@ impl<R> CliffordGateable for StateVecAoS<R>
 where
     R: Rng + SeedableRng + Debug,
 {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits(), "StateVecAoS");
+    }
+
     fn apply_global_phase(&mut self, phase: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let unit_phase = Complex64::from_polar(1.0, phase.to_radians_signed());
         let mut global_phase = Complex64::new(1.0, 0.0);
         for _ in qubits {
@@ -526,6 +535,7 @@ where
     /// This implementation uses direct state vector manipulation for performance.
     #[inline]
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qubit = q.index();
             let step = 1 << qubit;
@@ -545,6 +555,7 @@ where
     /// This implementation directly updates complex amplitudes including phases.
     #[inline]
     fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qubit = q.index();
             for i in 0..self.state.len() {
@@ -565,6 +576,7 @@ where
     /// Takes advantage of diagonal structure for optimal performance.
     #[inline]
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qubit = q.index();
             for i in 0..self.state.len() {
@@ -582,6 +594,7 @@ where
     /// Implemented using optimized single-qubit rotation.
     #[inline]
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.single_qubit_rotation(
                 q.index(),
@@ -600,6 +613,7 @@ where
     /// This implementation directly computes the superposition amplitudes.
     #[inline]
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let factor = Complex64::new(1.0 / 2.0_f64.sqrt(), 0.0);
         for &q in qubits {
             let qubit = q.index();
@@ -687,7 +701,7 @@ where
     /// Uses bit manipulation for fast controlled operations.
     #[inline]
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         for &(qa, qb) in pairs {
             let q1 = qa.index();
             let q2 = qb.index();
@@ -709,7 +723,7 @@ where
     /// Combines bit manipulation with phase updates for controlled-Y operation.
     #[inline]
     fn cy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CY");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CY");
         for &(qa, qb) in pairs {
             let q1 = qa.index();
             let q2 = qb.index();
@@ -738,7 +752,7 @@ where
     /// Takes advantage of diagonal structure for optimal performance.
     #[inline]
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CZ");
         for &(qa, qb) in pairs {
             let q1 = qa.index();
             let q2 = qb.index();
@@ -761,7 +775,7 @@ where
     /// Uses bit manipulation for efficient state vector updates.
     #[inline]
     fn swap(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SWAP");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SWAP");
         for &(qa, qb) in pairs {
             let q1 = qa.index();
             let q2 = qb.index();
@@ -802,12 +816,11 @@ where
     /// assert_eq!(results[0].outcome, results[1].outcome);
     /// ```
     ///
-    /// # Safety
-    /// This function assumes that:
-    /// - All qubit indices are valid (i.e., `< number of qubits`).
-    /// - These conditions must be ensured by the caller or a higher-level component.
+    /// # Panics
+    /// Panics if a qubit is outside the register.
     #[inline]
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         let mut results = Vec::with_capacity(qubits.len());
 
         for &q in qubits {
@@ -874,12 +887,11 @@ where
     /// state.rx(Angle64::QUARTER_TURN, &[QubitId(0)]);  // Creates (|0> - i|1>)/sqrt(2)
     /// ```
     ///
-    /// # Safety
-    /// This function assumes that:
-    /// - All qubit indices are valid (i.e., `< number of qubits`).
-    /// - These conditions must be ensured by the caller or a higher-level component.
+    /// # Panics
+    /// Panics if a qubit is outside the register.
     #[inline]
     fn rx(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         let cos = (theta / 2.0).cos();
         let sin = (theta / 2.0).sin();
@@ -912,12 +924,11 @@ where
     /// state.ry(Angle64::QUARTER_TURN, &[QubitId(0)]);  // Creates (|0> + |1>)/sqrt(2)
     /// ```
     ///
-    /// # Safety
-    /// This function assumes that:
-    /// - All qubit indices are valid (i.e., `< number of qubits`).
-    /// - These conditions must be ensured by the caller or a higher-level component.
+    /// # Panics
+    /// Panics if a qubit is outside the register.
     #[inline]
     fn ry(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         let cos = (theta / 2.0).cos();
         let sin = (theta / 2.0).sin();
@@ -950,11 +961,10 @@ where
     /// state.h(&[QubitId(0)]).rz(Angle64::from_turn_ratio(1, 8), &[QubitId(0)]);  // T up to global phase
     /// ```
     ///
-    /// # Safety
-    /// This function assumes that:
-    /// - All qubit indices are valid (i.e., `< number of qubits`).
-    /// - These conditions must be ensured by the caller or a higher-level component.
+    /// # Panics
+    /// Panics if a qubit is outside the register.
     fn rz(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         let e_pos = Complex64::from_polar(1.0, -theta / 2.0);
         let e_neg = Complex64::from_polar(1.0, theta / 2.0);
@@ -988,10 +998,8 @@ where
     /// state.u(Angle64::QUARTER_TURN, Angle64::ZERO, Angle64::QUARTER_TURN, &[QubitId(0)]);
     /// ```
     ///
-    /// # Safety
-    /// This function assumes that:
-    /// - All qubit indices are valid (i.e., `< number of qubits`).
-    /// - These conditions must be ensured by the caller or a higher-level component.
+    /// # Panics
+    /// Panics if a qubit is outside the register.
     #[inline]
     fn u(
         &mut self,
@@ -1000,6 +1008,7 @@ where
         lambda: Angle64,
         qubits: &[QubitId],
     ) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         let phi = phi.to_radians_signed();
         let lambda = lambda.to_radians_signed();
@@ -1035,12 +1044,11 @@ where
     /// state.rxy1q(Angle64::QUARTER_TURN, Angle64::QUARTER_TURN, &[QubitId(0)]);
     /// ```
     ///
-    /// # Safety
-    /// This function assumes that:
-    /// - All qubit indices are valid (i.e., `< number of qubits`).
-    /// - These conditions must be ensured by the caller or a higher-level component.
+    /// # Panics
+    /// Panics if a qubit is outside the register.
     #[inline]
     fn rxy1q(&mut self, theta: Angle64, phi: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         let phi = phi.to_radians_signed();
         let cos = (theta / 2.0).cos();
@@ -1080,7 +1088,7 @@ where
     /// Panics before applying any gates if a pair repeats a qubit.
     #[inline]
     fn rxx(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "RXX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RXX");
         let theta = theta.to_radians_signed();
         let cos = (theta / 2.0).cos();
         let sin = (theta / 2.0).sin();
@@ -1147,7 +1155,7 @@ where
     /// Panics before applying any gates if a pair repeats a qubit.
     #[inline]
     fn ryy(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "RYY");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RYY");
         let theta = theta.to_radians_signed();
         let cos = (theta / 2.0).cos();
         let i_sin = Complex64::new(0.0, 1.0) * (theta / 2.0).sin();
@@ -1208,7 +1216,7 @@ where
     /// # Panics
     /// Panics before applying any gates if a pair repeats a qubit.
     fn rzz(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "RZZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RZZ");
         let theta = theta.to_radians_signed();
 
         for &(qa, qb) in pairs {

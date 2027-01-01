@@ -11,6 +11,7 @@
 // the License.
 
 use pecos_core::QubitId;
+use pecos_simulators::clifford_gateable::validate_operand_pairs;
 use pecos_simulators::{CliffordGateable, MeasurementResult, QuantumSimulator};
 
 // Include the cxx-generated bindings
@@ -185,7 +186,14 @@ impl QuantumSimulator for CppSparseStab {
 }
 
 impl CliffordGateable for CppSparseStab {
+    // The C++ state indexes its columns without bounds checks, so every method
+    // below checks its operands before calling it.
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        pecos_simulators::qubit_validation::check_qubits(qubits, self.num_qubits, "CppSparseStab");
+    }
+
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().hadamard(q.index() as u64);
         }
@@ -193,6 +201,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().phaserot(q.index() as u64);
         }
@@ -200,6 +209,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        validate_operand_pairs(self, pairs, "CX");
         for &(q0, q1) in pairs {
             let control = q0.index() as u64;
             let target = q1.index() as u64;
@@ -209,6 +219,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         qubits
             .iter()
             .map(|&q| self.mz_internal(q.index(), None, true))
@@ -218,6 +229,7 @@ impl CliffordGateable for CppSparseStab {
     // Override with native C++ implementations for better performance
 
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().bitflip(q.index() as u64);
         }
@@ -225,6 +237,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().Y(q.index() as u64);
         }
@@ -232,6 +245,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().phaseflip(q.index() as u64);
         }
@@ -239,6 +253,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn szdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().SZdg(q.index() as u64);
         }
@@ -246,6 +261,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn sy(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().SY(q.index() as u64);
         }
@@ -253,6 +269,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn sydg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().SYdg(q.index() as u64);
         }
@@ -260,6 +277,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn sx(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().SX(q.index() as u64);
         }
@@ -267,6 +285,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn sxdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().SXdg(q.index() as u64);
         }
@@ -274,6 +293,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn h2(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().H2(q.index() as u64);
         }
@@ -281,6 +301,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn h3(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().H3(q.index() as u64);
         }
@@ -288,6 +309,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn h4(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().H4(q.index() as u64);
         }
@@ -295,6 +317,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn h5(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().H5(q.index() as u64);
         }
@@ -302,6 +325,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn h6(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().H6(q.index() as u64);
         }
@@ -309,6 +333,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn f(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().F(q.index() as u64);
         }
@@ -316,6 +341,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn fdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().Fdg(q.index() as u64);
         }
@@ -323,6 +349,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn f2(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().F2(q.index() as u64);
         }
@@ -330,6 +357,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn f2dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().F2dg(q.index() as u64);
         }
@@ -337,6 +365,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn f3(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().F3(q.index() as u64);
         }
@@ -344,6 +373,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn f3dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().F3dg(q.index() as u64);
         }
@@ -351,6 +381,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn f4(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().F4(q.index() as u64);
         }
@@ -358,6 +389,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn f4dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.state_mut().F4dg(q.index() as u64);
         }
@@ -365,6 +397,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn cy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        validate_operand_pairs(self, pairs, "CY");
         for &(q0, q1) in pairs {
             let control = q0.index() as u64;
             let target = q1.index() as u64;
@@ -374,6 +407,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        validate_operand_pairs(self, pairs, "CZ");
         for &(q0, q1) in pairs {
             let a = q0.index() as u64;
             let b = q1.index() as u64;
@@ -383,6 +417,7 @@ impl CliffordGateable for CppSparseStab {
     }
 
     fn swap(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        validate_operand_pairs(self, pairs, "SWAP");
         for &(q0, q1) in pairs {
             let a = q0.index() as u64;
             let b = q1.index() as u64;
@@ -396,6 +431,7 @@ impl CliffordGateable for CppSparseStab {
 impl CppSparseStab {
     /// Force a specific measurement outcome on multiple qubits
     pub fn force_measure(&mut self, qubits: &[QubitId], outcome: bool) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         qubits
             .iter()
             .map(|q| self.mz_internal(q.index(), Some(outcome), true))
@@ -404,6 +440,7 @@ impl CppSparseStab {
 
     /// Measure without collapsing the state
     pub fn peek_measure(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         qubits
             .iter()
             .map(|q| self.mz_internal(q.index(), None, false))
@@ -412,6 +449,7 @@ impl CppSparseStab {
 
     /// Apply G2 gate (CZ.H(1).H(2).CZ)
     pub fn g2(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        validate_operand_pairs(self, pairs, "G2");
         for &(q0, q1) in pairs {
             let a = q0.index() as u64;
             let b = q1.index() as u64;
@@ -422,6 +460,7 @@ impl CppSparseStab {
 
     /// Apply SXX gate (sqrt(XX))
     pub fn sxx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        validate_operand_pairs(self, pairs, "SXX");
         for &(q0, q1) in pairs {
             let a = q0.index() as u64;
             let b = q1.index() as u64;
@@ -432,6 +471,7 @@ impl CppSparseStab {
 
     /// Apply `SXXdg` gate (sqrt(XX)†)
     pub fn sxxdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        validate_operand_pairs(self, pairs, "SXXDG");
         for &(q0, q1) in pairs {
             let a = q0.index() as u64;
             let b = q1.index() as u64;

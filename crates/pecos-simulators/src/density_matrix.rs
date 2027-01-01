@@ -168,6 +168,7 @@ where
     #[inline]
     #[must_use]
     pub fn with_rng(num_physical_qubits: usize, rng: R) -> Self {
+        check_register_size(num_physical_qubits);
         // Create a state vector with twice the number of qubits
         let state_vector = StateVec::with_rng(2 * num_physical_qubits, rng);
 
@@ -230,15 +231,6 @@ where
     #[must_use]
     pub fn get_density_matrix(&mut self) -> Vec<Vec<Complex64>> {
         let sv = self.state_vector.state();
-        Self::density_matrix_from_state_vec(&sv, self.num_physical_qubits)
-    }
-
-    /// Get the density matrix without flushing pending gates.
-    ///
-    /// This method is used for Display since Display requires &self.
-    /// WARNING: May return stale data if gates are pending.
-    fn get_density_matrix_no_flush(&self) -> Vec<Vec<Complex64>> {
-        let sv = self.state_vector.state_no_flush();
         Self::density_matrix_from_state_vec(&sv, self.num_physical_qubits)
     }
 
@@ -305,13 +297,6 @@ where
     #[must_use]
     pub fn density_matrix_to_string(&mut self, precision: usize, threshold: f64) -> String {
         let rho = self.get_density_matrix();
-        Self::format_density_matrix(&rho, precision, threshold)
-    }
-
-    /// Format density matrix to string without flushing pending gates.
-    /// Used by Display since Display requires &self.
-    fn density_matrix_to_string_no_flush(&self, precision: usize, threshold: f64) -> String {
-        let rho = self.get_density_matrix_no_flush();
         Self::format_density_matrix(&rho, precision, threshold)
     }
 
@@ -409,7 +394,11 @@ where
     #[inline]
     #[must_use]
     pub fn probability(&mut self, basis_state: usize) -> f64 {
-        assert!(basis_state < 1 << self.num_physical_qubits);
+        crate::qubit_validation::check_basis_state(
+            basis_state,
+            self.num_physical_qubits,
+            "DensityMatrix",
+        );
 
         // In the Choi representation, the diagonal elements of the density matrix
         // correspond to specific elements in the state vector
@@ -474,7 +463,11 @@ where
     /// Code will panic if `basis_state` >= `2^num_qubits` (i.e., if the basis state index is too large for the number of qubits)
     #[inline]
     pub fn prepare_computational_basis(&mut self, basis_state: usize) -> &mut Self {
-        assert!(basis_state < 1 << self.num_physical_qubits);
+        crate::qubit_validation::check_basis_state(
+            basis_state,
+            self.num_physical_qubits,
+            "DensityMatrix",
+        );
 
         // Reset the state vector
         let n = self.num_physical_qubits;
@@ -559,6 +552,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     pub fn apply_depolarizing_noise(&mut self, qubit: usize, probability: f64) -> &mut Self {
+        self.validate_qubits(&[QubitId(qubit)]);
         // Ensure probability is in valid range
         let p = probability.clamp(0.0, 1.0);
 
@@ -667,6 +661,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     pub fn apply_amplitude_damping(&mut self, qubit: usize, gamma: f64) -> &mut Self {
+        self.validate_qubits(&[QubitId(qubit)]);
         let gamma = gamma.clamp(0.0, 1.0);
         if gamma < f64::EPSILON {
             return self;
@@ -724,6 +719,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     pub fn apply_phase_damping(&mut self, qubit: usize, lambda: f64) -> &mut Self {
+        self.validate_qubits(&[QubitId(qubit)]);
         let lambda = lambda.clamp(0.0, 1.0);
         if lambda < f64::EPSILON {
             return self;
@@ -774,6 +770,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     pub fn apply_bit_flip(&mut self, qubit: usize, probability: f64) -> &mut Self {
+        self.validate_qubits(&[QubitId(qubit)]);
         // Ensure probability is in valid range
         let p = probability.clamp(0.0, 1.0);
 
@@ -825,6 +822,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     pub fn apply_phase_flip(&mut self, qubit: usize, probability: f64) -> &mut Self {
+        self.validate_qubits(&[QubitId(qubit)]);
         // Ensure probability is in valid range
         let p = probability.clamp(0.0, 1.0);
 
@@ -938,6 +936,15 @@ where
     }
 }
 
+/// The matrix is stored as a state vector on twice as many qubits.
+fn check_register_size(num_physical_qubits: usize) {
+    crate::qubit_validation::check_register_size(
+        num_physical_qubits,
+        crate::qubit_validation::MAX_DENSITY_MATRIX_QUBITS,
+        "DensityMatrix",
+    );
+}
+
 impl<R> From<&StateVecSoA<R>> for DensityMatrix<R>
 where
     R: Rng + SeedableRng + Debug + Clone,
@@ -947,6 +954,7 @@ where
         let amplitudes = state.state();
         let dim = amplitudes.len();
         let num_physical_qubits = dim.trailing_zeros() as usize;
+        check_register_size(num_physical_qubits);
         let mut purification = vec![Complex64::new(0.0, 0.0); dim * dim];
 
         for (row, amplitude) in amplitudes.iter().enumerate() {
@@ -1029,7 +1037,8 @@ where
     /// println!("{}", state);
     /// ```
     fn fmt(&self, f: &mut Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}", self.density_matrix_to_string_no_flush(4, 1e-10))
+        // Reading the state applies the queued gates, which needs `&mut self`.
+        f.write_str(&self.clone().density_matrix_to_string(4, 1e-10))
     }
 }
 
@@ -1089,6 +1098,10 @@ impl<R> CliffordGateable for DensityMatrix<R>
 where
     R: Rng + SeedableRng + Debug + Clone,
 {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits(), "DensityMatrix");
+    }
+
     /// Apply the Hadamard gate to the given qubits
     ///
     /// # Arguments
@@ -1098,6 +1111,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let n = self.num_physical_qubits;
 
         for &q in qubits {
@@ -1121,6 +1135,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let n = self.num_physical_qubits;
 
         for &q in qubits {
@@ -1145,7 +1160,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         let n = self.num_physical_qubits;
 
         for &(control, target) in pairs {
@@ -1174,6 +1189,7 @@ where
     /// * `Vec<MeasurementResult>` - Contains the outcome and whether it was deterministic for each qubit
     #[inline]
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         let mut results = Vec::with_capacity(qubits.len());
 
         for &q in qubits {
@@ -1269,6 +1285,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     fn rx(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let n = self.num_physical_qubits;
 
         for &q in qubits {
@@ -1299,6 +1316,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     fn ry(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let n = self.num_physical_qubits;
 
         for &q in qubits {
@@ -1327,6 +1345,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     fn rz(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let n = self.num_physical_qubits;
 
         for &q in qubits {
@@ -1357,7 +1376,7 @@ where
     /// * `&mut Self` - Returns self for method chaining
     #[inline]
     fn rzz(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "RZZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RZZ");
         let n = self.num_physical_qubits;
 
         for &(q1, q2) in pairs {
@@ -1526,6 +1545,15 @@ mod tests {
             &[0.0, 0.0, 0.3, 0.7],
             CONJUGATION_TOLERANCE,
         );
+    }
+
+    #[test]
+    fn display_includes_queued_gates() {
+        let mut density = DensityMatrix::new(1);
+        density.h(&[QubitId(0)]);
+        let displayed = density.to_string();
+        assert_eq!(displayed, density.density_matrix_to_string(4, 1e-10));
+        assert_ne!(displayed, DensityMatrix::new(1).to_string());
     }
 
     #[test]

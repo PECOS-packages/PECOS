@@ -1139,11 +1139,7 @@ where
     /// # Panics
     /// Panics if `q` is outside the register.
     pub fn mz_with_work(&mut self, q: usize) -> (MeasurementResult, MeasurementWork) {
-        assert!(
-            q < self.num_qubits,
-            "mz_with_work: qubit {q} is outside the {}-qubit register",
-            self.num_qubits
-        );
+        crate::qubit_validation::check_qubit(q, self.num_qubits, "SparseStab");
         let mut work = MeasurementWork::default();
         let result = self.measure_z::<true>(q, &mut work);
         (result, work)
@@ -1168,6 +1164,7 @@ where
     /// Measurement of the +`Z_q` operator where random outcomes are forced to a particular value.
     #[inline]
     pub fn mz_forced(&mut self, q: usize, forced_outcome: bool) -> MeasurementResult {
+        self.validate_qubits(&[QubitId(q)]);
         if self.stabs.col_x[q].is_empty() {
             // There are no stabilizers that anti-commute with Z_q
             self.deterministic_meas::<false>(q, &mut MeasurementWork::default())
@@ -1223,14 +1220,7 @@ where
     R: SeedableRng + Rng + Debug,
 {
     fn validate_qubits(&self, qubits: &[QubitId]) {
-        for &qubit in qubits {
-            assert!(
-                qubit.index() < self.num_qubits,
-                "qubit {} is outside the {}-qubit sparse stabilizer register",
-                qubit.index(),
-                self.num_qubits
-            );
-        }
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits, "SparseStab");
     }
 
     // TODO: pub fun p(&mut self, pauli: &pauli, q: U) { todo!() }
@@ -1239,6 +1229,7 @@ where
     /// Pauli X gate. X -> X, Z -> -Z
     #[inline]
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.signs_minus.xor_assign(&self.stabs.col_z[qu]);
@@ -1252,6 +1243,7 @@ where
     /// Pauli Y gate. X -> -X, Z -> -Z
     #[inline]
     fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             // Fused: XOR elements in (col_x[qu] ⊕ col_z[qu]) into signs_minus
@@ -1270,6 +1262,7 @@ where
     /// Pauli Z gate. X -> -X, Z -> Z
     #[inline]
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             self.stabs.signs_minus.xor_assign(&self.stabs.col_x[qu]);
@@ -1287,6 +1280,7 @@ where
     ///     Y -> -X
     #[inline]
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -1322,6 +1316,7 @@ where
     /// Hadamard gate. X -> Z, Z -> X
     #[inline]
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -1359,6 +1354,7 @@ where
     /// Adjoint sqrt of Z gate. X -> -Y, Z -> Z, W -> X
     #[inline]
     fn szdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -1393,6 +1389,7 @@ where
     /// Sqrt of X gate. X -> X, Z -> -Y, W -> -Z
     #[inline]
     fn sx(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -1424,6 +1421,7 @@ where
     /// Adjoint sqrt of X gate. X -> X, Z -> +Y, W -> Z
     #[inline]
     fn sxdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -1453,6 +1451,7 @@ where
     /// Sqrt of Y gate. X -> -Z, Z -> X, W -> W
     #[inline]
     fn sy(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -1490,6 +1489,7 @@ where
     /// Adjoint sqrt of Y gate. X -> Z, Z -> -X, W -> W
     #[inline]
     fn sydg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -1527,6 +1527,7 @@ where
     /// H2 gate. X -> -Z, Z -> -X, W -> -W
     #[inline]
     fn h2(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -1567,6 +1568,7 @@ where
     /// H3 gate. X -> Y, Z -> -Z, W -> -X
     #[inline]
     fn h3(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -1598,6 +1600,7 @@ where
     /// H4 gate. X -> -Y, Z -> -Z, W -> X
     #[inline]
     fn h4(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -1631,6 +1634,7 @@ where
     /// H5 gate. X -> -X, Z -> Y, W -> -Z
     #[inline]
     fn h5(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -1662,6 +1666,7 @@ where
     /// H6 gate. X -> -X, Z -> -Y, W -> Z
     #[inline]
     fn h6(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -1695,6 +1700,7 @@ where
     /// F gate. X -> Y, Z -> X, W -> Z
     #[inline]
     fn f(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -1743,6 +1749,7 @@ where
     /// Fdg gate. X -> Z, Z -> Y, W -> X
     #[inline]
     fn fdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -1791,6 +1798,7 @@ where
     /// F2 gate. X -> -Z, Z -> Y, W -> -X
     #[inline]
     fn f2(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -1837,6 +1845,7 @@ where
     /// F2dg gate. X -> -Y, Z -> -X, W -> Z
     #[inline]
     fn f2dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -1885,6 +1894,7 @@ where
     /// F3 gate. X -> Y, Z -> -X, W -> -Z
     #[inline]
     fn f3(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -1931,6 +1941,7 @@ where
     /// F3dg gate. X -> -Z, Z -> -Y, W -> X
     #[inline]
     fn f3dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -1979,6 +1990,7 @@ where
     /// F4 gate. X -> Z, Z -> -Y, W -> -X
     #[inline]
     fn f4(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -2025,6 +2037,7 @@ where
     /// F4dg gate. X -> -Y, Z -> X, W -> -Z
     #[inline]
     fn f4dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -2529,6 +2542,7 @@ where
     /// - Non-deterministic: The outcome is random with 50% probability for each result
     #[inline]
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         if self.measurement_batch_order == MeasurementBatchOrder::AsGiven || qubits.len() < 2 {
             return qubits
                 .iter()
@@ -2929,6 +2943,7 @@ where
     /// Measurement of the +`Z_q` operator where random outcomes are forced to a particular value.
     #[inline]
     pub fn mz_forced(&mut self, q: usize, forced_outcome: bool) -> MeasurementResult {
+        self.validate_qubits(&[QubitId(q)]);
         if self.stabs.col_x[q].is_empty() {
             self.deterministic_meas(q)
         } else {
@@ -3035,19 +3050,13 @@ where
     R: SeedableRng + Rng + Debug,
 {
     fn validate_qubits(&self, qubits: &[QubitId]) {
-        for &qubit in qubits {
-            assert!(
-                qubit.index() < self.num_qubits,
-                "qubit {} is outside the {}-qubit sparse stabilizer register",
-                qubit.index(),
-                self.num_qubits
-            );
-        }
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits, "SparseStabHybrid");
     }
 
     /// Pauli X gate. X -> X, Z -> -Z
     #[inline]
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             // Cross-type: BitSet signs_minus XOR with VecSet col_z (optimized slice)
@@ -3061,6 +3070,7 @@ where
     /// Pauli Y gate. X -> -X, Z -> -Z
     #[inline]
     fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
             // Cross-type: VecSet symmetric difference into BitSet
@@ -3075,6 +3085,7 @@ where
     /// Pauli Z gate. X -> -X, Z -> Z
     #[inline]
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             // Cross-type: BitSet signs_minus XOR with VecSet col_x (optimized slice)
             self.stabs
@@ -3087,6 +3098,7 @@ where
     /// Sqrt of Z gate.
     #[inline]
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -3112,6 +3124,7 @@ where
     /// Hadamard gate. X -> Z, Z -> X
     #[inline]
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -3145,6 +3158,7 @@ where
     /// Adjoint sqrt of Z gate. X -> -Y, Z -> Z, W -> X
     #[inline]
     fn szdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -3173,6 +3187,7 @@ where
     /// Sqrt of X gate. X -> X, Z -> -Y, W -> -Z
     #[inline]
     fn sx(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -3201,6 +3216,7 @@ where
     /// Adjoint sqrt of X gate. X -> X, Z -> +Y, W -> Z
     #[inline]
     fn sxdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -3226,6 +3242,7 @@ where
     /// Sqrt of Y gate. X -> -Z, Z -> X, W -> W
     #[inline]
     fn sy(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -3260,6 +3277,7 @@ where
     /// Adjoint sqrt of Y gate. X -> Z, Z -> -X, W -> W
     #[inline]
     fn sydg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -3294,6 +3312,7 @@ where
     /// H2 gate. X -> -Z, Z -> -X, W -> -W
     #[inline]
     fn h2(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -3331,6 +3350,7 @@ where
     /// H3 gate. X -> Y, Z -> -Z, W -> -X
     #[inline]
     fn h3(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -3359,6 +3379,7 @@ where
     /// H4 gate. X -> -Y, Z -> -Z, W -> X
     #[inline]
     fn h4(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -3390,6 +3411,7 @@ where
     /// H5 gate. X -> -X, Z -> Y, W -> -Z
     #[inline]
     fn h5(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -3418,6 +3440,7 @@ where
     /// H6 gate. X -> -X, Z -> -Y, W -> Z
     #[inline]
     fn h6(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -3449,6 +3472,7 @@ where
     /// F gate. X -> Y, Z -> X, W -> Z
     #[inline]
     fn f(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -3487,6 +3511,7 @@ where
     /// Fdg gate. X -> Z, Z -> Y, W -> X
     #[inline]
     fn fdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -3525,6 +3550,7 @@ where
     /// F2 gate. X -> -Z, Z -> Y, W -> -X
     #[inline]
     fn f2(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -3566,6 +3592,7 @@ where
     /// F2dg gate. X -> -Y, Z -> -X, W -> Z
     #[inline]
     fn f2dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -3610,6 +3637,7 @@ where
     /// F3 gate. X -> Y, Z -> -X, W -> -Z
     #[inline]
     fn f3(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -3651,6 +3679,7 @@ where
     /// F3dg gate. X -> -Z, Z -> -Y, W -> X
     #[inline]
     fn f3dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -3695,6 +3724,7 @@ where
     /// F4 gate. X -> Z, Z -> -Y, W -> -X
     #[inline]
     fn f4(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -3736,6 +3766,7 @@ where
     /// F4dg gate. X -> -Y, Z -> X, W -> -Z
     #[inline]
     fn f4dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             let qu = q.index();
 
@@ -4147,6 +4178,7 @@ where
     /// Measures qubits in the Z basis.
     #[inline]
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         let mut results = Vec::with_capacity(qubits.len());
 
         for &q in qubits {

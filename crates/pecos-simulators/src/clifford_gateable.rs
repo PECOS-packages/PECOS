@@ -65,6 +65,22 @@ pub(crate) fn validate_pairs(
     }
 }
 
+/// Check a pair batch before a backend's own implementation mutates the simulator:
+/// no pair repeats a qubit, and every operand passes the backend's bounds hook.
+///
+/// # Panics
+/// Panics if a pair repeats a qubit or names a qubit outside the simulator's register.
+#[inline]
+pub fn validate_operand_pairs<S: CliffordGateable + ?Sized>(
+    simulator: &S,
+    pairs: &[(QubitId, QubitId)],
+    gate: &str,
+) {
+    validate_pairs(pairs, gate, |a, b| {
+        simulator.validate_qubits(&[QubitId(a), QubitId(b)]);
+    });
+}
+
 /// A simulator trait for quantum systems that implement Clifford operations.
 ///
 /// # Overview
@@ -173,11 +189,16 @@ pub(crate) fn validate_pairs(
 ///   <https://arxiv.org/abs/quant-ph/9807006>
 #[expect(clippy::min_ident_chars)]
 pub trait CliffordGateable: QuantumSimulator {
-    /// Validate operand bounds before a default gate decomposition applies any operations.
+    /// Validate operand bounds before a gate or measurement applies any operations.
     ///
     /// Fixed-register backends override this hook. The default imposes no bound,
     /// preserving the support-growing behavior of Pauli trackers. Repeated operands
     /// are permitted by this bounds hook; pair distinctness is checked at gate entry.
+    ///
+    /// Every default method calls this hook first. A fixed-register backend must
+    /// make the same check itself in the methods it implements or overrides. It should
+    /// check the whole batch before it changes state. The single-qubit gates and `mz`
+    /// that `DenseStab` overrides instead check each operand as they reach it.
     ///
     /// # Panics
     /// Backends that override this hook panic if an operand is outside their register.
@@ -248,7 +269,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -282,7 +303,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// [`Self::apply_global_phase`] supplies the compensating `i`.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -315,7 +336,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -347,7 +368,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn sx(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -379,7 +400,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn sxdg(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -414,7 +435,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// [`Self::apply_global_phase`] supplies the named gate's `exp(i*pi/4)`.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn sy(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -451,7 +472,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// [`Self::apply_global_phase`] supplies the named gate's `exp(-i*pi/4)`.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn sydg(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -485,7 +506,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self;
 
     /// Applies the adjoint (inverse) of the square root of Z gate.
@@ -513,7 +534,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn szdg(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -545,7 +566,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self;
 
     /// Applies the H2 variant of the Hadamard gate to the specified qubits.
@@ -574,7 +595,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn h2(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -609,7 +630,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn h3(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -644,7 +665,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn h4(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -679,7 +700,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn h5(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -714,7 +735,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn h6(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -749,7 +770,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn f(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -784,7 +805,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn fdg(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -819,7 +840,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn f2(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -854,7 +875,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn f2dg(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -889,7 +910,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn f3(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -924,7 +945,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn f3dg(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -959,7 +980,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn f4(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -994,7 +1015,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn f4dg(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -1034,7 +1055,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// # Panics
     /// Pairs must name two distinct qubits. The simulators in this crate panic before
     /// applying any gates if a pair repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self;
 
     /// Applies a controlled-Y operation between qubit pairs.
@@ -1067,7 +1088,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Panics
     /// The default implementation panics before applying any gates if a pair repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn cy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "CY");
@@ -1110,7 +1131,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Panics
     /// The default implementation panics before applying any gates if a pair repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "CZ");
@@ -1151,7 +1172,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Panics
     /// The default implementation panics before applying any gates if a pair repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn sxx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "SXX");
@@ -1193,7 +1214,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Panics
     /// The default implementation panics before applying any gates if a pair repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn sxxdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "SXXDG");
@@ -1234,7 +1255,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Panics
     /// The default implementation panics before applying any gates if a pair repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn syy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "SYY");
@@ -1276,7 +1297,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Panics
     /// The default implementation panics before applying any gates if a pair repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn syydg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "SYYDG");
@@ -1318,7 +1339,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Panics
     /// The default implementation panics before applying any gates if a pair repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn szz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "SZZ");
@@ -1360,7 +1381,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Panics
     /// The default implementation panics before applying any gates if a pair repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn szzdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "SZZDG");
@@ -1400,7 +1421,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Panics
     /// The default implementation panics before applying any gates if a pair repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn swap(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "SWAP");
@@ -1441,7 +1462,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Panics
     /// The default implementation panics before applying any gates if a pair repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     fn iswap(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "ISWAP");
         for &(a, b) in pairs {
@@ -1487,7 +1508,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Panics
     /// The default implementation panics before applying any gates if a pair repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn g(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "G");
@@ -1511,7 +1532,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Panics
     /// The default implementation panics before applying any gates if a pair repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn iswapdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "ISWAPDG");
@@ -1533,7 +1554,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///
     /// # Panics
     /// The default implementation panics before applying any gates if a pair repeats a qubit.
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn gdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
         crate::clifford_gateable::validate_distinct_pairs(pairs, "GDG");
@@ -1557,7 +1578,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///   - `is_deterministic`: true if state was already in an X eigenstate
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn mx(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
         self.validate_qubits(qubits);
@@ -1581,7 +1602,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///   - `is_deterministic`: true if state was already in an X eigenstate
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn mnx(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
         self.validate_qubits(qubits);
@@ -1605,7 +1626,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///   - `is_deterministic`: true if state was already in a Y eigenstate
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn my(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
         self.validate_qubits(qubits);
@@ -1629,7 +1650,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///   - `is_deterministic`: true if state was already in a Y eigenstate
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn mny(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
         self.validate_qubits(qubits);
@@ -1653,7 +1674,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///   - `is_deterministic`: true if state was already in a Z eigenstate
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult>;
 
     /// Measures the -Z Pauli operator, projecting to the measured eigenstate.
@@ -1670,7 +1691,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///   - `is_deterministic`: true if state was already in a Z eigenstate
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn mnz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
         self.validate_qubits(qubits);
@@ -1691,7 +1712,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn px(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -1710,7 +1731,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn pnx(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -1729,7 +1750,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn py(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -1748,7 +1769,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn pny(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -1767,7 +1788,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn pz(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -1786,7 +1807,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// * `&mut Self` - Returns the simulator for method chaining.
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn pnz(&mut self, qubits: &[QubitId]) -> &mut Self {
         self.validate_qubits(qubits);
@@ -1808,7 +1829,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///   - `is_deterministic`: true if state was already |+⟩
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn mpx(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
         self.validate_qubits(qubits);
@@ -1839,7 +1860,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///   - `is_deterministic`: true if state was already |-⟩
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn mpnx(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
         self.validate_qubits(qubits);
@@ -1870,7 +1891,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///   - `is_deterministic`: true if state was already |+i⟩
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn mpy(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
         self.validate_qubits(qubits);
@@ -1901,7 +1922,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///   - `is_deterministic`: true if state was already |-i⟩
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn mpny(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
         self.validate_qubits(qubits);
@@ -1932,7 +1953,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///   - `is_deterministic`: true if state was already |0⟩
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn mpz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
         self.validate_qubits(qubits);
@@ -1963,7 +1984,7 @@ pub trait CliffordGateable: QuantumSimulator {
     ///   - `is_deterministic`: true if state was already |1⟩
     ///
     /// # Panics
-    /// GPU backends panic if any operand is outside their register.
+    /// Fixed-register backends panic if any operand is outside their register.
     #[inline]
     fn mpnz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
         self.validate_qubits(qubits);

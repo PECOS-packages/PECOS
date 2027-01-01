@@ -416,6 +416,10 @@ impl<R: SeedableRng + Rng + Debug + Clone> QuantumSimulator for DenseStab<R> {
 }
 
 impl<R: SeedableRng + Rng + Debug + Clone> CliffordGateable for DenseStab<R> {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits, "DenseStab");
+    }
+
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
         // Give the compiler constant trip counts for short batches.
         match qubits {

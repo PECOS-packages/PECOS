@@ -102,7 +102,7 @@ fn clifford_rotations_check_bounds_before_mutation() {
             .expect_err("an out-of-range qubit in a later pair must panic");
             let message = panic.downcast_ref::<String>().expect("actionable panic");
             assert!(
-                message.contains("qubit 3 is outside the 3-qubit"),
+                message.contains("SparseStab: qubit 3 is out of range for a 3-qubit register"),
                 "{gate}: {message}"
             );
             assert_eq!(sim.full_tableau(), before.full_tableau(), "{gate}, {angle}");

@@ -11,7 +11,9 @@ use crate::prelude::*;
 // or implied. See the License for the specific language governing permissions and limitations under
 // the License.
 
+use pecos_simulators::qubit_validation::{MAX_STATE_VECTOR_QUBITS, try_register_size};
 use pyo3::IntoPyObjectExt;
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PySet, PyTuple};
 
@@ -29,9 +31,9 @@ pub struct PyStateVec {
 #[cfg(test)]
 crate::simulator_utils::direct_surface_test!(
     direct_surface_matches_predicate,
-    { PyStateVec::new(2, None) },
+    { PyStateVec::new(2, None).unwrap() },
     ignored_forcing = (
-        |seed| PyStateVec::new(2, Some(seed)),
+        |seed| PyStateVec::new(2, Some(seed)).unwrap(),
         |sim: &mut PyStateVec| sim.inner.state()
     )
 );
@@ -121,15 +123,19 @@ impl PyStateVec {
     /// # Arguments
     /// * `num_qubits` - Number of qubits in the system
     /// * `seed` - Optional seed for the random number generator
+    ///
+    /// Raises `ValueError` for a register whose basis states cannot be indexed.
     #[new]
     #[pyo3(signature = (num_qubits, seed=None))]
-    pub fn new(num_qubits: usize, seed: Option<u64>) -> Self {
-        PyStateVec {
+    pub fn new(num_qubits: usize, seed: Option<u64>) -> PyResult<Self> {
+        try_register_size(num_qubits, MAX_STATE_VECTOR_QUBITS, "StateVec")
+            .map_err(PyValueError::new_err)?;
+        Ok(PyStateVec {
             inner: match seed {
                 Some(s) => StateVec::with_seed(num_qubits, s),
                 None => StateVec::new(num_qubits),
             },
-        }
+        })
     }
 
     /// Resets the quantum state to the all-zero state

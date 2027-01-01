@@ -123,6 +123,7 @@ use pecos_core::errors::PecosError;
 use pecos_core::rng::RngManageable;
 use pecos_core::rng::rng_manageable::derive_seed;
 use pecos_random::PecosRng;
+use pecos_simulators::qubit_validation::{MAX_STATE_VECTOR_QUBITS, try_register_size};
 use pecos_simulators::{
     ArbitraryRotationGateable, CliffordGateable, SparseStab, Stabilizer, StateVec,
 };
@@ -2977,6 +2978,13 @@ where
     apply_standard_runner_config(runner, noise, seed, max_depth)
 }
 
+/// Create the `StateVec` backend, or report a register that it cannot index.
+fn new_state_vec(num_qubits: usize) -> Result<StateVec, PecosError> {
+    try_register_size(num_qubits, MAX_STATE_VECTOR_QUBITS, "StateVec")
+        .map_err(PecosError::Input)?;
+    Ok(StateVec::new(num_qubits))
+}
+
 fn rotation_runner<S>(
     simulator: S,
     definitions: Option<GateDefinitions>,
@@ -3122,7 +3130,7 @@ impl UnifiedShotState {
             }
             QuantumBackend::StateVec => {
                 let mut runner = rotation_runner(
-                    StateVec::new(num_qubits),
+                    new_state_vec(num_qubits)?,
                     definitions,
                     noise,
                     config.seed,
@@ -3607,7 +3615,7 @@ impl ParallelQuantumRunnerFactory for NativeQuantumRunnerFactory {
             }
             NativeParallelBackend::StateVec => {
                 let mut runner = rotation_runner(
-                    StateVec::new(num_qubits),
+                    new_state_vec(num_qubits)?,
                     definitions,
                     noise,
                     seed,

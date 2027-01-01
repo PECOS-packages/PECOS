@@ -580,7 +580,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
     /// Reuses a single scratch `BitSet` to avoid per-amplitude allocation.
     #[must_use]
     pub fn state_vector(&self) -> Vec<num_complex::Complex64> {
-        let dim = 1 << self.num_qubits;
+        let dim = crate::qubit_validation::basis_size(self.num_qubits, "CHForm");
         let mut scratch = S::with_capacity(self.num_qubits);
         (0..dim)
             .map(|x| self.amplitude_with_scratch(x, &mut scratch))
@@ -593,8 +593,12 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
     ///
     /// For a stabilizer state, `Z_q` is either a stabilizer element (eigenvalue +-1)
     /// or not (expectation value 0).
+    ///
+    /// # Panics
+    /// Panics if the qubit is outside the register.
     #[must_use]
     pub fn expectation_value_zq(&self, q: usize) -> f64 {
+        crate::qubit_validation::check_qubit(q, self.num_qubits, "CHForm");
         for j in self.g.row(q).iter() {
             if self.v.contains(j) {
                 return 0.0; // non-deterministic
@@ -612,14 +616,25 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
     /// Compute `Pr(qubit q = 0)` for a single CH-form state.
     ///
     /// Returns 0.0, 0.5, or 1.0. O(n) time.
+    ///
+    /// # Panics
+    /// Panics if the qubit is outside the register.
     #[must_use]
     pub fn prob_z_zero(&self, q: usize) -> f64 {
         0.5 * (1.0 + self.expectation_value_zq(q))
     }
 
     /// Compute `<self| Z_q |other>` without cloning other.
+    ///
+    /// # Panics
+    /// Panics if the registers differ in size or the qubit is outside them.
     #[must_use]
     pub fn inner_product_z(&self, other: &mut Self, q: usize) -> num_complex::Complex64 {
+        crate::qubit_validation::check_qubit(q, self.num_qubits, "CHForm");
+        assert_eq!(
+            self.num_qubits, other.num_qubits,
+            "CHForm: inner products need registers of equal size"
+        );
         other.gamma[q] = (other.gamma[q] + 2) & 3;
         let result = self.inner_product(other);
         other.gamma[q] = (other.gamma[q] + 2) & 3;
@@ -985,12 +1000,16 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
     }
 
     /// Compute both `<self|other>` and `<self|Z_q|other>` sharing one Gaussian elimination.
+    ///
+    /// # Panics
+    /// Panics if the registers differ in size or the qubit is outside them.
     #[must_use]
     pub fn inner_product_pair(
         &self,
         other: &Self,
         z_qubit: usize,
     ) -> (num_complex::Complex64, num_complex::Complex64) {
+        crate::qubit_validation::check_qubit(z_qubit, self.num_qubits, "CHForm");
         self.inner_product_fast(
             other,
             Some(z_qubit),
@@ -1022,12 +1041,16 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
 
     /// Like `inner_product_pair` but for states sharing F, M, v, s (only gamma/omega differ).
     /// Q[p,q]=0 and J=0 when structure is shared, so O(n^2) J loop is skipped.
+    ///
+    /// # Panics
+    /// Panics if the registers differ in size or the qubit is outside them.
     #[must_use]
     pub fn inner_product_pair_shared(
         &self,
         other: &Self,
         z_qubit: usize,
     ) -> (num_complex::Complex64, num_complex::Complex64) {
+        crate::qubit_validation::check_qubit(z_qubit, self.num_qubits, "CHForm");
         self.inner_product_fast(
             other,
             Some(z_qubit),
@@ -1038,6 +1061,9 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
     }
 
     /// Compute the inner product `<self|other>`.
+    ///
+    /// # Panics
+    /// Panics if the registers differ in size.
     #[must_use]
     pub fn inner_product(&self, other: &Self) -> num_complex::Complex64 {
         self.inner_product_fast(
@@ -1161,7 +1187,10 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
     ) -> (num_complex::Complex64, num_complex::Complex64) {
         use super::quadratic_form::QuadraticForm;
         let n = self.num_qubits;
-        debug_assert_eq!(n, other.num_qubits);
+        assert_eq!(
+            n, other.num_qubits,
+            "CHForm: inner products need registers of equal size"
+        );
 
         // Fast path: shared structure + v = all ones -> O(n) product formula.
         // When shared_structure=true, Q[p,q]=0 for all p,q, so J=0.
@@ -2250,6 +2279,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CHFormGeneric<S, R> {
 
     /// Measure qubit q in Z basis, forcing the outcome for non-deterministic cases.
     pub fn mz_forced(&mut self, qubit: usize, forced_outcome: bool) -> MeasurementResult {
+        self.validate_qubits(&[QubitId(qubit)]);
         self.apply_mz(qubit, Some(forced_outcome), false)
     }
 
@@ -2296,10 +2326,15 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> QuantumSimulator for CHFormGener
 }
 
 impl<S: IndexSet, R: SeedableRng + Rng + Debug> CliffordGateable for CHFormGeneric<S, R> {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits(), "CHForm");
+    }
+
     // All phase-sensitive Clifford defaults are overridden below. If any override
     // is removed, implement apply_global_phase here or the inherited operation
     // will silently become projective through the trait's no-op hook.
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.apply_s(q.index());
         }
@@ -2307,6 +2342,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CliffordGateable for CHFormGener
     }
 
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.apply_h(q.index());
         }
@@ -2354,7 +2390,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CliffordGateable for CHFormGener
     }
 
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         for &(q0, q1) in pairs {
             self.apply_cx(q0.index(), q1.index());
         }
@@ -2362,6 +2398,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CliffordGateable for CHFormGener
     }
 
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         qubits
             .iter()
             .map(|&q| self.apply_mz(q.index(), None, false))
@@ -2369,6 +2406,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CliffordGateable for CHFormGener
     }
 
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         // X_q on CH-form: commute X through U_C to get Pauli product on |s⟩.
         // U_C^{-1} X_q U_C maps |x⟩ → i^{ΔQ(x)} |x ⊕ g⟩ where g = G[q,:].
         //
@@ -2483,6 +2521,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CliffordGateable for CHFormGener
     }
 
     fn szdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         // Sdg = Z * S: gamma[q] += 2 + apply_s
         for &q in qubits {
             self.apply_z(q.index());
@@ -2492,6 +2531,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CliffordGateable for CHFormGener
     }
 
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.apply_z(q.index());
         }
@@ -2499,7 +2539,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CliffordGateable for CHFormGener
     }
 
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CZ");
         for &(q0, q1) in pairs {
             self.apply_cz(q0.index(), q1.index());
         }
@@ -2507,7 +2547,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CliffordGateable for CHFormGener
     }
 
     fn szz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SZZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SZZ");
         // SZZ = CZ * S * S. Batch M updates in single make_mut.
         for &(q0, q1) in pairs {
             let q = q0.index();
@@ -2527,7 +2567,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CliffordGateable for CHFormGener
     }
 
     fn szzdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SZZDG");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SZZDG");
         // SZZdg = CZ * Sdg * Sdg. Sdg = Z*S.
         for &(q0, q1) in pairs {
             let q = q0.index();
@@ -2545,7 +2585,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CliffordGateable for CHFormGener
     }
 
     fn sxx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SXX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SXX");
         // SXX = CX * (H*S*H) * CX. Faster than 4H for standalone SXX.
         for &(q0, q1) in pairs {
             let q = q0.index();
@@ -2560,7 +2600,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CliffordGateable for CHFormGener
     }
 
     fn sxxdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SXXDG");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SXXDG");
         // SXXdg = CX * (H*Sdg*H) * CX
         for &(q0, q1) in pairs {
             let q = q0.index();
@@ -2575,7 +2615,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CliffordGateable for CHFormGener
     }
 
     fn syy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SYY");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SYY");
         // SYY = S*S * (H*H*SZZ*H*H) * Sdg*Sdg
         // Uses H-based SXX decomposition for better state structure.
         let all_qubits: Vec<QubitId> = pairs.iter().flat_map(|&(q0, q1)| [q0, q1]).collect();
@@ -2588,7 +2628,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CliffordGateable for CHFormGener
     }
 
     fn syydg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SYYDG");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SYYDG");
         // SYYdg = S*S * (H*H*SZZdg*H*H) * Sdg*Sdg
         let all_qubits: Vec<QubitId> = pairs.iter().flat_map(|&(q0, q1)| [q0, q1]).collect();
         self.sz(&all_qubits);
@@ -2609,7 +2649,7 @@ impl<S: IndexSet, R: SeedableRng + Rng + Debug> CliffordGateable for CHFormGener
     }
 
     fn cy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CY");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CY");
         // CY = Sdg(tgt) * CX * S(tgt). All C-type.
         // Sdg = Z*S: gamma[r] += 1 (Z+2 + S+3 = +5 = +1 mod 4), M[r,:] ^= G[r,:]
         // CX: gamma[q] += gamma[r] + 2*ip, G[r,:] ^= G[q,:], F[q,:] ^= F[r,:], M[q,:] ^= M[r,:]

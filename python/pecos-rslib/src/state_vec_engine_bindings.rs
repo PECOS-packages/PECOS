@@ -13,6 +13,8 @@ use crate::prelude::*;
 
 use crate::byte_message_bindings::PyByteMessage;
 use crate::engine_bindings::{PyEngineCommon, PyEngineWrapper, PyQuantumEngineWrapper};
+use pecos_simulators::qubit_validation::{MAX_STATE_VECTOR_QUBITS, try_register_size};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 
 /// Python wrapper for Rust `StateVecEngine` to execute `ByteMessage` circuits
@@ -43,11 +45,15 @@ impl PyEngineCommon for PyStateVecEngine {}
 #[pymethods]
 impl PyStateVecEngine {
     /// Create a new `StateVecEngine` with the specified number of qubits
+    ///
+    /// Raises `ValueError` for a register whose basis states cannot be indexed.
     #[new]
-    fn new(num_qubits: usize) -> Self {
-        Self {
+    fn new(num_qubits: usize) -> PyResult<Self> {
+        try_register_size(num_qubits, MAX_STATE_VECTOR_QUBITS, "StateVecEngine")
+            .map_err(PyValueError::new_err)?;
+        Ok(Self {
             inner: StateVecEngine::new(num_qubits),
-        }
+        })
     }
 
     /// Reset the simulator state

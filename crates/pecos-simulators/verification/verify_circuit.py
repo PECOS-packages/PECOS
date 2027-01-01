@@ -62,6 +62,61 @@ def _check_adapters() -> None:
     if fixed.strip() != "Some(self.num_qubits())" or "qubit_capacity" in dense:
         msg = "Review fixed register capacity"
         raise ValueError(msg)
+    # The proof assumes that these checks return for operands inside the
+    # register and leave the simulator alone.
+    for name, signature, expected in [
+        (
+            "qubit_validation.rs",
+            "pub fn check_qubit(index: usize, num_qubits: usize, simulator: &str)",
+            "if index >= num_qubits { reject_qubit(index, num_qubits, simulator); }",
+        ),
+        (
+            "qubit_validation.rs",
+            "pub fn check_qubits(qubits: &[QubitId], num_qubits: usize, simulator: &str)",
+            "for qubit in qubits { check_qubit(qubit.index(), num_qubits, simulator); }",
+        ),
+        (
+            "clifford_gateable.rs",
+            "pub(crate) fn validate_distinct_pairs(pairs: &[(QubitId, QubitId)], gate: &str)",
+            "validate_pairs(pairs, gate, |_, _| {});",
+        ),
+        (
+            "clifford_gateable.rs",
+            "fn validate_distinct_operands(a: QubitId, b: QubitId, gate: &str, element: &str)",
+            (
+                'assert_ne!(a, b, "{gate} requires distinct qubits; repeated qubit {} appears twice in a {element}",'
+                "a.index());"
+            ),
+        ),
+        (
+            "clifford_gateable.rs",
+            (
+                "pub(crate) fn validate_pairs(\n    pairs: &[(QubitId, QubitId)],\n    gate: &str,\n"
+                "    check_bounds: impl Fn(usize, usize),\n)"
+            ),
+            (
+                'for &(a, b) in pairs { validate_distinct_operands(a, b, gate, "pair");'
+                "check_bounds(a.index(), b.index()); }"
+            ),
+        ),
+        (
+            "dense_stab.rs",
+            "    fn check_qubit(&self, qubit: usize)",
+            'crate::qubit_validation::check_qubit(qubit, self.num_qubits, "DenseStab");',
+        ),
+    ]:
+        source = _source(name)
+        indent = " " * (len(signature) - len(signature.lstrip()))
+        body = _unique(source, rf"^{re.escape(signature)} \{{\n(.*?)^{indent}\}}")
+        # A second definition would be a conditional alternative. So would an
+        # import, but only where an attribute removes the checked definition.
+        code = re.sub(r"//[^\n]*|/\*.*?\*/", " ", source, flags=re.S)
+        visibility, function = re.match(r"\s*(.*?)fn (\w+)", signature).groups()
+        before, *after = re.split(rf"\bfn\s+(?:r#)?{function}\b", code)
+        prefix = _compact(re.split(r"[;{}]", before)[-1]).removeprefix("#[inline]")
+        if len(after) != 1 or prefix != _compact(visibility) or _compact(body) != _compact(expected):
+            msg = f"Review {signature}"
+            raise ValueError(msg)
     _check_wrappers()
 
 
@@ -137,17 +192,26 @@ def _method_names(block: str) -> list[str]:
 def _methods() -> Iterator[str]:
     trait = _unique(_source("clifford_gateable.rs"), r"^pub trait CliffordGateable: QuantumSimulator \{(.*?)^\}")
     dense = _unique(_source("dense_stab.rs"), r"CliffordGateable for DenseStab<R> \{(.*?)^\}")
+    if re.search(r"#\s*\[\s*cfg", trait + dense):
+        msg = "Review conditional methods"
+        raise ValueError(msg)
     # These methods have checked kernel callers. Every other override and
     # default must appear in the specialization, including the sign of S.
     primitives = {"h", "cx", "cz", "mz"}
     overrides = set(_method_names(dense))
-    if overrides != primitives | {"x", "y", "z", "sz", "szdg"}:
+    if overrides != primitives | {"validate_qubits", "x", "y", "z", "sz", "szdg"}:
         msg = f"Review DenseStab overrides: {overrides}"
         raise ValueError(msg)
-    if "fn validate_qubits(&self, _qubits: &[QubitId]) {}" not in trait:
+    # The hook may only reject operands that the preconditions below exclude.
+    if _unique(dense, r"^    fn validate_qubits\(&self, qubits: &\[QubitId\]\) \{(.*?)^    \}").strip() != (
+        'crate::qubit_validation::check_qubits(qubits, self.num_qubits, "DenseStab");'
+    ):
         msg = "Review bounds hook"
         raise ValueError(msg)
-    if _unique(trait, r"^    fn apply_global_phase\([^\n]*\{(.*?)^    \}").split() != [
+    if _unique(
+        trait,
+        r"^    fn apply_global_phase\(&mut self, _phase: Angle64, qubits: &\[QubitId\]\) -> &mut Self \{\n(.*?)^    \}",
+    ).split() != [
         "self.validate_qubits(qubits);",
         "self",
     ]:
@@ -205,8 +269,9 @@ def _methods() -> Iterator[str]:
 
 
 def _adapt_default(body: str) -> str:
-    # Operands already satisfy the public preconditions. The projective
-    # DenseStab backend inherits the two no-op hooks checked above.
+    # Operands already satisfy the public preconditions, so the bounds hook
+    # checked above returns. The projective DenseStab backend inherits the
+    # no-op global phase hook.
     body = body.replace("        self.validate_qubits(qubits);\n", "")
     body = re.sub(r'        crate::clifford_gateable::validate_distinct_pairs\(pairs, "[A-Z0-9]+"\);\n', "", body)
     body = body.replace(

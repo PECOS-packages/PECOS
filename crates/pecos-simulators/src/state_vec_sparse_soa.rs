@@ -129,6 +129,11 @@ impl<R: Rng> SparseStateVecSoA<R> {
     /// Create with a custom RNG
     #[must_use]
     pub fn with_rng(num_qubits: usize, rng: R) -> Self {
+        crate::qubit_validation::check_register_size(
+            num_qubits,
+            crate::qubit_validation::MAX_STATE_VECTOR_QUBITS,
+            "StateVec",
+        );
         let cap = Self::INITIAL_CAPACITY;
 
         // Initialize buffer A with |0⟩ state
@@ -185,12 +190,13 @@ impl<R: Rng> SparseStateVecSoA<R> {
         self.len
     }
 
-    /// Get the sparsity ratio
+    /// Get the sparsity ratio (`num_amplitudes` / `2^num_qubits`).
+    /// Flushes any deferred Clifford frames first.
     #[inline]
     #[must_use]
     #[allow(clippy::cast_precision_loss)] // sparsity ratio
-    pub fn sparsity(&self) -> f64 {
-        self.len as f64 / (1usize << self.num_qubits) as f64
+    pub fn sparsity(&mut self) -> f64 {
+        self.num_amplitudes() as f64 / (1usize << self.num_qubits) as f64
     }
 
     /// Flush all non-identity Clifford frames by physically applying them.
@@ -202,8 +208,12 @@ impl<R: Rng> SparseStateVecSoA<R> {
 
     /// Get amplitude at a specific basis state index (binary search).
     /// Flushes all Clifford frames first to ensure the physical state is current.
+    ///
+    /// # Panics
+    /// Panics if `index` is not a basis state of the register.
     #[must_use]
     pub fn get_amplitude(&mut self, index: usize) -> Complex64 {
+        crate::qubit_validation::check_basis_state(index, self.num_qubits, "StateVec");
         self.flush_all_frames();
         self.ensure_sorted();
         let (indices, real, imag) = self.active_buffers();
@@ -215,6 +225,9 @@ impl<R: Rng> SparseStateVecSoA<R> {
 
     /// Get probability of measuring a specific basis state.
     /// Flushes all Clifford frames first.
+    ///
+    /// # Panics
+    /// Panics if `index` is not a basis state of the register.
     #[inline]
     #[must_use]
     pub fn probability(&mut self, index: usize) -> f64 {
@@ -1671,89 +1684,77 @@ impl<R: Rng> SparseStateVecSoA<R> {
     /// Prepare a specific computational basis state |`basis_state`>.
     ///
     /// Resets the sparse state to contain exactly one amplitude at the given index.
+    ///
+    /// # Panics
+    /// Panics if `basis_state` is not a basis state of the register.
     pub fn prepare_computational_basis(&mut self, basis_state: usize) -> &mut Self {
-        // Reset all frames to identity
-        for f in &mut self.frames {
-            *f = CliffordFrame::IDENTITY;
-        }
-        for p in &mut self.frame_phases {
-            *p = 0;
-        }
+        crate::qubit_validation::check_basis_state(basis_state, self.num_qubits, "StateVec");
+        self.replace_terms([(basis_state, Complex64::new(1.0, 0.0))]);
+        self.frames.fill(CliffordFrame::IDENTITY);
+        self.frame_phases.fill(0);
         self.needs_sort = false;
-
-        // Set single amplitude in active buffer
-        if self.active_a {
-            self.indices_a[0] = basis_state;
-            self.real_a[0] = 1.0;
-            self.imag_a[0] = 0.0;
-        } else {
-            self.indices_b[0] = basis_state;
-            self.real_b[0] = 1.0;
-            self.imag_b[0] = 0.0;
-        }
-        self.len = 1;
         self
     }
 
     /// Prepare all qubits in the |+> state, creating an equal superposition of all basis states.
     ///
     /// Creates a dense state with 2^n amplitudes, each equal to 1/sqrt(2^n).
+    ///
+    /// # Panics
+    /// Panics if the register is too large for a vector to hold one number per basis
+    /// state, which is 60 qubits or more on 64-bit platforms. The state does not
+    /// change then.
     #[allow(clippy::cast_precision_loss)] // normalization factor
     pub fn prepare_plus_state(&mut self) -> &mut Self {
-        // Reset all frames to identity
-        for f in &mut self.frames {
-            *f = CliffordFrame::IDENTITY;
-        }
-        for p in &mut self.frame_phases {
-            *p = 0;
-        }
-        self.needs_sort = false;
-
         let size = 1 << self.num_qubits;
-        let factor = 1.0 / (size as f64).sqrt();
-
-        // Ensure buffers are large enough
-        if self.indices_a.len() < size {
-            self.indices_a.resize(size, 0);
-            self.real_a.resize(size, 0.0);
-            self.imag_a.resize(size, 0.0);
-            self.indices_b.resize(size, 0);
-            self.real_b.resize(size, 0.0);
-            self.imag_b.resize(size, 0.0);
-        }
-
-        let (indices, real, imag) = if self.active_a {
-            (
-                &mut self.indices_a[..],
-                &mut self.real_a[..],
-                &mut self.imag_a[..],
-            )
-        } else {
-            (
-                &mut self.indices_b[..],
-                &mut self.real_b[..],
-                &mut self.imag_b[..],
-            )
-        };
-        for i in 0..size {
-            indices[i] = i;
-            real[i] = factor;
-            imag[i] = 0.0;
-        }
-        self.len = size;
+        let amplitude = Complex64::new(1.0 / (size as f64).sqrt(), 0.0);
+        self.replace_terms((0..size).map(|index| (index, amplitude)));
+        self.frames.fill(CliffordFrame::IDENTITY);
+        self.frame_phases.fill(0);
+        self.needs_sort = false;
         self
+    }
+
+    /// Replace every term of the state. The two buffers can have different
+    /// lengths, so the terms go into an emptied buffer.
+    fn replace_terms(&mut self, terms: impl IntoIterator<Item = (usize, Complex64)>) {
+        let terms = terms.into_iter();
+        // Reserve before the first change, so that too many terms leave the
+        // state as it was.
+        let additional = terms.size_hint().0.saturating_sub(self.indices_a.len());
+        self.indices_a.reserve(additional);
+        self.real_a.reserve(additional);
+        self.imag_a.reserve(additional);
+        self.indices_a.clear();
+        self.real_a.clear();
+        self.imag_a.clear();
+        for (index, amplitude) in terms {
+            self.indices_a.push(index);
+            self.real_a.push(amplitude.re);
+            self.imag_a.push(amplitude.im);
+        }
+        self.active_a = true;
+        self.len = self.indices_a.len();
     }
 
     /// Apply a general 2-qubit unitary gate given by a 4x4 complex matrix.
     ///
     /// The matrix is indexed as `matrix[output_basis][input_basis]` where
     /// basis index = (`qubit1_bit` << 1) | `qubit2_bit`.
+    ///
+    /// # Panics
+    /// Panics if the two qubits are equal or if one is outside the register.
     pub fn two_qubit_unitary(
         &mut self,
         qubit1: usize,
         qubit2: usize,
         matrix: [[Complex64; 4]; 4],
     ) -> &mut Self {
+        crate::clifford_gateable::validate_pairs(
+            &[(QubitId(qubit1), QubitId(qubit2))],
+            "two_qubit_unitary",
+            |a, b| crate::qubit_validation::check_qubit(a.max(b), self.num_qubits, "StateVec"),
+        );
         self.flush_frame(qubit1);
         self.flush_frame(qubit2);
 
@@ -1797,41 +1798,11 @@ impl<R: Rng> SparseStateVecSoA<R> {
 
         // Filter out near-zero entries and write back
         let eps_sq = self.epsilon * self.epsilon;
-        let results: Vec<(usize, Complex64)> = output_map
-            .into_iter()
-            .filter(|(_, c)| c.norm_sqr() > eps_sq)
-            .collect();
-
-        let new_len = results.len();
-        // Ensure buffers are large enough
-        if self.indices_a.len() < new_len {
-            self.indices_a.resize(new_len, 0);
-            self.real_a.resize(new_len, 0.0);
-            self.imag_a.resize(new_len, 0.0);
-            self.indices_b.resize(new_len, 0);
-            self.real_b.resize(new_len, 0.0);
-            self.imag_b.resize(new_len, 0.0);
-        }
-
-        let (out_indices, out_real, out_imag) = if self.active_a {
-            (
-                &mut self.indices_a[..],
-                &mut self.real_a[..],
-                &mut self.imag_a[..],
-            )
-        } else {
-            (
-                &mut self.indices_b[..],
-                &mut self.real_b[..],
-                &mut self.imag_b[..],
-            )
-        };
-        for (i, (idx, c)) in results.iter().enumerate() {
-            out_indices[i] = *idx;
-            out_real[i] = c.re;
-            out_imag[i] = c.im;
-        }
-        self.len = new_len;
+        self.replace_terms(
+            output_map
+                .into_iter()
+                .filter(|(_, c)| c.norm_sqr() > eps_sq),
+        );
         self.needs_sort = true;
         self
     }
@@ -1912,26 +1883,19 @@ impl<R: Rng + Debug> QuantumSimulator for SparseStateVecSoA<R> {
     }
 
     fn reset(&mut self) -> &mut Self {
-        // Reset to |0⟩ state in buffer A
-        self.indices_a.clear();
-        self.real_a.clear();
-        self.imag_a.clear();
-        self.indices_a.push(0);
-        self.real_a.push(1.0);
-        self.imag_a.push(0.0);
-        self.active_a = true;
-        self.len = 1;
-        self.needs_sort = false;
-        self.frames.fill(CliffordFrame::IDENTITY);
-        self.frame_phases.fill(0);
-        self
+        self.prepare_computational_basis(0)
     }
 }
 
 // --- CliffordGateable trait implementation ---
 
 impl<R: Rng + Debug> CliffordGateable for SparseStateVecSoA<R> {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits(), "StateVec");
+    }
+
     fn apply_global_phase(&mut self, phase: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let unit_phase = Complex64::from_polar(1.0, phase.to_radians_signed());
         let mut global_phase = Complex64::new(1.0, 0.0);
         for _ in qubits {
@@ -1955,6 +1919,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecSoA<R> {
     // -- Pauli gates (delta: X=0, Y=6, Z=0) --
 
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.compose_frame(q.0, CliffordFrame::X, 0);
         }
@@ -1962,6 +1927,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecSoA<R> {
     }
 
     fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.compose_frame(q.0, CliffordFrame::Y, 6);
         }
@@ -1969,6 +1935,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecSoA<R> {
     }
 
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.compose_frame(q.0, CliffordFrame::Z, 0);
         }
@@ -1978,6 +1945,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecSoA<R> {
     // -- S-like gates (delta: S=0, Sdg=0, SX=0, SXdg=7, SY=1, SYdg=7) --
 
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.compose_frame(q.0, CliffordFrame::SZ, 0);
         }
@@ -1985,6 +1953,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecSoA<R> {
     }
 
     fn szdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.compose_frame(q.0, CliffordFrame::SZDG, 0);
         }
@@ -1992,6 +1961,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecSoA<R> {
     }
 
     fn sx(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.compose_frame(q.0, CliffordFrame::SX, 0);
         }
@@ -1999,6 +1969,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecSoA<R> {
     }
 
     fn sxdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.compose_frame(q.0, CliffordFrame::SXDG, 7);
         }
@@ -2006,6 +1977,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecSoA<R> {
     }
 
     fn sy(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.compose_frame(q.0, CliffordFrame::SY, 1);
         }
@@ -2013,6 +1985,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecSoA<R> {
     }
 
     fn sydg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.compose_frame(q.0, CliffordFrame::SYDG, 7);
         }
@@ -2022,6 +1995,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecSoA<R> {
     // -- H-like gates (delta: H=0) --
 
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.compose_frame(q.0, CliffordFrame::H, 0);
         }
@@ -2114,7 +2088,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecSoA<R> {
     // SWAP can always swap frames without flushing.
 
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         if pairs.len() == 1 {
             // Single pair: fast path
             let (c, t) = (pairs[0].0.0, pairs[0].1.0);
@@ -2160,7 +2134,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecSoA<R> {
     }
 
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CZ");
         if pairs.len() == 1 {
             // Single pair: fast path
             let (c, t) = (pairs[0].0.0, pairs[0].1.0);
@@ -2216,7 +2190,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecSoA<R> {
     }
 
     fn cy(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CY");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CY");
         // CY = (I tensor S) . CX . (I tensor Sdg)
         // Circuit order: Sdg on target, then CX, then S on target
         for &(q0, q1) in pairs {
@@ -2232,7 +2206,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecSoA<R> {
     }
 
     fn swap(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SWAP");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SWAP");
         if pairs.len() == 1 {
             // Single pair: fast path
             let (c, t) = (pairs[0].0.0, pairs[0].1.0);
@@ -2279,7 +2253,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecSoA<R> {
     // to this simulator's forward ELEMENT_MATRIX convention, including daggers.
 
     fn szz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SZZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SZZ");
         if pairs.len() == 1 {
             let (q1, q2) = (pairs[0].0.0, pairs[0].1.0);
             if !PauliFrameGate::Szz.propagate(
@@ -2354,7 +2328,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecSoA<R> {
     }
 
     fn szzdg(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SZZDG");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SZZDG");
         if pairs.len() == 1 {
             let (q1, q2) = (pairs[0].0.0, pairs[0].1.0);
             if !PauliFrameGate::SzzDg.propagate(
@@ -2429,7 +2403,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecSoA<R> {
     }
 
     fn iswap(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "ISWAP");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "ISWAP");
         if pairs.len() == 1 {
             let (q1, q2) = (pairs[0].0.0, pairs[0].1.0);
             if !PauliFrameGate::ISwap.propagate(
@@ -2515,6 +2489,7 @@ impl<R: Rng + Debug> CliffordGateable for SparseStateVecSoA<R> {
     // ---- Measurement: check Z-image to avoid unnecessary flush ----
 
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         let mut results = Vec::with_capacity(qubits.len());
 
         for &q in qubits {
@@ -2612,6 +2587,7 @@ impl<R: Rng> SparseStateVecSoA<R> {
 
 impl<R: Rng + Debug> ArbitraryRotationGateable for SparseStateVecSoA<R> {
     fn rx(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         // RX(theta) = exp(-i*theta*X/2) = [[cos, -i*sin], [-i*sin, cos]]
         //
@@ -2638,6 +2614,7 @@ impl<R: Rng + Debug> ArbitraryRotationGateable for SparseStateVecSoA<R> {
     }
 
     fn ry(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         // RY(theta) = exp(-i*theta*Y/2) = [[cos, -sin], [sin, cos]]
         //
@@ -2665,6 +2642,7 @@ impl<R: Rng + Debug> ArbitraryRotationGateable for SparseStateVecSoA<R> {
     }
 
     fn rz(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         // RZ(theta) = diag(e^{-i*theta/2}, e^{i*theta/2})
         //
@@ -2687,10 +2665,11 @@ impl<R: Rng + Debug> ArbitraryRotationGateable for SparseStateVecSoA<R> {
     }
 
     fn t(&mut self, qubits: &[QubitId]) -> &mut Self {
+        const FRAC_1_SQRT_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        self.validate_qubits(qubits);
         // T = diag(1, e^{i*pi/4}). With a live X/Y frame P,
         // T P = e^{i*pi/4} P Tdg, so retain P, apply Tdg physically, and
         // record the scalar as one eighth-root phase step.
-        const FRAC_1_SQRT_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
         for &q in qubits {
             let sin = if self.frames[q.0].is_pauli() {
                 let (has_x, _) = self.frames[q.0].pauli_xz_bits();
@@ -2710,8 +2689,9 @@ impl<R: Rng + Debug> ArbitraryRotationGateable for SparseStateVecSoA<R> {
     }
 
     fn tdg(&mut self, qubits: &[QubitId]) -> &mut Self {
-        // Tdg P = e^{-i*pi/4} P T for a live X/Y frame P.
         const FRAC_1_SQRT_2: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        self.validate_qubits(qubits);
+        // Tdg P = e^{-i*pi/4} P T for a live X/Y frame P.
         for &q in qubits {
             let sin = if self.frames[q.0].is_pauli() {
                 let (has_x, _) = self.frames[q.0].pauli_xz_bits();
@@ -2731,7 +2711,7 @@ impl<R: Rng + Debug> ArbitraryRotationGateable for SparseStateVecSoA<R> {
     }
 
     fn rxx(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "RXX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RXX");
         let theta_rad = theta.to_radians_signed();
         // RXX(theta) = exp(-i*theta*XX/2)
         // Pairs (00<->11) and (01<->10) with matrix [[cos, -i*sin], [-i*sin, cos]].
@@ -2777,7 +2757,7 @@ impl<R: Rng + Debug> ArbitraryRotationGateable for SparseStateVecSoA<R> {
     }
 
     fn ryy(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "RYY");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RYY");
         let theta_rad = theta.to_radians_signed();
         // RYY(theta) = exp(-i*theta*YY/2)
         // Same parity (00<->11): matrix [[cos, +i*sin], [+i*sin, cos]]
@@ -2825,7 +2805,7 @@ impl<R: Rng + Debug> ArbitraryRotationGateable for SparseStateVecSoA<R> {
     }
 
     fn rzz(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "RZZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RZZ");
         let theta = theta.to_radians_signed();
         // RZZ(theta) = diag(e^{-i*theta/2}, e^{i*theta/2}, e^{i*theta/2}, e^{-i*theta/2})
         //
@@ -2866,6 +2846,7 @@ impl<R: Rng + Debug> ArbitraryRotationGateable for SparseStateVecSoA<R> {
         lambda: Angle64,
         qubits: &[QubitId],
     ) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         let phi = phi.to_radians_signed();
         let lambda = lambda.to_radians_signed();
@@ -3118,6 +3099,30 @@ mod tests {
         flushed.t(&qubits);
 
         assert_amplitudes_equal(&framed.state(), &flushed.state());
+    }
+
+    #[test]
+    fn test_preparation_discards_deferred_frames() {
+        let preparations: [fn(&mut SparseStateVecSoA); 2] = [
+            |sim| _ = sim.prepare_plus_state(),
+            |sim| _ = sim.prepare_computational_basis(1),
+        ];
+        for prepare in preparations {
+            let (mut sim, mut expected) = (SparseStateVecSoA::new(2), SparseStateVecSoA::new(2));
+            // Y leaves both a frame and a phase.
+            sim.y(&[QubitId(0)]);
+            assert!(sim.frames[0] != CliffordFrame::IDENTITY && sim.frame_phases[0] != 0);
+            prepare(&mut sim);
+            prepare(&mut expected);
+            assert_eq!(sim.state(), expected.state());
+        }
+    }
+
+    #[test]
+    fn test_sparsity_includes_deferred_frames() {
+        let mut sim = SparseStateVecSoA::new(2);
+        sim.h(&[QubitId(0)]);
+        assert!((sim.sparsity() - 0.5).abs() < 1e-12);
     }
 
     #[test]

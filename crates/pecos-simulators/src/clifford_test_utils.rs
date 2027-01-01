@@ -32,7 +32,8 @@
 #![allow(clippy::missing_panics_doc)]
 
 use crate::CliffordGateable;
-use pecos_core::{QubitId, qid};
+use pecos_core::{Angle64, QubitId, qid};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 // --- Helper: deterministic measurement assertion ---
 
@@ -1647,4 +1648,162 @@ macro_rules! clifford_test_suite {
             }
         }
     };
+}
+
+// --- Register bounds ---
+
+/// Register sizes, each with a qubit index outside that register.
+///
+/// They reach empty storage, the unused bits of a partly filled 64-bit word, the
+/// word after it, and the unused bits of a second word.
+pub const OUT_OF_RANGE_QUBITS: [(usize, usize); 4] = [(0, 5), (4, 4), (4, 64), (65, 100)];
+
+/// Assert that `apply` panics with the diagnostic of
+/// [`check_qubit`](crate::qubit_validation::check_qubit).
+pub fn assert_rejects_qubit(
+    simulator: &str,
+    method: &str,
+    (num_qubits, index): (usize, usize),
+    apply: impl FnOnce(),
+) {
+    let Err(panic) = catch_unwind(AssertUnwindSafe(apply)) else {
+        panic!("{simulator}::{method} accepted qubit {index} of a {num_qubits}-qubit register");
+    };
+    let message = panic
+        .downcast_ref::<String>()
+        .map_or("a panic without a formatted message", String::as_str);
+    let expected =
+        format!("{simulator}: qubit {index} is out of range for a {num_qubits}-qubit register");
+    assert!(
+        message.starts_with(&expected),
+        "{simulator}::{method}: expected {expected:?}, got {message:?}"
+    );
+}
+
+/// Assert that `apply` is rejected as in [`assert_rejects_qubit`] before it changes
+/// the simulator or draws from its random number generator.
+///
+/// `new` must build the same simulator each time, including its seed. The register
+/// must be empty or have at least four qubits. The comparison uses measurements of
+/// qubits 0 to 3, so it does not see a global phase or a resource counter.
+pub fn assert_rejects_unchanged<S: CliffordGateable>(
+    simulator: &str,
+    method: &str,
+    case: (usize, usize),
+    new: impl Fn(usize) -> S,
+    apply: impl FnOnce(&mut S),
+) {
+    assert!(
+        case.0 == 0 || case.0 >= 4,
+        "unsupported register size {}",
+        case.0
+    );
+    // Half of each Bell pair stays outside the gates on qubits 0 and 1, so every
+    // such gate changes the state.
+    let pairs = [(QubitId(0), QubitId(2)), (QubitId(1), QubitId(3))];
+    let qubits = [0, 1, 2, 3].map(QubitId);
+    let entangled = || {
+        let mut sim = new(case.0);
+        if case.0 > 0 {
+            sim.h(&qubits[..2]).cx(&pairs);
+        }
+        sim
+    };
+    let read = |mut sim: S| {
+        let mut results = Vec::new();
+        if case.0 > 0 {
+            sim.cx(&pairs).h(&qubits[..2]);
+            results = sim.mz(&qubits);
+            // Random outcomes show whether the generator moved.
+            for _ in 0..8 {
+                results.extend(sim.h(&qubits).mz(&qubits));
+            }
+        }
+        results
+            .iter()
+            .map(|r| (r.outcome, r.is_deterministic))
+            .collect::<Vec<_>>()
+    };
+    let mut rejected = entangled();
+    assert_rejects_qubit(simulator, method, case, || apply(&mut rejected));
+    assert_eq!(
+        read(rejected),
+        read(entangled()),
+        "{simulator}::{method} changed the simulator before it rejected {case:?}"
+    );
+}
+
+/// Batches that name `index` alone and after a valid qubit.
+pub(crate) fn out_of_range_batches((num_qubits, index): (usize, usize)) -> Vec<Vec<QubitId>> {
+    let mut batches = vec![vec![QubitId(index)]];
+    if num_qubits > 0 {
+        batches.push(vec![QubitId(0), QubitId(index)]);
+    }
+    batches
+}
+
+/// Pair batches that name `index` in either position, alone and after a valid pair.
+pub(crate) fn out_of_range_pairs(
+    (num_qubits, index): (usize, usize),
+) -> Vec<Vec<(QubitId, QubitId)>> {
+    let invalid = QubitId(index);
+    let mut batches = vec![vec![(invalid, QubitId(0))]];
+    if num_qubits > 2 {
+        batches.push(vec![(QubitId(0), invalid)]);
+        batches.push(vec![(QubitId(0), QubitId(1)), (invalid, QubitId(2))]);
+        batches.push(vec![(QubitId(0), QubitId(1)), (QubitId(2), invalid)]);
+    }
+    batches
+}
+
+/// Verify that every [`CliffordGateable`] method of a fixed-register simulator
+/// rejects a qubit outside the register.
+///
+/// `simulator` is the name used in the diagnostic, `registers` holds sizes with an
+/// invalid index as in [`OUT_OF_RANGE_QUBITS`], and `new` builds a seeded register.
+/// `atomic` states that a rejected batch leaves the simulator unchanged. Pair
+/// batches must do so in any case.
+pub fn verify_clifford_register_bounds<S: CliffordGateable>(
+    simulator: &str,
+    registers: &[(usize, usize)],
+    atomic: bool,
+    new: impl Fn(usize) -> S,
+) {
+    macro_rules! check {
+        ($batches:ident, $atomic:expr => $($method:ident)*) => {$(
+            for &case in registers {
+                for batch in $batches(case) {
+                    let method = stringify!($method);
+                    if $atomic {
+                        assert_rejects_unchanged(simulator, method, case, &new, |sim| {
+                            let _ = sim.$method(&batch);
+                        });
+                    } else {
+                        let mut sim = new(case.0);
+                        assert_rejects_qubit(simulator, method, case, || {
+                            let _ = sim.$method(&batch);
+                        });
+                    }
+                }
+            }
+        )*};
+    }
+    check!(out_of_range_batches, atomic =>
+        identity x y z sx sxdg sy sydg sz szdg h h2 h3 h4 h5 h6
+        f fdg f2 f2dg f3 f3dg f4 f4dg
+        mx mnx my mny mz mnz px pnx py pny pz pnz mpx mpnx mpy mpny mpz mpnz
+    );
+    check!(out_of_range_pairs, true =>
+        cx cy cz sxx sxxdg syy syydg szz szzdg swap iswap iswapdg g gdg
+    );
+    for &case in registers {
+        for batch in out_of_range_batches(case) {
+            assert_rejects_qubit(simulator, "validate_qubits", case, || {
+                new(case.0).validate_qubits(&batch);
+            });
+            assert_rejects_qubit(simulator, "apply_global_phase", case, || {
+                new(case.0).apply_global_phase(Angle64::QUARTER_TURN, &batch);
+            });
+        }
+    }
 }

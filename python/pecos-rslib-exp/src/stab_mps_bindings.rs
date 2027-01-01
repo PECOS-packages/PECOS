@@ -1176,10 +1176,10 @@ impl PyStabMps {
     /// Extract one syndrome bit per Pauli generator using supplied ancillas.
     ///
     /// Each generator is a list of `(data_qubit, "X"|"Y"|"Z")` factors;
-    /// `ancilla_qubits` must contain one distinct non-overlapping ancilla per
-    /// generator. Returns bits in generator order. Raises `IndexError` for an
-    /// invalid qubit and `ValueError` for invalid Paulis, length mismatch, or
-    /// an ancilla that overlaps its generator.
+    /// `ancilla_qubits` must contain one ancilla per generator, and none of them
+    /// may be a data qubit of any generator. Returns bits in generator order.
+    /// Raises `IndexError` for an invalid qubit and `ValueError` for invalid
+    /// Paulis, length mismatch, or an ancilla that is also a data qubit.
     fn extract_syndromes(
         &mut self,
         generators: Vec<Vec<(isize, String)>>,
@@ -1198,10 +1198,10 @@ impl PyStabMps {
             .into_iter()
             .map(|generator| self.pauli_string(generator, "extract_syndromes"))
             .collect::<PyResult<Vec<_>>>()?;
-        for (generator, &ancilla) in gens.iter().zip(&ancilla_qubits) {
-            if generator.iter().any(|&(q, _)| q == ancilla) {
+        for &(q, _) in gens.iter().flatten() {
+            if ancilla_qubits.contains(&q) {
                 return Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
-                    "extract_syndromes: ancilla {ancilla} overlaps with generator data qubit"
+                    "extract_syndromes: ancilla {q} is also a data qubit of a generator"
                 )));
             }
         }

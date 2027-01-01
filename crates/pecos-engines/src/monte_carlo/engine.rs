@@ -17,7 +17,8 @@ use crate::engine_system::{
 };
 use crate::hybrid::HybridEngineBuilder;
 use crate::noise::NoiseModel;
-use crate::quantum::{QuantumEngine, StateVecEngine};
+use crate::quantum::QuantumEngine;
+use crate::quantum_engine_builder::{QuantumEngineBuilder, state_vector};
 use crate::shot_results::{Data, Shot, ShotVec};
 use log::debug;
 use pecos_core::errors::PecosError;
@@ -169,7 +170,7 @@ impl MonteCarloEngine {
         )?;
         Ok(Self::builder()
             .with_classical_engine(classical_engine)
-            .with_quantum_engine(Box::new(StateVecEngine::new(num_qubits)))
+            .with_quantum_engine(state_vector().qubits(num_qubits).build()?)
             .build())
     }
 
@@ -227,7 +228,7 @@ impl MonteCarloEngine {
         )?;
         Ok(Self::builder()
             .with_classical_engine(classical_engine)
-            .with_quantum_engine(Box::new(StateVecEngine::new(num_qubits)))
+            .with_quantum_engine(state_vector().qubits(num_qubits).build()?)
             .with_depolarizing_noise(p)?
             .build())
     }
@@ -705,7 +706,7 @@ impl MonteCarloEngine {
         debug!(
             "MonteCarloEngine::run_with_noise_model: Creating StateVecEngine with {num_qubits} qubits"
         );
-        let quantum_engine = Box::new(StateVecEngine::new(num_qubits));
+        let quantum_engine = state_vector().qubits(num_qubits).build()?;
         let mut hybrid_engine = HybridEngineBuilder::new()
             .with_classical_engine(classical_engine)
             .with_quantum_engine(quantum_engine)
@@ -750,7 +751,7 @@ impl MonteCarloEngine {
             "MonteCarloEngine::run_with_noise_model_and_max_qubits: Creating StateVecEngine with {num_qubits} qubits"
         );
         classical_engine.set_num_qubits_hint(num_qubits);
-        let quantum_engine = Box::new(StateVecEngine::new(num_qubits));
+        let quantum_engine = state_vector().qubits(num_qubits).build()?;
         let mut hybrid_engine = HybridEngineBuilder::new()
             .with_classical_engine(classical_engine)
             .with_quantum_engine(quantum_engine)

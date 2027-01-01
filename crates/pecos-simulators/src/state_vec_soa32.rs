@@ -779,7 +779,11 @@ where
     // =========================================================================
 
     /// Get probability of a basis state.
+    ///
+    /// # Panics
+    /// Panics if `basis_state` is not a basis state of the register.
     pub fn probability(&mut self, basis_state: usize) -> f64 {
+        crate::qubit_validation::check_basis_state(basis_state, self.num_qubits, "StateVecSoA32");
         self.flush();
         let re = f64::from(self.real[basis_state]);
         let im = f64::from(self.imag[basis_state]);
@@ -787,7 +791,11 @@ where
     }
 
     /// Get amplitude of a basis state.
+    ///
+    /// # Panics
+    /// Panics if `basis_state` is not a basis state of the register.
     pub fn get_amplitude(&mut self, basis_state: usize) -> Complex32 {
+        crate::qubit_validation::check_basis_state(basis_state, self.num_qubits, "StateVecSoA32");
         self.flush();
         Complex32::new(self.real[basis_state], self.imag[basis_state])
     }
@@ -840,7 +848,7 @@ where
     /// Create with specific RNG.
     #[must_use]
     pub fn with_rng(num_qubits: usize, rng: R) -> Self {
-        let size = 1 << num_qubits;
+        let size = crate::qubit_validation::basis_size(num_qubits, "StateVecSoA32");
         let mut real = vec![0.0f32; size];
         real[0] = 1.0;
         Self {
@@ -892,7 +900,12 @@ impl<R> CliffordGateable for StateVecSoA32<R>
 where
     R: Rng,
 {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits(), "StateVecSoA32");
+    }
+
     fn apply_global_phase(&mut self, phase: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let (sin, cos) = phase.sin_cos();
         #[allow(clippy::cast_possible_truncation)]
         let (sin, cos) = (sin as f32, cos as f32);
@@ -915,6 +928,7 @@ where
 
     #[inline]
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             if self.fusion_enabled {
                 self.queue_gate(q.index(), &gate_matrices_32::H);
@@ -926,6 +940,7 @@ where
     }
 
     fn h2(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.queue_gate(q.index(), &gate_matrices_32::H2);
         }
@@ -933,6 +948,7 @@ where
     }
 
     fn h3(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.queue_gate(q.index(), &gate_matrices_32::H3);
         }
@@ -940,6 +956,7 @@ where
     }
 
     fn h4(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.queue_gate(q.index(), &gate_matrices_32::H4);
         }
@@ -947,6 +964,7 @@ where
     }
 
     fn h5(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.queue_gate(q.index(), &gate_matrices_32::H5);
         }
@@ -954,6 +972,7 @@ where
     }
 
     fn h6(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.queue_gate(q.index(), &gate_matrices_32::H6);
         }
@@ -962,6 +981,7 @@ where
 
     #[inline]
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             if self.fusion_enabled {
                 self.queue_gate(q.index(), &gate_matrices_32::X);
@@ -974,6 +994,7 @@ where
 
     #[inline]
     fn y(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             if self.fusion_enabled {
                 self.queue_gate(q.index(), &gate_matrices_32::Y);
@@ -986,6 +1007,7 @@ where
 
     #[inline]
     fn z(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             if self.fusion_enabled {
                 self.queue_gate(q.index(), &gate_matrices_32::Z);
@@ -998,6 +1020,7 @@ where
 
     #[inline]
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             if self.fusion_enabled {
                 self.queue_gate(q.index(), &gate_matrices_32::SZ);
@@ -1010,6 +1033,7 @@ where
 
     #[inline]
     fn szdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             if self.fusion_enabled {
                 self.queue_gate(q.index(), &gate_matrices_32::SZDG);
@@ -1022,6 +1046,7 @@ where
 
     #[inline]
     fn sx(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             if self.fusion_enabled {
                 self.queue_gate(q.index(), &gate_matrices_32::SX);
@@ -1034,6 +1059,7 @@ where
 
     #[inline]
     fn sxdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             if self.fusion_enabled {
                 self.queue_gate(q.index(), &gate_matrices_32::SXDG);
@@ -1046,6 +1072,7 @@ where
 
     #[inline]
     fn sy(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             if self.fusion_enabled {
                 self.queue_gate(q.index(), &gate_matrices_32::SY);
@@ -1058,6 +1085,7 @@ where
 
     #[inline]
     fn sydg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             if self.fusion_enabled {
                 self.queue_gate(q.index(), &gate_matrices_32::SYDG);
@@ -1070,6 +1098,7 @@ where
 
     #[inline]
     fn f(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.queue_gate(q.index(), &gate_matrices_32::F);
         }
@@ -1078,6 +1107,7 @@ where
 
     #[inline]
     fn fdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.queue_gate(q.index(), &gate_matrices_32::FDG);
         }
@@ -1085,6 +1115,7 @@ where
     }
 
     fn f2(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.queue_gate(q.index(), &gate_matrices_32::F2);
         }
@@ -1092,6 +1123,7 @@ where
     }
 
     fn f2dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.queue_gate(q.index(), &gate_matrices_32::F2DG);
         }
@@ -1099,6 +1131,7 @@ where
     }
 
     fn f3(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.queue_gate(q.index(), &gate_matrices_32::F3);
         }
@@ -1106,6 +1139,7 @@ where
     }
 
     fn f3dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.queue_gate(q.index(), &gate_matrices_32::F3DG);
         }
@@ -1113,6 +1147,7 @@ where
     }
 
     fn f4(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.queue_gate(q.index(), &gate_matrices_32::F4);
         }
@@ -1120,6 +1155,7 @@ where
     }
 
     fn f4dg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.queue_gate(q.index(), &gate_matrices_32::F4DG);
         }
@@ -1127,7 +1163,7 @@ where
     }
 
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         for &(q0, q1) in pairs {
             let control = q0.index();
             let target = q1.index();
@@ -1191,7 +1227,7 @@ where
     }
 
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "CZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CZ");
         for &(qa, qb) in pairs {
             let q1 = qa.index();
             let q2 = qb.index();
@@ -1235,7 +1271,7 @@ where
     }
 
     fn swap(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "SWAP");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "SWAP");
         for &(qa, qb) in pairs {
             let q1 = qa.index();
             let q2 = qb.index();
@@ -1258,6 +1294,7 @@ where
     }
 
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         self.flush();
 
         qubits
@@ -1319,6 +1356,7 @@ where
     R: Rng,
 {
     fn rx(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         #[allow(clippy::cast_possible_truncation)] // intentional f32 downcast
         let theta = theta as f32;
@@ -1343,6 +1381,7 @@ where
     }
 
     fn ry(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         #[allow(clippy::cast_possible_truncation)] // intentional f32 downcast
         let theta = theta as f32;
@@ -1367,6 +1406,7 @@ where
     }
 
     fn rz(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         let theta = theta.to_radians_signed();
         #[allow(clippy::cast_possible_truncation)] // intentional f32 downcast
         let theta = theta as f32;
@@ -1391,6 +1431,7 @@ where
     }
 
     fn t(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.queue_gate(q.index(), &gate_matrices_32::T);
         }
@@ -1398,6 +1439,7 @@ where
     }
 
     fn tdg(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             self.queue_gate(q.index(), &gate_matrices_32::TDG);
         }
@@ -1405,7 +1447,7 @@ where
     }
 
     fn rxx(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "RXX");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RXX");
         // RXX = exp(-i * theta/2 * XX)
         // Decompose: H-H, CX, RZ, CX, H-H
         for &(q0, q1) in pairs {
@@ -1419,7 +1461,7 @@ where
     }
 
     fn ryy(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "RYY");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RYY");
         // RYY decomposition
         for &(q0, q1) in pairs {
             self.rx(Angle64::QUARTER_TURN, &[q0, q1]);
@@ -1432,7 +1474,7 @@ where
     }
 
     fn rzz(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
-        crate::clifford_gateable::validate_distinct_pairs(pairs, "RZZ");
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RZZ");
         // RZZ = exp(-i * theta/2 * ZZ)
         for &(q0, q1) in pairs {
             self.cx(&[(q0, q1)]);
@@ -1519,5 +1561,19 @@ mod tests {
         // H-Z-H = X, so |0> -> |1>
         assert!(sim.real[0].abs() < 1e-5);
         assert!((sim.real[1] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn rejects_a_basis_state_before_applying_pending_gates() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let mut sim: StateVecSoA32 = StateVecSoA32::new(3);
+        sim.h(&qid(0));
+        for access in [
+            |sim: &mut StateVecSoA32| _ = sim.probability(8),
+            |sim: &mut StateVecSoA32| _ = sim.get_amplitude(8),
+        ] {
+            catch_unwind(AssertUnwindSafe(|| access(&mut sim))).expect_err("index 8 was accepted");
+            assert!(sim.pending_gates[0].is_some());
+        }
     }
 }

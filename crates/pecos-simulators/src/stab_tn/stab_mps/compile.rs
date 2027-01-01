@@ -486,23 +486,32 @@ impl QuantumSimulator for StabMpsCompile {
 }
 
 impl CliffordGateable for StabMpsCompile {
+    fn validate_qubits(&self, qubits: &[QubitId]) {
+        crate::qubit_validation::check_qubits(qubits, self.num_qubits(), "StabMpsCompile");
+    }
+
     fn sz(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self.tableau.sz(qubits);
         self
     }
     fn h(&mut self, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         self.tableau.h(qubits);
         self
     }
     fn cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CX");
         self.tableau.cx(pairs);
         self
     }
     fn cz(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "CZ");
         self.tableau.cz(pairs);
         self
     }
     fn mz(&mut self, qubits: &[QubitId]) -> Vec<MeasurementResult> {
+        self.validate_qubits(qubits);
         // Compile mode: delegate to tableau (no MPS needed for measurement).
         self.tableau.mz(qubits)
     }
@@ -517,6 +526,7 @@ impl ArbitraryRotationGateable for StabMpsCompile {
     }
 
     fn rz(&mut self, theta: Angle64, qubits: &[QubitId]) -> &mut Self {
+        self.validate_qubits(qubits);
         for &q in qubits {
             // Handle Clifford angles as Cliffords.
             if theta == Angle64::ZERO {
@@ -541,6 +551,7 @@ impl ArbitraryRotationGateable for StabMpsCompile {
     }
 
     fn rzz(&mut self, theta: Angle64, pairs: &[(QubitId, QubitId)]) -> &mut Self {
+        crate::clifford_gateable::validate_operand_pairs(self, pairs, "RZZ");
         for &(q0, q1) in pairs {
             self.cx(&[(q0, q1)]);
             self.rz(theta, &[q1]);
@@ -787,5 +798,27 @@ mod tests {
         assert_eq!(advice.injectable_count, 1);
         assert_eq!(advice.deferred_ancillas_required, 1);
         assert_eq!(advice.deferred_feasible, Some(true));
+    }
+
+    #[test]
+    fn rejects_out_of_range_qubits() {
+        use crate::clifford_test_utils::{
+            OUT_OF_RANGE_QUBITS, assert_rejects_qubit, verify_clifford_register_bounds,
+        };
+        use crate::rotation_test_utils::verify_rotation_register_bounds;
+        let new = |n| StabMpsCompile {
+            tableau: SparseStabY::with_seed(n, 42).with_destab_sign_tracking(),
+            ..StabMpsCompile::new(n)
+        };
+        verify_clifford_register_bounds("StabMpsCompile", &OUT_OF_RANGE_QUBITS, true, new);
+        verify_rotation_register_bounds("StabMpsCompile", &OUT_OF_RANGE_QUBITS, new);
+        // The two CX gates of a counted RZZ cancel, so only the counter shows it.
+        let mut sim = new(4);
+        assert_rejects_qubit("StabMpsCompile", "rzz", (4, 4), || {
+            let angle = Angle64::QUARTER_TURN / 3u64;
+            let pairs = [(QubitId(0), QubitId(1)), (QubitId(2), QubitId(4))];
+            sim.rzz(angle, &pairs);
+        });
+        assert_eq!(sim.nonclifford_rz_total, 0);
     }
 }

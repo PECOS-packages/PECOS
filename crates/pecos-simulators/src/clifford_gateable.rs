@@ -23,7 +23,14 @@ type QubitBuf = SmallVec<[QubitId; 8]>;
 type PairBuf = SmallVec<[(QubitId, QubitId); 4]>;
 
 pub struct MeasurementResult {
+    /// Readout before any preparation correction.
+    /// State simulators encode the measured observable's +1 eigenvalue
+    /// as `false` and −1 as `true`. Pauli propagators instead indicate
+    /// whether the propagated Pauli flips the ideal result.
     pub outcome: bool,
+    /// Whether the backend classified the readout as certain. Either
+    /// outcome can be deterministic, even when preparation needs a correction.
+    /// See [measurement semantics](CliffordGateable#measurement-semantics).
     pub is_deterministic: bool,
 }
 
@@ -136,11 +143,15 @@ pub fn validate_operand_pairs<S: CliffordGateable + ?Sized>(
 /// ```
 ///
 /// # Measurement Semantics
-/// Measurements return one `MeasurementResult` per qubit, in operand order.
-/// `outcome` is `false` for the +1 eigenvalue of the measured observable
-/// and `true` for −1. For `DenseStab`, `is_deterministic` accounts for
-/// preceding outcomes in the same batch. Backends that sample jointly
-/// may instead report whether each individual marginal was deterministic.
+/// Measurements return one [`MeasurementResult`] per qubit in operand order.
+/// State simulators report `false` for the +1 eigenvalue of the measured
+/// observable and `true` for −1. For example, measuring +Z on |1⟩ with
+/// [`mpz`](Self::mpz) returns a deterministic `true` before preparing |0⟩.
+///
+/// `DenseStab` accounts for earlier outcomes in the same batch when setting
+/// `is_deterministic`. Joint samplers may use the individual marginals.
+/// `PauliProp` and `BitmaskPauliProp` report whether the Pauli flips the
+/// ideal outcome. This flip is deterministic even if the ideal read is random.
 ///
 /// # Examples
 /// ```rust
@@ -1828,7 +1839,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// # Returns
     /// * `Vec<MeasurementResult>` - One result per qubit containing:
     ///   - `outcome`: true if Z correction was needed
-    ///   - `is_deterministic`: true if state was already |+⟩
+    ///   - `is_deterministic`: whether the readout was certain before correction
     ///
     /// # Panics
     /// Fixed-register backends panic if any operand is outside their register.
@@ -1859,7 +1870,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// # Returns
     /// * `Vec<MeasurementResult>` - One result per qubit containing:
     ///   - `outcome`: true if Z correction was needed
-    ///   - `is_deterministic`: true if state was already |-⟩
+    ///   - `is_deterministic`: whether the readout was certain before correction
     ///
     /// # Panics
     /// Fixed-register backends panic if any operand is outside their register.
@@ -1890,7 +1901,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// # Returns
     /// * `Vec<MeasurementResult>` - One result per qubit containing:
     ///   - `outcome`: true if Z correction was needed
-    ///   - `is_deterministic`: true if state was already |+i⟩
+    ///   - `is_deterministic`: whether the readout was certain before correction
     ///
     /// # Panics
     /// Fixed-register backends panic if any operand is outside their register.
@@ -1921,7 +1932,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// # Returns
     /// * `Vec<MeasurementResult>` - One result per qubit containing:
     ///   - `outcome`: true if Z correction was needed
-    ///   - `is_deterministic`: true if state was already |-i⟩
+    ///   - `is_deterministic`: whether the readout was certain before correction
     ///
     /// # Panics
     /// Fixed-register backends panic if any operand is outside their register.
@@ -1952,7 +1963,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// # Returns
     /// * `Vec<MeasurementResult>` - One result per qubit containing:
     ///   - `outcome`: true if X correction was needed
-    ///   - `is_deterministic`: true if state was already |0⟩
+    ///   - `is_deterministic`: whether the readout was certain before correction
     ///
     /// # Panics
     /// Fixed-register backends panic if any operand is outside their register.
@@ -1983,7 +1994,7 @@ pub trait CliffordGateable: QuantumSimulator {
     /// # Returns
     /// * `Vec<MeasurementResult>` - One result per qubit containing:
     ///   - `outcome`: true if X correction was needed
-    ///   - `is_deterministic`: true if state was already |1⟩
+    ///   - `is_deterministic`: whether the readout was certain before correction
     ///
     /// # Panics
     /// Fixed-register backends panic if any operand is outside their register.

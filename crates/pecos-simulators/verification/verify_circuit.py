@@ -145,6 +145,71 @@ def _compact(text: str) -> str:
     return "".join(re.sub(r"//[^\n]*", "", text).split())
 
 
+def _check_register_wrappers(source: str, circuit: str) -> None:
+    # Machine operates on both generator tables at once. DenseStab passes
+    # each table separately for H and CX. Check the same field order on
+    # both sides, including CX's separate paths for one and many pairs.
+    tables = ("stab", "destab")
+    planes = {
+        table: ", ".join(f"&mut self.{table}_{field}" for field in ("row_x", "row_z", "col_x", "col_z"))
+        for table in tables
+    }
+
+    def layout(sign_ref: str) -> str:
+        return ", ".join(f"{planes[t]}, {sign_ref}self.{t}_signs_minus, {sign_ref}self.{t}_signs_i" for t in tables)
+
+    mutable = layout("&mut ")
+    cx_layout = layout("&")
+    for call, args in [
+        ("initial::reset", f"self.num_qubits, self.words_per_col, {mutable}"),
+        ("check_both_h", f"self.num_qubits, qubits, {mutable}"),
+        ("batch::check_batch", f"self.num_qubits, self.words_per_col, pairs, {cx_layout}"),
+    ]:
+        if _compact(_unique(circuit, rf"{call}\((.*?)\);")) != _compact(args):
+            msg = f"Review Machine's {call} wiring"
+            raise ValueError(msg)
+
+    h_calls = "".join(f"h::batch({planes[t]}, &mut self.{t}_signs_minus, self.num_qubits, qubits,);" for t in tables)
+    widths = "let words_per_row = self.words_per_row; let words_per_col = self.words_per_col;"
+    cx_calls = [f"Self::apply_cx_to_gens({planes[t]}, words_per_row, words_per_col, control, target,);" for t in tables]
+    passes = "".join(
+        "for &(control_q, target_q) in pairs {"
+        "let control = control_q.index(); let target = target_q.index();" + call + "}"
+        for call in cx_calls
+    )
+    # Include parameter order for helpers with interchangeable argument types.
+    for signature, expected in [
+        ("reset(&mut self) -> &mut Self", "self.init_state(); self"),
+        ("init_state(&mut self)", f"initialize::initialize(self.num_qubits, self.words_per_row, {mutable},);"),
+        (
+            "h(&mut self, qubits: &[QubitId]) -> &mut Self",
+            "match qubits { [q] => self.apply_h_batch(std::slice::from_ref(q)),"
+            "[a, b] => self.apply_h_batch(&[*a, *b]), _ => self.apply_h_batch(qubits), } self",
+        ),
+        (
+            "apply_h_batch(&mut self, qubits: &[QubitId])",
+            "for &q in qubits { self.check_qubit(q.index()); } unsafe {" + h_calls + "}",
+        ),
+        (
+            "cx(&mut self, pairs: &[(QubitId, QubitId)]) -> &mut Self",
+            'crate::clifford_gateable::validate_pairs(pairs, "CX", |a, b| self.check_qubit(a.max(b)));'
+            f"if pairs.len() > 1 {{ {widths} {passes} }} else {{"
+            "for &(control_q, target_q) in pairs { self.apply_cx(control_q.index(), target_q.index()); } } self",
+        ),
+        ("apply_cx(&mut self, control: usize, target: usize)", widths + "".join(cx_calls)),
+        (
+            "apply_cx_to_gens(row_x: &mut [u64], row_z: &mut [u64], col_x: &mut [u64], col_z: &mut [u64],"
+            "words_per_row: usize, words_per_col: usize, control: usize, target: usize,)",
+            "unsafe { cx::apply(row_x, row_z, col_x, col_z, words_per_row, words_per_col, control, target,); }",
+        ),
+    ]:
+        name = signature.split("(", 1)[0]
+        actual = _unique(source, rf"^    fn ({name}\(.*?^    \}})")
+        if _compact(actual) != _compact(f"{signature} {{ {expected} }}"):
+            msg = f"Review DenseStab::{name} and the Verus register specialization"
+            raise ValueError(msg)
+
+
 def _check_wrappers() -> None:
     # dense_circuit.rs models these DenseStab bodies by hand. A change here
     # must be compared with Machine before the pin is updated.
@@ -187,6 +252,7 @@ def _check_wrappers() -> None:
     # The model must pass the same fields in the same order. It has one
     # common width for rows and columns.
     circuit = (HERE / "dense_circuit.rs").read_text(encoding="utf-8")
+    _check_register_wrappers(source, circuit)
     model = _compact(_unique(circuit, r"phase_kernel::both\((.*?)\);"))
     body = _compact(_unique(source, r"^    fn apply_phase\([^\n]+\{(.*?)^    \}"))
     fields = model.replace("self.words_per_col", "self.words_per_row", 1)

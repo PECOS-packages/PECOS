@@ -165,9 +165,11 @@ loops, drops diagnostics and redundant checks, and translates the known
 `Angle64` phase constants to integer multiples of π/4. The proof trusts
 that translation, actual tick iteration, the shape facts from
 `Gate::validate`, allocation and the simulator's field wiring.
-The adapter checks the CZ, MZ and phase-update wrappers against the
-model, including field order. It also checks how `mz_forced` uses
-the same deterministic read. Native tests exercise the H and CX wrappers.
+The adapter checks the reset, H, CX, CZ, MZ and phase-update wrappers
+against the model, including field order, the short H batches and both
+CX paths. It also checks how `mz_forced` uses the same deterministic read.
+These source checks flag changes for review. Native tests independently
+exercise the public methods.
 An arbitrary tape of RNG words supplies the random branches. The
 [Born rule proof](#born-rule-for-densestab) connects their high bits to
 the probabilities under a fresh uniform word assumption. For rotations,
@@ -371,7 +373,9 @@ random read consumes one word and each fixed read consumes none. Pairing
 each `u32` with its high-bit complement gives one of each random outcome.
 For a sequence of MZ results with `r` random reads, the product of the
 conditional probabilities is `2^(-r)`, exactly the squared norm ratio for
-the successive projections. This includes empty batches and repeated sites.
+the successive projections. This includes empty batches and repeated
+reads of a site across calls. Targets within a single public batch must
+be distinct.
 The public result slices cover the whole MZ or MeasureFree command, the
 Z reads between the H gates in MX, and the reads before correction in MPZ.
 

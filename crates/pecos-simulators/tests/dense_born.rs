@@ -307,6 +307,32 @@ fn dense_bell_batch_conditions_on_earlier_outcomes() {
 }
 
 #[test]
+fn deterministic_measurement_can_require_a_preparation_correction() {
+    let [xp, xn, yp, yn, zp, zn] = [0, 1, 2, 3, 4, 5].map(QubitId);
+    // Prepare the opposite eigenstate for each signed observable. All six
+    // outcomes are known before correction, so the RNG has no words.
+    let mut sim = DenseStab::with_rng(6, Words(Vec::new().into_iter()));
+    sim.x(&[xp, yp, zp]).h(&[xp, xn, yp, yn]).sz(&[yp, yn]);
+    for result in [
+        sim.mpx(&[xp]),
+        sim.mpnx(&[xn]),
+        sim.mpy(&[yp]),
+        sim.mpny(&[yn]),
+        sim.mpz(&[zp]),
+        sim.mpnz(&[zn]),
+    ] {
+        assert_eq!(result.len(), 1);
+        assert!(result[0].outcome && result[0].is_deterministic);
+    }
+    // Read the corrected states in the positive basis on each axis.
+    for pair in [sim.mx(&[xp, xn]), sim.my(&[yp, yn]), sim.mz(&[zp, zn])] {
+        assert_eq!(pair.len(), 2);
+        assert!(!pair[0].outcome && pair[1].outcome);
+        assert!(pair.iter().all(|m| m.is_deterministic));
+    }
+}
+
+#[test]
 fn bell_x_agrees_and_y_anticorrelates() {
     let [a, b] = [QubitId(128), QubitId(0)];
     for (word, bit) in [(0, false), (u32::MAX, true)] {

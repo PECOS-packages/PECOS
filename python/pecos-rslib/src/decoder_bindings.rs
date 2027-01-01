@@ -3479,7 +3479,10 @@ use pecos_decoder_core::DemCheckMatrix;
 /// Decoder type for the DEM-aware wrapper.
 enum InnerDecoder {
     #[cfg(feature = "ldpc-v3")]
-    LdpcV3(ldpc_v3::Decoder),
+    LdpcV3(
+        ldpc_v3::Decoder,
+        pecos_decoder_core::feasibility::ParityRules,
+    ),
     BpOsd(RustBpOsdDecoder),
     BpLsd(RustBpLsdDecoder),
     UnionFind(RustUnionFindDecoder),
@@ -3585,10 +3588,18 @@ impl PyDemAwareDecoder {
 
         let inner = match config {
             #[cfg(feature = "ldpc-v3")]
-            DemDecoderConfig::LdpcV3(options, _) => InnerDecoder::LdpcV3(
-                ldpc_v3::Decoder::new(&sparse_h, &dcm.error_priors, options)
-                    .map_err(decoder_runtime_error_to_py)?,
-            ),
+            DemDecoderConfig::LdpcV3(options, _) => {
+                let decoder = ldpc_v3::Decoder::new(&sparse_h, &dcm.error_priors, options)
+                    .map_err(decoder_runtime_error_to_py)?;
+                // Raw v3 can return an estimate for inconsistent checks. A DEM
+                // must reject these shots before projecting onto observables.
+                let h = &dcm.check_matrix;
+                let rules = pecos_decoder_core::feasibility::ParityRules::new(
+                    h.nrows(),
+                    (0..h.ncols()).map(|c| (0..h.nrows()).filter(move |&r| h[[r, c]] != 0)),
+                );
+                InnerDecoder::LdpcV3(decoder, rules)
+            }
             DemDecoderConfig::BpOsd(config) => {
                 let decoder = RustBpOsdDecoder::new(
                     &sparse_h,
@@ -3876,9 +3887,14 @@ impl PyDemAwareDecoder {
         };
         let (decoding, converged, iterations) = match &mut self.inner {
             #[cfg(feature = "ldpc-v3")]
-            InnerDecoder::LdpcV3(d) => {
-                let r = pecos_decoder_core::Decoder::decode(d, &arr.view())
-                    .map_err(decoder_runtime_error_to_py)?;
+            InnerDecoder::LdpcV3(d, rules) => {
+                if let Some(violation) = rules.check(|i| arr[i] != 0) {
+                    return Err(ldpc_error(
+                        pecos_decoders::LdpcError::InvalidSyndrome(violation.message()),
+                        Some(rules),
+                    ));
+                }
+                let r = d.decode(&arr.view()).map_err(decoder_runtime_error_to_py)?;
                 // DemAwareResult reports convergence before repair for every BP backend.
                 (r.decoding, r.bp_converged, r.iterations)
             }
@@ -3950,7 +3966,7 @@ impl PyDemAwareDecoder {
     fn __repr__(&self) -> String {
         let decoder_name = match &self.inner {
             #[cfg(feature = "ldpc-v3")]
-            InnerDecoder::LdpcV3(_) => "ldpc_v3",
+            InnerDecoder::LdpcV3(..) => "ldpc_v3",
             InnerDecoder::BpOsd(_) => "bp_osd",
             InnerDecoder::BpLsd(_) => "bp_lsd",
             InnerDecoder::UnionFind(_) => "union_find",
@@ -4651,7 +4667,7 @@ mod dem_tuning_tests {
             assert!(decoder.__repr__().contains("mechanisms=3"));
             let bits = match &decoder.inner {
                 #[cfg(feature = "ldpc-v3")]
-                InnerDecoder::LdpcV3(inner) => pecos_decoder_core::Decoder::bit_count(inner),
+                InnerDecoder::LdpcV3(inner, _) => pecos_decoder_core::Decoder::bit_count(inner),
                 InnerDecoder::RelayBp(inner) => inner.bit_count(),
                 InnerDecoder::MinSumBp(inner) => inner.bit_count(),
                 InnerDecoder::BpOsd(inner) => inner.bit_count(),

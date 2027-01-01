@@ -324,6 +324,10 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo build --locked -p pecos-cli --release
 
+      - name: Test LDPC 3 native kernels on macOS and Windows
+        if: runner.os != 'Linux'
+        run: cargo test --locked -p pecos-ldpc-decoders --features ldpc-v3 --test ldpc_v3
+
       # Run these before the broader suite so unrelated failures cannot hide
       # native DEM results. The default suite does not enable pecos-qec/hugr.
       - name: Test native DEM inference helpers

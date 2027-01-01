@@ -66,6 +66,15 @@ def test_dem_support_and_wide_observables(algorithm: str) -> None:
         decoder.decode_syndrome([0, 1, 0])
 
 
+@pytest.mark.parametrize("algorithm", ALGORITHMS)
+def test_dem_checks_parity_after_certain_flips(algorithm: str) -> None:
+    dem = "error(1) D0 L0\nerror(0.1) D0 D1 L1"
+    decoder = decoders.LdpcV3Decoder.from_dem(dem, algorithm=algorithm)
+    with pytest.raises(ValueError, match="must have even parity.*shot XOR"):
+        decoder.decode_syndrome([0, 0])
+    assert list(decoder.decode_syndrome([1, 0]).observable_flips) == [True, False]
+
+
 def test_vibe_options_and_bad_inputs() -> None:
     matrix = decoders.SparseMatrix([[1, 1, 0], [0, 1, 1]])
     decoder = decoders.LdpcV3Decoder(

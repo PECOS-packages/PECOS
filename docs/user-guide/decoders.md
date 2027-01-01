@@ -282,7 +282,8 @@ builds Vibe on a repetition code. In Rust, use
   including estimates for unsolved shots.
 - `LdpcV3Decoder.from_dem(dem)` decodes the whole PECOS check matrix after
   duplicate merging and exact handling of probability-zero and probability-one
-  mechanisms. As with the other DEM wrappers, `decode_syndrome` returns
+  mechanisms. It rejects syndromes outside the model's span after applying
+  the fixed detector flips. As with the other DEM wrappers, `decode_syndrome` returns
   `observable_flips` and reports BP success in `converged`.
 
 This integration uses the single-threaded CPU kernels with SIMD dispatch.

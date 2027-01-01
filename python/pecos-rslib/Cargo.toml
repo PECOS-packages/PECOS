@@ -23,6 +23,7 @@ wasm = ["dep:pecos-wasm"]
 # MWPF decoder — off by default for local development. Wheel builds in CI enable
 # it so end users get MWPF support out of the box.
 mwpf = ["pecos-decoders/mwpf"]
+ldpc-v3 = ["pecos-decoders/ldpc-v3"]
 # Bundle of pyo3 features that maturin needs for the Python cdylib but that
 # break a plain `cargo test`:
 #   - extension-module: tell the linker NOT to link libpython
@@ -71,8 +72,7 @@ pecos-wasm = { workspace = true, optional = true }
 # C++ simulator backends
 pecos-cppsparsestab.workspace = true
 
-# Decoders (all backends except mwpf, which remains opt in via the top-level
-# `mwpf` feature on this crate).
+# Additional decoders are enabled by the mwpf and ldpc-v3 features above.
 pecos-decoders = { workspace = true, features = [
     "ldpc",
     "fusion-blossom",

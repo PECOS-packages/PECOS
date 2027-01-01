@@ -138,7 +138,7 @@ impl SparseMatrix {
         })
     }
 
-    fn validate_ffi_matrix(&self) -> Result<(u32, u32), crate::LdpcError> {
+    pub(crate) fn validate_ffi_matrix(&self) -> Result<(u32, u32), crate::LdpcError> {
         let dimension = |name, value| {
             i32::try_from(value).map(i32::cast_unsigned).map_err(|_| {
                 crate::LdpcError::InvalidInput(format!(

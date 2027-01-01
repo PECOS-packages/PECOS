@@ -39,9 +39,15 @@
 
 use ndarray::{Array1, Array2};
 use pecos_decoders::bp_lsd_defaults;
+#[cfg(feature = "ldpc-v3")]
+use pecos_decoders::ldpc_v3;
+
 use pyo3::prelude::*;
 
 use crate::observable_flips_bindings::PyObservableFlips;
+
+#[cfg(feature = "ldpc-v3")]
+mod ldpc_v3_bindings;
 
 /// Classify a backend error through its `DecoderError` conversion, keeping the
 /// backend's own message.
@@ -3472,6 +3478,8 @@ use pecos_decoder_core::DemCheckMatrix;
 
 /// Decoder type for the DEM-aware wrapper.
 enum InnerDecoder {
+    #[cfg(feature = "ldpc-v3")]
+    LdpcV3(ldpc_v3::Decoder),
     BpOsd(RustBpOsdDecoder),
     BpLsd(RustBpLsdDecoder),
     UnionFind(RustUnionFindDecoder),
@@ -3481,6 +3489,8 @@ enum InnerDecoder {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum DemDecoderConfig {
+    #[cfg(feature = "ldpc-v3")]
+    LdpcV3(ldpc_v3::Config, Option<f64>),
     BpOsd(BpOsdDemConfig),
     BpLsd(BpLsdDemConfig),
     UnionFind(UnionFindDemConfig),
@@ -3491,6 +3501,8 @@ enum DemDecoderConfig {
 impl DemDecoderConfig {
     fn error_rate(self) -> Option<f64> {
         match self {
+            #[cfg(feature = "ldpc-v3")]
+            Self::LdpcV3(_, rate) => rate,
             Self::BpOsd(config) => config.error_rate,
             Self::BpLsd(config) => config.error_rate,
             Self::UnionFind(_) => None,
@@ -3551,13 +3563,7 @@ impl PyDemAwareDecoder {
         config: DemDecoderConfig,
     ) -> PyResult<Self> {
         // These BP families merge identical (detector, observable) symptoms.
-        let merges_duplicates = matches!(
-            config,
-            DemDecoderConfig::RelayBp(_)
-                | DemDecoderConfig::MinSumBp(_)
-                | DemDecoderConfig::BpOsd(_)
-                | DemDecoderConfig::BpLsd(_)
-        );
+        let merges_duplicates = !matches!(config, DemDecoderConfig::UnionFind(_));
         validate_dem_error_rate(config.error_rate())?;
         let original_num_mechanisms = dcm.num_mechanisms;
         // A uniform override applies to every original mechanism, before XOR merging.
@@ -3578,6 +3584,11 @@ impl PyDemAwareDecoder {
         let sparse_h = RustSparseMatrix::from_dense(&dcm.check_matrix.view());
 
         let inner = match config {
+            #[cfg(feature = "ldpc-v3")]
+            DemDecoderConfig::LdpcV3(options, _) => InnerDecoder::LdpcV3(
+                ldpc_v3::Decoder::new(&sparse_h, &dcm.error_priors, options)
+                    .map_err(decoder_runtime_error_to_py)?,
+            ),
             DemDecoderConfig::BpOsd(config) => {
                 let decoder = RustBpOsdDecoder::new(
                     &sparse_h,
@@ -3864,6 +3875,13 @@ impl PyDemAwareDecoder {
             relay_error_to_py(error)
         };
         let (decoding, converged, iterations) = match &mut self.inner {
+            #[cfg(feature = "ldpc-v3")]
+            InnerDecoder::LdpcV3(d) => {
+                let r = pecos_decoder_core::Decoder::decode(d, &arr.view())
+                    .map_err(decoder_runtime_error_to_py)?;
+                // DemAwareResult reports convergence before repair for every BP backend.
+                (r.decoding, r.bp_converged, r.iterations)
+            }
             InnerDecoder::BpOsd(d) => {
                 let r = d
                     .decode(&arr.view())
@@ -3931,6 +3949,8 @@ impl PyDemAwareDecoder {
 
     fn __repr__(&self) -> String {
         let decoder_name = match &self.inner {
+            #[cfg(feature = "ldpc-v3")]
+            InnerDecoder::LdpcV3(_) => "ldpc_v3",
             InnerDecoder::BpOsd(_) => "bp_osd",
             InnerDecoder::BpLsd(_) => "bp_lsd",
             InnerDecoder::UnionFind(_) => "union_find",
@@ -3974,6 +3994,8 @@ pub fn register_decoders_module(parent_module: &Bound<'_, PyModule>) -> PyResult
     decoders_module.add_class::<PyFusionBlossomDecoder>()?;
 
     // LDPC decoders
+    #[cfg(feature = "ldpc-v3")]
+    ldpc_v3_bindings::register(&decoders_module)?;
     decoders_module.add_class::<PyBpOsdBuilder>()?;
     decoders_module.add_class::<PyBpOsdDecoder>()?;
     decoders_module.add_class::<PyBpLsdBuilder>()?;
@@ -4614,6 +4636,8 @@ mod dem_tuning_tests {
     fn merged_families_duplicate_dem_observables_and_override() {
         let dem = "error(0.1) D0 D1 L65\nerror(0.2) D2 L0\nerror(0.3) D0 D1 L65";
         for config in [
+            #[cfg(feature = "ldpc-v3")]
+            DemDecoderConfig::LdpcV3(ldpc_v3::Config::default(), Some(0.25)),
             DemDecoderConfig::RelayBp(relay_bp_config(Some(0.25), None, None)),
             DemDecoderConfig::MinSumBp(min_sum_bp_config(Some(0.25), None, None)),
             DemDecoderConfig::BpOsd(
@@ -4626,6 +4650,8 @@ mod dem_tuning_tests {
             assert_eq!(decoder.num_mechanisms(), 3);
             assert!(decoder.__repr__().contains("mechanisms=3"));
             let bits = match &decoder.inner {
+                #[cfg(feature = "ldpc-v3")]
+                InnerDecoder::LdpcV3(inner) => pecos_decoder_core::Decoder::bit_count(inner),
                 InnerDecoder::RelayBp(inner) => inner.bit_count(),
                 InnerDecoder::MinSumBp(inner) => inner.bit_count(),
                 InnerDecoder::BpOsd(inner) => inner.bit_count(),

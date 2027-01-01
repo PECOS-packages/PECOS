@@ -149,6 +149,9 @@ jobs:
       - name: Run clippy
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
+      - name: Test LDPC 3 alongside the compatibility decoders
+        run: cargo test --locked -p pecos-ldpc-decoders --features ldpc-v3
+
       - name: Check Frontier bare WebAssembly adapter
         env:
           RUSTFLAGS: '--cfg getrandom_backend="unsupported"'

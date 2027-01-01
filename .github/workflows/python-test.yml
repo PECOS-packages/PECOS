@@ -165,6 +165,9 @@ jobs:
       fail-fast: false
       matrix:
         shard: [qec-surface-harvest, qec-surface, qec-guppy, rest]
+    # Exercise the optional LDPC 3 bindings where the decoder tests run.
+    env:
+      PECOS_BUILD_LDPC_V3: ${{ matrix.shard == 'rest' && '1' || '0' }}
     timeout-minutes: 75
     steps:
     - name: Harden the runner (egress audit)

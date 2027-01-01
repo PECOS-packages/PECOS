@@ -91,6 +91,7 @@ all-simulators = ["cppsparsestab"]
 
 # Decoder backends
 ldpc = ["sim", "dep:pecos-decoders", "pecos-decoders/ldpc"]
+ldpc-v3 = ["ldpc", "pecos-decoders/ldpc-v3"]
 pymatching = ["sim", "dep:pecos-decoders", "pecos-decoders/pymatching"]
 fusion-blossom = ["sim", "dep:pecos-decoders", "pecos-decoders/fusion-blossom"]
 tesseract = ["sim", "dep:pecos-decoders", "pecos-decoders/tesseract"]

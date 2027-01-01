@@ -254,6 +254,40 @@ messages finite; other products are unchanged.
 retain their probability clamp, so only the anchor member receives the exact
 original bias.
 
+#### Optional LDPC 3 matrix decoders
+
+Build from source with `PECOS_BUILD_LDPC_V3=1 just build` for Python or the
+Cargo feature `ldpc-v3` for Rust. This requires a 64-bit target, CMake 3.18+
+and a C++20 compiler. The existing BP builders and decoder specs keep their
+v2 behavior. See the [upstream migration guide](https://github.com/qec-codes/ldpc/blob/v3.0.0/docs/from_v2.md)
+for differences between versions.
+
+In Python, import `LdpcV3Decoder` and `SparseMatrix` from `pecos.decoders`.
+For example, `LdpcV3Decoder(SparseMatrix([[1, 1, 0], [0, 1, 1]]), 0.05)`
+builds Vibe on a repetition code. In Rust, use
+`pecos_decoders::ldpc_v3::Decoder::uniform(&pcm, 0.05, Default::default())`.
+
+- Select `algorithm="vibe"` (default), `"bp"`, `"bp_lsd"` or `"bp_osd"`.
+  All use CPU float32 min-sum with serial check updates, `max_iterations=30`
+  and `min_sum_normalization=1.0`. Vibe uses two members by default, or one
+  for a single check. Set `ensemble_size` and `seed` to control its update orders.
+  Vibe uses LSD repair. LSD and OSD support order zero with optional
+  `refinement` from 0 to 1024. Zero iterations skips BP for single-path decoders.
+- Pass a scalar or one probability per column in `(0, 1)`. PECOS complements
+  probabilities above one half, adjusts the syndrome and reverses the change
+  in the output. Supply each matrix coordinate once.
+- `decode_syndrome(s)` returns a correction in `decoding`, an iteration count,
+  `bp_converged` before repair and `converged` for the final result.
+  `decode_batch(shots)` returns only the estimated corrections in input order,
+  including estimates for unsolved shots.
+- `LdpcV3Decoder.from_dem(dem)` decodes the whole PECOS check matrix after
+  duplicate merging and exact handling of probability-zero and probability-one
+  mechanisms. As with the other DEM wrappers, `decode_syndrome` returns
+  `observable_flips` and reports BP success in `converged`.
+
+This integration uses the single-threaded CPU kernels with SIMD dispatch.
+It does not include upstream circuit sector passing, sliding windows or CUDA.
+
 #### BP-OSD Decoder
 
 Combines belief propagation with ordered statistics decoding post-processing.

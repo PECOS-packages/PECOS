@@ -18,6 +18,7 @@ This package provides various decoders for quantum error correction codes.
 # Rust decoders (from pecos_rslib)
 from importlib import import_module
 
+from pecos_rslib import decoders as _native_decoders
 from pecos_rslib.decoders import (
     BpLsdBuilder,
     BpLsdDecoder,
@@ -118,6 +119,12 @@ __all__ = [
     "union_find",
     "windowed",
 ]
+
+
+if hasattr(_native_decoders, "LdpcV3Decoder"):
+    LdpcV3Decoder = _native_decoders.LdpcV3Decoder
+    LdpcV3Result = _native_decoders.LdpcV3Result
+    __all__ += ["LdpcV3Decoder", "LdpcV3Result"]
 
 
 def __getattr__(name: str) -> object:

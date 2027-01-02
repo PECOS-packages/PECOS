@@ -2888,7 +2888,7 @@ mod tests {
     }
 
     /// qprog.ll rotation divergence: the port lowers `rz/rx/ry/zz` (M6 runs it end-to-end), while
-    /// pecos-phir's `qis_to_quantum` currently cannot resolve the `rz` angle to a constant and errors.
+    /// pecos-phir's `qis_to_quantum` has no angle for the two-operand `zz` and errors.
     #[test]
     fn differential_qprog_ll_rotation_support() {
         let qprog = include_str!("../../../examples/llvm/qprog.ll");
@@ -2898,13 +2898,13 @@ mod tests {
         let (module, _bb, _reg) = parse_qprog_ll(ctx, qprog).expect("port lowers qprog.ll");
         verify_op(&module, ctx).expect("port lowers qprog.ll (rotations + qec.if) and verifies");
 
-        // pecos-phir side: errors lowering the rotation angle.
+        // pecos-phir side: errors lowering `zz`, which carries no angle operand.
         let err = pecos_phir::parse_qis_to_quantum(qprog)
-            .expect_err("DIVERGENCE: pecos-phir is expected to fail lowering qprog.ll's rotations");
+            .expect_err("DIVERGENCE: pecos-phir is expected to fail lowering qprog.ll's zz");
         let msg = format!("{err:?}");
         assert!(
-            msg.contains("angle") || msg.contains("rz"),
-            "expected the divergence to be the rz-angle resolution; got: {msg}"
+            msg.contains("rzz angle"),
+            "expected the divergence to be the missing zz angle; got: {msg}"
         );
         println!(
             "[differential qprog.ll] port lowers rotations + qec.if; pecos-phir errors: {msg}"

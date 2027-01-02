@@ -839,6 +839,7 @@ impl QisIrParser {
         result: Option<SSAValue>,
     ) -> Result<Vec<Instruction>> {
         let qis_name = normalize_qis_name(func_name);
+        let args = &qubits_first(func_name, &qis_name, args);
         let mut out = Vec::new();
 
         match qis_name.as_str() {
@@ -1433,6 +1434,23 @@ fn normalize_qis_name(name: &str) -> String {
     }
 
     name.to_string()
+}
+
+/// Put the arguments of a rotation in the qubit-first order of the `___*` names.
+///
+/// `___rz(i64 q, double theta)` is qubit-first, while QIR's
+/// `__quantum__qis__rz__body(double theta, %Qubit* q)` is angle-first.
+fn qubits_first(func_name: &str, qis_name: &str, args: &[Arg]) -> Vec<Arg> {
+    let mut args = args.to_vec();
+    let angles = match qis_name {
+        "rx" | "ry" | "rz" | "rzz" | "cphase" | "cp" => 1,
+        "rxy" | "rpp" => 2,
+        _ => 0,
+    };
+    if func_name.starts_with("__quantum__qis__") && angles <= args.len() {
+        args.rotate_left(angles);
+    }
+    args
 }
 
 /// Materialise literals using the LLVM operand type; widths remain 64-bit.
@@ -2186,6 +2204,34 @@ done:
         assert!(entry_ops.contains(&"qis.rxy".to_string())); // rx decomposes to rxy
         assert!(entry_ops.contains(&"qis.measure".to_string()));
         assert!(entry_ops.contains(&"arith.eq".to_string()));
+
+        // Rotation operands are the qubit, then the angles
+        let constants: BTreeMap<u32, &ClassicalOp> = module.body.blocks[0]
+            .operations
+            .iter()
+            .filter_map(|i| match &i.operation {
+                Operation::Classical(op) if i.operands.is_empty() => Some((i.results[0].id, op)),
+                _ => None,
+            })
+            .collect();
+        let operands = |name: &str| -> Vec<&ClassicalOp> {
+            let rotation = module.body.blocks[0]
+                .operations
+                .iter()
+                .find(|i| i.operation.name() == name)
+                .unwrap();
+            rotation.operands.iter().map(|v| constants[&v.id]).collect()
+        };
+        let angle = ClassicalOp::ConstFloat("3.14159265359".parse().unwrap());
+        assert_eq!(operands("qis.rz"), [&ClassicalOp::ConstInt(0), &angle]);
+        assert_eq!(
+            operands("qis.rxy"),
+            [
+                &ClassicalOp::ConstInt(1),
+                &angle,
+                &ClassicalOp::ConstFloat(0.0)
+            ]
+        );
     }
 
     #[test]

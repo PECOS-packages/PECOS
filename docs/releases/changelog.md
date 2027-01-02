@@ -6,6 +6,10 @@ Please see our [GitHub releases page](https://github.com/PECOS-packages/PECOS/re
 
 ## Unreleased
 
+- **Fixed:** the QIS LLVM IR route reads the angles of QIR rotations such as
+  `__quantum__qis__rz__body(double, %Qubit*)` before the qubits. Before, lowering such
+  a call failed. QIR calls that passed the qubits first are now rejected.
+
 - **Fixed:** `CHForm::amplitude` is correct for registers above 64 qubits. Before, a
   release build read bit 0 of the basis index again for qubit 64, and so on, so the
   amplitude could be zero or nonzero by mistake. For smaller registers, an index outside

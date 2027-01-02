@@ -1,0 +1,18 @@
+[package]
+name = "pecos-guided-frontier"
+version.workspace = true
+edition.workspace = true
+readme = "README.md"
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "BP-guided frontier decoding of observable classes in CSS memories"
+
+[dependencies]
+pecos-decoder-core.workspace = true
+
+[lints]
+workspace = true

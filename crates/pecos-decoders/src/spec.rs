@@ -53,6 +53,7 @@ pub enum DecoderSpec {
     BpLsd(BpLsdConfig),
     BeliefFind,
     UnionFind,
+    GuidedFrontier(GuidedFrontierConfig),
     RelayBp(RelayBpConfig),
     MinSumBp(MinSumBpConfig),
     PecosUf(PecosUfConfig),

@@ -79,6 +79,7 @@ pecos-decoders = { workspace = true, features = [
     "pymatching",
     "tesseract",
     "chromobius",
+    "guided-frontier",
     "relay-bp",
     "uf",
 ] }

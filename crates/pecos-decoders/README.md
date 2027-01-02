@@ -15,6 +15,7 @@ Enable the appropriate features to include specific decoder families:
 - `pymatching` - PyMatching MWPM decoder
 - `tesseract` - Tesseract search-based decoder
 - `chromobius` - Chromobius color code decoder
+- `guided-frontier` - BP-guided frontier decoder for CSS detector error models (factory name `guided-frontier-rust`)
 - `relay-bp` - Relay BP decoder for qLDPC codes
 - `all` - Enable all decoders
 

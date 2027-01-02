@@ -66,6 +66,7 @@ pyo3 = "0.29"
 # --- C/C++ FFI & build ---
 bindgen = "0.72"
 cc = "1"
+cmake = "0.1"
 cxx = "1"
 cxx-build = "1"
 libc = "0.2"

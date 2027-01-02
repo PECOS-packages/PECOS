@@ -11,6 +11,10 @@ keywords.workspace = true
 categories.workspace = true
 description = "LDPC decoder implementations for PECOS"
 
+[features]
+# The v3 CPU kernels require a 64-bit target, CMake and C++20.
+ldpc-v3 = ["dep:cmake"]
+
 [dependencies]
 pecos-decoder-core.workspace = true
 ndarray.workspace = true
@@ -18,6 +22,7 @@ thiserror.workspace = true
 cxx.workspace = true
 
 [build-dependencies]
+cmake = { workspace = true, optional = true }
 pecos-build.workspace = true
 cxx-build.workspace = true
 log.workspace = true

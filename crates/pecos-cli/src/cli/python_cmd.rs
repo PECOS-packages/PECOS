@@ -149,8 +149,18 @@ fn run_build(profile: super::BuildProfile, rustflags: Option<&str>, cuda: bool) 
         // pyo3's extension-module + abi3 settings and the resulting wheel either
         // links libpython directly (wrong) or fails entirely on machines without
         // a linkable libpython. The same applies to CI's MATURIN_PEP517_ARGS.
-        if mwpf_enabled && crate_name == "pecos-rslib" {
-            cmd.args(["--features", "extension-module,mwpf"]);
+        if crate_name == "pecos-rslib" {
+            let mut features = vec!["extension-module"];
+            if mwpf_enabled {
+                features.push("mwpf");
+            }
+            if matches!(
+                std::env::var("PECOS_BUILD_LDPC_V3").as_deref(),
+                Ok("1" | "true" | "yes")
+            ) {
+                features.push("ldpc-v3");
+            }
+            cmd.arg("--features").arg(features.join(","));
         }
         cmd.current_dir(&crate_dir);
         context.apply(&mut cmd);

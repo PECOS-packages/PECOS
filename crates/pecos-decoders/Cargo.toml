@@ -28,6 +28,7 @@ rayon.workspace = true
 [features]
 default = []
 ldpc = ["dep:pecos-ldpc-decoders"]
+ldpc-v3 = ["ldpc", "pecos-ldpc-decoders/ldpc-v3"]
 fusion-blossom = ["dep:pecos-fusion-blossom"]
 mwpf = ["dep:pecos-mwpf"]
 pymatching = ["dep:pecos-pymatching"]

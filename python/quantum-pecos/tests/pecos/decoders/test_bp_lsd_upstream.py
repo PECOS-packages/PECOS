@@ -1,6 +1,7 @@
 """Pin BP+LSD defaults and corrections against the upstream 2.4.1 oracle."""
 
 import json
+import platform
 from functools import partial
 from pathlib import Path
 
@@ -29,13 +30,26 @@ def test_bp_lsd_matches_upstream(explicit_settings: bool) -> None:
             .lsd_order(settings["lsd_order"])
         )
     decoder = builder.build()
+    # The 2.4.1 macOS arm64 wheel chooses different LSD repairs for two
+    # syndromes. Replay the same matrix, settings and shots with that wheel
+    # to obtain the exact platform-specific corrections. Keep one expected
+    # answer per shot, and check the BP flag and syndrome on every platform.
+    platform_corrections = {}
+    if platform.system() == "Darwin" and platform.machine() == "arm64":
+        path = Path(__file__).parent / "fixtures" / "bp_lsd_ldpc_2_4_1_macos_arm64.json"
+        platform_corrections = {tuple(row["syndrome"]): row["correction"] for row in json.loads(path.read_text())}
     mismatches = []
     for index, case in enumerate(reference["cases"]):
         syndrome = np.zeros(reference["num_checks"], dtype=np.uint8)
         syndrome[case["syndrome"]] = 1
-        correction = np.flatnonzero(decoder.decode(syndrome.tolist()).decoding).tolist()
-        if correction != case["correction"]:
-            mismatches.append((index, case["bp_converged"], correction, case["correction"]))
+        result = decoder.decode(syndrome.tolist())
+        assert result.converged == case["bp_converged"], index
+        bits = np.asarray(result.decoding, dtype=np.uint8)
+        np.testing.assert_array_equal((matrix @ bits) % 2, syndrome)
+        correction = np.flatnonzero(bits).tolist()
+        expected = platform_corrections.get(tuple(case["syndrome"]), case["correction"])
+        if correction != expected:
+            mismatches.append((index, case["bp_converged"], correction, expected))
     assert not mismatches, f"{len(mismatches)}/{len(reference['cases'])} mismatches: {mismatches}"
 
 

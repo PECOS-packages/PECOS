@@ -59,6 +59,9 @@ jobs:
         # the suite. The slices are defined once, in the Justfile recipe
         # `pytest-ci-core-shard`, and partition `pytest-ci-core` exactly.
         shard: [qec-surface-harvest, qec-surface, qec-guppy, rest]
+    # Exercise the optional LDPC 3 bindings where the decoder tests run.
+    env:
+      PECOS_BUILD_LDPC_V3: ${{ matrix.shard == 'rest' && '1' || '0' }}
     # 75 min: a cold-cache build plus the core suite exceeded 45 (timed
     # out at 45:17 on the first branch with a large Cargo-graph change).
     timeout-minutes: 75

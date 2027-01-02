@@ -44,6 +44,8 @@ pub use pecos_decoder_core::logical_subgraph::{
 };
 
 // Re-export LDPC decoders when feature is enabled
+#[cfg(feature = "ldpc-v3")]
+pub use pecos_ldpc_decoders::v3 as ldpc_v3;
 #[cfg(feature = "ldpc")]
 pub use pecos_ldpc_decoders::{
     // Builders

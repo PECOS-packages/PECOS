@@ -56,6 +56,7 @@ fn get_build_profile() -> String {
 pub fn build() -> Result<()> {
     // Tell Cargo when to rerun this build script
     println!("cargo:rerun-if-changed=build_ldpc.rs");
+    println!("cargo:rerun-if-changed=pecos.toml");
     println!("cargo:rerun-if-changed=src/bridge.rs");
     println!("cargo:rerun-if-changed=src/bridge.cpp");
     println!("cargo:rerun-if-changed=include/ldpc_ffi.h");
@@ -76,7 +77,41 @@ pub fn build() -> Result<()> {
     // Build using cxx
     build_cxx_bridge(&ldpc_dir)?;
 
+    #[cfg(feature = "ldpc-v3")]
+    build_v3(&ensure_dep_ready("ldpc-v3", &manifest)?, &out_dir);
+
     Ok(())
+}
+
+// Keep the v2 patches and headers out of v3. The upstream CMake target
+// supplies the per-architecture SIMD objects and floating-point flags.
+#[cfg(feature = "ldpc-v3")]
+fn build_v3(source: &Path, out_dir: &Path) {
+    println!("cargo:rerun-if-changed=src/v3.rs");
+    println!("cargo:rerun-if-changed=v3");
+    let mut ffi = cxx_build::bridge("src/v3.rs");
+    let mut cmake = cmake::Config::new("v3");
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // Match the v2 bridge CRT even in debug builds and unwind C++ exceptions.
+        ffi.flag("/MD").flag("/EHsc");
+        cmake
+            .define("CMAKE_MSVC_RUNTIME_LIBRARY", "MultiThreadedDLL")
+            .cxxflag("/EHsc");
+    }
+    ffi.include("v3").std("c++20").compile("ldpc-v3-ffi");
+
+    let dst = cmake
+        .define("LDPC_SOURCE", source)
+        .define("BRIDGE_INCLUDE", out_dir.join("cxxbridge/include"))
+        // Keep wheels independent of a system OpenMP runtime.
+        .define("CMAKE_DISABLE_FIND_PACKAGE_OpenMP", "ON")
+        .build();
+    println!("cargo:rustc-link-search=native={}/lib", dst.display());
+    println!("cargo:rustc-link-lib=static=pecos_ldpc_v3");
+    println!("cargo:rustc-link-lib=static=ldpc_cpu_kernels");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        println!("cargo:rustc-link-lib=synchronization");
+    }
 }
 
 fn fix_header_guard_conflict(src_cpp_dir: &Path) -> Result<()> {

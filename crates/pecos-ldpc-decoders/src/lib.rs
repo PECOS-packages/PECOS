@@ -22,6 +22,8 @@ pub mod core_traits_simple;
 pub mod decoders;
 pub mod quantum;
 pub mod sparse;
+#[cfg(feature = "ldpc-v3")]
+pub mod v3;
 
 // Re-export main decoder types
 pub use decoders::{

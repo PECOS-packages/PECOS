@@ -11,12 +11,13 @@ Provides a unified interface to all PECOS decoders through feature-gated re-expo
 Enable the appropriate features to include specific decoder families:
 
 - `ldpc` - LDPC decoders (BP-OSD, BP-LSD, Union-Find, etc.)
+- `ldpc-v3` - Adds `ldpc_v3` CPU matrix decoders including Vibe, requires CMake and C++20
 - `fusion-blossom` - Fusion Blossom MWPM decoder
 - `pymatching` - PyMatching MWPM decoder
 - `tesseract` - Tesseract search-based decoder
 - `chromobius` - Chromobius color code decoder
 - `relay-bp` - Relay BP decoder for qLDPC codes
-- `all` - Enable all decoders
+- `all` - Enable the standard decoder families. Add `ldpc-v3` separately for the new backend.
 
 ## Key Types
 

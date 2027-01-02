@@ -11,9 +11,15 @@ description = "C++ Boost libraries"
 
 [dependencies.ldpc]
 version = "d3429964cd4ffe1abfc041c6ec8b8425cb174f40"
-url = "https://github.com/quantumgizmos/ldpc/archive/d3429964cd4ffe1abfc041c6ec8b8425cb174f40.tar.gz"
+url = "https://github.com/qec-codes/ldpc/archive/d3429964cd4ffe1abfc041c6ec8b8425cb174f40.tar.gz"
 sha256 = "76af0f01446ee7cbed33a47d6b597c10d8d12b2f10d508911b3d0763844d467e"
-description = "LDPC decoders"
+description = "LDPC v2 compatibility decoders"
+
+[dependencies.ldpc-v3]
+version = "3.0.0"
+url = "https://github.com/qec-codes/ldpc/archive/refs/tags/v3.0.0.tar.gz"
+sha256 = "0b45daaf5bd1fbe779d4e8406c3a963c4f435f1d57a31a59d349a4d6688e2f95"
+description = "LDPC v3 CPU decoders"
 
 [dependencies.stim]
 version = "213275795e49027772bea7c610b6aac3a80583e1"

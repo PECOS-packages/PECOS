@@ -3889,7 +3889,11 @@ class decoders:
     class SparseMatrix:
         """Sparse parity check matrix for LDPC decoders."""
 
-        def __init__(self, data: list[list[int]]) -> None: ...
+        def __init__(self, matrix: list[list[int]]) -> None: ...
+        @staticmethod
+        def from_coo(
+            rows: int, cols: int, row_indices: list[int], col_indices: list[int]
+        ) -> decoders.SparseMatrix: ...
         @property
         def rows(self) -> int: ...
         @property
@@ -3998,6 +4002,48 @@ class decoders:
             ...
 
         def __repr__(self) -> str: ...
+
+    class LdpcV3Result:
+        """Available with the ldpc-v3 build feature."""
+
+        @property
+        def decoding(self) -> list[int]: ...
+        @property
+        def converged(self) -> bool: ...
+        @property
+        def bp_converged(self) -> bool: ...
+        @property
+        def iterations(self) -> int: ...
+
+    class LdpcV3Decoder:
+        """Whole-matrix CPU decoder available with the ldpc-v3 build feature."""
+
+        def __init__(
+            self,
+            pcm: decoders.SparseMatrix,
+            channel_probs: float | list[float],
+            *,
+            algorithm: Literal["vibe", "bp", "bp_osd", "bp_lsd"] = "vibe",
+            max_iterations: int = 30,
+            min_sum_normalization: float = 1.0,
+            refinement: int = 0,
+            ensemble_size: int | None = None,
+            seed: int | None = None,
+        ) -> None: ...
+        @staticmethod
+        def from_dem(
+            dem: str,
+            *,
+            error_rate: float | None = None,
+            algorithm: Literal["vibe", "bp", "bp_osd", "bp_lsd"] = "vibe",
+            max_iterations: int = 30,
+            min_sum_normalization: float = 1.0,
+            refinement: int = 0,
+            ensemble_size: int | None = None,
+            seed: int | None = None,
+        ) -> decoders.DemAwareDecoder: ...
+        def decode_syndrome(self, syndrome: list[int]) -> decoders.LdpcV3Result: ...
+        def decode_batch(self, syndromes: list[list[int]]) -> list[list[int]]: ...
 
     class BpOsdBuilder:
         """Builder for BP+OSD decoder.

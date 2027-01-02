@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 /// Prepare finite, strictly interior channel probabilities for raw LDPC kernels.
 /// DEM-built decoders handle certain and impossible mechanisms exactly through
 /// support reduction before reaching this boundary.
-fn prepare_channel_probs(
+pub(crate) fn prepare_channel_probs(
     pcm_cols: usize,
     error_rate: Option<f64>,
     error_channel: Option<&[f64]>,

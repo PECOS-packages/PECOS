@@ -64,6 +64,12 @@ pub struct WindowDiagnostics {
     pub deferred_components: usize,
     /// Global column indices committed so far, retaining repeated toggles.
     pub committed_columns: Vec<usize>,
+    /// Rounds that were never fed before a later round arrived, in order of detection.
+    ///
+    /// A skipped round is decoded as if it carried no detection events. When the caller
+    /// cannot guarantee delivery of every round, check this list or enable
+    /// [`StreamingWindowedDecoder::set_require_contiguous_rounds`].
+    pub skipped_rounds: Vec<usize>,
 }
 
 /// Finite, predeclared window decoder. Batch and incremental input share one residual.
@@ -79,6 +85,10 @@ pub struct StreamingWindowedDecoder<D> {
     next_decode: usize,
     accumulated: u64,
     diagnostics: WindowDiagnostics,
+    /// Round after the highest round fed so far in this shot.
+    next_round: usize,
+    /// Reject a round when an earlier one was never fed.
+    require_contiguous_rounds: bool,
 }
 
 impl<D: EdgeDecoder> StreamingWindowedDecoder<D> {
@@ -155,6 +165,8 @@ impl<D: EdgeDecoder> StreamingWindowedDecoder<D> {
             raw: vec![0; dem.num_detectors],
             residual: vec![0; dem.num_detectors],
             next_decode: 0,
+            next_round: 0,
+            require_contiguous_rounds: false,
             accumulated: 0,
             diagnostics: WindowDiagnostics::default(),
         })
@@ -176,6 +188,17 @@ impl<D: EdgeDecoder> StreamingWindowedDecoder<D> {
     #[must_use]
     pub fn residual(&self) -> &[u8] {
         &self.residual
+    }
+
+    /// Reject `feed_round` for a round when an earlier round of the shot was never fed.
+    ///
+    /// Off by default: a round that is never fed decodes as if it had no detection events,
+    /// and is listed in [`WindowDiagnostics::skipped_rounds`]. On, `feed_round` returns
+    /// [`DecoderError::InvalidSyndrome`] and leaves the state unchanged, so a lost round is
+    /// reported as soon as a later one arrives. Rounds missing at the end of a shot are not
+    /// detected: `finish` decodes them as quiet.
+    pub fn set_require_contiguous_rounds(&mut self, require: bool) {
+        self.require_contiguous_rounds = require;
     }
 
     /// Diagnostics for the current shot.
@@ -331,6 +354,12 @@ impl<D: EdgeDecoder> StreamingDecoder for StreamingWindowedDecoder<D> {
                 window.end - 1
             )));
         }
+        if self.require_contiguous_rounds && round > self.next_round {
+            return Err(DecoderError::InvalidSyndrome(format!(
+                "round {} was never fed before round {round}",
+                self.next_round
+            )));
+        }
         for &(detector, value) in detectors {
             if self
                 .times
@@ -343,6 +372,12 @@ impl<D: EdgeDecoder> StreamingDecoder for StreamingWindowedDecoder<D> {
                 )));
             }
         }
+        if round > self.next_round {
+            self.diagnostics
+                .skipped_rounds
+                .extend(self.next_round..round);
+        }
+        self.next_round = self.next_round.max(round + 1);
         for &(detector, value) in detectors {
             let row = detector as usize;
             self.residual[row] ^= self.raw[row] ^ value;
@@ -377,13 +412,126 @@ impl<D: EdgeDecoder> StreamingDecoder for StreamingWindowedDecoder<D> {
         self.next_decode = 0;
         self.accumulated = 0;
         self.diagnostics = WindowDiagnostics::default();
+        self.next_round = 0;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::UfDecoder;
+    use crate::{UfDecoder, UfDecoderConfig};
+    use pecos_decoder_core::streaming::StreamingDecoder;
+    use std::fmt::Write as _;
+
+    /// Five detectors in a line, one per round, with an observable on the middle edge.
+    fn chain_dem() -> String {
+        let mut dem = String::new();
+        for d in 0..4 {
+            let observable = if d == 2 { " L0" } else { "" };
+            writeln!(dem, "error(0.3) D{d} D{}{observable}", d + 1).unwrap();
+        }
+        for d in 0..5 {
+            writeln!(dem, "error(0.00005) D{d}").unwrap();
+        }
+        for d in 0..5 {
+            writeln!(dem, "detector({d},0,{d}) D{d}").unwrap();
+        }
+        writeln!(dem, "logical_observable L0").unwrap();
+        dem
+    }
+
+    fn chain_decoder() -> StreamingWindowedDecoder<UfDecoder> {
+        StreamingWindowedDecoder::from_dem(
+            &chain_dem(),
+            WindowedConfig { step: 1, buffer: 1 },
+            |w| {
+                UfDecoder::from_commit_window(
+                    w,
+                    UfDecoderConfig {
+                        predecoder: false,
+                        ..UfDecoderConfig::default()
+                    },
+                )
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn skipped_rounds_are_listed_in_diagnostics_and_decoded_as_quiet() {
+        let mut full = chain_decoder();
+        let mut obs_full = 0;
+        for round in 0..5usize {
+            let events: Vec<(u32, u8)> = match round {
+                2 => vec![(2, 1)],
+                3 => vec![(3, 1)],
+                _ => vec![],
+            };
+            obs_full ^= full.feed_round(round, &events).unwrap();
+        }
+        obs_full ^= full.finish().unwrap();
+        assert_eq!(full.diagnostics().skipped_rounds, Vec::<usize>::new());
+
+        // Round 3 is never fed: the same shot decodes without an error, and the gap is recorded.
+        let mut lossy = chain_decoder();
+        let mut obs_lossy = 0;
+        for round in [0usize, 1, 2, 4] {
+            let events: Vec<(u32, u8)> = if round == 2 { vec![(2, 1)] } else { vec![] };
+            obs_lossy ^= lossy.feed_round(round, &events).unwrap();
+        }
+        obs_lossy ^= lossy.finish().unwrap();
+        assert_eq!(lossy.diagnostics().skipped_rounds, vec![3]);
+        assert_ne!(
+            obs_full, obs_lossy,
+            "the missing round changes the decoded observable"
+        );
+
+        // A jump over several rounds lists each of them once; reset clears the list.
+        let mut jump = chain_decoder();
+        jump.feed_round(0, &[]).unwrap();
+        jump.feed_round(4, &[]).unwrap();
+        assert_eq!(jump.diagnostics().skipped_rounds, vec![1, 2, 3]);
+        jump.reset();
+        assert_eq!(jump.diagnostics().skipped_rounds, Vec::<usize>::new());
+        jump.feed_round(0, &[]).unwrap();
+        jump.feed_round(1, &[]).unwrap();
+        assert_eq!(jump.diagnostics().skipped_rounds, Vec::<usize>::new());
+    }
+
+    #[test]
+    fn require_contiguous_rounds_rejects_a_gap_without_changing_state() {
+        let mut decoder = chain_decoder();
+        decoder.set_require_contiguous_rounds(true);
+        decoder.feed_round(0, &[(0, 1)]).unwrap();
+        decoder.feed_round(1, &[]).unwrap();
+        let residual = decoder.residual().to_vec();
+        let diagnostics = decoder.diagnostics().clone();
+        let accumulated = decoder.accumulated_obs();
+        let next_window = decoder.next_window();
+        for round in [3usize, 4] {
+            let error = decoder.feed_round(round, &[]).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("round 2 was never fed before round {round}")),
+                "{error}"
+            );
+            assert_eq!(decoder.residual(), residual);
+            assert_eq!(decoder.diagnostics(), &diagnostics);
+            assert_eq!(decoder.accumulated_obs(), accumulated);
+            assert_eq!(decoder.next_window(), next_window);
+        }
+        // The missing round can still be supplied, and the shot then completes.
+        decoder.feed_round(2, &[]).unwrap();
+        decoder.feed_round(3, &[]).unwrap();
+        decoder.feed_round(4, &[]).unwrap();
+        decoder.finish().unwrap();
+        assert_eq!(decoder.diagnostics().skipped_rounds, Vec::<usize>::new());
+        // Repeating a round that is not yet decoded is still allowed in strict mode.
+        decoder.reset();
+        decoder.feed_round(0, &[]).unwrap();
+        decoder.feed_round(0, &[(0, 1)]).unwrap();
+    }
 
     #[test]
     fn zero_step_is_rejected_before_building_any_windows() {

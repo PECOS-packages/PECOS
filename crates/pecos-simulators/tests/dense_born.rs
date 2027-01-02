@@ -14,8 +14,12 @@ use pecos_simulators::{
 };
 use std::convert::Infallible;
 
+#[path = "dense_born/noisy.rs"]
+mod noisy;
 #[path = "dense_born/product.rs"]
 mod product;
+#[path = "dense_born/syndrome.rs"]
+mod syndrome;
 
 const EPS: f64 = 1e-12;
 

@@ -159,4 +159,25 @@ pub(super) proof fn size(w: Seq<Pulse>, p: Signed, k: int)
 {
     if k > 0 { size(w, p, k-1); }
 }
+
+// The syndrome circuit visits the sparse factors from right to left.
+// Its next factor is disjoint from all sites already visited.
+pub(super) proof fn prepend(t: Terms, n: int, k: int)
+    requires valid(t, n), 0 <= k < t.len(),
+    ensures ({
+        let (axis, q) = t[k];
+        let p = tail(t, n, k);
+        let r = tail(t, n, k+1);
+        let s = Site { x: axis is X || axis is Y, z: axis is Y || axis is Z };
+        &&& r.0.len() == n && !r.0[q.0 as int].x && !r.0[q.0 as int].z
+        &&& p.0 == r.0.update(q.0 as int, s)
+        &&& p.1 == compose(r.1, (false, axis is Y))
+    }),
+{
+    sparse(t, n, k+1, k);
+}
+
+pub(super) proof fn empty_tail(t: Terms, n: int)
+    ensures tail(t, n, t.len() as int) == z_at(n, n, false),
+{}
 } // verus!

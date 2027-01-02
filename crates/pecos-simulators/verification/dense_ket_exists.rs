@@ -11,9 +11,9 @@ pub(super) open spec fn apply(p: Signed, f: Ket) -> Ket {
     |x: Bits| turn(factor(p, flip(p, x)), f(flip(p, x)))
 }
 
-spec fn add(a: C, b: C) -> C { (a.0 + b.0, a.1 + b.1) }
+pub(super) open spec fn add(a: C, b: C) -> C { (a.0 + b.0, a.1 + b.1) }
 
-spec fn grow(p: Signed, f: Ket) -> Ket {
+pub(super) open spec fn grow(p: Signed, f: Ket) -> Ket {
     |x: Bits| add(f(x), apply(p, f)(x))
 }
 
@@ -39,7 +39,7 @@ pub(super) proof fn crossing(a: Label, b: Label, k: int)
     if k > 0 { crossing(a, b, k-1); }
 }
 
-proof fn involution(p: Signed, f: Ket)
+pub(super) proof fn involution(p: Signed, f: Ket)
     requires p.1.1 == overlap(p.0, p.0.len() as int),
     ensures fixes(grow(p, f), p),
 {

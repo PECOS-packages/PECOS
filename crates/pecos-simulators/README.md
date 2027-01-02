@@ -596,6 +596,86 @@ measurements to full-register projectors, their joint weight and the
 final state. These entry points are specific to `DenseStab` and leave
 the DAG gate set unchanged.
 
+### Repeated syndrome extraction
+
+[`DenseStab::extract_syndrome_rounds`](src/dense_stab/frame/product/syndrome.rs)
+uses one extra qubit in |0⟩. Each correction starts one round of the
+same ordered checks. Pass an identity for a round without a correction.
+For example, an X on the middle qubit of a three-qubit repetition code
+flips both adjacent Z parities until the next X cancels it.
+
+```rust
+use pecos_core::{PauliString, QubitId};
+use pecos_simulators::DenseStab;
+
+let mut sim = DenseStab::new(4);
+let checks = [PauliString::zs(&[0, 1]), PauliString::zs(&[1, 2])];
+let rounds = [PauliString::x(1), PauliString::identity(), PauliString::x(1)];
+let log = sim.extract_syndrome_rounds(QubitId(3), &checks, &rounds).unwrap();
+for (row, expected) in log.iter().zip([true, true, false]) {
+    assert!(row.iter().all(|bit| bit.is_deterministic && bit.outcome == expected));
+}
+```
+
+The ancilla must be separate from all checks and corrections. A dirty
+ancilla, even one entangled with the data, is rejected without collapse
+or a random draw. One frame holds resets and corrections until the call
+returns with the ancilla in |0⟩. An empty list of checks still applies
+the corrections. An empty list of corrections runs zero rounds.
+
+The [equivalence proof](verification/dense_syndrome_rounds.rs) compares
+this serial circuit with calling `measure_pauli_products_with_frame`
+once per round, leaving the extra qubit idle. Matching random words give
+the same signed results, determinism flags, remaining words and final
+quantum state, including for noncommuting checks. For each check that
+commutes with all the others, [later readings](verification/dense_syndrome_repeat.rs)
+are deterministic and flip exactly when the intervening correction
+anticommutes with that check.
+
+### Noisy syndrome extraction
+
+[`DenseStab::extract_noisy_syndrome_rounds`](src/dense_stab/noisy.rs)
+takes the same checks, ancilla and corrections plus one row of
+[`SyndromeFaults`](src/dense_stab/syndrome_faults.rs) per round.
+Each check gets its own list of Pauli insertions and a readout flip.
+You can also use `SyndromeEffect::compile` to inspect the effects
+without allocating a tableau. It reserves one error label per wire
+and returns an error if that reservation fails.
+
+For example, an X on the ancilla midway through measuring XXXX
+propagates to the last two targets. This is often called a hook error.
+
+```rust
+use pecos_core::{PauliString, QubitId};
+use pecos_simulators::{SyndromeEffect, SyndromeFaults};
+
+let checks = [PauliString::xs(&[0, 1, 2, 3]), PauliString::zs(&[0, 2])];
+let mut hook = SyndromeFaults::default();
+// Slot 3 follows H and the controlled gates on wires 3 and 2.
+hook.paulis = vec![PauliString::identity(); 4];
+hook.paulis[3] = PauliString::x(4);
+let faults = [vec![hook, SyndromeFaults::default()]];
+let effect = SyndromeEffect::compile(5, QubitId(4), &checks, &faults).unwrap();
+assert_eq!(effect.data_error(), PauliString::xs(&[0, 1]));
+assert_eq!(effect.flips[0], [false, true]);
+```
+
+Slot zero comes before the opening H. Each later slot follows one
+primitive gate. Visit nonidentity sites in descending index order.
+X and Z each take one controlled gate. Y takes S† on the data, CX
+from the ancilla, then S on the data. The final slot follows the
+closing H. Trailing slots default to identity. A fault can act on
+several wires, including idle data and the ancilla.
+
+A readout flip changes just the record. Reset uses the physical bit.
+To model a failed reset, insert an ancilla X in the next input slot.
+The last reset is ideal. The caller supplies a realized fault history.
+The simulator draws only the ideal measurement randomness, then
+applies the compiled flips and residual data Pauli. The [proof](verification/dense_noise_path.rs)
+equates branch probabilities and final states with physical fault
+insertion for each history. Direct sampling of noisy outcomes can
+select a different branch for the same seed.
+
 ### Deterministic Z measurement
 
 For a valid pure stabilizer tableau and a qubit in the register,
@@ -703,7 +783,9 @@ The [GHZ test](tests/dense_measurement.rs) forces both branches and checks
 the resulting X parity across packed word boundaries. Run it with
 `cargo test --locked -p pecos-simulators --test dense_measurement`.
 Run `just miri-setup` and `just miri` to exercise these public calls and
-the input guards under Miri. The [circuit tests](tests/dense_circuit.rs)
+the input guards under Miri. The [syndrome tests](tests/dense_born/noisy.rs)
+in this run exercise ancilla reuse, hook propagation, readout errors and
+invalid histories. The [circuit tests](tests/dense_circuit.rs)
 pass a single tableau from deferred feedback through joint Pauli checks
 to eager Bell decoding across a packed word boundary. Miri covers the
 executed paths on the selected target. Keep native tests for SIMD code.

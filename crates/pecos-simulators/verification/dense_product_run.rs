@@ -3,6 +3,8 @@
 //! Ordered joint checks. The reference ket is a product of projectors
 //! applied to the physically corrected input, with no conjugating circuit.
 use super::*;
+#[path = "dense_syndrome.rs"]
+mod syndrome;
 include!(env!("PECOS_PRODUCT_API"));
 
 verus! {
@@ -110,12 +112,17 @@ proof fn begin(a: State, f: Ket, c: Checks, tape: Seq<u32>)
     sample::chain_rule(x, x, x);
 }
 
+spec fn branch(b: State, p: Signed, f: Ket, value: MeasurementResult) -> bool {
+    &&& represents(b, projected(p, f, value.outcome))
+    &&& forall|v: bool| #[trigger] norm(projected(p, f, v), b.n)/norm(f, b.n) == probability(value, v)
+}
+
 proof fn record(a: State, b: State, f: Ket, c: Checks, r: Log, tape: Seq<u32>, before: Seq<u32>, left: Seq<u32>,
     value: MeasurementResult)
     requires
         a.n == b.n, norm(f, a.n) > 0real, r.len() < c.len(), joint(a, f, c, r, tape, before),
         follows(before, left, relabel(value, c[r.len() as int].phase is MinusOne)),
-        law(a, b, operator(c[r.len() as int], a.n), value),
+        branch(b, operator(c[r.len() as int], a.n), posterior(f, c, a.n, r), value),
     ensures joint(b, f, c, r.push(value), tape, left),
 {
     let n = a.n;

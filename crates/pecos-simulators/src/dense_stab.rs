@@ -55,7 +55,10 @@ mod fixed;
 mod frame;
 mod h;
 mod initialize;
+mod noisy;
 mod phase;
+mod syndrome_faults;
+pub use syndrome_faults::{SyndromeEffect, SyndromeFaults};
 pub(crate) mod pivot;
 mod xor;
 

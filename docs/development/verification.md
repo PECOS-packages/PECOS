@@ -402,6 +402,105 @@ conversion. The adapter checks the preflight source. Tests cover invalid
 inputs, complex amplitudes, overlapping checks, the state before flushing
 and parity across packed words.
 
+#### Syndrome extraction with a reusable ancilla
+
+`DenseStab::extract_syndrome_rounds` takes a clean ancilla, an ordered
+list of signed checks and one data Pauli per round. A single frame
+defers the corrections and all conditional resets until the final flush.
+The [controlled gates](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_syndrome_control.rs)
+act as identity in the zero sector and as the unsigned product P in the
+one sector. For Y the target receives S-dagger, CX from the ancilla,
+then S. The relative phase between sectors matters.
+
+The [read and reset proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_syndrome.rs)
+shows that starting in `|0⟩ f`, applying H, the controlled factors and H
+gives `|0⟩ Π₀(P) f + |1⟩ Π₁(P) f`. The frame-corrected ancilla bit
+controls the reset. A negative check flips only the reported bit.
+After every read the logical ancilla factors out in |0⟩.
+
+The [round comparison](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_syndrome_rounds.rs)
+runs the specialized Rust entry points on any two valid dense tableaux
+representing the same state with a clean ancilla. The direct call leaves
+the ancilla idle and flushes after each round. For any common input tape
+both executions agree on the entire record, determinism flags, remaining
+words and final normalized density matrix. The squared norm ratio of the
+ordered projected state to the input equals the product of conditional
+weights. Interpreting that weight as a sampling probability requires
+independent fair bits. No commutation assumption is needed for this
+comparison.
+
+The [repeat theorem](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_syndrome_repeat.rs)
+also proves that a check commuting with all other checks has a fixed
+outcome from round two onward given its previous bit and the intervening
+correction. XOR the bit with the parity of local anticommutations.
+The other checks need not commute with one another.
+
+The [adapter](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/verify_syndrome.py)
+uses the product proof's assumptions for external metadata and bounds.
+It pins the preflight source and specializes the deterministic read
+on the fixed branch of the ancilla guard. Verus checks that this guard
+accepts exactly |0⟩ and preserves the tableau state and random tape.
+The correction list is supplied in advance.
+
+#### Circuit faults and readout errors
+
+`DenseStab::extract_noisy_syndrome_rounds` accepts a realized history
+of Pauli insertions and classical bit flips. The
+[compiler](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/src/dense_stab/syndrome_faults.rs)
+computes a final data Pauli E and a mask s on the entire record.
+For each ideal record r, the faulty circuit reports `r XOR s` with
+the same Born weight and leaves the ideal final state transformed by E.
+This is a branch correspondence. The simulator draws the ideal random
+bits and relabels them, so a simulator that draws noisy raw bits may
+choose different branches on the same random words.
+
+The [gate proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_noise_gate.rs)
+compares two full-register complex vectors. The reference circuit
+applies actual Pauli factors at the input and after each elementary
+gate, including both phase changes around the CX for controlled Y.
+It allows correlated errors across data, ancilla and idle wires. At
+every cut the binary error label relates the amplitudes up to one
+global phase. This proves equality of squared norms even on
+zero-weight branches.
+
+The [read proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_noise_read.rs)
+projects on the physical ancilla result, then resets from that result.
+The ancilla X component flips the result and the Z component contributes
+only a branch phase at this point. A classical readout flip affects
+only the report. An X in the next input slot can model a failed reset.
+After reset the compiler clears the ancilla and keeps the data error.
+The [history proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_noise_path.rs)
+composes this relation through noncommuting checks, repeated rounds
+and fixed corrections. Conjugating the residual Pauli by a correction
+changes only a global phase.
+
+The [public call proof](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_noise_apply.rs)
+links the relabelled Rust record and residual sign updates to the
+physical circuit's conditional probabilities for both outcomes at each
+read, joint weight and normalized density matrix.
+For a check commuting with every other check, XOR consecutive reports
+and remove the known correction's anticommutation bit. The result
+is exactly the XOR of the two corresponding mask entries. The
+[superposition theorem](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/dense_noise_linear.rs)
+shows that multiplying histories slot by slot and XORing readout
+errors multiplies the final Paulis up to phase and XORs their masks.
+
+Verus reads the Rust propagation and relabelling loops directly.
+The [adapter](https://github.com/PECOS-packages/PECOS/blob/dev/crates/pecos-simulators/verification/verify_syndrome.py)
+checks the Rust signatures and input validation, then specializes the
+caller on valid histories with the existing metadata and allocation
+assumptions. It checks the fallible reservation of the residual error
+register against the source. Verus verifies initialization of the empty
+buffer and the subsequent updates. Native tests and Miri exercise the
+reservation failure path for an unrepresentable width.
+The convenience accessor `data_error()` converts the verified binary
+label to an external `PauliString`. Rust tests cover that conversion.
+The final reset is ideal. The proof is conditional on the history
+and fixed Pauli corrections. It leaves fault sampling, decoder
+feedback, leakage and coherent noise outside its scope. Independent
+tests physically insert faults into a six-wire complex vector and
+check both branches, repeated rounds and packed boundaries.
+
 ## Run focused checks
 
 Run from the repository root. Ordinary Cargo builds do not require a verifier.
@@ -412,6 +511,8 @@ Run from the repository root. Ordinary Cargo builds do not require a verifier.
 | Gates and collapse in eight layouts: all signed two-qubit tableaux, random 70-qubit tableaux (collapse only), and 129-qubit Clifford batches | `cargo test --locked -p pecos-simulators --test dense_collapse` |
 | Clifford targets, trait defaults and tensor products | `cargo test --locked -p pecos-simulators --test dense_rotation_matches_simulator_exactly` |
 | X, Y and Z Born weights, adaptive feedback, deferred corrections and conditional states | `cargo test --locked -p pecos-simulators --test dense_born` |
+| Reusable ancilla, repeated checks and Steane syndromes | `cargo test --locked -p pecos-simulators --test dense_born syndrome` |
+| Circuit faults, noisy syndrome rounds and detector differences | `cargo test --locked -p pecos-simulators --test dense_born noisy` |
 | Pending masks and raw collapse before materialization | `cargo test --locked -p pecos-simulators --lib dense_stab::frame` |
 | Dense public circuit execution and error paths | `cargo test --locked -p pecos-simulators --test dense_circuit` |
 | Signed products across vector blocks and tails | `cargo test --locked -p pecos-simulators --lib random_mz_vector_blocks_and_tails` |

@@ -22,11 +22,11 @@ pub(super) open spec fn law(a: State, b: State, p: Signed, r: MeasurementResult)
     }
 }
 
-spec fn equal(f: Ket, h: Ket, n: int) -> bool {
+pub(super) open spec fn equal(f: Ket, h: Ket, n: int) -> bool {
     forall|x: Bits| x.len() == n ==> #[trigger] f(x) == h(x)
 }
 
-proof fn sum_equal(f: Ket, h: Ket, n: int, x: Bits)
+pub(super) proof fn sum_equal(f: Ket, h: Ket, n: int, x: Bits)
     requires equal(f, h, n), x.len() <= n,
     ensures sum(f, n, x) == sum(h, n, x),
     decreases n-x.len(),
@@ -37,7 +37,7 @@ proof fn sum_equal(f: Ket, h: Ket, n: int, x: Bits)
     }
 }
 
-proof fn replace(a: State, f: Ket, h: Ket)
+pub(super) proof fn replace(a: State, f: Ket, h: Ket)
     requires a.n >= 0, equal(f, h, a.n), sound(a),
     ensures norm(f, a.n) == norm(h, a.n), represents(a, f) ==> represents(a, h),
 {
@@ -154,7 +154,7 @@ proof fn commute(f: Ket, p: Signed, u: Pulse, v: bool)
 }
 
 // Use the conjugate choice of global phase for the returning Hadamard.
-proof fn inverse(a: State, b: Frame, u: Pulse, f: Ket)
+pub(super) proof fn inverse(a: State, b: Frame, u: Pulse, f: Ket)
     requires sound(a), transition(a, b), b.effect == Effect::Unitary(primitive(u, true)),
         represents(a, apply(f, primitive(u, false))),
     ensures represents(b.a, f),
@@ -272,25 +272,39 @@ pub(super) proof fn negate(a: State, b: State, p: Signed, r: MeasurementResult, 
     requires law(a, b, p, r),
     ensures law(a, b, (p.0, (p.1.0 != d, p.1.1)), relabel(r, d)),
 {
-    let s = (p.0, (p.1.0 != d, p.1.1));
+    let s = negate_label(p, d);
     let u = relabel(r, d);
     assert forall|f: Ket| #[trigger] represents(a, f) implies {
         &&& represents(b, projected(s, f, u.outcome))
         &&& forall|v: bool| #[trigger] norm(projected(s, f, v), a.n)/norm(f, a.n) == probability(u, v)
     } by {
-        assert forall|v: bool| #[trigger] projected(s, f, v) == projected(p, f, v != d) by {
-            assert forall|x: Bits| #[trigger] projected(s, f, v)(x) == projected(p, f, v != d)(x) by {
-                assert(basis_flip(s, x) == basis_flip(p, x));
-                assert(parity(s, basis_flip(s, x), x.len() as int) ==
-                    parity(p, basis_flip(p, x), x.len() as int)) by {
-                    same_parity(p, s, basis_flip(p, x), x.len() as int);
-                }
-            }
-            assert(projected(s, f, v) =~= projected(p, f, v != d));
-        }
+        sign_swap(p, f, d);
         assert forall|v: bool| #[trigger] norm(projected(s, f, v), a.n)/norm(f, a.n) == probability(u, v) by {
             assert(norm(projected(p, f, v != d), a.n)/norm(f, a.n) == probability(r, v != d));
         }
+    }
+}
+
+pub(super) open spec fn negate_label(p: Signed, d: bool) -> Signed {
+    (p.0, (p.1.0 != d, p.1.1))
+}
+
+pub(super) proof fn sign_swap(p: Signed, f: Ket, d: bool)
+    ensures ({
+        let s = negate_label(p, d);
+        forall|v: bool| #[trigger] projected(s, f, v) == projected(p, f, v != d)
+    }),
+{
+    let s = negate_label(p, d);
+    assert forall|v: bool| #[trigger] projected(s, f, v) == projected(p, f, v != d) by {
+        assert forall|x: Bits| #[trigger] projected(s, f, v)(x) == projected(p, f, v != d)(x) by {
+            assert(basis_flip(s, x) == basis_flip(p, x));
+            assert(parity(s, basis_flip(s, x), x.len() as int) ==
+                parity(p, basis_flip(p, x), x.len() as int)) by {
+                same_parity(p, s, basis_flip(p, x), x.len() as int);
+            }
+        }
+        assert(projected(s, f, v) =~= projected(p, f, v != d));
     }
 }
 
@@ -305,7 +319,7 @@ proof fn same_parity(p: Signed, s: Signed, x: Bits, k: int)
 // Check the frame relabelling independently of the gate reduction.
 // Applying L after R has the same basis permutation as applying R
 // after L. Their two crossing signs differ by the symplectic pairing.
-proof fn ordered(l: Signed, r: Signed, f: Ket, x: Bits)
+pub(super) proof fn ordered(l: Signed, r: Signed, f: Ket, x: Bits)
     requires l.0.len() == r.0.len() == x.len(),
     ensures ({
         let p = multiply(l, r);
@@ -323,7 +337,7 @@ proof fn ordered(l: Signed, r: Signed, f: Ket, x: Bits)
 
 // Π_v(P) F = F Π_(v XOR <F, P>)(P), for both outcomes, including
 // zero-weight branches. No tableau or normalization premise is needed.
-proof fn through_frame(p: Signed, frame: Signed, f: Ket, v: bool, x: Bits)
+pub(super) proof fn through_frame(p: Signed, frame: Signed, f: Ket, v: bool, x: Bits)
     requires frame.0.len() == p.0.len() == x.len(),
     ensures projected(p, exist::apply(frame, f), v)(x) ==
         exist::apply(frame, projected(p, f, v != pair(frame.0, p.0, x.len() as int)))(x),

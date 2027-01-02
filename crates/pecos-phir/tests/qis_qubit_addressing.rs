@@ -107,6 +107,62 @@ fn qir_inttoptr_addressing() {
     );
 }
 
+// Each program leaves qubit 1 in |1> only if the angles are read before the qubits.
+#[test]
+fn qir_rotations_take_angles_first() {
+    let pi = "double 0x400921FB54442D18";
+    for (gates, expected) in [
+        (
+            format!("call void @__quantum__qis__rx__body({pi}, i64 1)"),
+            vec![false, true],
+        ),
+        (
+            format!("call void @__quantum__qis__ry__body({pi}, i64 1)"),
+            vec![false, true],
+        ),
+        (
+            format!("call void @__quantum__qis__rxy__body({pi}, double 0.0, i64 1)"),
+            vec![false, true],
+        ),
+        (
+            format!(
+                "call void @___h(i64 1)\n\
+                 call void @__quantum__qis__rz__body({pi}, i64 1)\n\
+                 call void @___h(i64 1)"
+            ),
+            vec![false, true],
+        ),
+        (
+            format!(
+                "call void @___h(i64 1)\n\
+                 call void @__quantum__qis__rzz__body({pi}, i64 0, i64 1)\n\
+                 call void @___h(i64 1)"
+            ),
+            vec![false, true],
+        ),
+        (
+            format!(
+                "call void @___x(i64 0)\n\
+                 call void @___h(i64 1)\n\
+                 call void @__quantum__qis__cphase__body({pi}, i64 0, i64 1)\n\
+                 call void @___h(i64 1)"
+            ),
+            vec![true, true],
+        ),
+        (
+            format!("call void @__quantum__qis__rpp__body({pi}, double 0.0, i64 0, i64 1)"),
+            vec![true, true],
+        ),
+    ] {
+        let body = format!(
+            "{gates}\n\
+             %m0 = call i1 @___measure(i64 0)\n\
+             %m1 = call i1 @___measure(i64 1)"
+        );
+        assert_eq!(run(&body, 2, 42), (expected, 2), "{gates}");
+    }
+}
+
 const MEMORY_PREFIX: &str = "
     %unused0 = add i64 17, 19
     %unused1 = add i64 23, 29

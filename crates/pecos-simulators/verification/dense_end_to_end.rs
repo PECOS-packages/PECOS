@@ -40,7 +40,7 @@ pub(super) proof fn predict(c: Circuit, n: int, f: Ket, t: Bits, r: Run)
         certified(script(c), n, start(f, t)), norm(f, n) > 0real,
         ({
             let a = execute(script(c), n, start(f, t));
-            &&& a.state.reported == r.results
+            &&& a.state.reported == r.results && a.state.memory == seq![]
             &&& a.bits == bits(r.frames.last().tape)
             &&& weighted(n, norm(f, n), a.state) && norm(a.state.ket, n) > 0real
             &&& posterior(r.frames.last().a, a.state.ket, n)

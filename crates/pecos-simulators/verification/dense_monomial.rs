@@ -6,7 +6,7 @@ use super::*;
 
 verus! {
 
-proof fn inverse_at(g: Gate, x: Bits)
+pub(super) proof fn inverse_at(g: Gate, x: Bits)
     requires legal(g, x.len() as int),
     ensures perm(g, x).len() == x.len(), perm(g, perm(g, x)) == x,
 {
@@ -53,7 +53,7 @@ proof fn parity_step(g: Gate, p: Signed, x: Bits, k: int)
     }
 }
 
-proof fn column(g: Gate, p: Signed, x: Bits)
+pub(super) proof fn column(g: Gate, p: Signed, x: Bits)
     requires !(g is H), legal(g, x.len() as int), x.len() == p.0.len(),
     ensures
         flip(moved(g, p), perm(g, x)) == perm(g, flip(p, x)),

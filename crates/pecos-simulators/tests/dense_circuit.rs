@@ -1,12 +1,12 @@
 // Copyright 2026 The PECOS Developers
 // Licensed under the Apache License, Version 2.0.
 
-//! Exercise the concrete tick iterator, validation, buffers and public dispatch.
-use pecos_core::{Angle64, Gate};
-use pecos_quantum::TickCircuit;
+//! Exercise the concrete tick and DAG executors, validation, buffers and public dispatch.
+use pecos_core::{Angle64, ClassicalBitId, Gate, PauliString};
+use pecos_quantum::{DagCircuit, TickCircuit};
 use pecos_simulators::{
     CircuitExecutor, CliffordGateable, DenseStab, QubitId, StabilizerTableauSimulator,
-    try_apply_gate,
+    run_adaptive, run_adaptive_deferred, try_apply_gate,
 };
 
 #[test]
@@ -44,6 +44,58 @@ fn bell_batches_report_in_encounter_order_across_reuse() {
         assert_eq!(values[4 * n + i].outcome, bit);
     }
     assert!(values[n..].iter().all(|r| r.is_deterministic));
+}
+
+#[test]
+fn adaptive_and_product_measurements_share_the_corrected_state() {
+    let bit = ClassicalBitId::new(0);
+    for expected in [false, true] {
+        let mut sim = DenseStab::with_seed(65, 42);
+        let mut dag = DagCircuit::new();
+        dag.h(&[0]).cx(&[(0, 64)]).y(&[64]);
+        let measurement = dag.add_gate_auto_wire(Gate::mz(&[64]));
+        dag.set_measurement_target(measurement, bit);
+        let flip = dag.add_gate_auto_wire(Gate::x(&[0]));
+        dag.set_condition(flip, bit, expected);
+
+        // Pending Y makes the Bell bits opposite. After reading b on wire 64,
+        // flipping wire 0 when b == expected leaves wire 0 equal to expected.
+        let result = run_adaptive_deferred(&mut sim, &dag).unwrap();
+        let [read] = result.measurements.as_slice() else {
+            panic!("expected one Bell readout");
+        };
+        assert!(!read.is_deterministic);
+        assert_eq!(result.classical_bits, [read.outcome]);
+
+        // The second frame flips wire 64. XX projects onto a Bell state
+        // in the same parity sector, with YY = -(XX)(ZZ).
+        let pair = [0, 64];
+        let checks = [
+            PauliString::zs(&pair),
+            PauliString::xs(&pair),
+            PauliString::ys(&pair),
+        ];
+        let results = sim
+            .measure_pauli_products_with_frame(&PauliString::x(64), &checks)
+            .unwrap();
+        let [zz, xx, yy] = results.as_slice() else {
+            panic!("expected three parity readouts");
+        };
+        assert!(zz.is_deterministic && !xx.is_deterministic && yy.is_deterministic);
+        assert_eq!(zz.outcome, expected ^ !read.outcome);
+        assert_eq!(yy.outcome, !(xx.outcome ^ zz.outcome));
+
+        // Decode with the eager executor. Both Bell labels must survive
+        // after the product call has discarded its local frame.
+        let mut decode = DagCircuit::new();
+        decode.cx(&[(0, 64)]).mz(&[64]);
+        decode.add_gate_auto_wire(Gate::mx(&[0]));
+        let decoded = run_adaptive(&mut sim, &decode).unwrap();
+        assert_eq!(decoded.measurements.len(), 2);
+        assert!(decoded.measurements.iter().all(|r| r.is_deterministic));
+        assert_eq!(decoded.measurements[0].outcome, zz.outcome);
+        assert_eq!(decoded.measurements[1].outcome, xx.outcome);
+    }
 }
 
 #[test]

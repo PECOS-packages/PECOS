@@ -43,47 +43,89 @@ fn replay(sim: &Machine, words: Vec<u32>) -> (out: Machine)
     a
 }
 
-spec fn covers(c: Circuit, n: int, f: Ket, prefix: Bits, k: int, runs: Runs) -> bool {
-    forall|t: Bits| t.len() == k ==> recorded_run(c, n, f, prefix+t, #[trigger] runs(t))
+spec fn covers(c: Program, n: int, f: Ket, prefix: Bits, k: int, runs: Runs) -> bool {
+    forall|t: Bits| t.len() == k ==> recorded(c, n, f, prefix+t, #[trigger] runs(t))
 }
 
-proof fn merge(c: Circuit, n: int, f: Ket, prefix: Bits, k: int, left: Runs, right: Runs) -> (r: Runs)
+proof fn merge(c: Program, n: int, f: Ket, prefix: Bits, k: int, left: Runs, right: Runs) -> (r: Runs)
     requires
         k > 0, covers(c, n, f, prefix.push(false), k-1, left),
         covers(c, n, f, prefix.push(true), k-1, right),
     ensures covers(c, n, f, prefix, k, r),
 {
     let r = |t: Bits| if t[0] { right(t.skip(1)) } else { left(t.skip(1)) };
-    assert forall|t: Bits| t.len() == k implies recorded_run(c, n, f, prefix+t, #[trigger] r(t)) by {
+    assert forall|t: Bits| t.len() == k implies recorded(c, n, f, prefix+t, #[trigger] r(t)) by {
         let u = t.skip(1);
         assert(prefix+t =~= prefix.push(t[0])+u);
         if t[0] {
-            assert(recorded_run(c, n, f, prefix.push(true)+u, right(u)));
+            assert(recorded(c, n, f, prefix.push(true)+u, right(u)));
         } else {
-            assert(recorded_run(c, n, f, prefix.push(false)+u, left(u)));
+            assert(recorded(c, n, f, prefix.push(false)+u, left(u)));
         }
     }
     r
 }
 
-fn construct(sim: &Machine, c: &[commands::Command], Ghost(f): Ghost<Ket>,
+// Choose the actual extracted executor once, before selecting the tape.
+enum Source<'a> {
+    Fixed(&'a [commands::Command]),
+    Adaptive(&'a [commands::Step], usize),
+    Deferred(&'a [commands::Step], usize),
+}
+
+spec fn program(src: Source) -> Program {
+    match src {
+        Source::Fixed(c) => Program::Fixed(c@),
+        Source::Adaptive(p, width) | Source::Deferred(p, width) => Program::Adaptive(p@, width as nat),
+    }
+}
+
+spec fn admissible(c: Program, n: int) -> bool {
+    match c {
+        Program::Fixed(q) => commands::validated(q) && commands::supported(q) && commands::fits(q, n),
+        Program::Adaptive(p, width) => commands::shapes(p) && adaptive::accepted(p, width as int, n),
+    }
+}
+
+fn leaf(mut a: Machine, src: &Source, Ghost(f): Ghost<Ket>) -> (out: Ghost<Outcome>)
+    requires a.ready(), represents(a.model(), f), admissible(program(*src), a.num_qubits as int),
+    ensures recorded(program(*src), a.num_qubits as int, f, bits(a.choices@), out@),
+{
+    match src {
+        Source::Fixed(q) => {
+            let ghost offset = a.history@.len() as int;
+            let m = end_to_end::run(&mut a, q);
+            Ghost(Outcome::Fixed(Run { frames: a.history@, offset, results: m.unwrap()@ }))
+        },
+        Source::Adaptive(p, width) => {
+            let m = adaptive::run_plan(&mut a, p, *width, Ghost(f));
+            Ghost(Outcome::Adaptive(a, m.unwrap()))
+        },
+        Source::Deferred(p, width) => {
+            let m = adaptive::deferred::run_deferred_plan(&mut a, p, *width, Ghost(f));
+            Ghost(Outcome::Adaptive(a, m.unwrap()))
+        },
+    }
+}
+
+fn construct(sim: &Machine, src: &Source, Ghost(f): Ghost<Ket>,
     mut words: Vec<u32>, k: usize) -> (r: Ghost<Runs>)
     requires
         sim.ready(), represents(sim.model(), f),
-        commands::validated(c@), commands::supported(c@), commands::fits(c@, sim.num_qubits as int),
+        admissible(program(*src), sim.num_qubits as int),
         words.len()+k <= usize::MAX,
-    ensures covers(c@, sim.num_qubits as int, f, bits(words@), k as int, r@),
+    ensures covers(program(*src), sim.num_qubits as int, f, bits(words@), k as int, r@),
     decreases k,
 {
     let ghost p = bits(words@);
     let ghost n = sim.num_qubits as int;
     if k == 0 {
-        let mut a = replay(sim, words);
-        let m = end_to_end::run(&mut a, c);
-        let ghost outcome = Run { frames: a.history@, offset: 1, results: m.unwrap()@ };
+        let a = replay(sim, words);
+        let leaf_result = leaf(a, src, Ghost(f));
+        let ghost outcome = leaf_result@;
         proof {
-            assert(recorded_run(c@, n, f, p, outcome));
-            assert forall|t: Bits| t.len() == 0 implies recorded_run(c@, n, f, #[trigger] (p+t), outcome) by {
+            assert(recorded(program(*src), n, f, p, outcome));
+            assert forall|t: Bits| t.len() == 0 implies recorded(program(*src), n, f, #[trigger] (p+t), outcome) by {
                 assert(p+t =~= p);
             }
         }
@@ -97,37 +139,37 @@ fn construct(sim: &Machine, c: &[commands::Command], Ghost(f): Ghost<Ket>,
             assert(bits(words@) =~= p.push(false));
             assert(bits(other@) =~= p.push(true));
         }
-        let left = construct(sim, c, Ghost(f), words, k-1);
-        let right = construct(sim, c, Ghost(f), other, k-1);
+        let left = construct(sim, src, Ghost(f), words, k-1);
+        let right = construct(sim, src, Ghost(f), other, k-1);
         let ghost r;
         proof {
-            r = merge(c@, n, f, p, k as int, left@, right@);
+            r = merge(program(*src), n, f, p, k as int, left@, right@);
         }
         Ghost(r)
     }
 }
 // No family-of-executions premise. For every admissible input ket,
 // the executor supplies a witness for every public event at once.
-fn complete(sim: &Machine, c: &[commands::Command], Ghost(f): Ghost<Ket>, k: usize)
+fn complete(sim: &Machine, src: &Source, Ghost(f): Ghost<Ket>, k: usize)
     -> (runs: Ghost<Runs>)
     requires
         sim.ready(), represents(sim.model(), f),
-        commands::validated(c@), commands::supported(c@), commands::fits(c@, sim.num_qubits as int),
-        k >= budget(script(c@)),
+        admissible(program(*src), sim.num_qubits as int),
+        k >= budget(script(program(*src))),
     ensures
-        experiment(c@, sim.num_qubits as int, f, k as int, runs@),
-        forall|event: Event| #[trigger] agrees(c@, sim.num_qubits as int, f, k as int, runs@, event),
+        experiment(program(*src), sim.num_qubits as int, f, k as int, runs@),
+        forall|event: Event| #[trigger] agrees(program(*src), sim.num_qubits as int, f, k as int, runs@, event),
 {
-    let r = construct(sim, c, Ghost(f), Vec::new(), k);
+    let r = construct(sim, src, Ghost(f), Vec::new(), k);
     proof {
         let n = sim.num_qubits as int;
         let p = bits(seq![]);
-        assert forall|t: Bits| t.len() == k implies recorded_run(c@, n, f, t, #[trigger] r@(t)) by {
+        assert forall|t: Bits| t.len() == k implies recorded(program(*src), n, f, t, #[trigger] r@(t)) by {
             assert(p+t =~= t);
         }
-        assert(experiment(c@, n, f, k as int, r@));
-        assert forall|event: Event| #[trigger] agrees(c@, n, f, k as int, r@, event) by {
-            joint_law(c@, n, f, k as int, r@, event);
+        assert(experiment(program(*src), n, f, k as int, r@));
+        assert forall|event: Event| #[trigger] agrees(program(*src), n, f, k as int, r@, event) by {
+            joint_law(program(*src), n, f, k as int, r@, event);
         }
     }
     r

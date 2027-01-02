@@ -618,6 +618,10 @@ impl fmt::Display for PauliProp {
 }
 
 impl CliffordGateable for PauliProp {
+    fn supports_measurement_feedback(&self) -> bool {
+        false
+    }
+
     #[inline]
     fn x(&mut self, qubits: &[QubitId]) -> &mut Self {
         for &q in qubits {

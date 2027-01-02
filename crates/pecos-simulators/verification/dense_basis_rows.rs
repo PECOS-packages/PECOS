@@ -88,9 +88,17 @@ proof fn parity_at(p: Signed, id: QubitId, u: Op, x: Bits, k: int)
     }
 }
 
-proof fn at(f: Ket, p: Signed, id: QubitId, u: Op, x: Bits)
-    requires rotation(u), id.0 < p.0.len() == x.len(), fixes(f, p),
-    ensures eigen(on(f, id.0 as int, u), moved(p, id, u), x),
+// Intertwine on arbitrary input amplitudes. The stabilizer case below
+// follows by specializing P f to f.
+pub(super) proof fn intertwine(f: Ket, h: Ket, p: Signed, id: QubitId, u: Op, x: Bits)
+    requires rotation(u), id.0 < p.0.len() == x.len(),
+        h(flip(p,x)) == turn(factor(p,x),f(x)),
+        ({
+            let v = toggle(x,id.0 as int);
+            h(flip(p,v)) == turn(factor(p,v),f(v))
+        }),
+    ensures on(h,id.0 as int,u)(flip(moved(p,id,u),x)) ==
+        turn(factor(moved(p,id,u),x),on(f,id.0 as int,u)(x)),
 {
     hide(row_value);
     reveal_with_fuel(y_count, 2);
@@ -113,7 +121,6 @@ proof fn at(f: Ket, p: Signed, id: QubitId, u: Op, x: Bits)
         assert(y =~= flip(p, x));
         assert(toggle(y, q) =~= flip(p, v));
     }
-    assert(eigen(f, p, x) && eigen(f, p, v));
     local(r, x[q], s, u, f(x), f(v));
 }
 
@@ -124,7 +131,9 @@ pub(super) proof fn transfer(f: Ket, p: Signed, id: QubitId, u: Op)
     sites(p, id, u);
     assert forall|x: Bits| x.len() == p.0.len() implies
         #[trigger] eigen(on(f, id.0 as int, u), moved(p, id, u), x) by {
-        at(f, p, id, u, x);
+        local::twice(x,id.0 as int);
+        assert(eigen(f,p,x) && eigen(f,p,toggle(x,id.0 as int)));
+        intertwine(f, f, p, id, u, x);
     }
 }
 

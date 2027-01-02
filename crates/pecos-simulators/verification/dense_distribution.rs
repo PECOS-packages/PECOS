@@ -62,7 +62,7 @@ pub(super) open spec fn ideal(p: Script, n: int, b: Branch, r: Reward) -> real
     else if p.len() == 0 { norm(b.ket, n)*r(b) }
     else {
         let left = ideal(p.skip(1), n, force(p[0], n, b, false), r);
-        if p[0] is Read {
+        if active_read(p[0], b) {
             left + ideal(p.skip(1), n, force(p[0], n, b, true), r)
         } else { left }
     }
@@ -141,7 +141,7 @@ pub(super) proof fn distribution(p: Script, n: int, b: Branch, k: int, r: Reward
                 assert(ideal(tail, n, l, r) == 0real);
                 distribution(tail, n, u, k, r);
             } else {
-                if i is Read { assert(ideal(tail, n, u, r) == 0real); }
+                if active_read(i, b) { assert(ideal(tail, n, u, r) == 0real); }
                 distribution(tail, n, l, k, r);
             }
         }

@@ -110,7 +110,7 @@ proof fn mx(h: Seq<Frame>, lo: int, hi: int, n: int, s: Cursor, q: Sites, m: Log
     compose::concat(p, had(q), n, s);
 }
 
-proof fn interval(h: Seq<Frame>, m: Log, lo: Cut, hi: Cut, n: int, s: Cursor, c: Command)
+pub(super) proof fn interval(h: Seq<Frame>, m: Log, lo: Cut, hi: Cut, n: int, s: Cursor, c: Command)
     requires
         chain(h), 1 <= lo.0 <= h.len(), aligned(h[lo.0-1], n, s),
         commands::fixed(commands::tag(c)), commands::window(c, h, m, lo, hi),

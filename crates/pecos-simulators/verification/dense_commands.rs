@@ -5,14 +5,15 @@
 //! Gate validation and rotation recognition supply symbolic results.
 use super::*;
 include!(env!("PECOS_DENSE_DISPATCH"));
+include!("dense_control.rs");
 
 verus! {
 
 pub(super) struct Command {
-    valid: bool,
-    gate_type: GateType,
-    qubits: Vec<QubitId>,
-    angles: Vec<Angle>,
+    pub(super) valid: bool,
+    pub(super) gate_type: GateType,
+    pub(super) qubits: Vec<QubitId>,
+    pub(super) angles: Vec<Angle>,
 }
 
 // Numerical recognition is separate. A symbolic component can be any
@@ -25,7 +26,7 @@ enum Component {
 }
 
 #[derive(Clone, Copy)]
-struct Angle {
+pub(super) struct Angle {
     forward: Component,
     inverse: Component,
 }
@@ -74,7 +75,7 @@ pub(super) closed spec fn supported(c: Seq<Command>) -> bool {
     forall|i: int| 0 <= i < c.len() ==> (#[trigger] c[i]).valid && fixed(c[i].gate_type)
 }
 
-spec fn count(c: Command) -> int {
+pub(super) closed spec fn count(c: Command) -> int {
     match c.gate_type {
         GateType::MX | GateType::MZ | GateType::MPZ | GateType::MeasureFree => c.qubits.len() as int,
         _ => 0,
@@ -145,7 +146,7 @@ spec fn recorded(c: Command, h: Seq<Frame>, start: int, m: Seq<MeasurementResult
         Effect::Read(c.qubits@[j].0 as int, #[trigger] m[pos + j])
 }
 
-fn extend(m: &mut Vec<MeasurementResult>, values: Vec<MeasurementResult>)
+pub(super) fn extend(m: &mut Vec<MeasurementResult>, values: Vec<MeasurementResult>)
     ensures final(m)@ == old(m)@ + values@, final(m)@.skip(old(m).len() as int) == values@,
 {
     for j in 0..values.len()
@@ -328,7 +329,7 @@ impl Command {
 }
 
 impl Machine {
-    fn qubit_capacity(&self) -> (capacity: Option<usize>)
+    pub(super) fn qubit_capacity(&self) -> (capacity: Option<usize>)
         ensures capacity == Some(self.num_qubits),
     {
         Some(self.num_qubits)

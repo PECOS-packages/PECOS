@@ -96,6 +96,10 @@ impl QuantumSimulator for MastInjectionCounter {
 }
 
 impl CliffordGateable for MastInjectionCounter {
+    fn supports_measurement_feedback(&self) -> bool {
+        false
+    }
+
     fn validate_qubits(&self, qubits: &[QubitId]) {
         crate::qubit_validation::check_qubits(qubits, self.num_qubits(), "MastInjectionCounter");
     }

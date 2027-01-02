@@ -22,6 +22,7 @@ type QubitBuf = SmallVec<[QubitId; 8]>;
 /// Stack-allocated pair buffer for small batches (up to 4 pairs).
 type PairBuf = SmallVec<[(QubitId, QubitId); 4]>;
 
+#[derive(Debug)]
 pub struct MeasurementResult {
     /// Readout before any preparation correction.
     /// State simulators encode the measured observable's +1 eigenvalue
@@ -202,13 +203,21 @@ pub fn validate_operand_pairs<S: CliffordGateable + ?Sized>(
 ///   <https://arxiv.org/abs/quant-ph/9807006>
 #[expect(clippy::min_ident_chars)]
 pub trait CliffordGateable: QuantumSimulator {
+    /// Whether readouts can control subsequent gates using their absolute outcomes.
+    /// Backends returning relative Pauli flips or placeholder results must
+    /// override this to return `false` so [`crate::run_adaptive`] rejects them
+    /// before running any gates.
+    fn supports_measurement_feedback(&self) -> bool {
+        true
+    }
+
     /// Validate operand bounds before a gate or measurement applies any operations.
     ///
     /// Fixed-register backends override this hook. The default imposes no bound,
     /// preserving the support-growing behavior of Pauli trackers. Repeated operands
     /// are permitted by this bounds hook; pair distinctness is checked at gate entry.
     ///
-    /// Every default method calls this hook first. A fixed-register backend must
+    /// Every default gate method calls this hook first. A fixed-register backend must
     /// make the same check itself in the methods it implements or overrides. It should
     /// check the whole batch before it changes state. The single-qubit gates and `mz`
     /// that `DenseStab` overrides instead check each operand as they reach it.

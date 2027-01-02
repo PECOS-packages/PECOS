@@ -64,7 +64,8 @@ pub use arbitrary_rotation_gateable::ArbitraryRotationGateable;
 #[doc(hidden)]
 pub use bitmask_pauli_prop::BitmaskPauliProp;
 pub use circuit_executor::{
-    CircuitExecutor, GateSystem, GateSystemRegistry, try_apply_any_gate, try_apply_gate,
+    AdaptiveResult, CircuitExecutor, GateSystem, GateSystemRegistry, run_adaptive,
+    run_adaptive_deferred, try_apply_any_gate, try_apply_gate,
 };
 pub use clifford_gateable::{CliffordGateable, MeasurementResult};
 pub use coin_toss::CoinToss;

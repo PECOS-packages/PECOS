@@ -9,6 +9,10 @@
 use super::*;
 
 #[cfg(pecos_verus_dispatch)]
+#[path = "dense_adaptive.rs"]
+mod adaptive;
+
+#[cfg(pecos_verus_dispatch)]
 #[path = "dense_ensemble.rs"]
 mod ensemble;
 
@@ -108,7 +112,11 @@ spec fn gates_only(w: Word) -> bool {
 type Log = Seq<MeasurementResult>;
 type Script = Seq<Instruction>;
 
+type Condition = Option<(usize, bool)>;
+
 enum Instruction {
+    Test(Condition), // latch the guard for the entire command
+    Store(Option<usize>), // commit a public result, then clear the guard
     Block(Word),
     Read(int, bool), // site, visible to caller
     Correct(Sites),  // X on the ones from the immediately preceding reads
@@ -118,6 +126,8 @@ struct Branch {
     ket: Ket,
     log: Log,
     reported: Log,
+    memory: Bits,
+    enabled: bool,
 }
 
 struct Cursor {
@@ -130,12 +140,12 @@ spec fn bits(words: Seq<u32>) -> Bits {
 }
 
 spec fn start(f: Ket, t: Bits) -> Cursor {
-    Cursor { state: Branch { ket: f, log: seq![], reported: seq![] }, bits: t }
+    Cursor { state: Branch { ket: f, log: seq![], reported: seq![], memory: seq![], enabled: true }, bits: t }
 }
 
 spec fn aligned(h: Frame, n: int, s: Cursor) -> bool {
     &&& h.a.n == n && sound(h.a) && represents(h.a, s.state.ket)
-    &&& bits(h.tape) == s.bits
+    &&& bits(h.tape) == s.bits && s.state.enabled
 }
 
 spec fn block(i: Instruction, log: Log) -> Word {
@@ -155,19 +165,39 @@ spec fn possible(f: Ket, n: int, q: int, v: bool) -> bool {
     norm(project(f, q, v), n) > 0real
 }
 
+spec fn active_read(i: Instruction, b: Branch) -> bool {
+    b.enabled && i is Read
+}
+
+spec fn enabled(test: Condition, memory: Bits) -> bool {
+    match test {
+        Some((j, v)) => memory[j as int] == v,
+        None => true,
+    }
+}
+
 spec fn random_read(i: Instruction, n: int, b: Branch) -> bool {
     match i {
-        Instruction::Read(q, _) => possible(b.ket, n, q, false) && possible(b.ket, n, q, true),
+        Instruction::Read(q, _) => b.enabled && possible(b.ket, n, q, false) && possible(b.ket, n, q, true),
         _ => false,
     }
 }
 
 spec fn force(i: Instruction, n: int, b: Branch, v: bool) -> Branch {
     match i {
+        Instruction::Test(test) => Branch { enabled: enabled(test, b.memory), ..b },
+        Instruction::Store(dest) => {
+            let memory = match dest {
+                Some(j) if b.enabled => b.memory.update(j as int, b.reported.last().outcome),
+                _ => b.memory,
+            };
+            Branch { memory, enabled: true, ..b }
+        },
+        _ if !b.enabled => b,
         Instruction::Read(q, show) => {
             let m = MeasurementResult { outcome: v, is_deterministic: !random_read(i, n, b) };
             Branch { ket: project(b.ket, q, v), log: b.log.push(m),
-                reported: if show { b.reported.push(m) } else { b.reported } }
+                reported: if show { b.reported.push(m) } else { b.reported }, ..b }
         },
         _ => {
             let w = block(i, b.log);
@@ -178,7 +208,7 @@ spec fn force(i: Instruction, n: int, b: Branch, v: bool) -> Branch {
 
 spec fn fixed_value(i: Instruction, n: int, b: Branch) -> bool {
     match i {
-        Instruction::Read(q, _) => possible(b.ket, n, q, true),
+        Instruction::Read(q, _) => b.enabled && possible(b.ket, n, q, true),
         _ => false,
     }
 }
@@ -206,7 +236,7 @@ spec fn balanced(i: Instruction, n: int, b: Branch) -> bool {
     &&& d > 0real
     &&& if random_read(i, n, b) {
         l == r && l+r == d
-    } else if i is Read {
+    } else if active_read(i, b) {
         if fixed_value(i, n, b) { l == 0real && r == d } else { l == d && r == 0real }
     } else { l == d }
 }
@@ -220,7 +250,8 @@ spec fn certified(p: Script, n: int, s: Cursor) -> bool
 }
 
 spec fn segment(p: Script, n: int, s: Cursor, last: Frame) -> bool {
-    certified(p, n, s) && aligned(last, n, execute(p, n, s))
+    &&& certified(p, n, s) && aligned(last, n, execute(p, n, s))
+    &&& execute(p, n, s).state.memory == s.state.memory
 }
 
 spec fn weighted(n: int, d: real, b: Branch) -> bool {
@@ -241,7 +272,7 @@ proof fn product(p: Script, n: int, d: real, s: Cursor)
     if p.len() > 0 {
         let i = p[0];
         let a = tick_step(i, n, s);
-        if i is Read {
+        if active_read(i, s.state) {
             let k = s.state.log.len() as int;
             let m = a.state.log[k];
             assert(a.state.log == s.state.log.push(m));

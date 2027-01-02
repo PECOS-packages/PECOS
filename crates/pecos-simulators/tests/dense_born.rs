@@ -4,15 +4,18 @@
 //! Compare `DenseStab` with explicit state-vector projectors. Embed five
 //! active wires into a larger zero register to test packed boundaries.
 use num_complex::Complex64;
-use pecos_core::{Gate, QubitId, RngManageable};
-use pecos_quantum::TickCircuit;
+use pecos_core::{ClassicalBitId, Gate, QubitId, RngManageable};
+use pecos_quantum::{DagCircuit, TickCircuit};
 use pecos_random::{SeedableRng, TryRng};
 use pecos_simulators::state_vector_test_utils::normalized_z_projection;
 use pecos_simulators::{
-    CircuitExecutor, CliffordGateable, DenseStab, StabilizerTableauSimulator, StateVecSoA,
-    try_apply_gate,
+    AdaptiveResult, CircuitExecutor, CliffordGateable, DenseStab, StabilizerTableauSimulator,
+    StateVecSoA, run_adaptive, run_adaptive_deferred, try_apply_gate,
 };
 use std::convert::Infallible;
+
+#[path = "dense_born/product.rs"]
+mod product;
 
 const EPS: f64 = 1e-12;
 
@@ -481,4 +484,436 @@ fn hidden_random_read_can_produce_a_public_deterministic_bit() {
         counts[usize::from(r[0].outcome)] += 1;
     }
     assert_eq!(counts, [1, 1]);
+}
+
+// The deferred run is also the one checked against the analytic ket.
+// Compare the full paired tableau, including physically invisible dual signs.
+fn compare_execution(sim: &mut DenseStab<Words>, dag: &DagCircuit) -> AdaptiveResult {
+    let mut eager = sim.clone();
+    let reference = run_adaptive(&mut eager, dag).unwrap();
+    let result = run_adaptive_deferred(sim, dag).unwrap();
+    let log = |r: &AdaptiveResult| {
+        r.measurements
+            .iter()
+            .map(|m| (m.outcome, m.is_deterministic))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(log(&result), log(&reference));
+    assert_eq!(result.classical_bits, reference.classical_bits);
+    assert_eq!(sim.rng().0.as_slice(), eager.rng().0.as_slice());
+    assert_eq!(sim.full_tableau(), eager.full_tableau());
+    result
+}
+
+#[test]
+fn adaptive_teleportation_preserves_entanglement_on_every_branch() {
+    let wires = [0, 64, 128, 63, 127];
+    let [data, ancilla, target, partner, _] = wires;
+    let mut dag = DagCircuit::new();
+    dag.h(&[ancilla]).cx(&[(ancilla, target)]);
+    dag.cx(&[(data, ancilla)]).h(&[data]);
+    let z_bit = ClassicalBitId::new(3);
+    let x_bit = ClassicalBitId::new(1);
+    let z = dag.add_gate_auto_wire(Gate::mz(&[data]));
+    let x = dag.add_gate_auto_wire(Gate::mz(&[ancilla]));
+    dag.set_measurement_target(z, z_bit);
+    dag.set_measurement_target(x, x_bit);
+    let correct_x = dag.add_gate_auto_wire(Gate::x(&[target]));
+    let correct_z = dag.add_gate_auto_wire(Gate::z(&[target]));
+    dag.set_condition(correct_x, x_bit, true);
+    dag.set_condition(correct_z, z_bit, true);
+
+    for bits in 0..4 {
+        let mut sim = DenseStab::with_rng(129, fair_bits(bits, 2));
+        // The incoming state has a relative i phase with a spectator.
+        let a = QubitId(data);
+        sim.h(&[a]).sz(&[a]).cx(&[(a, QubitId(partner))]);
+        let r = compare_execution(&mut sim, &dag);
+        assert_eq!(sim.rng().0.len(), 0);
+        assert_eq!(
+            r.classical_bits,
+            [false, bits & 2 != 0, false, bits & 1 != 0]
+        );
+        assert_eq!(r.measurements.len(), 2);
+        for (j, m) in r.measurements.iter().enumerate() {
+            assert!(!m.is_deterministic);
+            assert_eq!(m.outcome, bits & (1 << j) != 0);
+        }
+        // The two Bell outcomes are still on data and ancilla. After the
+        // corrections, the target and partner must be (|00>+i|11>)/sqrt(2).
+        let mut ket = [Complex64::ZERO; 32];
+        ket[bits] = Complex64::ONE * std::f64::consts::FRAC_1_SQRT_2;
+        ket[bits | 0b1100] = Complex64::I * std::f64::consts::FRAC_1_SQRT_2;
+        check_ket(&sim, wires, &ket);
+    }
+}
+
+#[test]
+fn adaptive_branch_lengths_overwrites_and_hidden_preparations() {
+    let wires = [0, 64, 128, 63, 127];
+    let [a, b, c, d, e] = wires;
+    let mut dag = DagCircuit::new();
+    let flag = ClassicalBitId::new(0);
+    let copy = ClassicalBitId::new(2);
+    dag.h(&[a, d]).cx(&[(d, e)]);
+    let first = dag.add_gate_auto_wire(Gate::mz(&[a]));
+    dag.set_measurement_target(first, flag);
+    // If the first outcome is one, consume a new random bit and
+    // overwrite that very flag. MX must still finish its return rotation.
+    let second = dag.add_gate_auto_wire(Gate::mx(&[b]));
+    dag.set_condition(second, flag, true);
+    dag.set_measurement_target(second, flag);
+    let reset = dag.add_gate_auto_wire(Gate::mpz(&[a]));
+    dag.set_condition(reset, flag, false);
+    dag.set_measurement_target(reset, copy);
+    let flip = dag.add_gate_auto_wire(Gate::x(&[c]));
+    dag.set_condition(flip, copy, true);
+    let hidden = dag.add_gate_auto_wire(Gate::pz(&[d]));
+    dag.set_condition(hidden, flag, true);
+    let phase = dag.add_gate_auto_wire(Gate::cz(&[(c, e)]));
+    dag.set_condition(phase, flag, false);
+    dag.mz(&[c]);
+
+    let mut counts = [0; 3];
+    let mut hidden_counts = [0; 2];
+    for bits in 0..8 {
+        let mut sim = DenseStab::with_rng(129, fair_bits(bits, 3));
+        let r = compare_execution(&mut sim, &dag);
+        let x = bits & 1 != 0;
+        let y = x && bits & 2 != 0;
+        let copied = x && !y;
+        let mut expected = vec![(x, false)];
+        if x {
+            expected.push((y, false));
+        }
+        if !y {
+            expected.push((x, true));
+        }
+        expected.push((copied, true));
+        assert_eq!(r.classical_bits, [y, false, copied]);
+        assert_eq!(
+            r.measurements
+                .iter()
+                .map(|m| (m.outcome, m.is_deterministic))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(sim.rng().0.len(), 2 - usize::from(x) - usize::from(y));
+        counts[usize::from(r.measurements[0].outcome) + usize::from(r.classical_bits[0])] += 1;
+
+        // On the short paths d,e remain entangled. On the longest
+        // path d is reset and e holds the unreported preparation bit.
+        let mut ket = [Complex64::ZERO; 32];
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        if y {
+            let unreported = (bits >> 2) & 1;
+            let base = 1 | (unreported << 4);
+            ket[base] = Complex64::ONE * h;
+            ket[base | 2] = -Complex64::ONE * h;
+            let probe = &sim.mz(&[QubitId(e)])[0];
+            assert!(probe.is_deterministic);
+            hidden_counts[usize::from(probe.outcome)] += 1;
+        } else if copied {
+            for i in [4, 6] {
+                ket[i] = Complex64::ONE * 0.5;
+                ket[i | 0b1_1000] = -Complex64::ONE * 0.5;
+            }
+        } else {
+            ket[0] = Complex64::ONE * h;
+            ket[24] = Complex64::ONE * h;
+        }
+        check_ket(&sim, wires, &ket);
+    }
+    assert_eq!(counts, [4, 2, 2]);
+    assert_eq!(hidden_counts, [1, 1]);
+}
+
+#[test]
+fn adaptive_preflight_checks_even_untaken_gates_before_mutation() {
+    let mut sim = DenseStab::with_rng(2, fair_bits(0, 1));
+    sim.h(&[QubitId(0)]);
+    let before = sim.full_tableau();
+    let zero = ClassicalBitId::new(0);
+    let high = ClassicalBitId::new(2);
+    for (gate, condition, target, width) in [
+        (Gate::x(&[2]), zero, None, 1),
+        (Gate::t(&[1]), zero, None, 1),
+        (Gate::mz(&[0, 1]), zero, Some(zero), 1),
+        (Gate::x(&[0]), high, None, 1),
+        (Gate::mz(&[1]), zero, Some(high), 1),
+    ] {
+        let mut dag = DagCircuit::new();
+        dag.mz(&[0]);
+        let node = dag.add_gate_auto_wire(gate);
+        dag.set_condition(node, condition, true);
+        if let Some(dest) = target {
+            dag.set_measurement_target(node, dest);
+        }
+        dag.set_num_cbits(width);
+        assert!(run_adaptive(&mut sim, &dag).is_err());
+        assert!(run_adaptive_deferred(&mut sim, &dag).is_err());
+        assert_eq!(sim.full_tableau(), before);
+        assert_eq!(sim.rng().0.len(), 1);
+    }
+}
+
+#[test]
+fn adaptive_feedback_requires_absolute_measurement_outcomes() {
+    use pecos_simulators::{BitmaskPauliProp, Mast, PauliProp};
+
+    let mut dag = DagCircuit::new();
+    dag.h(&[2]); // Would conjugate a tracked X into Z before the first read.
+    let bit = ClassicalBitId::new(0);
+    let read = dag.add_gate_auto_wire(Gate::mz(&[0]));
+    dag.set_measurement_target(read, bit);
+    let flip = dag.add_gate_auto_wire(Gate::x(&[1]));
+    dag.set_condition(flip, bit, true);
+    dag.mz(&[1]);
+
+    // A state simulator reports 00 or 11. Propagating an X error through
+    // the conditional X alone cannot account for the change of branch.
+    for expected in [false, true] {
+        let mut state = StateVecSoA::new(3);
+        if expected {
+            state.x(&[QubitId(0)]);
+        }
+        let result = run_adaptive(&mut state, &dag).unwrap();
+        assert_eq!(result.classical_bits, [expected]);
+        assert_eq!(result.measurements.len(), 2);
+        assert!(result.measurements.iter().all(|r| r.outcome == expected));
+    }
+    let mut sparse = PauliProp::new();
+    let mut packed = BitmaskPauliProp::new();
+    sparse.track_x(&[0, 2]);
+    packed.track_x(&[0, 2]);
+    assert!(run_adaptive(&mut sparse, &dag).is_err());
+    assert!(run_adaptive(&mut packed, &dag).is_err());
+    assert!(sparse.contains_x(2) && packed.contains_x(2));
+    let mut counter = Mast::new(3, 1).injection_counter();
+    assert!(run_adaptive(&mut counter, &dag).is_err());
+}
+
+#[test]
+fn adaptive_unrepresentable_classical_register_fails_before_mutation() {
+    let mut dag = DagCircuit::new();
+    dag.h(&[0]).mz(&[0]);
+    dag.set_num_cbits(usize::MAX);
+    let mut sim = DenseStab::with_rng(1, fair_bits(0, 1));
+    let before = sim.full_tableau();
+    for run in [
+        run_adaptive::<DenseStab<Words>>,
+        run_adaptive_deferred::<Words>,
+    ] {
+        assert!(run(&mut sim, &dag).is_err());
+        assert_eq!(sim.full_tableau(), before);
+        assert_eq!(sim.rng().0.len(), 1);
+    }
+}
+
+#[test]
+fn adaptive_register_starts_fresh_and_follows_insertion_order() {
+    let mut sim = DenseStab::with_rng(3, fair_bits(0, 0));
+    let mut dag = DagCircuit::new();
+    dag.set_num_cbits(1);
+    let empty = compare_execution(&mut sim, &dag);
+    assert!(empty.measurements.is_empty());
+    assert_eq!(empty.classical_bits, [false]);
+
+    let flag = ClassicalBitId::new(0);
+    let hole = dag.add_gate_auto_wire(Gate::h(&[2]));
+    let write = dag.add_gate_auto_wire(Gate::mz(&[0]));
+    dag.set_measurement_target(write, flag);
+    dag.remove_gate(hole);
+    // A recycled earlier node on a different wire still tests the new bit.
+    let flip = dag.add_gate_auto_wire(Gate::x(&[1]));
+    dag.set_condition(flip, flag, true);
+    dag.mz(&[1]);
+    sim.x(&[QubitId(0)]);
+    let first = compare_execution(&mut sim, &dag);
+    assert_eq!(first.classical_bits, [true]);
+    assert!(first.measurements[1].outcome);
+
+    // The next run retains the quantum state. Its classical register
+    // starts false, so neither the read nor the flip should fire.
+    dag.set_condition(write, flag, true);
+    let second = compare_execution(&mut sim, &dag);
+    assert_eq!(second.classical_bits, [false]);
+    assert_eq!(second.measurements.len(), 1);
+    assert!(second.measurements[0].is_deterministic && second.measurements[0].outcome);
+}
+
+#[test]
+fn deferred_feedforward_survives_skips_and_changes_the_next_decision() {
+    let mut dag = DagCircuit::new();
+    let flag = ClassicalBitId::new(0);
+    dag.h(&[64]);
+    let coin = dag.add_gate_auto_wire(Gate::mz(&[64]));
+    dag.set_measurement_target(coin, flag);
+    let y = dag.add_gate_auto_wire(Gate::y(&[0]));
+    dag.set_condition(y, flag, true);
+    let reset = dag.add_gate_auto_wire(Gate::pz(&[0]));
+    dag.set_condition(reset, flag, false);
+    // |b,0> -> |b,b> -> |b,+/- >. Reading X must recover b without
+    // drawing a word. Overwriting the flag controls a final correction.
+    dag.cx(&[(0, 128)]).h(&[128]);
+    let read = dag.add_gate_auto_wire(Gate::mx(&[128]));
+    dag.set_measurement_target(read, flag);
+    let undo = dag.add_gate_auto_wire(Gate::x(&[0]));
+    dag.set_condition(undo, flag, true);
+    dag.h(&[0]);
+    for bit in 0..2 {
+        let mut sim = DenseStab::with_rng(129, fair_bits(bit, 1));
+        let r = compare_execution(&mut sim, &dag);
+        assert_eq!(r.measurements.len(), 2);
+        assert_eq!(r.classical_bits, [bit == 1]);
+        assert!(r.measurements[1].is_deterministic);
+        assert_eq!(r.measurements[1].outcome, bit == 1);
+        let probe = sim.mx(&[QubitId(0)])[0].outcome;
+        assert!(!probe);
+    }
+}
+
+#[test]
+fn deferred_signs_cross_packed_words_and_composite_gates() {
+    let sites = [0, 1, 2, 63, 64, 65, 127, 128, 192, 256];
+    let pairs = [(0, 256), (1, 128), (65, 63), (64, 127), (192, 2)];
+    let mut dag = DagCircuit::new();
+    for gate in [
+        Gate::y(&sites),
+        Gate::cx(&pairs),
+        Gate::f(&[1, 65, 128]),
+        Gate::z(&[2, 65, 256]),
+        Gate::syy(&pairs),
+        Gate::cy(&pairs),
+        Gate::x(&[63, 64]),
+        Gate::swap(&pairs),
+        Gate::sxxdg(&pairs),
+        Gate::szz(&pairs),
+        Gate::mx(&[0, 128]),
+        Gate::x(&sites),
+        Gate::mpz(&[1, 127]),
+        Gate::y(&[2]),
+        Gate::qalloc(&[2]),
+        Gate::x(&[192, 256]),
+        Gate::px(&[192]),
+        Gate::z(&[192]),
+        Gate::mz_free(&[256]),
+        Gate::z(&[63, 65]),
+        Gate::pz(&[63]),
+        Gate::x(&sites),
+        Gate::x(&sites),
+        Gate::z(&[256]),
+    ] {
+        dag.add_gate_auto_wire(gate);
+    }
+    for tape in [0, 0x155, 0x0aa, 0x1ff] {
+        let mut sim = DenseStab::with_rng(257, fair_bits(tape, 9));
+        sim.h(&sites.map(QubitId)).sz(&[QubitId(256)]);
+        compare_execution(&mut sim, &dag);
+    }
+}
+
+#[test]
+fn unresolved_bell_read_controls_spectator_phase_and_reset() {
+    let wires = [64, 128, 0, 63, 127];
+    let [a, b, c, d, e] = wires;
+    let flag = ClassicalBitId::new(0);
+    let mut dag = DagCircuit::new();
+    dag.h(&[a, c]).sz(&[c]).cx(&[(a, b), (c, d)]);
+    dag.y(&[b]);
+    let coin = dag.add_gate_auto_wire(Gate::mz(&[b]));
+    dag.set_measurement_target(coin, flag);
+    let phase = dag.add_gate_auto_wire(Gate::z(&[d]));
+    dag.set_condition(phase, flag, true);
+    dag.mz(&[a]);
+    let reset = dag.add_gate_auto_wire(Gate::mpz(&[b]));
+    dag.set_measurement_target(reset, flag);
+    let copy = dag.add_gate_auto_wire(Gate::x(&[e]));
+    dag.set_condition(copy, flag, true);
+    dag.mz(&[b, e]);
+    for bit in 0..2 {
+        let mut sim = DenseStab::with_rng(129, fair_bits(bit, 1));
+        let r = compare_execution(&mut sim, &dag);
+        let value = bit != 0;
+        assert_eq!(r.classical_bits, [value]);
+        assert_eq!(
+            r.measurements
+                .iter()
+                .map(|m| (m.outcome, m.is_deterministic))
+                .collect::<Vec<_>>(),
+            [
+                (value, false),
+                (!value, true),
+                (value, true),
+                (false, true),
+                (value, true)
+            ]
+        );
+        assert_eq!(sim.rng().0.len(), 0);
+        // a = 1-b_original, b = 0 after reset, e = b_original.
+        // The c,d amplitudes retain their relative phase i*(-1)^b_original.
+        let mut ket = [Complex64::ZERO; 32];
+        let base = (1 - bit) | (bit << 4);
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        ket[base] = Complex64::ONE * h;
+        ket[base | 0b1100] = Complex64::I * if value { -h } else { h };
+        check_ket(&sim, wires, &ket);
+    }
+}
+
+#[test]
+fn every_two_qubit_frame_preserves_bell_correlations_and_repeatability() {
+    use pecos_core::Pauli::{I, X, Y, Z};
+    let [a, b] = [64, 128];
+    for left in [I, X, Y, Z] {
+        for right in [I, X, Y, Z] {
+            for basis in [X, Y, Z] {
+                let mut dag = DagCircuit::new();
+                dag.h(&[a]).cx(&[(a, b)]);
+                for (q, op) in [(a, left), (b, right)] {
+                    match op {
+                        I => continue,
+                        X => dag.x(&[q]),
+                        Y => dag.y(&[q]),
+                        Z => dag.z(&[q]),
+                    };
+                }
+                // The adaptive gate set expresses MY via a basis change.
+                if basis == Y {
+                    dag.sx(&[b, a]);
+                }
+                dag.add_gate_auto_wire(if basis == X {
+                    Gate::mx(&[b, a])
+                } else {
+                    Gate::mz(&[b, a])
+                });
+                if basis == Y {
+                    dag.sxdg(&[b, a]);
+                }
+                // |Phi+> has signs +XX, -YY and +ZZ. Each local
+                // anticommutation reverses the corresponding sign.
+                let flips = |op| op != I && op != basis;
+                let opposite = (basis == Y) ^ flips(left) ^ flips(right);
+                for bit in 0..2 {
+                    let mut sim = DenseStab::with_rng(129, fair_bits(bit, 1));
+                    let r = compare_execution(&mut sim, &dag);
+                    let expected = [bit != 0, (bit != 0) ^ opposite];
+                    assert_eq!(r.measurements.len(), 2);
+                    let qs = [QubitId(b), QubitId(a)];
+                    let repeat = match basis {
+                        X => sim.mx(&qs),
+                        Y => sim.my(&qs),
+                        Z => sim.mz(&qs),
+                        I => unreachable!(),
+                    };
+                    for (i, value) in expected.into_iter().enumerate() {
+                        assert_eq!(r.measurements[i].is_deterministic, i == 1);
+                        assert_eq!(r.measurements[i].outcome, value);
+                        assert!(repeat[i].is_deterministic);
+                        assert_eq!(repeat[i].outcome, value);
+                    }
+                }
+            }
+        }
+    }
 }

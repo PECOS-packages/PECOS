@@ -19,7 +19,7 @@ pub(super) proof fn concat(p: Script, t: Script, n: int, s: Cursor)
     }
 }
 
-proof fn one(i: Instruction, n: int, s: Cursor)
+pub(super) proof fn one(i: Instruction, n: int, s: Cursor)
     ensures
         execute(seq![i], n, s) == tick_step(i, n, s),
         balanced(i, n, s.state) && norm(tick_step(i, n, s).state.ket, n) > 0real
@@ -32,7 +32,7 @@ proof fn one(i: Instruction, n: int, s: Cursor)
 pub(super) proof fn gates(h: Seq<Frame>, lo: int, hi: int, n: int, s: Cursor, i: Instruction)
     requires
         chain(h), 1 <= lo <= hi <= h.len(), aligned(h[lo-1], n, s),
-        !(i is Read), gates_only(block(i, s.state.log)),
+        i is Block || i is Correct, gates_only(block(i, s.state.log)),
         actions(h).subrange(lo, hi) == block(i, s.state.log),
     ensures
         segment(seq![i], n, s, h[hi-1]),
@@ -53,7 +53,7 @@ proof fn weights(d: real, l: real, r: real)
         l/d == 1real/2real && r/d == 1real/2real ==> l == r && l+r == d && l > 0real,
 {}
 
-proof fn read_step(a: Frame, t: Frame, n: int, s: Cursor, q: int, m: MeasurementResult, show: bool)
+pub(super) proof fn read_step(a: Frame, t: Frame, n: int, s: Cursor, q: int, m: MeasurementResult, show: bool)
     requires aligned(a, n, s), transition(a.a, t), linked(a, t), t.effect == Effect::Read(q, m),
     ensures ({
         let p = seq![Instruction::Read(q, show)];
